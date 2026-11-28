@@ -21,7 +21,7 @@ alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
 # `--rpc.jwtsecret` (HS256 JWT, geth `node/jwt_handler.go`); all three are already in the lock.
-base64 = "0.22"
+base64 = "0.23"
 # gzip HTTP responses (#278); already in the lock, pure Rust backend
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"

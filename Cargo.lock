@@ -6476,7 +6476,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
- "base64 0.22.1",
+ "base64 0.23.1",
  "boa_engine",
  "crossbeam-channel",
  "flate2",
@@ -6543,7 +6543,7 @@ version = "0.2.9"
 dependencies = [
  "aes 0.8.4",
  "alloy-primitives",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ctr 0.9.2",
  "getrandom 0.3.4",
  "k256 0.13.4",
