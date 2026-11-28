@@ -98,6 +98,8 @@ pub enum SeedError {
     ChunkNotPinned { segment: String, first: u64 },
     #[error("chunk {} first {} range or digest does not match its pin", .segment, .first)]
     ChunkPinMismatch { segment: String, first: u64 },
+    #[error("chunk {} first {} size does not match its pin", .segment, .first)]
+    ChunkSizeMismatch { segment: String, first: u64 },
     #[error("chunk {} first {} claims more than the {} bytes a chunk may hold", .segment, .first, MAX_CHUNK_BYTES)]
     ChunkTooLarge { segment: String, first: u64 },
     #[error("chunk {} first {} already exists in the datadir with another digest; refusing to replace it", .segment, .first)]
@@ -363,9 +365,11 @@ pub fn verify_manifest(
         if c.bytes > MAX_CHUNK_BYTES {
             return Err(SeedError::ChunkTooLarge { segment, first });
         }
+        if p.bytes.is_some_and(|b| b != c.bytes) {
+            return Err(SeedError::ChunkSizeMismatch { segment, first });
+        }
         if p.last != c.last
             || p.keccak != c.keccak
-            || p.bytes.is_some_and(|b| b != c.bytes)
             || c.last < c.first
             || seen.contains(&(c.segment.as_str(), c.first))
         {
@@ -945,7 +949,6 @@ fn copy_capped(
 }
 
 fn http_get_to(url: &str, dest: &Path, expected: u64) -> Result<(), SeedError> {
-    // Resume with Range when a partial exists, then write the rest.
     let already = dest.metadata().map(|m| m.len()).unwrap_or(0);
     let t = parse_target(url, ["https", "http"], "/").map_err(|e| format!("{url}: {e}"))?;
     if !t.tls && !allow_plaintext(&t.host) {
@@ -1484,7 +1487,7 @@ mod tests {
         p[0].bytes = Some(m.chunks[0].bytes + 1);
         assert!(matches!(
             verify_manifest(&m, &pins(), &p),
-            Err(SeedError::ChunkPinMismatch { .. })
+            Err(SeedError::ChunkSizeMismatch { .. })
         ));
         // a pin without a size accepts the claimed size up to the chunk limit, not above it
         let mut open = cp.clone();

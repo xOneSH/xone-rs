@@ -9,7 +9,10 @@ use std::{
 
 use clap::ArgMatches;
 use xone_chainspec::Network;
-use xone_node::snapshot::{export_datadir, import_datadir, network_of, short, verify_snapshot};
+use xone_node::snapshot::{
+    export_datadir, import_datadir, list_datadir_paths, network_of, revert_created_paths, short,
+    verify_snapshot,
+};
 
 use super::{fail, now};
 
@@ -307,39 +310,54 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                 // the datadir marker, so that a datadir of another chain is refused
                 let marker = datadir.join(xone_node::datadir::MARKER);
                 let fresh = !marker.exists();
-                let (_, spec, _) =
-                    xone_node::datadir::prepare_chain(&cfg).map_err(|e| e.to_string())?;
                 let pins = s.get_one::<String>("pins").map(Path::new);
                 let seeds: Vec<String> = s
                     .get_many::<String>("seed")
                     .map(|i| i.cloned().collect())
                     .unwrap_or_default();
+                // a failed --seed into a fresh datadir must not leave the marker or db files it
+                // created; snapshot the tree before prepare_chain writes anything (#3122)
+                let before = if fresh && !seeds.is_empty() {
+                    Some(list_datadir_paths(datadir))
+                } else {
+                    None
+                };
+                let revert = |e: String| -> String {
+                    if let Some(before) = &before {
+                        revert_created_paths(datadir, before);
+                    }
+                    e
+                };
+                let (_, spec, _) =
+                    xone_node::datadir::prepare_chain(&cfg).map_err(|e| revert(e.to_string()))?;
                 if !seeds.is_empty() {
                     let pins_path = pins.ok_or_else(|| {
-                        "--seed requires --pins so the manifest can be checked against the pins"
-                            .to_owned()
+                        revert(
+                            "--seed requires --pins so the manifest can be checked against the pins"
+                                .to_owned(),
+                        )
                     })?;
                     let text = std::fs::read_to_string(pins_path)
-                        .map_err(|e| format!("{}: {e}", pins_path.display()))?;
+                        .map_err(|e| revert(format!("{}: {e}", pins_path.display())))?;
                     let pin_list = xone_sync::bootstrap::manifest::parse_pins(&text)
-                        .map_err(|e| format!("--pins: {e}"))?;
+                        .map_err(|e| revert(format!("--pins: {e}")))?;
                     let chunk_pins = xone_node::history_seed::parse_chunk_pins(&text)
-                        .map_err(|e| format!("--pins: {e}"))?;
+                        .map_err(|e| revert(format!("--pins: {e}")))?;
                     // seeding writes into the datadir before the import: a datadir that already
                     // holds a chain is refused first (#3122)
                     xone_node::snapshot::ensure_empty_datadir(datadir)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| revert(e.to_string()))?;
                     let tree = xone_db::segments::static_root_of(&datadir.join("xone"))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| revert(e.to_string()))?;
                     std::fs::create_dir_all(&tree)
-                        .map_err(|e| format!("{}: {e}", tree.display()))?;
+                        .map_err(|e| revert(format!("{}: {e}", tree.display())))?;
                     let man = xone_node::history_seed::fetch_from_seeds(
                         &seeds,
                         &pin_list,
                         &chunk_pins,
                         &tree,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| revert(e.to_string()))?;
                     println!(
                         "seeded {} closed XSEG chunks into {}",
                         man.chunks.len(),

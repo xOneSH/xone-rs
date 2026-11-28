@@ -1538,7 +1538,9 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
         "{text}"
     );
 
-    // a disk-state node cannot make a witness for an imported block: the run says so
+    // a disk-state node that executed the import from genesis has that state on disk, so it
+    // can make witnesses of those blocks. (The run used to be expected to fail: earlier
+    // disk-state imports did not keep state that `debug_executionWitness` could read.)
     let o = xone(&[
         "--chain",
         "mainnet",
@@ -1552,11 +1554,15 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
         "--to",
         "19",
     ]);
-    assert!(!o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = out(&o);
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("use --state.disk=false"),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
+        text.contains("witness pass") && text.contains("made 19,"),
+        "{text}"
+    );
+    assert!(
+        text.contains("memory cache") && text.contains("datadir ") && !text.contains("n/a"),
+        "{text}"
     );
 
     // XDC networks have no era1 files

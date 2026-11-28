@@ -929,4 +929,24 @@ mod tests {
         srv.stop();
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn parse_pins_file_skips_chunk_lines() {
+        let h = B256::repeat_byte(0x11);
+        let text = format!("# comment\n900 {h}\nchunk headers 0 99999 {h} 12\n  \n1000 {h}\n");
+        let pins = parse_pins_file(&text).unwrap();
+        assert_eq!(
+            pins,
+            vec![
+                Pin {
+                    number: 900,
+                    hash: h
+                },
+                Pin {
+                    number: 1000,
+                    hash: h
+                }
+            ]
+        );
+        assert!(parse_pins_file("not-a-pin\n").is_err());
+    }
 }

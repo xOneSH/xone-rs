@@ -462,6 +462,50 @@ pub fn ensure_empty_datadir(datadir: &Path) -> Result<(), ImportDatadirError> {
     Ok(())
 }
 
+/// Paths currently under `datadir` (files and directories, symlinks not followed). Used to
+/// revert only the files a failed `--seed` into a fresh datadir created (#3122).
+pub fn list_datadir_paths(datadir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            return;
+        };
+        out.push(p.to_owned());
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    walk(&e.path(), out);
+                }
+            }
+        }
+    }
+    if fs::symlink_metadata(datadir).is_ok() {
+        walk(datadir, &mut out);
+    }
+    out
+}
+
+/// Removes files and directories under `datadir` that were not in `before`. Pre-existing paths
+/// are left untouched. Directories are removed only when empty after the new files are gone.
+pub fn revert_created_paths(datadir: &Path, before: &[PathBuf]) {
+    let prior: std::collections::HashSet<&PathBuf> = before.iter().collect();
+    let mut now = list_datadir_paths(datadir);
+    now.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for p in now {
+        if prior.contains(&p) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 /// What `snapshot verify` read: the anchor and the counts of a snapshot that passed every check.
 pub struct VerifiedSnapshot {
     pub anchor: xone_sync::bootstrap::anchor::Anchor,
@@ -661,6 +705,36 @@ mod promote_tests {
         assert!(!files_identical(&d.join("a"), &d.join("b")).unwrap());
         fs::write(d.join("b"), b"aaa").unwrap();
         assert!(files_identical(&d.join("a"), &d.join("b")).unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod seed_cleanup_tests {
+    use super::{list_datadir_paths, revert_created_paths};
+    use std::{fs, path::PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("xone-seed-revert-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn revert_created_paths_removes_only_what_this_run_added() {
+        let d = scratch("keep");
+        let keep = d.join("keep-me.txt");
+        fs::write(&keep, b"prior").unwrap();
+        let before = list_datadir_paths(&d);
+        fs::create_dir_all(d.join("xone")).unwrap();
+        fs::write(d.join("xone-chain.json"), b"{}").unwrap();
+        fs::write(d.join("xone").join("chain.mdbx"), b"db").unwrap();
+        revert_created_paths(&d, &before);
+        assert_eq!(fs::read(&keep).unwrap(), b"prior");
+        assert!(!d.join("xone-chain.json").exists());
+        assert!(!d.join("xone").exists());
         let _ = fs::remove_dir_all(&d);
     }
 }

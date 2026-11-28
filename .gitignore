@@ -42,3 +42,6 @@ __pycache__/
 /conformance/ethtests/*.tar.gz
 /conformance/ethtests/fixtures/
 /target-cov
+
+# local copy scripts used to ship a tree to a build host; never commit them
+/up*.sh
