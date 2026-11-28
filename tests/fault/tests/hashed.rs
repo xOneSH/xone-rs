@@ -134,14 +134,15 @@ fn a_newer_schema_is_refused_and_a_new_datadir_gets_the_current_schema() {
         .find(|(k, _)| k == b"schema")
         .unwrap()
         .1;
-    // schema 3 since #2141 (block access lists); the build refuses the next one
-    assert_eq!(schema, 3u64.to_le_bytes());
+    // schema 6 since #2851 (packed TrieNodes branches); the build refuses the next one.
+    // Keep this in step with SCHEMA in crates/xone-sync/src/mdbx/mod.rs.
+    assert_eq!(schema, 6u64.to_le_bytes());
     edit(&mdbx, |tx| {
-        tx.put(T::Meta, b"schema", &4u64.to_le_bytes()).unwrap()
+        tx.put(T::Meta, b"schema", &7u64.to_le_bytes()).unwrap()
     });
     let err = xone_sync::mdbx::MdbxStore::open(&mdbx, img, xone_fault::cfg(64, 4))
         .err()
         .expect("refused");
-    assert!(err.to_string().contains("schema 4"), "{err}");
+    assert!(err.to_string().contains("schema 7"), "{err}");
     let _ = B256::ZERO;
 }

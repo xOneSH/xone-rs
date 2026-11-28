@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use xone_chainspec::{devnet, ChainSpec};
 use xone_consensus::verify::{Body, HeaderError};
 use xone_primitives::{BlockInfo, ExtraFieldsV2, Header, QuorumCert};
-use xone_state::{trie::flat_root, Account, FlatRead, MemFlat, StateDiff, StateRead};
+use xone_state::{
+    trie::{flat_root, storage_root_hashed},
+    Account, FlatRead, FlatWrite, MemFlat, StateDiff, StateRead,
+};
 use xone_sync::{
     chain::{Chain, ChainRead},
     executor::Execution,
@@ -207,6 +210,16 @@ impl World {
         let pre_slots = BTreeMap::from([((counter(), slot), p.flat.storage(counter(), slot))]);
         let mut flat = p.flat.clone();
         diff.apply(&mut flat).unwrap();
+        // `--state.disk` writes the trie storage root into the account row (GAP-1233).
+        // The next block's VectorExecutor pre-state is read from this flat and must
+        // match that row, so the accounts in the diff and the model carry the root
+        // of their slots, not the empty default.
+        for (addr, acc) in &mut diff.accounts {
+            if let Some(a) = acc {
+                a.storage_root = storage_root_hashed(flat.hashed_slots(keccak256(*addr)));
+                flat.set_account(*addr, Some(a.clone()));
+            }
+        }
         let root = flat_root(&flat);
         let mut h = Header {
             parent_hash: p.block.hash(),

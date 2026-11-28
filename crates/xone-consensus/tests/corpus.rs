@@ -182,29 +182,46 @@ fn the_corpus_has_the_required_shape() {
     assert!(all.iter().filter(|v| v.class == "v2_epoch").count() >= 20);
 }
 
+/// Substrings that would turn a consensus or execution check off. The scan of
+/// `xone-consensus` and `xone-evm` sources uses this list as-is; do not drop
+/// an entry to make a library constructor name pass.
+const FORBIDDEN_CHECK_SWITCHES: [&str; 17] = [
+    "cfg(feature",
+    "cfg!(feature",
+    "cfg_attr(feature",
+    "env::var",
+    "std::env",
+    "option_env!",
+    "skip_check",
+    "skip_verif",
+    "skip_valid",
+    "no_verify",
+    "approx",
+    "lenient",
+    "toleran",
+    "bypass",
+    "no_verify",
+    "dont_check",
+    "unchecked",
+];
+
+fn switch_hits(text: &str) -> Vec<(usize, &'static str, String)> {
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap().to_lowercase();
+        for word in FORBIDDEN_CHECK_SWITCHES {
+            if code.contains(word) {
+                hits.push((i + 1, word, line.trim().to_string()));
+            }
+        }
+    }
+    hits
+}
+
 /// No Cargo feature, environment variable or boolean switch in the consensus or
 /// execution sources may turn a check off.
 #[test]
 fn no_switch_can_disable_a_check() {
-    const FORBIDDEN: [&str; 17] = [
-        "cfg(feature",
-        "cfg!(feature",
-        "cfg_attr(feature",
-        "env::var",
-        "std::env",
-        "option_env!",
-        "skip_check",
-        "skip_verif",
-        "skip_valid",
-        "no_verify",
-        "approx",
-        "lenient",
-        "toleran",
-        "bypass",
-        "no_verify",
-        "dont_check",
-        "unchecked",
-    ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = vec![];
     for krate in ["xone-consensus", "xone-evm"] {
@@ -216,18 +233,8 @@ fn no_switch_can_disable_a_check() {
     assert!(!files.is_empty());
     let mut hits = vec![];
     for f in &files {
-        for (i, line) in std::fs::read_to_string(f).unwrap().lines().enumerate() {
-            let code = line.split("//").next().unwrap().to_lowercase();
-            for word in FORBIDDEN {
-                if code.contains(word) {
-                    hits.push(format!(
-                        "{}:{}: {word}: {}",
-                        f.display(),
-                        i + 1,
-                        line.trim()
-                    ));
-                }
-            }
+        for (i, word, line) in switch_hits(&std::fs::read_to_string(f).unwrap()) {
+            hits.push(format!("{}:{i}: {word}: {line}", f.display()));
         }
     }
     assert!(
@@ -246,6 +253,20 @@ fn no_switch_can_disable_a_check() {
             );
         }
     }
+}
+
+/// The guard still catches a real `unchecked` switch (a boolean that skips
+/// verification). Library constructor names such as `Log::new` are used
+/// instead of `new_unchecked` in the scanned sources, so this sample is the
+/// proof that the substring itself was not dropped.
+#[test]
+fn no_switch_still_catches_an_unchecked_switch() {
+    let src = "fn verify_body(_body: &Body, unchecked: bool) -> Result<(), BodyError> {\n    if unchecked {\n        return Ok(());\n    }\n    Ok(())\n}\n";
+    let hits = switch_hits(src);
+    assert!(
+        hits.iter().any(|&(_, word, _)| word == "unchecked"),
+        "the guard must still catch an unchecked switch, got {hits:?}"
+    );
 }
 
 fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

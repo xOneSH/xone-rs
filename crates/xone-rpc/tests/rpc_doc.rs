@@ -330,8 +330,32 @@ Common errors: -32700 parse; -32600 invalid request; -32601 method not found or 
         s += &curl_example(n);
         s += "```\n";
     }
+    // #2584: cryo extractor note and OpenEthereum stateDiff shape. Kept in the
+    // generator so UPDATE_DOCS=1 does not drop the appendix from trace.md.
+    if ns == "trace" {
+        s += TRACE_EXTRACTOR_NOTE;
+    }
     s
 }
+
+const TRACE_EXTRACTOR_NOTE: &str = r#"
+## Extractor compatibility (cryo)
+
+`ci/extractor-compat.sh` (weekly and on RPC changes, `.github/workflows/extractor.yml`) runs cryo
+`80eedf5` against a dev node after a fixed transaction set (transfer, token create and transfer,
+self-destructing create, a revert) and compares the row counts with
+`ci/extractor-compat.expected.json`. All 26 datasets that read a block range decode: `blocks`,
+`transactions`, `logs`, `traces`, `contracts`, `native_transfers`, `address_appearances`, the
+`state_diffs` and `state_reads` groups, `vm_traces`, `geth_calls`, the `geth_state_diffs` group,
+`geth_opcodes`, `four_byte_counts`, `erc20_transfers`, `erc20_approvals`, `erc721_transfers`.
+Datasets that need addresses or calls (`balances`, `codes`, `nonces`, `slots`, `erc20_balances`,
+`erc20_metadata`, `erc20_supplies`, `erc721_metadata`, `eth_calls`, `trace_calls`,
+`javascript_traces`) are not run yet: they need an address or call list the script does not
+build, and read `eth_*` and `debug_trace*` methods the listed datasets already cover.
+
+`stateDiff` is the OpenEthereum shape: each field is `"="`, `{"+": v}`, `{"-": v}` or
+`{"*": {"from", "to"}}`, nonces are hex quantities, and `trace` is `[]` when it was not asked for.
+"#;
 
 fn render_rpc_readme() -> String {
     let mut s = String::from(

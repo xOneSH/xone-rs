@@ -925,11 +925,12 @@ mod tests {
     #[test]
     fn frame_receipt_round_trip() {
         use xone_evm::special::{FrameGasUsed, Receipt as ExecReceipt};
-        let log = alloy_primitives::Log::new_unchecked(
+        let log = alloy_primitives::Log::new(
             Address::repeat_byte(0xcc),
             vec![B256::repeat_byte(2)],
             Bytes::from_static(b"x"),
-        );
+        )
+        .expect("one topic is a valid log");
         let fr = |status, logs| FrameReceipt {
             status,
             gas_used: FrameGasUsed {
