@@ -53,5 +53,5 @@ is on (the default).
 
 ## 5. What this path does not cover
 
-Native Windows builds and Windows named-pipe IPC are [#538](https://github.com/XDCIndia/xOneRS/issues/538).
+Native Windows builds and Windows named-pipe IPC are #538.
 This guide does not qualify a validator key stored on the Windows volume.

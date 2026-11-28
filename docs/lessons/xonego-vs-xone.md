@@ -1,6 +1,6 @@
 # xOneGo history against the xOne rebuild: lessons and carry-forward rules
 
-Issue [#50](https://github.com/XDCIndia/xOneRS/issues/50) (XB-01). This document turns the comparison of the issue into a repository document and checks each lesson against what is on `main` today. It adds no rule that is not in the issue; it adds the **status of each rule in the code** and the facts that changed since the issue was written.
+Issue #50 (XB-01). This document turns the comparison of the issue into a repository document and checks each lesson against what is on `main` today. It adds no rule that is not in the issue; it adds the **status of each rule in the code** and the facts that changed since the issue was written.
 
 Pins. xOneGo (`XDCIndia/xOneGo`): `master` `d1f667fd` (tag `v1.4.7`), `main` `c992b0c2` (tag `v1.4.8`), read 2026-11-14. xOne: `origin/main` `a99fcf7290fc9a78be30a700badb7504a931be2a`. geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`. The issue's pins were xOneGo `39d112b3` (v1.4.6) and xOne `2e77a4cf`.
 

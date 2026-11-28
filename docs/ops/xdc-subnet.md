@@ -1,6 +1,6 @@
 # XDC subnet genesis and block import
 
-xOneRS can load an official-style XDC-Subnet genesis file (XinFinOrg/XDC-Subnet, pin `5f9d76693293`) and, when `config.XDPoS.networkName` is set, import and seal blocks in the official header layout ([#2387](https://github.com/XDCIndia/xOneRS/issues/2387), first slices of [#2376](https://github.com/XDCIndia/xOneRS/issues/2376)).
+xOneRS can load an official-style XDC-Subnet genesis file (XinFinOrg/XDC-Subnet, pin `5f9d76693293`) and, when `config.XDPoS.networkName` is set, import and seal blocks in the official header layout (#2387, first slices of #2376).
 
 ## How a file is detected
 

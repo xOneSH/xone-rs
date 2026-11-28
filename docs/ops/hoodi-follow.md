@@ -2,7 +2,7 @@
 
 Live follow of the Hoodi execution chain, driven by Lighthouse over the Engine API. Every number below was read from the process, its logs, or an RPC response during the run. Times are Asia/Calcutta (IST, UTC+5:30).
 
-This is not a finished follow: at the last sample the canonical head was still genesis, and Lighthouse still reported `el_offline: true` because the running execution binary predated [PR #1470](https://github.com/XDCIndia/xOneRS/pull/1470).
+This is not a finished follow: at the last sample the canonical head was still genesis, and Lighthouse still reported `el_offline: true` because the running execution binary predated PR #1470.
 
 ## Setup
 
@@ -51,7 +51,7 @@ Lighthouse logged, repeatedly, on the Engine port (`:8551`):
 - `-32601` `the method eth_syncing does not exist/is not available`
 - `InvalidClientVersion("Input must be exactly 8 characters long (excluding any '0x' prefix)")`
 
-Those are tracked in [#1469](https://github.com/XDCIndia/xOneRS/issues/1469) and fixed in [PR #1470](https://github.com/XDCIndia/xOneRS/pull/1470) (`287493c`): authrpc now serves `eth` next to `engine`, and `engine_getClientVersionV1` returns 4-byte hex `code` / `commit`. The Hoodi execution process was **not** restarted onto that binary during the samples above, so that the in-memory header cache would not be dropped. `el_offline: true` in the table is therefore expected for this run.
+Those are tracked in #1469 and fixed in PR #1470 (`287493c`): authrpc now serves `eth` next to `engine`, and `engine_getClientVersionV1` returns 4-byte hex `code` / `commit`. The Hoodi execution process was **not** restarted onto that binary during the samples above, so that the in-memory header cache would not be dropped. `el_offline: true` in the table is therefore expected for this run.
 
 ## What is still outstanding
 

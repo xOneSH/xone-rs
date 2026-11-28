@@ -1,4 +1,4 @@
-module github.com/XDCIndia/xOneRS/bench/engine-replay/gen
+module github.com/xOneSH/xone-rs/bench/engine-replay/gen
 
 go 1.27.3
 

@@ -61,7 +61,7 @@ impl Profile {
 }
 
 /// The `$id` of [`Config::json_schema`]; the trailing number changes with an incompatible change.
-pub const CONFIG_SCHEMA_ID: &str = "https://github.com/XDCIndia/xOneRS/schema/config/v1.json";
+pub const CONFIG_SCHEMA_ID: &str = "https://github.com/xOneSH/xone-rs/schema/config/v1.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

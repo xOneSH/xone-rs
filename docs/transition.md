@@ -1,6 +1,6 @@
 # Transition runbook: xOneGo to xOne (Rust)
 
-Issue [#49](https://github.com/XDCIndia/xOneRS/issues/49) (XB-29). This is a runbook. **It performs nothing.** Every action on a validator seat, a fleet host, a public network, or a branch or issue of `XDCIndia/xOneGo` is an owner action; each is marked **[owner]**. The agent steps are read-only analysis and writing this file.
+Issue #49 (XB-29). This is a runbook. **It performs nothing.** Every action on a validator seat, a fleet host, a public network, or a branch or issue of `XDCIndia/xOneGo` is an owner action; each is marked **[owner]**. The agent steps are read-only analysis and writing this file.
 
 Facts were read on **2026-11-14**. xOneGo: `master` `d1f667fd` (tag `v1.4.7`), `main` `c992b0c2` (tag `v1.4.8`). xOne: `origin/main` `a99fcf7290fc9a78be30a700badb7504a931be2a`. geth-XDC oracle `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Sources: `git` on a blobless bare clone of `https://github.com/XDCIndia/xOneGo.git`, `gh pr list` and `gh issue list` on that repository, issues #47, #48, #49, #50 of this repository, `docs/adr/ADR-010-signer-safety.md`, `docs/ops/keys.md`, `docs/ops/first-mint-local.md`. The numbers below go stale; section 9 gives the commands that recompute them.
 
@@ -17,7 +17,7 @@ Facts were read on **2026-11-14**. xOneGo: `master` `d1f667fd` (tag `v1.4.7`), `
 
 Text for the xOneGo `README.md` and for the tracker. Proposed; the owner adopts it.
 
-> **xOneGo is in maintenance.** The Go client is replaced by the Rust client xOne (`XDCIndia/xOneRS`). From the date of this notice xOneGo accepts only **wedge fixes**: a change that is needed to keep an existing xOneGo node syncing, importing blocks or producing on a network it already runs on (Apothem validator `0x68a2`; net2040 where it is seated). A wedge is a stall, a divergence from the canonical chain, a double-sign risk, or a node that cannot restart. No features, no refactors, no new RPC methods, no dependency bumps except a security advisory that affects a running node.
+> **xOneGo is in maintenance.** The Go client is replaced by the Rust client xOne (`xOneSH/xone-rs`). From the date of this notice xOneGo accepts only **wedge fixes**: a change that is needed to keep an existing xOneGo node syncing, importing blocks or producing on a network it already runs on (Apothem validator `0x68a2`; net2040 where it is seated). A wedge is a stall, a divergence from the canonical chain, a double-sign risk, or a node that cannot restart. No features, no refactors, no new RPC methods, no dependency bumps except a security advisory that affects a running node.
 >
 > Every wedge fix lands on `master` by a pull request that says `Closes #<issue>` in the first line of the body, with the failing block height or the incident date, and a test or a replay that fails before and passes after. A fix that is only on `main` or on a branch is not shipped.
 
@@ -28,7 +28,7 @@ Rules that follow:
 | `Closes #n` goes in a PR that merges into **`master`** (the default branch). A merge into `main` does not close the issue | PR #752 merged into `main` on 2026-11-12 with `Closes #624, Closes #623`; #624 closed, #623 is still open | `gh pr view 752`, `gh issue view 623` in `XDCIndia/xOneGo` |
 | One keyword per issue: `Closes #a, Closes #b`, never `fixes #a, #b, #c` | PR #683 says `fixes #680, #681, #682`; #680 closed and #681 and #682 are still open although the fix is on `master` (`c4d38475`) | `gh pr view 683`, `gh issue view 681 682` |
 | A release is a merge of `main` into `master` followed by the tag on `master` | issue #50 section 1 records the model ("`main` for work, `master` for releases; every v1.4.x tag is a merge PR from `main`"); `v1.4.7` is `master` (`d1f667fd`, the merge of PR #751 from `main`); `v1.4.8` was tagged on the merge of PR #752 into `main` and is not an ancestor of `master` | `git merge-base --is-ancestor v1.4.8 master` is false at the date above |
-| Lessons that are not wedge fixes become issues in `XDCIndia/xOneRS`, not xOneGo branches | the rebuild keeps lessons as rules, not as ports (issue #50, #49 "Non-goals: porting xOneGo code") | issue #50 |
+| Lessons that are not wedge fixes become issues in `xOneSH/xone-rs`, not xOneGo branches | the rebuild keeps lessons as rules, not as ports (issue #50, #49 "Non-goals: porting xOneGo code") | issue #50 |
 
 Exceptions are decided by the owner in the issue itself.
 
@@ -127,7 +127,7 @@ Do these in order, each after the previous one is recorded. All **[owner]**.
 | A fix is on `main` only | Section 1 rule and section 8 row for `fix/623-624-selfmined-syncinfo` |
 | Retiring xOneGo before xOne is proven | Section 6 step 1 gate and P1 to P4 |
 
-Stop and file an issue in `XDCIndia/xOneRS` on: a wrong state root, a conflicting signature, data loss, or a safety record found behind its last durable value.
+Stop and file an issue in `xOneSH/xone-rs` on: a wrong state root, a conflicting signature, data loss, or a safety record found behind its last durable value.
 
 ## 8. Branch reconciliation (proposal)
 

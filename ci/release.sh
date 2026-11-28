@@ -159,7 +159,7 @@ print(json.dumps({
   "predicateType": "https://slsa.dev/provenance/v1",
   "predicate": {
     "buildDefinition": {
-      "buildType": "https://github.com/XDCIndia/xOne/blob/main/ci/release.sh",
+      "buildType": "https://github.com/xOneSH/xone-rs/blob/main/ci/release.sh",
       "externalParameters": {"source": e["REPO_URI"], "ref": "refs/tags/" + e["TAG"], "targets": e["TARGETS"].split()},
       "internalParameters": {"RUSTFLAGS": e["RUSTFLAGS"], "SOURCE_DATE_EPOCH": e["SDE"],
                              "command": ("cargo auditable zigbuild" if e["has_dep"] == "yes" else "cargo zigbuild") + " --release --locked -p xone --target <target>"},

@@ -39,7 +39,7 @@ This section describes `main`. A cell is `working` only when the linked guide re
 
 **Not qualified:** a mainnet (chain 50) follow or mint, a 72 h producer soak, and full-history replay on real disk. `--mine` is refused on chain 50. Replay records are in [conformance/harness/RUNS.md](conformance/harness/RUNS.md).
 
-The latest tagged release is [v0.2.5](https://github.com/XDCIndia/xOneRS/releases/tag/v0.2.5) (25 November 2026), a Linux x86_64 binary with its `SHA256SUMS`. `main` is ahead of that tag. Prefer building from `main` or read the release notes before using the binary.
+Published v0.2.9 binaries, with `SHA256SUMS`, are at [dl.xone.sh](https://dl.xone.sh/xone/v0.2.9/xone-rs-v0.2.9-linux-amd64). This repository has no public release tags yet. Prefer building from `main`.
 
 ## Compared with other clients
 
@@ -60,9 +60,9 @@ geth-XDC ([XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain)) is th
 | CLI | geth-style flags; `XONE_*`, with `GETH_*` fallback | geth flags |
 | JSON-RPC | `eth`, `xdc`, `net`, `web3`, `txpool`, `admin`, `perm`, `debug`, `xdpos`, `ots`, `trace` on HTTP, WS and IPC | geth JSON-RPC plus XDC extensions |
 | GraphQL | EIP-1767 at `/graphql` (`--graphql`) | geth GraphQL |
-| Hive `rpc-compat` | **325/325** on `main` at [`0bbbb978`](https://github.com/XDCIndia/xOneRS/commit/0bbbb97848c2d1d10ee3691648a1e8606d4de574), Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at `755d821` on an older Hive) | not recorded here |
-| Hive `devp2p` | **60/62** on `main` at [`755d821`](https://github.com/XDCIndia/xOneRS/commit/755d82105be632baf93022bf39093eb7ff912eb6): discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
-| Hive `graphql` | **48/52** on `main` at [`0bbbb978`](https://github.com/XDCIndia/xOneRS/commit/0bbbb97848c2d1d10ee3691648a1e8606d4de574), Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at `166104de`) | **40/52** at `166104de` |
+| Hive `rpc-compat` | **325/325** on `main` at `0bbbb978`, Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at `755d821` on an older Hive) | not recorded here |
+| Hive `devp2p` | **60/62** on `main` at `755d821`: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
+| Hive `graphql` | **48/52** on `main` at `0bbbb978`, Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at `166104de`) | **40/52** at `166104de` |
 | EEST state tests | Under `xone evm statetest --state.eth`: Cancun **11,568**, Prague **13,919**, Osaka **14,665**, Amsterdam **16,908**, all passed ([RUNS.md](conformance/statetest/RUNS.md)). One Cancun case is skipped, never passed: the fixture omits the block-0 hash | not recorded here |
 | Mainnet (chain 50) | Not qualified; `--mine` refused | Production client |
 | Apothem (chain 51) | Follow and RPC qualified on `main` | Production testnet client |
@@ -134,8 +134,8 @@ New here? Start at the [first-node guide](docs/ops/first-node.md). On a clean bu
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.94.0). Linux x86_64 and aarch64 are the documented build hosts. On Windows, run the Linux binary inside WSL2 with the datadir on the Linux filesystem ([WSL2](docs/ops/wsl2.md)). macOS and Nix notes: [macos-arm64](docs/ops/macos-arm64.md), [nix](docs/ops/nix.md).
 
 ```sh
-git clone https://github.com/XDCIndia/xOneRS.git
-cd xOneRS
+git clone https://github.com/xOneSH/xone-rs.git
+cd xone-rs
 ops/check-build-deps.sh
 cargo build --locked --release -p xone
 ./target/release/xone --version
@@ -174,7 +174,7 @@ Stop with Ctrl-C or SIGTERM; the next start resumes at the same head. Hardware s
 
 ## Install, Docker and configuration
 
-Operator book (install, run, Ethereum, operations, CLI and JSON-RPC): [`docs/operator`](docs/operator/README.md), built with `mdbook build docs/operator` and published to the `gh-pages` branch by `.github/workflows/pages.yml` or, without Actions, by `make book PUSH=1` (`ci/publish-operator-book.sh --push`); the site is https://xdcindia.github.io/xOneRS/ once GitHub Pages serves that branch.
+Operator book (install, run, Ethereum, operations, CLI and JSON-RPC): [`docs/operator`](docs/operator/README.md), built with `mdbook build docs/operator`. The operator guides on the website are at https://xone.sh/docs/.
 
 - **Verified release tarball and systemd:** [ops/install.md](ops/install.md). The [Dockerfile](Dockerfile) wraps that same signed musl tarball (`make release && make docker`) as `xone:<version>`. It does not compile from source, and there is no `latest` tag on purpose.
 - **Compose (after the image exists):** [ops/compose/follower.yml](ops/compose/follower.yml).
@@ -213,9 +213,9 @@ Counts below are from recorded runs, not reconstructions. EEST tables live in [c
 
 | Suite | Result | Commit |
 | --- | --- | --- |
-| Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | [`0bbbb978`](https://github.com/XDCIndia/xOneRS/commit/0bbbb97848c2d1d10ee3691648a1e8606d4de574) |
-| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | [`755d821`](https://github.com/XDCIndia/xOneRS/commit/755d82105be632baf93022bf39093eb7ff912eb6). The two discv5 failures also fail on geth under Docker SNAT |
-| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at `166104de`) | [`0bbbb978`](https://github.com/XDCIndia/xOneRS/commit/0bbbb97848c2d1d10ee3691648a1e8606d4de574) |
+| Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | `0bbbb978` |
+| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | `755d821`. The two discv5 failures also fail on geth under Docker SNAT |
+| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at `166104de`) | `0bbbb978` |
 | Hive `ethereum/engine` (`engine-api`) | 119/119 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`). The earlier 117/119 failures, `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10, came from a disk guard `df` child that timed out on a loaded host and stopped block import; fixed in #3185. | [conformance/hive](conformance/hive/README.md) |
 | EEST `state_tests` `--state.eth` | Cancun 11,568/11,568, Prague 13,919/13,919, Osaka 14,665/14,665, Amsterdam 16,908/16,908 | [RUNS.md](conformance/statetest/RUNS.md) (after #1439) |
 

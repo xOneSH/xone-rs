@@ -1688,7 +1688,7 @@
       "type": "object"
     }
   },
-  "$id": "https://github.com/XDCIndia/xOneRS/schema/config/v1.json",
+  "$id": "https://github.com/xOneSH/xone-rs/schema/config/v1.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "xOneRS node configuration file (TOML; `--config`). Generated from the typed settings.",

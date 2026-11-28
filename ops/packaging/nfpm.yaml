@@ -7,7 +7,7 @@ version: ${VERSION}
 section: net
 maintainer: AnilChinchawale <29918376+AnilChinchawale@users.noreply.github.com>
 description: xOneRS, a Rust XDC Network client
-homepage: https://github.com/XDCIndia/xOne
+homepage: https://github.com/xOneSH/xone-rs
 license: See /usr/share/doc/xone/LICENSE
 # #690: what postinst (getent, groupadd, useradd, install) and run-xone.sh (bash, coreutils:
 # head, od, tr, mkdir; grep) need. File paths for the user tools, so every RPM distro resolves

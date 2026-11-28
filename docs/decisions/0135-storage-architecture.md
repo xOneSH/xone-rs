@@ -1,6 +1,6 @@
 # Decision record: storage and storage architecture of the xOne clients
 
-Issue [#135](https://github.com/XDCIndia/xOneRS/issues/135). Status: **proposed**; the owner decides (section 7). This record compares the stores the four xOne clients use today (Rust, C++, TypeScript, Python), with the sizes and latencies that are measured in the tracker comments on issue #140 and in the TB-17 archive pull requests (xOneC#80, xOneTS#89, xOnePy#95). It does not run a benchmark; the benchmark plan of the issue (trace recorder, baselines B0, stage 1 and 2) is not started.
+Issue #135. Status: **proposed**; the owner decides (section 7). This record compares the stores the four xOne clients use today (Rust, C++, TypeScript, Python), with the sizes and latencies that are measured in the tracker comments on issue #140 and in the TB-17 archive pull requests (xOneC#80, xOneTS#89, xOnePy#95). It does not run a benchmark; the benchmark plan of the issue (trace recorder, baselines B0, stage 1 and 2) is not started.
 
 Pins. xOne `origin/main` `a99fcf7290fc9a78be30a700badb7504a931be2a`. Sources read on 2026-11-14: `docs/adr/ADR-005-storage-and-publication.md`, `docs/ops/{net2040-follow,apothem-follow,net2040-sync-modes}.md`, `crates/xone-db/src/mdbx.rs`, `Cargo.lock`; xOneC `docs/adr/ADR-005-cpp-addendum.md`, `src/db/store.hpp`; xOneTS `docs/adr/ADR-005-ts-addendum.md`, `docs/ops/net2040-ts-sync-modes.md`; xOnePy `docs/adr/ADR-005-py-addendum.md`, `docs/ops/net2040-py-sync-modes.md`; PRs xOneC#80, xOneTS#89, xOnePy#95; issue #140 (29 hourly comments, last 2026-11-14 05:30Z).
 

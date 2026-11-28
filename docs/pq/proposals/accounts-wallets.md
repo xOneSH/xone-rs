@@ -1,6 +1,6 @@
 # Proposal A1: PQ account authentication, wallets and legacy balances
 
-Issue [#19](https://github.com/XDCIndia/xOneRS/issues/19) (XA-14), track B research. **This is research. It does not change the network and it activates nothing.** No production activation without network governance, independent audits and a multi-client devnet (see [governance-activation.md](governance-activation.md)).
+Issue #19 (XA-14), track B research. **This is research. It does not change the network and it activates nothing.** No production activation without network governance, independent audits and a multi-client devnet (see [governance-activation.md](governance-activation.md)).
 
 Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Row IDs `T..` and `P..` are in [`../inventory.md`](../inventory.md); `S..` sources in [`../threat-model.md`](../threat-model.md) section 10.
 

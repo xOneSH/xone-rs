@@ -1,6 +1,6 @@
 # Proposal B3: bridges, governance and upgrade keys, custody, and release and snapshot signing
 
-Issue [#20](https://github.com/XDCIndia/xOneRS/issues/20) (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** The release-signing part has a **compatible** step that needs no network decision; it is flagged below. Gate for everything else: [governance-activation.md](governance-activation.md).
+Issue #20 (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** The release-signing part has a **compatible** step that needs no network decision; it is flagged below. Gate for everything else: [governance-activation.md](governance-activation.md).
 
 Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
 

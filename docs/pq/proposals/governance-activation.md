@@ -1,6 +1,6 @@
 # Proposal A3: governance and activation boundary for any PQ change
 
-Issue [#19](https://github.com/XDCIndia/xOneRS/issues/19) (XA-14), track B research. **Research only.** This document describes the conditions under which a PQ rule could be activated. It does not schedule, recommend or enable anything. **No production activation without network governance, independent audits and a multi-client devnet.**
+Issue #19 (XA-14), track B research. **Research only.** This document describes the conditions under which a PQ rule could be activated. It does not schedule, recommend or enable anything. **No production activation without network governance, independent audits and a multi-client devnet.**
 
 Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`.
 

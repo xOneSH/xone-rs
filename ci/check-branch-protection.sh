@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reads GitHub's protection flag for main (#593). Exit 1 until it is on.
 set -euo pipefail
-repo="${1:-XDCIndia/xOneRS}"
+repo="${1:-xOneSH/xone-rs}"
 branch="${2:-main}"
 if ! command -v gh >/dev/null 2>&1; then
   echo "gh is required" >&2

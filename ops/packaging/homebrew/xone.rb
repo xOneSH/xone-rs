@@ -1,24 +1,25 @@
 # Linuxbrew formula for the qualified xone follower binary (#714, #1014).
 # Install: brew install --formula ./ops/packaging/homebrew/xone.rb
 #
-# It installs the published v0.2.5 release binary, not a source build: a build from the GitHub source
-# tarball has no git metadata, so its version stamp would say `unknown` (CONTRIBUTING.md forbids that), and
-# a source build needs a fetched Rust toolchain. The binary below is checked against the sha256 that the
-# release publishes in SHA256SUMS. Linux x86_64 only: macOS binaries are not qualified (#309).
+# It installs the published v0.2.9 binary from dl.xone.sh, not a source build: a build from the
+# GitHub source tarball has no git metadata, so its version stamp would say `unknown`
+# (CONTRIBUTING.md forbids that), and a source build needs a fetched Rust toolchain. The binary
+# below is checked against the sha256 published in that directory's SHA256SUMS. Linux x86_64 only:
+# macOS binaries are not qualified (#309).
 # To move to a new tag: change url, version and sha256 together, from that release's SHA256SUMS.
 class Xone < Formula
   desc "xOneRS, a Rust XDC Network execution client (follower)"
-  homepage "https://github.com/XDCIndia/xOneRS"
-  url "https://github.com/XDCIndia/xOneRS/releases/download/v0.2.5/xone-v0.2.5-linux-amd64"
-  version "0.2.5"
-  sha256 "d5db1ba0394380e8ea73d02ba6609018852607bcc2eacabfc2c2c1c7bd432f73"
+  homepage "https://github.com/xOneSH/xone-rs"
+  url "https://dl.xone.sh/xone/v0.2.9/xone-rs-v0.2.9-linux-amd64"
+  version "0.2.9"
+  sha256 "f077af9a127b21867011c06db781b342cc72dc6a37017e73be3af7a4291d5dfe"
   license "AGPL-3.0-or-later"
 
   depends_on arch: :x86_64
   depends_on :linux
 
   def install
-    bin.install "xone-v0.2.5-linux-amd64" => "xone"
+    bin.install "xone-rs-v0.2.9-linux-amd64" => "xone"
   end
 
   def caveats

@@ -1,6 +1,6 @@
 # Proposal B2: history and checkpoint authentication for fresh bootstrap and light clients
 
-Issue [#20](https://github.com/XDCIndia/xOneRS/issues/20) (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
+Issue #20 (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
 
 Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
 

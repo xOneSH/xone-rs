@@ -1,6 +1,6 @@
 # PQ cost lab plan: the contract-compliant run
 
-Work item: [#18](https://github.com/XDCIndia/xOneRS/issues/18) (XA-13), post-quantum track A. Research only. No activation, no security claim implied. Lab code stays in `labs/pq` (non-shipping, `labs/pq/tests/no_ship.rs`).
+Work item: #18 (XA-13), post-quantum track A. Research only. No activation, no security claim implied. Lab code stays in `labs/pq` (non-shipping, `labs/pq/tests/no_ship.rs`).
 
 This is a plan. It runs nothing. The existing measurement is [`lab-results-2026-11-11.md`](lab-results-2026-11-11.md), a single shared-host run that its own text says is "not a target and not a requirement". This plan lists what is missing from it, what each missing piece costs to measure, and the decisions only the owner can make before the run.
 

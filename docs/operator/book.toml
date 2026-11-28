@@ -11,5 +11,5 @@ build-dir = "../../target/operator-book"
 create-missing = false
 
 [output.html]
-git-repository-url = "https://github.com/XDCIndia/xOneRS"
+git-repository-url = "https://github.com/xOneSH/xone-rs"
 site-url = "/xOneRS/"

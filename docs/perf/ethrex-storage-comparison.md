@@ -2,7 +2,7 @@
 
 Status: analysis plus two measured changes. Every claim cites a file and line. ethrex is
 `lambdaclass/ethrex` at `740ea49` (2026-11-14); paths below are relative to that checkout. xOneRS is
-`XDCIndia/xOneRS` at `b055158` (measurements) and `1c30643` (this document). Numbers from this host are labelled with the host load; numbers from
+`xOneSH/xone-rs` at `b055158` (measurements) and `1c30643` (this document). Numbers from this host are labelled with the host load; numbers from
 ethrex are labelled with what ethrex itself states.
 
 Improvements are ranked in section 4 (issues #243 to #250, label `perf`); section 5 has the two implemented (#319, #334). Measurement rules: `docs/perf.md` (sections 1 to 4).

@@ -925,7 +925,7 @@ fn dumpconfig_schema_prints_the_config_schema() {
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
     assert_eq!(
         v["$id"],
-        "https://github.com/XDCIndia/xOneRS/schema/config/v1.json"
+        "https://github.com/xOneSH/xone-rs/schema/config/v1.json"
     );
     assert_eq!(v["additionalProperties"], false);
     assert!(v["properties"]["limits"].is_object());

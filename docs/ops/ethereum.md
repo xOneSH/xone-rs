@@ -2,7 +2,7 @@
 
 **Status: experimental.** Under `--chain mainnet|sepolia|hoodi`, xone is an execution client
 driven by a consensus client over the Engine API. No Ethereum network has been followed to the
-head from genesis by a released build yet: [#1464](https://github.com/XDCIndia/xOneRS/issues/1464)
+head from genesis by a released build yet: #1464
 tracks that, and [hoodi-follow.md](hoodi-follow.md) records the live runs so far. Use it to test
 and to report bugs. Do not use it for validators or anything that needs a correct head.
 
@@ -94,9 +94,9 @@ That is expected for the whole initial sync.
    block, and the consensus client marks the execution layer as synced.
 
 Full sync from genesis is the default. Snap sync (`--syncmode snap --snap.beacon`,
-[#1496](https://github.com/XDCIndia/xOneRS/issues/1496)) is implemented, but a full Ethereum-scale
+#1496) is implemented, but a full Ethereum-scale
 run is not recorded yet. Pruning presets are tracked in
-[#1510](https://github.com/XDCIndia/xOneRS/issues/1510).
+#1510.
 
 ## Engine API additions (#2283)
 
@@ -205,8 +205,8 @@ first two rows above.
 ## Not covered yet
 
 - Validators and block building (`engine_getPayload`) on public Ethereum networks.
-- Hive, Kurtosis and long-run qualification ([#1464](https://github.com/XDCIndia/xOneRS/issues/1464)).
-- Multi-arch images ([#1514](https://github.com/XDCIndia/xOneRS/issues/1514)).
+- Hive, Kurtosis and long-run qualification (#1464).
+- Multi-arch images (#1514).
 
 ## Relay block validation (#2287)
 
