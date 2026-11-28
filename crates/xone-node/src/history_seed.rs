@@ -24,7 +24,10 @@ use std::{
 
 use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
-use xone_db::{segments::chunk_path, Segment};
+use xone_db::{
+    segments::{chunk_path, DEFAULT_CHUNK_BYTES},
+    Segment,
+};
 use xone_primitives::limits::TokenBucket;
 
 use crate::lifecycle::{Service, ServiceError};
@@ -95,15 +98,26 @@ pub enum SeedError {
     ChunkNotPinned { segment: String, first: u64 },
     #[error("chunk {} first {} range or digest does not match its pin", .segment, .first)]
     ChunkPinMismatch { segment: String, first: u64 },
+    #[error("chunk {} first {} claims more than the {} bytes a chunk may hold", .segment, .first, MAX_CHUNK_BYTES)]
+    ChunkTooLarge { segment: String, first: u64 },
+    #[error("chunk {} first {} already exists in the datadir with another digest; refusing to replace it", .segment, .first)]
+    ChunkConflict { segment: String, first: u64 },
 }
 
-/// A `chunk <segment> <first> <last> <0x keccak256>` line of the pins file (#3122).
+/// The most bytes one chunk file may hold: the chunk ceiling of the segment writer plus the
+/// largest single frame (a frame larger than the ceiling gets its own file, `xone_db::segments`).
+/// A seed's claimed size above it is refused, and a download stops once it passes the size (#3122).
+pub const MAX_CHUNK_BYTES: u64 = DEFAULT_CHUNK_BYTES + (256 << 20) + 16;
+
+/// A `chunk <segment> <first> <last> <0x keccak256> [bytes]` line of the pins file (#3122). With
+/// `bytes`, the size is pinned too; without it the size is only capped at `MAX_CHUNK_BYTES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkPin {
     pub segment: String,
     pub first: u64,
     pub last: u64,
     pub keccak: B256,
+    pub bytes: Option<u64>,
 }
 
 /// The `chunk` lines of a pins file; other lines (block pins) are left to
@@ -118,15 +132,22 @@ pub fn parse_chunk_pins(text: &str) -> Result<Vec<ChunkPin>, SeedError> {
         }
         let bad = || {
             SeedError::Msg(format!(
-                "pins line {}: expected chunk <segment> <first> <last> <0x keccak>",
+                "pins line {}: expected chunk <segment> <first> <last> <0x keccak> [bytes]",
                 i + 1
             ))
         };
-        let (Some(seg), Some(first), Some(last), Some(k), None) =
-            (it.next(), it.next(), it.next(), it.next(), it.next())
+        let (Some(seg), Some(first), Some(last), Some(k)) =
+            (it.next(), it.next(), it.next(), it.next())
         else {
             return Err(bad());
         };
+        let bytes = it
+            .next()
+            .map(|b| b.parse::<u64>().map_err(|_| bad()))
+            .transpose()?;
+        if it.next().is_some() || bytes.is_some_and(|b| b > MAX_CHUNK_BYTES) {
+            return Err(bad());
+        }
         if segment_of(seg).is_none() {
             return Err(bad());
         }
@@ -141,6 +162,7 @@ pub fn parse_chunk_pins(text: &str) -> Result<Vec<ChunkPin>, SeedError> {
             first,
             last,
             keccak,
+            bytes,
         });
     }
     Ok(out)
@@ -150,7 +172,12 @@ pub fn parse_chunk_pins(text: &str) -> Result<Vec<ChunkPin>, SeedError> {
 pub fn chunk_pin_lines(m: &Manifest) -> String {
     m.chunks
         .iter()
-        .map(|c| format!("chunk {} {} {} {}\n", c.segment, c.first, c.last, c.keccak))
+        .map(|c| {
+            format!(
+                "chunk {} {} {} {} {}\n",
+                c.segment, c.first, c.last, c.keccak, c.bytes
+            )
+        })
         .collect()
 }
 
@@ -333,8 +360,12 @@ pub fn verify_manifest(
         else {
             return Err(SeedError::ChunkNotPinned { segment, first });
         };
+        if c.bytes > MAX_CHUNK_BYTES {
+            return Err(SeedError::ChunkTooLarge { segment, first });
+        }
         if p.last != c.last
             || p.keccak != c.keccak
+            || p.bytes.is_some_and(|b| b != c.bytes)
             || c.last < c.first
             || seen.contains(&(c.segment.as_str(), c.first))
         {
@@ -702,6 +733,11 @@ pub fn fetch_from_seeds(
         )));
     };
     let _ = first_url;
+    // A chunk already in the datadir is never replaced: a different digest refuses the import
+    // before anything is fetched (#3122).
+    for ch in &manifest.chunks {
+        existing_chunk_ok(ch, dest)?;
+    }
     let mut idx = 0usize;
     for (i, ch) in manifest.chunks.iter().enumerate() {
         let mut left = live.clone();
@@ -719,6 +755,9 @@ pub fn fetch_from_seeds(
                     break;
                 }
                 Err(e) => {
+                    if matches!(e, SeedError::ChunkConflict { .. }) {
+                        return Err(e);
+                    }
                     if matches!(e, SeedError::BadHash { .. }) || is_drop(&e) {
                         live.retain(|s| s != &url);
                     }
@@ -767,6 +806,16 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
         name
     );
     let final_path = dest.join(segment_name(s)).join(&name);
+    if ch.bytes > MAX_CHUNK_BYTES {
+        return Err(SeedError::ChunkTooLarge {
+            segment: ch.segment.clone(),
+            first: ch.first,
+        });
+    }
+    // a committed chunk with the pinned digest is kept; one with another digest is refused
+    if existing_chunk_ok(ch, dest)? {
+        return Ok(());
+    }
     let tmp = dest.join(segment_name(s)).join(format!("{name}.part"));
     if let Some(p) = tmp.parent() {
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -774,7 +823,10 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
     if tmp.exists() {
         let _ = fs::remove_file(&tmp);
     }
-    http_get_to(&url, &tmp, ch.bytes)?;
+    if let Err(e) = http_get_to(&url, &tmp, ch.bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     let (got, _) = file_keccak(&tmp)?;
     if got != ch.keccak {
         let _ = fs::remove_file(&tmp);
@@ -783,9 +835,38 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
             first: ch.first,
         });
     }
-    fs::rename(&tmp, &final_path).map_err(|e| format!("{}: {e}", final_path.display()))?;
+    // hard_link fails when the name exists, so a chunk that appeared meanwhile is not replaced
+    let linked = fs::hard_link(&tmp, &final_path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            existing_chunk_ok(ch, dest)?;
+        }
+        Err(e) => return Err(format!("{}: {e}", final_path.display()).into()),
+    }
     let _ = rel;
     Ok(())
+}
+
+/// `Ok(true)` when `dest` already holds this chunk with the pinned digest, `Ok(false)` when it
+/// holds none, and `ChunkConflict` when the file there has another digest.
+fn existing_chunk_ok(ch: &Chunk, dest: &Path) -> Result<bool, SeedError> {
+    let s =
+        segment_of(&ch.segment).ok_or_else(|| SeedError::Msg(format!("segment {}", ch.segment)))?;
+    let path = dest
+        .join(segment_name(s))
+        .join(format!("{:010}.seg", ch.first));
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(false);
+    }
+    match file_keccak(&path) {
+        Ok((k, _)) if k == ch.keccak => Ok(true),
+        _ => Err(SeedError::ChunkConflict {
+            segment: ch.segment.clone(),
+            first: ch.first,
+        }),
+    }
 }
 
 fn allow_plaintext(host: &str) -> bool {
@@ -1348,6 +1429,107 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_chunk_is_kept_when_its_digest_matches_and_refused_when_not() {
+        let (good, gm) = seeded_manifest(6, "keep-good");
+        let cp = parse_chunk_pins(&chunk_pin_lines(&gm)).unwrap();
+        let dest = good.with_extension("dest");
+        let _ = fs::remove_dir_all(&dest);
+        let first = &gm.chunks[0];
+        let path = dest
+            .join(&first.segment)
+            .join(format!("{:010}.seg", first.first));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(
+            good.join(&first.segment)
+                .join(format!("{:010}.seg", first.first)),
+            &path,
+        )
+        .unwrap();
+        // same digest: skipped, so no seed is needed for that chunk
+        fetch_chunk("http://127.0.0.1:1", first, &dest).unwrap();
+        assert!(!path.with_extension("seg.part").exists());
+        // another digest: refused, and the committed bytes stay
+        fs::write(&path, b"committed state").unwrap();
+        let (mut sg, url) = serve_dir(good.clone(), pin(), "127.0.0.1:0").unwrap();
+        let err = fetch_chunk(&url, first, &dest).unwrap_err();
+        assert!(matches!(err, SeedError::ChunkConflict { .. }), "{err:?}");
+        // the whole import refuses before it fetches or installs any other chunk
+        let err = fetch_from_seeds(std::slice::from_ref(&url), &pins(), &cp, &dest).unwrap_err();
+        assert!(matches!(err, SeedError::ChunkConflict { .. }), "{err:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"committed state");
+        let installed = gm
+            .chunks
+            .iter()
+            .filter(|c| {
+                dest.join(&c.segment)
+                    .join(format!("{:010}.seg", c.first))
+                    .exists()
+            })
+            .count();
+        assert_eq!(installed, 1, "only the committed chunk is in the datadir");
+        sg.stop();
+        for d in [&good, &dest] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_chunk_is_pinned_or_capped() {
+        let (root, m) = seeded_manifest(7, "size");
+        let cp = parse_chunk_pins(&chunk_pin_lines(&m)).unwrap();
+        assert_eq!(cp[0].bytes, Some(m.chunks[0].bytes));
+        assert!(verify_manifest(&m, &pins(), &cp).is_ok());
+        // a pinned size that the manifest does not claim
+        let mut p = cp.clone();
+        p[0].bytes = Some(m.chunks[0].bytes + 1);
+        assert!(matches!(
+            verify_manifest(&m, &pins(), &p),
+            Err(SeedError::ChunkPinMismatch { .. })
+        ));
+        // a pin without a size accepts the claimed size up to the chunk limit, not above it
+        let mut open = cp.clone();
+        open[0].bytes = None;
+        assert!(verify_manifest(&m, &pins(), &open).is_ok());
+        let mut huge = m.clone();
+        huge.chunks[0].bytes = MAX_CHUNK_BYTES + 1;
+        assert!(matches!(
+            verify_manifest(&huge, &pins(), &open),
+            Err(SeedError::ChunkTooLarge { .. })
+        ));
+        assert!(parse_chunk_pins(&format!(
+            "chunk headers 0 9 {} {}",
+            B256::ZERO,
+            MAX_CHUNK_BYTES + 1
+        ))
+        .is_err());
+        // a seed that sends more than the size stops the download: the file stays within the
+        // size and nothing is installed
+        let dest = root.with_extension("dest");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        let (mut s, url) = serve_dir(root.clone(), pin(), "127.0.0.1:0").unwrap();
+        let mut short = m.chunks[0].clone();
+        short.bytes = 8;
+        assert!(short.bytes < m.chunks[0].bytes);
+        let err = fetch_chunk(&url, &short, &dest).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        let seg = dest.join(&short.segment);
+        let left: Vec<_> = fs::read_dir(&seg).unwrap().collect();
+        assert!(left.is_empty(), "no partial file is left: {left:?}");
+        // a claim above the limit is refused before any request
+        let mut claim = m.chunks[0].clone();
+        claim.bytes = u64::MAX;
+        assert!(matches!(
+            fetch_chunk("http://127.0.0.1:1", &claim, &dest),
+            Err(SeedError::ChunkTooLarge { .. })
+        ));
+        s.stop();
+        for d in [&root, &dest] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
     fn chunk_pin_lines_parse_strictly() {
         let k = B256::repeat_byte(0x22);
         let text = format!(
@@ -1361,14 +1543,18 @@ mod tests {
                 segment: "headers".into(),
                 first: 0,
                 last: 99_999,
-                keccak: k
+                keccak: k,
+                bytes: None
             }]
         );
+        let sized = parse_chunk_pins(&format!("chunk bodies 0 9 {k} 1234")).unwrap();
+        assert_eq!(sized[0].bytes, Some(1234));
         for bad in [
             format!("chunk state 0 9 {k}"),
             format!("chunk headers 9 0 {k}"),
             "chunk headers 0 9 0x12".to_owned(),
             format!("chunk headers 0 9 {k} extra"),
+            format!("chunk headers 0 9 {k} 12 extra"),
             format!("chunk headers 0 9 {k}\nchunk headers 0 9 {k}"),
         ] {
             assert!(parse_chunk_pins(&bad).is_err(), "{bad}");

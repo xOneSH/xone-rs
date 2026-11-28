@@ -73,7 +73,8 @@ print(f"Packages: {len(rows)}. With any `unsafe`: {sum(1 for r in rows if r[2])}
       f"Unsafe tokens in total: {sum(r[2] for r in rows)}. With FFI: {sum(1 for r in rows if r[3])}.\n")
 print("The count is the word `unsafe` outside `//` comments in `src/` and `build.rs`. It is a measure of")
 print("review effort, not of risk, and it cannot see unsafe that a macro generates. `cargo geiger`")
-print("was not used (see the script header). Workspace crates are marked local; `forbid(unsafe_code)` holds there.\n")
+print("was not used (see the script header). Workspace crates are marked local. `forbid(unsafe_code)`")
+print("is the workspace default; a crate that instead denies it is listed with its count.\n")
 print("| crate | version | unsafe count | FFI | reason it is in the tree | owner review |")
 print("|---|---|---:|---|---|---|")
 for name, ver, n, ffi, why, local in rows:

@@ -16,7 +16,7 @@ use xone_consensus::verify::Body;
 use xone_net::eth::Block as WireBlock;
 use xone_node::{
     services::core::{now, Core, Opts},
-    snapshot::{export_datadir, import_datadir},
+    snapshot::{ensure_empty_datadir, export_datadir, import_datadir, ImportDatadirError},
     snapshot_verify::{self, run, Blocks, Outcome, StoreBlocks, Target},
 };
 use xone_primitives::Header;
@@ -74,6 +74,13 @@ fn replay_verifies_the_anchor_a_tampered_anchor_fails_and_missing_history_stops(
     .unwrap();
     let min = scratch("sv-min");
     let done = import_datadir(&spec, &min, &snap, Some(&pins), now(), 7 * DAY, None).unwrap();
+    // a datadir that holds the imported chain is refused before `--seed` writes a chunk into it
+    // (#3122); an empty one is not
+    assert!(matches!(
+        ensure_empty_datadir(&min),
+        Err(ImportDatadirError::NotEmpty)
+    ));
+    ensure_empty_datadir(&scratch("sv-empty")).unwrap();
     let target = Target {
         number: done.anchor.number,
         hash: done.anchor.hash,

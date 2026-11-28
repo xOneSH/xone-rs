@@ -444,6 +444,24 @@ pub fn import_datadir(
     })
 }
 
+/// Refuses a datadir that already holds a chain, the check `import_datadir` makes, for callers
+/// that write into the datadir before the import (`snapshot import --seed`, #3122). It writes no
+/// chunk and installs nothing.
+pub fn ensure_empty_datadir(datadir: &Path) -> Result<(), ImportDatadirError> {
+    let dir = datadir.join("xone");
+    fs::create_dir_all(&dir)
+        .map_err(|e| ImportDatadirError::Io(format!("{}: {e}", dir.display())))?;
+    let store = store::open(&dir, RETENTION, None, true)
+        .map_err(|e| ImportDatadirError::Io(e.to_string()))?;
+    if load(&store)
+        .map_err(|e| ImportDatadirError::Io(e.to_string()))?
+        .is_some()
+    {
+        return Err(ImportDatadirError::NotEmpty);
+    }
+    Ok(())
+}
+
 /// What `snapshot verify` read: the anchor and the counts of a snapshot that passed every check.
 pub struct VerifiedSnapshot {
     pub anchor: xone_sync::bootstrap::anchor::Anchor,

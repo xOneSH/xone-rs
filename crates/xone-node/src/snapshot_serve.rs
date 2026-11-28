@@ -209,6 +209,10 @@ pub fn parse_pins_file(text: &str) -> Result<Vec<Pin>, ServeError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // a seeded-chunk pin (`chunk <segment> <first> <last> <keccak> [bytes]`, #3122) is not a block pin
+        if line.split_whitespace().next() == Some("chunk") {
+            continue;
+        }
         let (n, h) = line
             .split_once([' ', '=', '\t'])
             .ok_or_else(|| format!("pins line {}: expected <number> <hash>", i + 1))?;

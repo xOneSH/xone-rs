@@ -25,11 +25,14 @@ The `pin` names a checkpoint. The manifest is data. The importer's pins file
 manifest whose `pin` is not in that list is refused.
 
 The pins file also binds the chunks (#3122): one
-`chunk <segment> <first> <last> <0x keccak256>` line per chunk. Every chunk of
-the manifest must match one such line exactly. A chunk with no line, another
-`first`/`last` or another digest refuses the whole manifest, and so does a
-chunk listed twice. The digests the importer checks therefore come from the
-pins, not from the seed.
+`chunk <segment> <first> <last> <0x keccak256> [bytes]` line per chunk. Every
+chunk of the manifest must match one such line exactly. A chunk with no line,
+another `first`/`last`, another digest or (when the line has `bytes`) another
+size refuses the whole manifest, and so does a chunk listed twice. The digests
+the importer checks therefore come from the pins, not from the seed. A chunk
+file is never larger than the segment writer's chunk limit plus one frame
+(about 2.25 GiB): a manifest that claims more is refused, and a download stops
+once it passes the claimed size. Pin `bytes` to fix the size as well.
 
 ## Serving
 
@@ -46,8 +49,13 @@ claimed.
 ## Import
 
 `xone snapshot import --seed <url> --seed <url> --pins <file>` fetches each
-seed's manifest, keeps the first whose checkpoint and chunks match the pins, assigns chunks
-round-robin, resumes with `Range`, and verifies keccak256 against the
-pinned digest before renaming the file into the datadir. A seed that sends one
+seed's manifest, keeps the first whose checkpoint and chunks match the pins,
+assigns chunks round-robin, and verifies keccak256 against the pinned digest
+before moving the file into the datadir. The importer does not resume a
+partial chunk: an interrupted chunk is fetched again from its first byte. The
+datadir must hold no chain yet (the import is refused first otherwise). A
+chunk file that is already in the datadir is never replaced: with the pinned
+digest it is kept and not fetched again, with another digest the import is
+refused. A seed that sends one
 bad chunk, or that drops the connection, is not used again. After three
 failed seeds for a chunk the import stops with a typed error.

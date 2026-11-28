@@ -33,13 +33,13 @@ Options:
           Bearer token and HMAC key used to verify a provider's signed manifest.
 
       --seed <url>
-          HTTP seed base URL (repeatable). Chunks are assigned round-robin, verified by keccak256, and a seed that sends one bad chunk is dropped. Plaintext HTTP is only allowed on loopback.
+          HTTP seed base URL (repeatable). Needs --pins with one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per chunk: a chunk with no line, another range, size or digest refuses the manifest, and a chunk already in the datadir is never replaced. Chunks are assigned round-robin and verified against the pinned keccak256; a seed that sends one bad chunk is dropped. Plaintext HTTP is only allowed on loopback.
 
       --checksum <sha256:hex>
           Required for a URL: SHA-256 of the completed file (sha256:<64 hex>). An interrupted download resumes into the same dest; a wrong checksum is refused.
 
       --pins <file>
-
+          Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk (#3122).
 
       --staging <dir>
           Directory for the buffer of the chunks already checked (default: <datadir>/xone/snapshot.part). It may sit on another filesystem; a run with the same --staging resumes from it.

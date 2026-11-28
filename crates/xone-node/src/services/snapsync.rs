@@ -105,7 +105,7 @@ pub enum SnapSyncError {
     #[error("XDC mainnet snap sync needs --snap.pins <file>: one line `<number> <0x hash>` with the most recent epoch-switch block, read from a node or explorer you trust just before the start (docs/ops/snapshot.md, \"Trust: the pins file\"). Without a pin, use --syncmode full or `xone snapshot import --pins`")]
     PinsRequired,
     /// GAP-1342: a pins file with no entries is no trust root.
-    #[error("XDC mainnet snap sync: the --snap.pins file has no entries (only blank or comment lines); add one line `<number> <0x hash>` with the most recent epoch-switch block, read from a node or explorer you trust (docs/ops/snapshot.md, \"Trust: the pins file\")")]
+    #[error("XDC mainnet snap sync: the --snap.pins file has no entries (only blank, comment or `chunk` lines); add one line `<number> <0x hash>` with the most recent epoch-switch block, read from a node or explorer you trust (docs/ops/snapshot.md, \"Trust: the pins file\")")]
     PinsEmpty,
     #[error("no peer after {0:?}")]
     NoPeers(Duration),
@@ -1054,7 +1054,7 @@ const XDC_MAINNET: u64 = 50;
 /// peers serve, and the answer is the warning to log. Under Ethereum rules the pivot comes from the
 /// consensus client (`--snap.beacon`), so no pin applies.
 /// `pins` is the number of entries in the `--snap.pins` file, `None` without the flag. A file with
-/// no entries (empty, or only comments and blank lines) counts as no pins file (GAP-1342).
+/// no entries (empty, or only comments, blank lines and `chunk` lines) counts as no pins file (GAP-1342).
 pub(crate) fn pin_policy(
     chain_id: u64,
     ethereum_rules: bool,

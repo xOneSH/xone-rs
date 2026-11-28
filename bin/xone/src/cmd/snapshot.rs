@@ -325,6 +325,10 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                         .map_err(|e| format!("--pins: {e}"))?;
                     let chunk_pins = xone_node::history_seed::parse_chunk_pins(&text)
                         .map_err(|e| format!("--pins: {e}"))?;
+                    // seeding writes into the datadir before the import: a datadir that already
+                    // holds a chain is refused first (#3122)
+                    xone_node::snapshot::ensure_empty_datadir(datadir)
+                        .map_err(|e| e.to_string())?;
                     let tree = xone_db::segments::static_root_of(&datadir.join("xone"))
                         .map_err(|e| e.to_string())?;
                     std::fs::create_dir_all(&tree)

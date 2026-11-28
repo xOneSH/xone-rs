@@ -101,9 +101,8 @@ reth git URL used by `spikes/net` (pinned by revision).
 
 Command: `ci/unsafe-audit.sh > docs/assurance/unsafe-ffi-audit-2026-11-11.md`. `cargo geiger` is not used
 (see the script). Table: [unsafe-ffi-audit-2026-11-11.md](unsafe-ffi-audit-2026-11-11.md). Owner review: pending for every row. `ci/unsafe-audit-drift.py` (CI, `assurance` job) fails when a fresh run lists other packages, versions, unsafe counts or FFI flags than this table; regenerate and keep any owner-review marks.
-First-party code: `bin/xone` carries `#![forbid(unsafe_code)]` in `src/main.rs` (it does not opt into the workspace lint set, which would add the clippy denies); `xone-db` forbids it too, because `libmdbx` holds the unsafe code. No first-party crate has an `unsafe` block.
-The FFI column is a text heuristic; the two hits (`alloy-primitives`, `crypto-bigint`) are a wasm-only
-`extern "C"` import block and a fuzz entry point, not native libraries linked on Linux.
+First-party code: `bin/xone` carries `#![forbid(unsafe_code)]` in `src/main.rs` (it does not opt into the workspace lint set, which would add the clippy denies). The workspace default is `forbid(unsafe_code)`. Two crates instead `deny` it and appear in the table with a non-zero count: `xone-executor` (one token: revm `new_analyzed` in `analysis.rs`, #863) and `xone-db` (six tokens in `mdbx.rs` and `segments.rs`; `libmdbx` still holds the C FFI).
+The FFI column is a text heuristic (`extern "..."`, `#[link`, a `links =` key, or a `-sys` package). Native FFI in the tree includes `rustix` / `linux-raw-sys` (via `xone-node`), `libc`, `ring`, `zstd-sys` and `blst`. Some other hits are not native libraries linked on Linux (for example a wasm-only `extern "C"` in `alloy-primitives`).
 
 ## Packaged bytes (issue #62)
 
