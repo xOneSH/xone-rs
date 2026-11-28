@@ -1,0 +1,82 @@
+# Alert rules for the xOne /metrics families (crates/xone-node/src/observe/metrics.rs).
+# Every metric name here is checked against the node by crates/xone-node/tests/monitoring.rs.
+groups:
+  - name: xone
+    rules:
+      - alert: XoneHeadStale
+        expr: xone_head_block_age_seconds > 30
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: head block is {{ $value }} s old (XDC makes a block every 2 s)"
+      - alert: XoneSnapStalled
+        expr: xone_snap_phase > 0 and (time() - xone_snap_progress_timestamp_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: snap sync (phase {{ $value }}) stored nothing for 15 min"
+      - alert: XoneConsensusClientMissing
+        # Ethereum rules only (#2640): the gauge is absent on XDC chains. The node logs the cause
+        # (no client, stalled client, or refused JWT) every 5 min while this fires.
+        expr: xone_engine_consensus_client_missing == 1
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: no consensus client drives the node (no engine_forkchoiceUpdated for 2 min); check the beacon node and the JWT secret"
+      - alert: XoneLowPeers
+        expr: xone_peers < 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: only {{ $value }} peers"
+      - alert: XoneMissedEligibleTurns
+        expr: increase(xone_missed_eligible_turns_total[30m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $value }} eligible mining turns produced no block in 30 min"
+      - alert: XoneQueueOverflow
+        expr: increase(xone_queue_overflow_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: queue {{ $labels.queue }} overflowed {{ $value }} times in 15 min"
+      - alert: XoneRoundTimeouts
+        expr: increase(xone_timeouts_total[15m]) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $value }} round timeouts in 15 min"
+      - alert: XoneDiskAlmostFull
+        # #666: free space of the filesystem that holds the datadir, from node_exporter. The
+        # `node` scrape job in prometheus.yml labels that filesystem datadir="true" (one regex
+        # there, no mount in this rule), so no join between the xone and node_exporter
+        # instances is needed, and space used by other software on the disk counts too.
+        expr: >
+          node_filesystem_avail_bytes{datadir="true"}
+            / node_filesystem_size_bytes{datadir="true"} < 0.15
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} {{ $labels.mountpoint }}: datadir filesystem has less than 15 % free"
+      - alert: XoneDiskCapacityUnknown
+        # No datadir filesystem series: node_exporter is down or the mount regex matches
+        # nothing. Unknown capacity is reported, never read as healthy.
+        expr: absent(node_filesystem_avail_bytes{datadir="true"})
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "datadir free space is unknown: check the node job and its mountpoint regex in prometheus.yml"
+      - alert: XoneMetricsDown
+        expr: up{job="xone"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: /metrics does not answer"

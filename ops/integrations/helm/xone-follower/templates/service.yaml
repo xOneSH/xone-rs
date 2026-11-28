@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "xone-follower.name" . }}
+  labels:
+    {{- include "xone-follower.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.rpc.type }}
+  selector:
+    app.kubernetes.io/name: {{ include "xone-follower.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.service.rpc.port }}
+      targetPort: http
+    - name: p2p-tcp
+      port: {{ .Values.service.p2p.port }}
+      targetPort: p2p-tcp
+      protocol: TCP
+    - name: p2p-udp
+      port: {{ .Values.service.p2p.port }}
+      targetPort: p2p-udp
+      protocol: UDP
+    - name: metrics
+      port: {{ .Values.service.metrics.port }}
+      targetPort: metrics
+{{- if ne (.Values.chain | default "") "" }}
+---
+# Engine API (#2638): ClusterIP only, for the consensus client in the cluster; JWT-guarded.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "xone-follower.name" . }}-engine
+  labels:
+    {{- include "xone-follower.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ include "xone-follower.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: engine
+      port: {{ .Values.engine.port }}
+      targetPort: engine
+      protocol: TCP
+{{- end }}

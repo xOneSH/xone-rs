@@ -1,0 +1,207 @@
+{
+  "id": 0,
+  "name": "engine-api",
+  "description": "\tTest Engine API tests using CL mocker to inject commands into clients after they \n\thave reached the Terminal Total Difficulty.",
+  "clientVersions": {
+    "xone": "v0.2.8-0bbbb978-27112026/linux-x86_64/rustc1.94.0"
+  },
+  "runMetadata": {
+    "hiveCommand": [
+      "/tmp/hive-bin-xone",
+      "--sim",
+      "ethereum/engine",
+      "--sim.limit",
+      "engine-api/Invalid Missing Ancestor ReOrg, StateRoot",
+      "--client-file",
+      "/tmp/xone-local.yaml",
+      "--client",
+      "xone",
+      "--results-root",
+      "/workspace/outside/hive-results-engine2"
+    ],
+    "hiveVersion": {
+      "commit": "9a8517a3a0d97123806bfed57890d81d658145d8",
+      "commitDate": "2026-11-25T15:40:01Z",
+      "branch": "add-xone-client"
+    },
+    "clientConfig": {
+      "filePath": "/tmp/xone-local.yaml",
+      "content": {
+        "clients": [
+          {
+            "client": "xone",
+            "dockerfile": "local"
+          }
+        ]
+      }
+    }
+  },
+  "testCases": {
+    "1": {
+      "name": "engine test loader",
+      "description": "",
+      "start": "2026-11-28T07:54:04.295747917+05:30",
+      "end": "2026-11-28T07:55:52.321490516+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 1039891,
+          "end": 1039928
+        }
+      },
+      "clientInfo": null
+    },
+    "2": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=False, Invalid P1 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:54:04.531953606+05:30",
+      "end": "2026-11-28T07:54:22.403680118+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 88,
+          "end": 193986
+        }
+      },
+      "clientInfo": {
+        "b7bc3c72": {
+          "id": "b7bc3c72",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:54:05.018446158+05:30",
+          "logFile": "xone/client-b7bc3c729b523a501783f84f69772908b54c60e42bfddc9cfbe83205d7e3a575.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    },
+    "3": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=True, Invalid P1 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:54:22.514344088+05:30",
+      "end": "2026-11-28T07:54:40.159223972+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 194075,
+          "end": 351731
+        }
+      },
+      "clientInfo": {
+        "2b6716e8": {
+          "id": "2b6716e8",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:54:22.823725209+05:30",
+          "logFile": "xone/client-2b6716e80f0fbac1778a6960a30015aec3a788bb477950aa387b05ca243bf366.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    },
+    "4": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=False, Invalid P9 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:54:40.270840446+05:30",
+      "end": "2026-11-28T07:54:57.980602733+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 351821,
+          "end": 542107
+        }
+      },
+      "clientInfo": {
+        "3528f54f": {
+          "id": "3528f54f",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:54:40.582912216+05:30",
+          "logFile": "xone/client-3528f54f5ed27735dbb8a0691858d55aad3fcfac10120aab683d8780a7219cde.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    },
+    "5": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=True, Invalid P9 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:54:58.134716152+05:30",
+      "end": "2026-11-28T07:55:15.833679681+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 542196,
+          "end": 696240
+        }
+      },
+      "clientInfo": {
+        "2a193f74": {
+          "id": "2a193f74",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:54:58.467166731+05:30",
+          "logFile": "xone/client-2a193f7478d284cd06aee34e62c373b112e2d0353a464e8070a23eef50c3e86d.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    },
+    "6": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=False, Invalid P10 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:55:15.983625062+05:30",
+      "end": "2026-11-28T07:55:33.815378271+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 696331,
+          "end": 886175
+        }
+      },
+      "clientInfo": {
+        "e64d8195": {
+          "id": "e64d8195",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:55:16.387152321+05:30",
+          "logFile": "xone/client-e64d8195b9dfb7e326d72a27993746922e70653ede14fc128966e19878b7144a.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    },
+    "7": {
+      "name": "Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=True, Invalid P10 (Paris) (xone)",
+      "description": "",
+      "start": "2026-11-28T07:55:33.930288965+05:30",
+      "end": "2026-11-28T07:55:51.7440852+05:30",
+      "summaryResult": {
+        "pass": true,
+        "log": {
+          "begin": 886265,
+          "end": 1039867
+        }
+      },
+      "clientInfo": {
+        "2546a4cd": {
+          "id": "2546a4cd",
+          "name": "xone",
+          "instantiatedAt": "2026-11-28T07:55:34.300742115+05:30",
+          "logFile": "xone/client-2546a4cd8a218330102542777613e4b0cc02132808c81c9420cb8aaedb8b121c.log",
+          "logOffsets": {
+            "begin": 2761,
+            "end": 2761
+          }
+        }
+      }
+    }
+  },
+  "simLog": "1795832644-simulator-bfed57bfe08cade65f969fa5049d57a577965aca332bdc2e2a553a49c2acca2a.log",
+  "testDetailsLog": "details/1795832644-bfed57bfe08cade65f969fa5049d57a577965aca332bdc2e2a553a49c2acca2a-0.log"
+}

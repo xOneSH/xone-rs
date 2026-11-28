@@ -1,0 +1,2447 @@
+{
+  "$defs": {
+    "AuthRpc": {
+      "additionalProperties": false,
+      "properties": {
+        "addr": {
+          "default": "localhost",
+          "type": "string"
+        },
+        "jwt_secret": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "default": 8551,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vhosts": {
+          "default": [
+            "localhost"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Dev": {
+      "additionalProperties": false,
+      "description": "`--dev`: a one-validator chain made at start (`crate::dev`).",
+      "properties": {
+        "accounts": {
+          "default": 1,
+          "description": "Funded accounts of the dev chain: the first `accounts` of `mnemonic` (#544).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "alloc": {
+          "default": null,
+          "description": "Fixture allocation file (#732): a genesis `alloc` object (balance, nonce, code, storage\nper address) merged into the dev genesis; protocol and funded accounts cannot be replaced.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "balance": {
+          "default": null,
+          "description": "Wei per funded account, decimal or 0x hex; unset: 1,000,000,000 XDC.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connection_file": {
+          "default": null,
+          "description": "JSON connection file written once the dev node serves (#703): chain id, genesis hash,\nbound RPC endpoints and the funded test accounts; removed when the node stops.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "explorer": {
+          "default": false,
+          "description": "`--dev.explorer`: serve a loopback block explorer UI (#750).",
+          "type": "boolean"
+        },
+        "explorer_addr": {
+          "default": "127.0.0.1",
+          "description": "`--dev.explorer.addr`.",
+          "type": "string"
+        },
+        "explorer_port": {
+          "default": 3000,
+          "description": "`--dev.explorer.port`.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fork": {
+          "default": null,
+          "description": "`--dev.fork`: JSON-RPC URL of a node whose state is pinned for this isolated --dev chain (#735).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fork_block": {
+          "default": null,
+          "description": "`--dev.fork-block`: `latest` (default) or a quantity; resolved once and stored in `dev/fork.json`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fork_cache": {
+          "default": null,
+          "description": "`--dev.fork-cache`: `off`, or the directory of the proven-read cache (#2601); unset is\n`$XDG_CACHE_HOME/xone` (else `~/.cache/xone`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fork_tx": {
+          "default": null,
+          "description": "`--dev.fork-tx`: pin the parent of this transaction's block and replay the block up to it (#2602).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fork_tx_after": {
+          "default": false,
+          "description": "`--dev.fork-tx-after`: also replay the `--dev.fork-tx` transaction itself.",
+          "type": "boolean"
+        },
+        "hardfork": {
+          "default": "mainnet",
+          "description": "EVM rules of the dev chain from block 0 (#2599): a name of `dev::HARDFORKS`.",
+          "type": "string"
+        },
+        "mnemonic": {
+          "default": null,
+          "description": "BIP-39 mnemonic of the funded accounts; unset: the public Hardhat test mnemonic.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "default": "fees",
+          "description": "Order of transactions in --dev blocks (#749): `fees` (tip, as every network) or `fifo`\n(arrival order; nonce order per sender kept).",
+          "type": "string"
+        },
+        "period": {
+          "default": 2,
+          "description": "Seconds between blocks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seed": {
+          "default": null,
+          "description": "Seed of the dev validator key (#743): the same seed (with the same accounts, mnemonic,\nbalance and period) gives the same validator and genesis; unset: a random key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Endpoint": {
+      "additionalProperties": false,
+      "description": "One extra RPC listener (#492): `kind` is `http` or `ws`. `origins` is the CORS list of an `http`\nendpoint and the origin check of a `ws` one.",
+      "properties": {
+        "addr": {
+          "default": "127.0.0.1",
+          "type": "string"
+        },
+        "api": {
+          "default": [
+            "eth",
+            "net",
+            "web3"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "default": "http",
+          "enum": [
+            "http",
+            "ws"
+          ],
+          "type": "string"
+        },
+        "origins": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "port": {
+          "default": 0,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_prefix": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vhosts": {
+          "default": [
+            "localhost"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Http": {
+      "additionalProperties": false,
+      "properties": {
+        "addr": {
+          "default": "localhost",
+          "type": "string"
+        },
+        "api": {
+          "default": [
+            "eth",
+            "net",
+            "web3"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cors": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "jwt_secret": {
+          "default": null,
+          "description": "`--rpc.jwtsecret`: with a secret file every request needs an HS256 bearer token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "default": 8545,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_prefix": {
+          "default": null,
+          "description": "`--http.rpcprefix`: URL path prefix JSON-RPC is served under; unset serves every path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_cert": {
+          "default": null,
+          "description": "`--http.tls.cert`: PEM certificate (enables TLS on the HTTP listener).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_client_ca": {
+          "default": null,
+          "description": "`--http.tls.clientca`: PEM CA; when set, clients must present a certificate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_key": {
+          "default": null,
+          "description": "`--http.tls.key`: PEM private key; required with `tls_cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vhosts": {
+          "default": [
+            "localhost"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Ipc": {
+      "additionalProperties": false,
+      "properties": {
+        "api": {
+          "default": [],
+          "description": "`--ipc.api` (#2578): the namespaces served over IPC. Empty: [`IPC_DEFAULT_API`].",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "disabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "path": {
+          "default": null,
+          "description": "None: `<datadir>/xone.ipc`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "KafkaCfg": {
+      "additionalProperties": false,
+      "description": "Chain-data export to a Kafka broker (#232). Off unless `brokers` is set.",
+      "properties": {
+        "brokers": {
+          "default": null,
+          "description": "Comma-separated `host:port` list. Credentials and URL userinfo are refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checkpoint": {
+          "default": null,
+          "description": "Checkpoint of the last acknowledged record key. Unset: `<datadir>/xone/kafka-checkpoint`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic": {
+          "default": "xone.chain",
+          "description": "Topic the producer writes records to.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "description": "ADR-007 proposals. TOML only, except the RPC caps that geth also has as flags:\n`rpc_gas_cap` (`--rpc.gascap`), `rpc_tx_fee_cap` (`--rpc.txfeecap`),\n`rpc_allow_unprotected_txs` (`--rpc.allow-unprotected-txs`), `rpc_evm_timeout_ms`\n(`--rpc.evmtimeout`), `rpc_batch_items` (`--rpc.batch-request-limit`) and\n`rpc_response_bytes` (`--rpc.batch-response-max-size`). A flag wins over the file.",
+      "properties": {
+        "disk_exit_min_bytes": {
+          "default": 1073741824,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_exit_pct": {
+          "default": 1,
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_resume_min_bytes": {
+          "default": 3221225472,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_resume_pct": {
+          "default": 3,
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_sample_secs": {
+          "default": 5,
+          "description": "Seconds between two samples of free space. At least 1.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "disk_stop_min_bytes": {
+          "default": 2147483648,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disk_stop_pct": {
+          "default": 2,
+          "description": "Disk watermark (ADR-007 section 7): the larger of the percent of the datadir filesystem and the\nbyte floor wins. Import stops below `stop`, resumes above `resume`, the node exits below `exit`.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_allow_unprotected_txs": {
+          "default": false,
+          "description": "Admit legacy transactions without EIP-155 replay protection over RPC.",
+          "type": "boolean"
+        },
+        "rpc_batch_items": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_body_bytes": {
+          "default": 5242880,
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_bucket_burst": {
+          "default": 400,
+          "description": "`--rpc.bucket.burst`: token-bucket burst in cost units (#1240).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_bucket_rate": {
+          "default": 200,
+          "description": "`--rpc.bucket.rate`: token-bucket refill in cost units per second (#1240).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_class_concurrency": {
+          "default": [
+            32,
+            8,
+            2
+          ],
+          "description": "`--rpc.class.concurrency`: C1, C2, C3 in-flight caps; C0 stays the transport default (#1240).",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "rpc_evm_timeout_ms": {
+          "default": 5000,
+          "description": "Deadline of `eth_call`; 0 keeps the RPC class deadline.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_gas_cap": {
+          "default": 50000000,
+          "description": "Gas cap of `eth_call` and `eth_estimateGas`; 0 is no cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_gpo_blocks": {
+          "default": 20,
+          "description": "`--gpo.blocks`: recent blocks the fee oracle samples (1 to 1024, #2296).",
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_gpo_ignore_price": {
+          "default": 2,
+          "description": "`--gpo.ignoreprice`: tips below this, in wei, are not sampled.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_gpo_max_price": {
+          "default": 500000000000,
+          "description": "`--gpo.maxprice`: highest suggested tip, in wei.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_gpo_percentile": {
+          "default": 60,
+          "description": "`--gpo.percentile`: percentile of the sampled tips (0 to 100).",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_http_connections": {
+          "default": 256,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_http_in_flight": {
+          "default": 64,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_http_waiting": {
+          "default": 128,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_ipc_connections": {
+          "default": 16,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_logs_max_results": {
+          "default": 10000,
+          "description": "`--rpc.logs.maxresults`: max logs a query may return; 0 is no limit (#1063).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_range_limit": {
+          "default": 10000,
+          "description": "`--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` block range; 0 is no limit (#1063).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_response_bytes": {
+          "default": 20971520,
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_slow_ms": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2316 `--rpc.slow`: log each RPC request that runs at least this long; 0 is off.",
+          "type": "integer"
+        },
+        "rpc_tx_fee_cap": {
+          "default": 1.0,
+          "description": "Fee cap in ether of a transaction sent over RPC; 0 is no cap.",
+          "format": "double",
+          "type": "number"
+        },
+        "rpc_ws_connections": {
+          "default": 128,
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "service_stop_timeout_ms": {
+          "default": 2000,
+          "description": "Budget of one service inside it.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stop_timeout_ms": {
+          "default": 5000,
+          "description": "Whole shutdown budget (XB-19: 5 s).",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Listen": {
+      "additionalProperties": false,
+      "description": "A side listener (metrics, pprof).",
+      "properties": {
+        "addr": {
+          "default": "127.0.0.1",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "port": {
+          "default": 6060,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Logging": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "default": null,
+          "description": "`--log.file`: write rotated logs here instead of stdout (#1206). Unset keeps stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_compress": {
+          "default": false,
+          "description": "`--log.file.compress`: gzip retired log files as `<path>.N.gz`.",
+          "type": "boolean"
+        },
+        "file_max_files": {
+          "default": 8,
+          "description": "`--log.file.max-files`: current file plus this many-1 archives (default 8).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file_max_size": {
+          "default": 67108864,
+          "description": "`--log.file.max-size`: rotate when the current file exceeds this many bytes (default 64 MiB).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "format": {
+          "default": "text",
+          "description": "`text` or `json` (one object per line).",
+          "type": "string"
+        },
+        "logs_otlp": {
+          "default": null,
+          "title": "2318 `--logs.otlp`: OTLP/HTTP collector for log records. Off when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "logs_otlp_filter": {
+          "default": "info",
+          "title": "2318 `--logs.otlp.filter`: the records exported, `info` or `warn,xone_rpc=debug`.",
+          "type": "string"
+        },
+        "otlp": {
+          "default": null,
+          "description": "`--tracing.otlp`: OTLP/HTTP collector (`http://` or `https://`). Off when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "otlp_queue": {
+          "default": 1024,
+          "description": "`--tracing.otlp.queue`: bounded export queue. A full queue drops the span.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slow_block": {
+          "default": "-1ns",
+          "description": "`--debug.logslowblock` as a Go duration: log each imported block slower than this; 0 logs\nevery block, a negative value is off (geth-XDC semantics and default).",
+          "type": "string"
+        },
+        "stdout_verbosity": {
+          "default": 0,
+          "description": "(0 off, the default); `--verbosity` and `--log.vmodule` then filter the file.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "title": "2693 `--log.stdout.verbosity`: with `--log.file`, also log to stdout at this level",
+          "type": "integer"
+        },
+        "stdout_vmodule": {
+          "default": "",
+          "title": "2693 `--log.stdout.vmodule`: per-module levels of that stdout sink.",
+          "type": "string"
+        },
+        "verbosity": {
+          "default": 3,
+          "description": "0 silent .. 5 detail.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vmodule": {
+          "default": "",
+          "description": "Per-target verbosity, `xone_net=4,xone_sync::snap=5`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "MetricsPush": {
+      "additionalProperties": false,
+      "description": "Metrics push to a Prometheus Pushgateway (issue #186). Off unless `url` is set.",
+      "properties": {
+        "influx_bucket": {
+          "default": "",
+          "type": "string"
+        },
+        "influx_database": {
+          "default": "xone",
+          "type": "string"
+        },
+        "influx_endpoint": {
+          "default": null,
+          "description": "InfluxDB v1 HTTP endpoint (`http://host:port`). Off when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "influx_organization": {
+          "default": "",
+          "type": "string"
+        },
+        "influx_password_file": {
+          "default": null,
+          "description": "File holding the Influx password; the password itself is never a flag or a config value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "influx_tags": {
+          "default": "",
+          "description": "Extra Influx tags, `k=v,k2=v2`.",
+          "type": "string"
+        },
+        "influx_token_file": {
+          "default": null,
+          "description": "File holding the InfluxDB v2 token; the token is never a flag or a config value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "influx_username": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "influx_v2": {
+          "default": false,
+          "title": "2315 `--metrics.influxdbv2`: write with the v2 API (token, organization, bucket).",
+          "type": "boolean"
+        },
+        "interval_secs": {
+          "default": 15,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "job": {
+          "default": "xone",
+          "type": "string"
+        },
+        "url": {
+          "default": null,
+          "description": "`http://host:port[/prefix]`; credentials in the URL are refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Mining": {
+      "additionalProperties": false,
+      "properties": {
+        "builder_extradata": {
+          "default": null,
+          "description": "`--builder.extradata`: the `extraData` of the Engine API payloads this node builds (#1494),\nat most 32 bytes (the Ethereum header limit). Unset is empty.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "etherbase": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gas_floor": {
+          "default": null,
+          "description": "The producer's gas-floor target (`--miner.gasfloor`, #1186). From the `DynamicGasLimitBlock`\nrow the producer steps toward this value (at most `parent / 1024 - 1` a block). Must be at\nmost the ceiling. Not read on a chain without the row, or below the row (the limit is the\nceiling). Unset means the ceiling is the target. Same 5,000 to 420,000,000 range.",
+          "format": "uint64",
+          "maximum": 420000000,
+          "minimum": 5000,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gas_limit": {
+          "default": null,
+          "description": "The producer's gas ceiling (`--miner.gaslimit`, geth `Config.GasCeil`, #469). On a chain with the\n`DynamicGasLimitBlock` row: the limit itself below the row, a target stepped toward by at most\n`parent / 1024 - 1` per block from it. Not read on a chain without the row. Unset is geth's\ndefault (60M). The range 5,000 to 420,000,000 is an xone check (geth has none).",
+          "format": "uint64",
+          "maximum": 420000000,
+          "minimum": 5000,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "handover": {
+          "default": null,
+          "description": "A shorter first wait for a planned key handover (`--miner.handover`, ADR-010 section 8, #2853).\nBelow the quiet window it is allowed down to 0; a sighting of our key still restarts the full window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "keystore": {
+          "default": null,
+          "description": "Keystore file of the validator key (`--keystore`). Block production needs it and the password file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mine": {
+          "default": false,
+          "type": "boolean"
+        },
+        "password_file": {
+          "default": null,
+          "description": "File with the account password. The password itself is never a flag or a key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quiet_window": {
+          "default": null,
+          "description": "The signer's quiet window in seconds (`--miner.quietwindow`, ADR-010 section 8). Only a value\nat or above the network's (`ChainSpec::quiet_window`) is accepted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signer_address": {
+          "default": null,
+          "description": "`--signer.address`: validator address the remote signer must hold.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_allow_http": {
+          "default": false,
+          "description": "`--signer.allow-http`: development-only plaintext HTTP to a non-loopback host (#1166).",
+          "type": "boolean"
+        },
+        "signer_remote": {
+          "default": null,
+          "description": "`--signer.remote`: URL of an external signer (#1165, #1166).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_retries": {
+          "default": null,
+          "description": "`--signer.retries`: extra attempts for connect/429/503 failures (default 2).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signer_timeout_ms": {
+          "default": null,
+          "description": "`--signer.timeout`: request deadline in milliseconds (default 2000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signer_tls_ca": {
+          "default": null,
+          "description": "`--signer.tls-ca`: extra CA PEM for an https:// remote signer (#1166).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_tls_cert": {
+          "default": null,
+          "description": "`--signer.tls-cert`: client certificate PEM for mutual TLS (#1166).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_tls_key": {
+          "default": null,
+          "description": "`--signer.tls-key`: client key PEM for `--signer.tls-cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_tls_key_password": {
+          "default": null,
+          "description": "`--signer.tls-key-password`: file holding the key password (never the password itself).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unlock": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "P2p": {
+      "additionalProperties": false,
+      "properties": {
+        "addr": {
+          "default": null,
+          "description": "`--p2p.addr`: the IP (v4 or v6) the TCP listener and the discovery socket bind to. None: all\nIPv4 interfaces, or 127.0.0.1 for a node that only peers with loopback nodes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "asmap": {
+          "default": null,
+          "title": "2312 `--p2p.asmap`: a Bitcoin Core asmap file; the inbound cap then counts per ASN.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bootnodes": {
+          "default": [],
+          "description": "Empty: mainnet, Apothem, devnet and net2040 seed from the built-in list, `seed.xdc.dev`\nfirst (`crate::bootnodes`, #619, #2961) unless `--nodiscover` or `--maxpeers 0`; other\nchains get none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "discovery_dns": {
+          "default": [],
+          "description": "`--discovery.dns`: EIP-1459 enrtree URLs (#842); `none` turns DNS discovery off. Empty:\nthe geth ethdisco tree of a built-in Ethereum network (#1505), off on XDC networks.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "discovery_port": {
+          "default": null,
+          "description": "None: same as `port`.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "discv4": {
+          "default": true,
+          "description": "`--discovery.v4`: run discv4 (default). false keeps discv5 only, as geth\n`--discovery.v4=false`; discv5 then starts by itself (#2975).",
+          "type": "boolean"
+        },
+        "discv5": {
+          "default": false,
+          "description": "`--discovery.v5`: listen for discv5 on the same UDP port as discv4. Default is off for\nXDC networks (discv4 only) and on for Ethereum networks, seeded with their boot ENRs.\nHive sets this when `HIVE_DISCV5=1`.",
+          "type": "boolean"
+        },
+        "inbound_per_prefix": {
+          "default": 5,
+          "description": "`--p2p.inbound-per-prefix`: ordinary inbound sessions one public IPv4 /24 or IPv6 /48 may\nhold; 0 is no cap (#1585).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_peers": {
+          "default": 50,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_upload_bytes": {
+          "default": 0,
+          "description": "a K, M, G or T suffix); when not 0 it wins over `max_upload_gib`.",
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2337: the same budget in bytes, which the flag sets ([`parse_upload`]: GiB, or a size with",
+          "type": "integer"
+        },
+        "max_upload_gib": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2308 `--p2p.maxupload`: GiB per day of bodies, receipts and snap answers; 0: no budget.",
+          "type": "integer"
+        },
+        "nat": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "netrestrict": {
+          "default": null,
+          "description": "`--netrestrict`: CIDR masks this node discovers, dials and accepts (geth `Netlist`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "no_discover": {
+          "default": false,
+          "type": "boolean"
+        },
+        "no_drop": {
+          "default": false,
+          "description": "`--p2p.nodrop` (#2650): never drop a random peer at full slots. Without it, Ethereum rules\nnetworks drop one every 3 to 7 minutes (geth); XDC networks never do (masternode peers).",
+          "type": "boolean"
+        },
+        "offer_snap2": {
+          "default": false,
+          "description": "`--snap.offer2`: advertise snap/2 (EIP-8189) in the hello. Default is snap/1 only,\nso two xOne nodes keep the trie-node healing path.",
+          "type": "boolean"
+        },
+        "onlynet": {
+          "default": "",
+          "title": "2307 `--p2p.onlynet`: `ipv4`, `ipv6` or `proxy`; empty: any.",
+          "type": "string"
+        },
+        "outbound_per_group": {
+          "default": 0,
+          "description": "per /24 or /48; 0 is off. Static and trusted peers are exempt.",
+          "format": "uint",
+          "minimum": 0,
+          "title": "2334 `--p2p.outbound-per-group`: ordinary dialled peers per ASN (with `--p2p.asmap`) or",
+          "type": "integer"
+        },
+        "peers_file": {
+          "default": null,
+          "description": "`--peers.file`: the persistent peer table; None is `<datadir>/peers.json`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peers_nopersist": {
+          "default": false,
+          "description": "`--peers.nopersist`: neither read nor write the peer table.",
+          "type": "boolean"
+        },
+        "permissions_nodes": {
+          "default": null,
+          "description": "Node allowlist file (a JSON array of enode URLs, issue #199): when set, only these nodes\nconnect, in or out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "default": 30303,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "proxy": {
+          "default": null,
+          "title": "2307 `--p2p.proxy`: a SOCKS5 proxy (`ip:port`) for outbound peer dials.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_blocks": {
+          "default": [],
+          "description": "`--eth.requiredblocks`: `<n>=<0x hash>` entries the operator adds to, or uses to replace,\nthe built-in ones of the network ([`Config::required_blocks`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "standard_ping": {
+          "default": false,
+          "description": "`--discovery.v4.standard`: send public discv4 type-1 pings (Hive / Ethereum testers).\nDefault is XDC type 5. Incoming type 1 is always accepted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "PprofPush": {
+      "additionalProperties": false,
+      "description": "`--pprof.push.*` (#2592): push a CPU profile (and the heap profile when sampling is on) every\n`interval_secs` to a Pyroscope-compatible server. Off unless `url` is set; the\n`Authorization` value comes only from `XONE_PPROF_PUSH_AUTH`.",
+      "properties": {
+        "interval_secs": {
+          "default": 60,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Profile": {
+      "description": "Built-in network selected by `--xdcmainnet`, `--apothem`, `--xdcdevnet`, `--net2040` or `--network`.",
+      "enum": [
+        "mainnet",
+        "apothem",
+        "devnet",
+        "net2040"
+      ],
+      "type": "string"
+    },
+    "SyncCfg": {
+      "additionalProperties": false,
+      "properties": {
+        "beacon_api_headers": {
+          "default": [],
+          "description": "`--beacon.api.header`: `Name: value` headers sent on every `--beacon.light` request\n(comma-separated; #2556). Secret: redacted in dumps, never logged.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "beacon_checkpoint": {
+          "default": null,
+          "description": "`--beacon.checkpoint`: the trusted finalized beacon block root the light client starts from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "beacon_light": {
+          "default": null,
+          "description": "`--beacon.light`: a beacon API URL served with the light-client endpoints. Under Ethereum\nrules the node follows the finalized block that the sync committee signs, with no consensus\nclient (#2087). Needs `--beacon.checkpoint`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "beacon_light_head": {
+          "default": false,
+          "description": "`--beacon.light.head`: also follow the signed optimistic head, not only finalized (#2554).",
+          "type": "boolean"
+        },
+        "bodies_from": {
+          "default": null,
+          "description": "`--history.bodies-from`: backfill bodies down to this block after snap (#196).\n`None` keeps the snap floor; `Some(0)` backfills to genesis.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "body_history": {
+          "default": 0,
+          "description": "`--history.bodies`: recent blocks whose bodies are kept; 0 is the whole chain (#177).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_mb": {
+          "default": 4096,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_nocap": {
+          "default": false,
+          "description": "`--cache.nocap` (#2683): keep an explicit `--cache` above a third of the memory limit.",
+          "type": "boolean"
+        },
+        "cache_prewarm_pool": {
+          "default": false,
+          "description": "`--cache.prewarm-pool` (#2627): between payloads, read the state that the best pool\ntransactions touch so the disk caches are warm for the next block. Ethereum rules; default off.",
+          "type": "boolean"
+        },
+        "chunk_bytes": {
+          "default": 2147483648,
+          "description": "`--snapshot.chunk-bytes`: rotate a history segment file when it would exceed this size;\n0 keeps rotation on the block grid only (#514).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cpu_cores": {
+          "default": null,
+          "description": "`--cpu-cores` (#2697): cap every compute pool at this many cores; `None`: all available.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db_growth_step": {
+          "default": 67108864,
+          "description": "`--db.growth-step`: bytes the MDBX database grows by.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "db_max_size": {
+          "default": 1099511627776,
+          "description": "`--db.max-size`: bytes the MDBX database may grow to (`docs/ops/db-geometry.md`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "db_page_size": {
+          "default": 0,
+          "description": "`--db.page-size`: the MDBX page size of a new database; 0 is the MDBX default (4 KiB).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "db_segment_readers": {
+          "default": 16,
+          "description": "`--db.segment-readers`: read handles of closed segment chunks kept open (0 opens a file for\nevery read).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "era_path": {
+          "default": null,
+          "description": "`--era.path`: a directory of era1 / EraE files the Engine API backfill reads blocks from\ninstead of peers (#2623). Ethereum networks only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "era_url": {
+          "default": null,
+          "description": "`--era.url`: an era1 / EraE mirror the Engine API backfill downloads epoch files from,\neach checked against the mirror's checksum list (#2623). Ethereum networks only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_when_synced": {
+          "default": false,
+          "description": "`--exitwhensynced`: stop the node once synced (with a target: once it is held).",
+          "type": "boolean"
+        },
+        "gcmode": {
+          "default": "full",
+          "description": "full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).",
+          "enum": [
+            "full",
+            "archive"
+          ],
+          "type": "string"
+        },
+        "halt_block": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2299 `--halt.block`: import no block above this height, then stop (exit 0).",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "halt_time": {
+          "default": null,
+          "description": "stop (exit 0).",
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2299 `--halt.time`: import no block with a header time at or after this unix time, then",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "light_checkpoint": {
+          "default": null,
+          "description": "`--light.checkpoint`: the pinned header hash light-follow starts from (#1193).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "light_upstream": {
+          "default": null,
+          "description": "`--light.upstream`: optional HTTPS (or loopback HTTP) archive used only as a source of\nheaders and proofs; every proof is still verified against a checked header.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "log_history": {
+          "default": 0,
+          "description": "`--history.logs`: recent blocks whose logs are served; 0 is the whole chain (#177).\nDisk follows `--history.receipts` (logs live in receipts); this is the RPC window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minimal": {
+          "default": false,
+          "description": "Start from the anchor of an imported snapshot and keep only the retention window.",
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "full",
+          "description": "full, snap or light; fast is stored as snap and beam as full (`sync_mode`).",
+          "enum": [
+            "full",
+            "snap",
+            "fast",
+            "light",
+            "beam"
+          ],
+          "type": "string"
+        },
+        "overlap": {
+          "default": false,
+          "description": "`--sync.overlap` (#2051): a block executes over the head plus the block whose commit is in flight.",
+          "type": "boolean"
+        },
+        "pre_merge_drop": {
+          "default": false,
+          "description": "`--history.pre-merge=drop`: no bodies or receipts below the merge block (Ethereum networks).",
+          "type": "boolean"
+        },
+        "preimages": {
+          "default": "all",
+          "description": "`--history.preimages`: `all` or `required` (address preimages only, #331).",
+          "type": "string"
+        },
+        "readahead": {
+          "default": "auto",
+          "description": "`--db.readahead`: `auto`, `on`, or `off` (#479).",
+          "type": "string"
+        },
+        "receipt_history": {
+          "default": 0,
+          "description": "`--history.receipts`: recent blocks whose receipts are kept; 0 is the whole chain (#177).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "receipts_from": {
+          "default": null,
+          "description": "`--history.receipts-from`: backfill receipts down to this block after snap (#196).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retain_logs": {
+          "default": "",
+          "description": "`--history.retain-logs`: comma-separated contract addresses whose receipts are kept\nafter receipt pruning (#515). Empty: no selection.",
+          "type": "string"
+        },
+        "snap_beacon": {
+          "default": null,
+          "description": "`--snap.beacon`: the beacon API URL of the node's own consensus client. Under Ethereum rules\n`--syncmode snap` takes its pivot from the finalized block there (`eth/v2/beacon/blocks/finalized`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snap_gap_rpc": {
+          "default": null,
+          "description": "`--snap.gap-rpc`: URL of any archive RPC that serves `eth_getProof`. A snap sync from geth-XDC\npeers reads the 0x88 state of the gap blocks below the pivot from it; every proof is verified\nagainst the header, so the RPC is not trusted (`spec/snap/pivot.md`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snap_pins": {
+          "default": null,
+          "description": "`--snap.pins`: a pins file (`<number> <0x hash>` per line, the `snapshot import --pins`\nform) that pins the pivot's epoch-switch header. Required on XDC mainnet (SEC-1302); on the\nother XDC networks the header is taken from the peers, with a warning (`spec/snap/pivot.md`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snap_v2": {
+          "default": "auto",
+          "description": "`--snap.v2`: use snap/2 access lists (EIP-8189) instead of trie healing when the pivot moves\nover a finished download. `auto` (default): when Amsterdam is active at the pivot; `on`;\n`off`. Without a snap/2 peer or a window it heals as before (#2081).",
+          "type": "string"
+        },
+        "state_disk": {
+          "default": null,
+          "description": "`--state.disk`: read the head state from the MDBX tables behind bounded caches instead of\nholding every row in memory (`docs/ops/disk-state.md`). Unset: on for the official\nEthereum networks (`--chain mainnet|sepolia|hoodi`), whose state does not fit in memory\n(a Hoodi full sync reached 6.8 GB RSS by block 31,000); off otherwise, so XDC and custom\ngenesis chains keep the memory state. Read it with [`Config::state_disk`].",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "state_history": {
+          "default": null,
+          "description": "`--history.state`: recent blocks of state to retain. `None` is unset: a start uses the\npersisted datadir policy, or 4096 on a new datadir. `0` keeps every block (archive only).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "default": null,
+          "description": "`--synctarget`: import up to this block hash and nothing above it (forces full sync).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tx_history": {
+          "default": 2350000,
+          "description": "Blocks of transaction index kept; 0 is the whole chain.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "witness_keep": {
+          "default": 0,
+          "description": "`--witness.keep` (#2614): also keep the witness of each new head in the datadir, the last\nthis many; 0 is off. It makes the witnesses even when `witness_precompute` is 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "witness_precompute": {
+          "default": 0,
+          "description": "`--witness.precompute` (#2614): make the execution witness of each new head and keep the\nlast this many for `debug_executionWitness`; 0 is off.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "TxPool": {
+      "additionalProperties": false,
+      "description": "`[txpool]`: geth-XDC `--txpool.*` (`cmd/utils/flags.go:487-528`); a zero value means the\ndefault, as geth `legacypool.Config.sanitize`.",
+      "properties": {
+        "account_queue": {
+          "default": 64,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "account_slots": {
+          "default": 16,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blob_datacap": {
+          "default": 1073741824,
+          "description": "they are in memory); 0 is no cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2351 `--blobpool.datacap`: sidecar bytes of pooled blob transactions (Ethereum rules;",
+          "type": "integer"
+        },
+        "blob_per_account": {
+          "default": 16,
+          "format": "uint64",
+          "minimum": 0,
+          "title": "2351 `--blobpool.maxperaccount`: blob transactions one sender may hold; 0 is no limit.",
+          "type": "integer"
+        },
+        "filter": {
+          "default": "",
+          "description": "delegates and authorities, access list), comma-separated or a file path. Empty is off.",
+          "title": "2591 (`--txpool.filter`): addresses refused at pool admission (sender, recipient, 7702",
+          "type": "string"
+        },
+        "global_queue": {
+          "default": 1024,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "global_slots": {
+          "default": 5120,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gossip": {
+          "default": "all",
+          "description": "Outbound transaction gossip (#2651, `--txpool.gossip`): `all` (the default), `trusted`\n(only to trusted and static peers) or `none`.",
+          "type": "string"
+        },
+        "gossip_mode": {
+          "default": "sqrt",
+          "description": "`--txpool.gossip.mode`: how many peers get a transaction whole, the rest its hash: `sqrt`\n(the default, `ceil(sqrt(n))`), `all` or `max:N`.",
+          "type": "string"
+        },
+        "ingress": {
+          "default": "all",
+          "description": "Remote transaction ingress (#813, `--txpool.ingress`): `all` (the default), `trusted`\n(only from trusted and static peers) or `none`. Blocks, consensus messages, local RPC\nsubmissions and the validators' sign transactions (to 0x89 or 0x90) are never limited.",
+          "type": "string"
+        },
+        "journal": {
+          "default": "txpool-locals.bin",
+          "description": "`--txpool.journal`: the journal of local RPC submissions, relative to the chain directory.\nEmpty: no journal.",
+          "type": "string"
+        },
+        "lifetime_secs": {
+          "default": 10800,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "locals": {
+          "default": [],
+          "description": "transactions pass under the price floor and are never evicted for price.",
+          "items": {
+            "type": "string"
+          },
+          "title": "2297 (`--txpool.locals`): the operator's own senders, comma-separated addresses. Their",
+          "type": "array"
+        },
+        "no_local_gossip": {
+          "default": false,
+          "description": "`--txpool.nolocalgossip`: transactions of local senders and local RPC submissions are not\ngossiped (still pooled, mined and forwarded), and `GetPooledTransactions` does not serve them.",
+          "type": "boolean"
+        },
+        "nolocals": {
+          "default": false,
+          "description": "`--txpool.nolocals`: no local senders, no tracking, no journal (the behaviour before #2297).",
+          "type": "boolean"
+        },
+        "price_bump": {
+          "default": 10,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "price_limit": {
+          "default": 1,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priority_senders": {
+          "default": [],
+          "description": "evicted for price and first in a block after the special transactions.",
+          "items": {
+            "type": "string"
+          },
+          "title": "2309 (`--txpool.priority-senders`): named senders, comma-separated addresses, never",
+          "type": "array"
+        },
+        "rejournal_secs": {
+          "default": 3600,
+          "description": "`--txpool.rejournal`: seconds between journal rewrites.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Ws": {
+      "additionalProperties": false,
+      "properties": {
+        "addr": {
+          "default": "localhost",
+          "type": "string"
+        },
+        "api": {
+          "default": [
+            "eth",
+            "net",
+            "web3"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "compression": {
+          "default": false,
+          "description": "`--ws.compression`: negotiate RFC 7692 permessage-deflate (#2317).",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "jwt_secret": {
+          "default": null,
+          "description": "`--rpc.jwtsecret`, as for HTTP: the upgrade request carries the token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origins": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "port": {
+          "default": 8546,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_prefix": {
+          "default": null,
+          "description": "`--ws.rpcprefix`: URL path prefix the WebSocket upgrade must use; unset accepts any path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_cert": {
+          "default": null,
+          "description": "`--ws.tls.cert`: PEM certificate (enables TLS on the WS listener).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_client_ca": {
+          "default": null,
+          "description": "`--ws.tls.clientca`: PEM CA; when set, clients must present a certificate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_key": {
+          "default": null,
+          "description": "`--ws.tls.key`: PEM private key; required with `tls_cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/XDCIndia/xOneRS/schema/config/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "xOneRS node configuration file (TOML; `--config`). Generated from the typed settings.",
+  "properties": {
+    "authrpc": {
+      "$ref": "#/$defs/AuthRpc",
+      "default": {
+        "addr": "localhost",
+        "jwt_secret": null,
+        "port": 8551,
+        "vhosts": [
+          "localhost"
+        ]
+      }
+    },
+    "chain": {
+      "default": null,
+      "description": "Built-in Ethereum network selected by `--chain mainnet|sepolia|hoodi`.\nDistinct from [`Self::profile`]: `--network mainnet` stays XDC chain 50.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chainspec": {
+      "default": null,
+      "description": "Fork table of a private chain (`--chainspec`); the table format of `generated/forks.json` with one network.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chainspec_update": {
+      "default": false,
+      "description": "Record a changed consensus schedule whose changes all lie ahead of the head\n(`--chainspec.update`, #444); a change at an active rule is refused regardless.",
+      "type": "boolean"
+    },
+    "datadir": {
+      "default": "xone-data",
+      "type": "string"
+    },
+    "datadir_ancient": {
+      "default": null,
+      "description": "The frozen history segment tree kept outside the datadir (`--datadir.ancient`, issue #225).\nNone: the tree recorded in the datadir, else `<datadir>/xone/static`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "datadir_staging": {
+      "default": null,
+      "description": "Bulk-download and snapshot-import staging volume (`--datadir.staging`, issue #520).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "db_autocompact": {
+      "default": false,
+      "description": "`--db.autocompact`: compact chain.mdbx at start when due after prune or finalization (#1202).",
+      "type": "boolean"
+    },
+    "db_autocompact_interval": {
+      "default": 86400,
+      "description": "`--db.autocompact.interval`: minimum seconds between automatic compactions (default 86400).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "debug_rpc_consensus_url": {
+      "default": null,
+      "description": "node's own Engine API (Ethereum rules only; tests and debugging).",
+      "title": "2311 `--debug.rpc-consensus-url`: follow the head of this trusted RPC endpoint through the",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dev": {
+      "$ref": "#/$defs/Dev",
+      "default": {
+        "accounts": 1,
+        "alloc": null,
+        "balance": null,
+        "connection_file": null,
+        "enabled": false,
+        "explorer": false,
+        "explorer_addr": "127.0.0.1",
+        "explorer_port": 3000,
+        "fork": null,
+        "fork_block": null,
+        "fork_cache": null,
+        "fork_tx": null,
+        "fork_tx_after": false,
+        "hardfork": "mainnet",
+        "mnemonic": null,
+        "order": "fees",
+        "period": 2,
+        "seed": null
+      }
+    },
+    "ethstats": {
+      "default": null,
+      "description": "`name:secret@host:port`, as geth.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ethstats_allow_plaintext": {
+      "default": false,
+      "description": "`--ethstats.allow-plaintext` (#1572): accept a `ws://` stats URL (private devnets only).",
+      "type": "boolean"
+    },
+    "exec_parallel": {
+      "default": false,
+      "description": "`--exec.parallel`: opt-in parallel transaction execution with serial fallback (#260).",
+      "type": "boolean"
+    },
+    "graphql": {
+      "default": false,
+      "description": "`--graphql`: serve EIP-1767 at `/graphql` on the HTTP listener (issue #172).",
+      "type": "boolean"
+    },
+    "history_serve": {
+      "default": null,
+      "description": "`--history.serve`: listen address of the read-only closed-XSEG seed (#195). Empty disables it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "history_serve_pin": {
+      "default": null,
+      "description": "`--history.serve-pin`: `<number>=<0x hash>` bound into the seed manifest (#195).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "history_tx_state": {
+      "default": false,
+      "description": "`--history.tx-state`: persist per-transaction historical state (#547). Default off.",
+      "type": "boolean"
+    },
+    "http": {
+      "$ref": "#/$defs/Http",
+      "default": {
+        "addr": "localhost",
+        "api": [
+          "eth",
+          "net",
+          "web3"
+        ],
+        "cors": [],
+        "enabled": false,
+        "jwt_secret": null,
+        "port": 8545,
+        "rpc_prefix": null,
+        "tls_cert": null,
+        "tls_client_ca": null,
+        "tls_key": null,
+        "vhosts": [
+          "localhost"
+        ]
+      }
+    },
+    "identity": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ipc": {
+      "$ref": "#/$defs/Ipc",
+      "default": {
+        "api": [],
+        "disabled": false,
+        "path": null
+      }
+    },
+    "kafka": {
+      "$ref": "#/$defs/KafkaCfg",
+      "default": {
+        "brokers": null,
+        "checkpoint": null,
+        "topic": "xone.chain"
+      },
+      "description": "Chain-data export to Kafka (#232). Off unless `brokers` is set."
+    },
+    "limits": {
+      "$ref": "#/$defs/Limits",
+      "default": {
+        "disk_exit_min_bytes": 1073741824,
+        "disk_exit_pct": 1,
+        "disk_resume_min_bytes": 3221225472,
+        "disk_resume_pct": 3,
+        "disk_sample_secs": 5,
+        "disk_stop_min_bytes": 2147483648,
+        "disk_stop_pct": 2,
+        "rpc_allow_unprotected_txs": false,
+        "rpc_batch_items": 100,
+        "rpc_body_bytes": 5242880,
+        "rpc_bucket_burst": 400,
+        "rpc_bucket_rate": 200,
+        "rpc_class_concurrency": [
+          32,
+          8,
+          2
+        ],
+        "rpc_evm_timeout_ms": 5000,
+        "rpc_gas_cap": 50000000,
+        "rpc_gpo_blocks": 20,
+        "rpc_gpo_ignore_price": 2,
+        "rpc_gpo_max_price": 500000000000,
+        "rpc_gpo_percentile": 60,
+        "rpc_http_connections": 256,
+        "rpc_http_in_flight": 64,
+        "rpc_http_waiting": 128,
+        "rpc_ipc_connections": 16,
+        "rpc_logs_max_results": 10000,
+        "rpc_range_limit": 10000,
+        "rpc_response_bytes": 20971520,
+        "rpc_slow_ms": 0,
+        "rpc_tx_fee_cap": 1.0,
+        "rpc_ws_connections": 128,
+        "service_stop_timeout_ms": 2000,
+        "stop_timeout_ms": 5000
+      }
+    },
+    "logging": {
+      "$ref": "#/$defs/Logging",
+      "default": {
+        "file": null,
+        "file_compress": false,
+        "file_max_files": 8,
+        "file_max_size": 67108864,
+        "format": "text",
+        "logs_otlp": null,
+        "logs_otlp_filter": "info",
+        "otlp": null,
+        "otlp_queue": 1024,
+        "slow_block": "-1ns",
+        "stdout_verbosity": 0,
+        "stdout_vmodule": "",
+        "verbosity": 3,
+        "vmodule": ""
+      }
+    },
+    "mcp": {
+      "$ref": "#/$defs/Listen",
+      "default": {
+        "addr": "127.0.0.1",
+        "enabled": false,
+        "port": 8755
+      },
+      "description": "`--mcp`: disabled-by-default read-only MCP diagnosis interface (#539)."
+    },
+    "metrics": {
+      "$ref": "#/$defs/Listen",
+      "default": {
+        "addr": "127.0.0.1",
+        "enabled": false,
+        "port": 6060
+      }
+    },
+    "metrics_compat": {
+      "default": 0,
+      "description": "`--metrics.compat geth,besu` (#2289): other clients' series names; 0 is off.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "metrics_push": {
+      "$ref": "#/$defs/MetricsPush",
+      "default": {
+        "influx_bucket": "",
+        "influx_database": "xone",
+        "influx_endpoint": null,
+        "influx_organization": "",
+        "influx_password_file": null,
+        "influx_tags": "",
+        "influx_token_file": null,
+        "influx_username": null,
+        "influx_v2": false,
+        "interval_secs": 15,
+        "job": "xone",
+        "url": null
+      }
+    },
+    "mining": {
+      "$ref": "#/$defs/Mining",
+      "default": {
+        "builder_extradata": null,
+        "etherbase": null,
+        "gas_floor": null,
+        "gas_limit": null,
+        "handover": null,
+        "keystore": null,
+        "mine": false,
+        "password_file": null,
+        "quiet_window": null,
+        "signer_address": null,
+        "signer_allow_http": false,
+        "signer_remote": null,
+        "signer_retries": null,
+        "signer_timeout_ms": null,
+        "signer_tls_ca": null,
+        "signer_tls_cert": null,
+        "signer_tls_key": null,
+        "signer_tls_key_password": null,
+        "unlock": []
+      }
+    },
+    "network_id": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "ots_index": {
+      "default": false,
+      "title": "2663 `--ots.index`: address-appearance index for ots_searchTransactions*. Default off.",
+      "type": "boolean"
+    },
+    "ots_index_frames": {
+      "default": false,
+      "title": "2663 `--ots.index.frames`: also index call-frame `from`/`to` (internal calls; trace_filter). Default off.",
+      "type": "boolean"
+    },
+    "override_genesis": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "p2p": {
+      "$ref": "#/$defs/P2p",
+      "default": {
+        "addr": null,
+        "asmap": null,
+        "bootnodes": [],
+        "discovery_dns": [],
+        "discovery_port": null,
+        "discv4": true,
+        "discv5": false,
+        "inbound_per_prefix": 5,
+        "max_peers": 50,
+        "max_upload_bytes": 0,
+        "max_upload_gib": 0,
+        "nat": null,
+        "netrestrict": null,
+        "no_discover": false,
+        "no_drop": false,
+        "offer_snap2": false,
+        "onlynet": "",
+        "outbound_per_group": 0,
+        "peers_file": null,
+        "peers_nopersist": false,
+        "permissions_nodes": null,
+        "port": 30303,
+        "proxy": null,
+        "required_blocks": [],
+        "standard_ping": false
+      }
+    },
+    "permissions_accounts": {
+      "default": null,
+      "description": "`--permissions.accounts <file>` (#2240): Besu's account allowlist TOML. Off when None.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pid_file": {
+      "default": null,
+      "description": "`--pidfile`: write this process id here at start and remove the file on a clean stop (#1218).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pprof": {
+      "$ref": "#/$defs/Listen",
+      "default": {
+        "addr": "127.0.0.1",
+        "enabled": false,
+        "port": 6060
+      }
+    },
+    "pprof_push": {
+      "$ref": "#/$defs/PprofPush",
+      "default": {
+        "interval_secs": 60,
+        "url": null
+      },
+      "description": "`--pprof.push.url` / `--pprof.push.interval` (#2592): continuous profiling push."
+    },
+    "profile": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Profile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "None: the built-in mainnet unless `override_genesis`, `network_id` or `--chain` is set."
+    },
+    "readyz_max_head_age_secs": {
+      "default": 180,
+      "description": "`--metrics.readyz.maxheadage`: /readyz stale_head threshold, seconds (#1064).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "rpc_acl": {
+      "default": null,
+      "description": "`--rpc.acl`: JSON map of JWT `sub` to allowed method patterns (`*`, `eth_*`, or exact).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_endpoints": {
+      "default": [],
+      "description": "Further RPC listeners beside `http` and `ws` (#492), each with its own namespaces, host and\norigin lists and its own quotas (every listener is its own `Rpc`). Config file only.",
+      "items": {
+        "$ref": "#/$defs/Endpoint"
+      },
+      "type": "array"
+    },
+    "rpc_historical": {
+      "default": null,
+      "description": "answers the reads below this node's history or state floor.",
+      "title": "2303 `--rpc.historical`: an archive JSON-RPC URL (https, or http on a loopback host) that",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_record": {
+      "default": null,
+      "description": "`--rpc.record <dir>` (issue #197): record dispatched RPC requests as JSONL. Off when None.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_state_service": {
+      "default": null,
+      "description": "`--rpc.state-service`: listen address or Unix socket for the read-only pinned state service (#540).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_state_token": {
+      "default": null,
+      "description": "`--rpc.state-token`: shared token required by every remote state-service client.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_txforward": {
+      "default": null,
+      "description": "transaction the local pool accepts.",
+      "title": "2306 `--rpc.txforward`: a trusted JSON-RPC URL (same rule) that also gets each raw",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_txforward_local": {
+      "default": true,
+      "title": "2333 `--rpc.txforward.local`: false is forward-only (validate, forward, keep nothing).",
+      "type": "boolean"
+    },
+    "shadow_replay": {
+      "default": null,
+      "description": "Live shadow replay (`--shadow-replay`, #2586): a candidate fork table or genesis; each new\nblock also runs under it and the differences are counted. Nothing is written.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shadow_replay_expect": {
+      "default": null,
+      "description": "Expectation rules for the live shadow replay (`--shadow-replay.expect`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_background_verify": {
+      "default": false,
+      "title": "2305 `--snapshot.background-verify`: replay history to the snapshot anchor in the background.",
+      "type": "boolean"
+    },
+    "snapshot_checkpoint": {
+      "default": null,
+      "description": "`--snapshot.checkpoint`: pinned checkpoint hash.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_checkpoint_quorum": {
+      "default": 0,
+      "description": "`--snapshot.checkpoint-quorum`: 0 means a majority of the allowlist.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "snapshot_dir": {
+      "default": null,
+      "title": "2298 `--snapshot.dir`: where scheduled snapshots go; None: `<datadir>/xone/snapshots`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_discover": {
+      "default": false,
+      "description": "`--snapshot.discover`: follow extra provider URLs (off by default).",
+      "type": "boolean"
+    },
+    "snapshot_fallback_providers": {
+      "default": [],
+      "description": "`--snapshot.fallback-providers`: allowlisted HTTPS checkpoint providers (#1201).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "snapshot_interval": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "title": "2298 `--snapshot.interval`: write a snapshot every this many blocks (0: off).",
+      "type": "integer"
+    },
+    "snapshot_keep": {
+      "default": 2,
+      "format": "uint32",
+      "minimum": 0,
+      "title": "2298 `--snapshot.keep`: scheduled snapshots kept (oldest deleted first).",
+      "type": "integer"
+    },
+    "snapshot_serve": {
+      "default": null,
+      "description": "`--snapshot.serve`: listen address of the authenticated snapshot server (#1199).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_serve_anchor_hash": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_serve_anchor_number": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "snapshot_serve_chain_id": {
+      "default": null,
+      "description": "`--snapshot.serve-chain-id`, `--snapshot.serve-anchor`, `--snapshot.serve-state-root`, `--snapshot.serve-pins`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "snapshot_serve_file": {
+      "default": null,
+      "description": "`--snapshot.serve-file`: finalized `.xsnap` to serve.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_serve_max": {
+      "default": 2,
+      "description": "`--snapshot.serve-max`: concurrent `/snapshot` downloads (default 2).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "snapshot_serve_pins": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_serve_state_root": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshot_serve_token_file": {
+      "default": null,
+      "description": "`--snapshot.serve-token-file`: bearer token and HMAC key for the signed manifest.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sync": {
+      "$ref": "#/$defs/SyncCfg",
+      "default": {
+        "beacon_api_headers": [],
+        "beacon_checkpoint": null,
+        "beacon_light": null,
+        "beacon_light_head": false,
+        "bodies_from": null,
+        "body_history": 0,
+        "cache_mb": 4096,
+        "cache_nocap": false,
+        "cache_prewarm_pool": false,
+        "chunk_bytes": 2147483648,
+        "cpu_cores": null,
+        "db_growth_step": 67108864,
+        "db_max_size": 1099511627776,
+        "db_page_size": 0,
+        "db_segment_readers": 16,
+        "era_path": null,
+        "era_url": null,
+        "exit_when_synced": false,
+        "gcmode": "full",
+        "halt_block": null,
+        "halt_time": null,
+        "light_checkpoint": null,
+        "light_upstream": null,
+        "log_history": 0,
+        "minimal": false,
+        "mode": "full",
+        "overlap": false,
+        "pre_merge_drop": false,
+        "preimages": "all",
+        "readahead": "auto",
+        "receipt_history": 0,
+        "receipts_from": null,
+        "retain_logs": "",
+        "snap_beacon": null,
+        "snap_gap_rpc": null,
+        "snap_pins": null,
+        "snap_v2": "auto",
+        "state_disk": null,
+        "state_history": null,
+        "target": null,
+        "tx_history": 2350000,
+        "witness_keep": 0,
+        "witness_precompute": 0
+      }
+    },
+    "trace_store": {
+      "default": false,
+      "title": "2378 `--trace.store`: persist Parity `trace_*` results at canonical import. Default off.",
+      "type": "boolean"
+    },
+    "trace_store_blocks": {
+      "default": 10000,
+      "format": "uint64",
+      "minimum": 0,
+      "title": "2378 `--trace.store.blocks`: retained canonical blocks of traces (0 keeps all). Default 10000.",
+      "type": "integer"
+    },
+    "trace_store_types": {
+      "default": "trace,rewards",
+      "title": "2378 `--trace.store.types`: comma-separated kinds (`trace`, `rewards`). Default `trace,rewards`.",
+      "type": "string"
+    },
+    "txpool": {
+      "$ref": "#/$defs/TxPool",
+      "default": {
+        "account_queue": 64,
+        "account_slots": 16,
+        "blob_datacap": 1073741824,
+        "blob_per_account": 16,
+        "filter": "",
+        "global_queue": 1024,
+        "global_slots": 5120,
+        "gossip": "all",
+        "gossip_mode": "sqrt",
+        "ingress": "all",
+        "journal": "txpool-locals.bin",
+        "lifetime_secs": 10800,
+        "locals": [],
+        "no_local_gossip": false,
+        "nolocals": false,
+        "price_bump": 10,
+        "price_limit": 1,
+        "priority_senders": [],
+        "rejournal_secs": 3600
+      }
+    },
+    "vmtrace": {
+      "default": null,
+      "title": "2310 `--vmtrace <name>`: a built-in live tracer (`supply`); None: off.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "vmtrace_jsonconfig": {
+      "default": null,
+      "title": "2310 `--vmtrace.jsonconfig`: the tracer's JSON config (`{\"path\",\"maxSize\"}` for supply).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ws": {
+      "$ref": "#/$defs/Ws",
+      "default": {
+        "addr": "localhost",
+        "api": [
+          "eth",
+          "net",
+          "web3"
+        ],
+        "compression": false,
+        "enabled": false,
+        "jwt_secret": null,
+        "origins": [],
+        "port": 8546,
+        "rpc_prefix": null,
+        "tls_cert": null,
+        "tls_client_ca": null,
+        "tls_key": null
+      }
+    }
+  },
+  "title": "Config",
+  "type": "object"
+}

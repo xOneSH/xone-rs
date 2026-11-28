@@ -1,0 +1,22 @@
+[package]
+name = "xone-xdcx-precompiles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Separately licensed component: LGPL-3.0-or-later, not the xOneRS AGPL/commercial terms (see NOTICE).
+license = "LGPL-3.0-or-later"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+k256.workspace = true
+num-bigint.workspace = true
+# Same pin as xone-evm; only the precompile types are used.
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true

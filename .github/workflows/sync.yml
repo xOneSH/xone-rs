@@ -1,0 +1,27 @@
+name: sync
+
+# Sync the first 100,000 Ethereum mainnet blocks to a pinned hash, from live peers and from era1
+# files, then unwind 100 blocks and reach it again (#2671): ci/sync-100k.sh, also run locally.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [live, era1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - run: ci/sync-100k.sh target/release/xone ${{ matrix.mode }} "$RUNNER_TEMP/sync100k"

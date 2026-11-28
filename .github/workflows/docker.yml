@@ -1,0 +1,137 @@
+# #1514: publish the multi-arch (amd64, arm64) image of a release to GHCR.
+#
+# The image wraps the signed release artifacts; it compiles nothing. ci/release.sh needs the
+# owner's GPG key, which never enters CI, so this runs after the owner has published a GitHub
+# release of a vX.Y.Z tag with the tarballs and SHA256SUMS attached (docs/ops/release.md).
+# It downloads those assets, the Dockerfile refuses any tarball that does not match SHA256SUMS,
+# and buildx pushes one OCI index for linux/amd64 and linux/arm64 to GHCR with GITHUB_TOKEN.
+# When DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are set, the same index is tagged on
+# docker.io/xonesh/xone. When the R2_* secrets are set, ci/publish.sh --skip-docker
+# uploads raw binaries, SHA256SUMS and latest.json to the dl.xone.sh bucket (#3031).
+# Nothing runs on pull requests or branch pushes.
+name: docker
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (vX.Y.Z); its release must have the tarballs and SHA256SUMS"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+      - name: Version and image name
+        id: meta
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "tag $TAG is not vMAJOR.MINOR.PATCH" >&2; exit 1; }
+          version="${TAG#v}"
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$owner/xoners" >> "$GITHUB_OUTPUT"
+          # a pre-release (vX.Y.Z-rc.1) is never `latest`
+          if [[ "$TAG" == *-* ]]; then echo "latest=false" >> "$GITHUB_OUTPUT"; else echo "latest=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Download the release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "xone-${VERSION}-linux-*-musl.tar.gz" --pattern SHA256SUMS
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "xone-${VERSION}-darwin-arm64.tar.gz" --pattern SHA256SUMS.sig || true
+          ls -l dist
+          for arch in x86_64 aarch64; do
+            test -f "dist/xone-${VERSION}-linux-${arch}-musl.tar.gz" || { echo "release $TAG has no $arch tarball" >&2; exit 1; }
+          done
+          (cd dist && grep -E " xone-${VERSION}-linux-(x86_64|aarch64)-musl\.tar\.gz$" SHA256SUMS | sha256sum -c -)
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push linux/amd64 + linux/arm64
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          LATEST: ${{ steps.meta.outputs.latest }}
+        run: |
+          tags=(-t "$IMAGE:$VERSION")
+          if [ "$LATEST" = true ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile \
+            --build-arg VERSION="$VERSION" "${tags[@]}" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --metadata-file dist/image-metadata.json --push dist
+          digest=$(python3 -c 'import json;print(json.load(open("dist/image-metadata.json"))["containerimage.digest"])')
+          {
+            echo "### Published"
+            echo "- \`$IMAGE:$VERSION\`$( [ "$LATEST" = true ] && echo " and \`$IMAGE:latest\`")"
+            echo "- index digest \`$digest\` (put it in the release notes; pull by digest to pin)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the pushed index has both platforms
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          out=$(docker buildx imagetools inspect "$IMAGE:$VERSION")
+          echo "$out"
+          grep -q "linux/amd64" <<<"$out" && grep -q "linux/arm64" <<<"$out"
+
+      - name: Copy the index to docker.io/xonesh/xone
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          LATEST: ${{ steps.meta.outputs.latest }}
+          SRC: ${{ steps.meta.outputs.image }}
+          DEST: docker.io/xonesh/xone
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "DOCKERHUB_TOKEN is not set; skipping Docker Hub copy"
+            exit 0
+          fi
+          [ -n "$DOCKERHUB_USERNAME" ] || { echo "DOCKERHUB_TOKEN is set but DOCKERHUB_USERNAME is not" >&2; exit 1; }
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin >/dev/null
+          args=(-t "$DEST:$VERSION")
+          if [ "$LATEST" = true ]; then args+=(-t "$DEST:latest"); fi
+          docker buildx imagetools create "${args[@]}" "$SRC:$VERSION"
+          out=$(docker buildx imagetools inspect "$DEST:$VERSION")
+          echo "$out"
+          grep -q "linux/amd64" <<<"$out" && grep -q "linux/arm64" <<<"$out"
+      - name: Upload raw binaries and SHA256SUMS to R2
+        env:
+          TAG: ${{ env.TAG }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          XONE_UNSIGNED: "1"
+        run: |
+          if [ -z "$R2_SECRET_ACCESS_KEY" ]; then
+            echo "R2_SECRET_ACCESS_KEY is not set; skipping R2 upload"
+            exit 0
+          fi
+          ci/publish.sh "$TAG" --skip-docker

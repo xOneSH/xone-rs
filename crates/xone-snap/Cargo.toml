@@ -1,0 +1,31 @@
+[package]
+name = "xone-snap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# snap/1 (XB-17): the message codec, range proofs over alloy-trie, the server over a state snapshot
+# and the client state-sync driver. No I/O, no clock, no threads: the transport (RLPx) and the
+# peer set are behind `client::PeerSource`, and every clock reading is an argument.
+# Rank: 5, below xone-sync (ci/layering.py): sync depends on snap, snap depends on neither sync nor net.
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+thiserror.workspace = true
+xone-primitives.workspace = true
+xone-state.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+xone-snap = { path = ".", features = ["testkit"] }
+
+[features]
+# In-memory peer and state generator for tests. Not for a release artifact.
+testkit = []

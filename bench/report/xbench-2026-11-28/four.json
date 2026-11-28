@@ -1,0 +1,396 @@
+{
+  "tool": "xbench 1.1",
+  "host": {
+    "date_utc": "2026-11-27T22:56:07Z",
+    "kernel": "6.12.113+",
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cores": 8,
+    "mem_gb": 15.6,
+    "loadavg": [
+      "4.91",
+      "5.69",
+      "3.99"
+    ]
+  },
+  "argv": [
+    "local",
+    "--client",
+    "xone=./xone",
+    "--client",
+    "geth=./geth",
+    "--client",
+    "reth=./reth",
+    "--client",
+    "nethermind=./nm/nethermind",
+    "--idle",
+    "30",
+    "--n",
+    "1000",
+    "--trials",
+    "3",
+    "--out",
+    "four.json"
+  ],
+  "results": [
+    {
+      "client": "xone",
+      "binary": "./xone",
+      "binary_bytes": 50258160,
+      "version": "xone/v0.2.8-c8dc360b-dirty-27112026/linux-x86_64/rustc1.94.0",
+      "version_ms_median": 2.8,
+      "runs": [
+        {
+          "trial": 1,
+          "cmd": "./xone --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 48369 --port 38809 --authrpc.port 46635 --nodiscover --maxpeers 0 --ipcdisable --rpc.bucket.burst 100000000 --rpc.bucket.rate 100000000",
+          "start_to_rpc_s": 0.083,
+          "idle_rss_mb": 43.0,
+          "peak_rss_mb": 43.0,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.076,
+              "p99_ms": 0.195,
+              "mean_ms": 0.082
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.135,
+              "p99_ms": 0.413,
+              "mean_ms": 0.15
+            }
+          ],
+          "datadir_bytes": 67325599
+        },
+        {
+          "trial": 2,
+          "cmd": "./xone --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 55269 --port 44743 --authrpc.port 53129 --nodiscover --maxpeers 0 --ipcdisable --rpc.bucket.burst 100000000 --rpc.bucket.rate 100000000",
+          "start_to_rpc_s": 0.082,
+          "idle_rss_mb": 43.2,
+          "peak_rss_mb": 43.2,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.113,
+              "p99_ms": 0.219,
+              "mean_ms": 0.116
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.174,
+              "p99_ms": 0.674,
+              "mean_ms": 0.207
+            }
+          ],
+          "datadir_bytes": 67325599
+        },
+        {
+          "trial": 3,
+          "cmd": "./xone --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 39165 --port 44803 --authrpc.port 33741 --nodiscover --maxpeers 0 --ipcdisable --rpc.bucket.burst 100000000 --rpc.bucket.rate 100000000",
+          "start_to_rpc_s": 0.062,
+          "idle_rss_mb": 43.3,
+          "peak_rss_mb": 43.3,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.075,
+              "p99_ms": 0.142,
+              "mean_ms": 0.08
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.165,
+              "p99_ms": 0.535,
+              "mean_ms": 0.182
+            }
+          ],
+          "datadir_bytes": 67325599
+        }
+      ],
+      "median": {
+        "trials_ok": 3,
+        "start_to_rpc_s": 0.082,
+        "idle_rss_mb": 43.2,
+        "blockNumber_p50_ms": 0.076,
+        "blockNumber_p99_ms": 0.195,
+        "call_p50_ms": 0.165,
+        "call_p99_ms": 0.535
+      }
+    },
+    {
+      "client": "geth",
+      "binary": "./geth",
+      "binary_bytes": 64685240,
+      "version": "Version: 1.17.10-stable",
+      "version_ms_median": 28.9,
+      "runs": [
+        {
+          "trial": 1,
+          "cmd": "./geth --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 35995 --port 42787 --authrpc.port 38441 --nodiscover --maxpeers 0 --ipcdisable",
+          "start_to_rpc_s": 0.346,
+          "idle_rss_mb": 71.2,
+          "peak_rss_mb": 71.2,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.097,
+              "p99_ms": 0.25,
+              "mean_ms": 0.11
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.132,
+              "p99_ms": 0.464,
+              "mean_ms": 0.156
+            }
+          ],
+          "datadir_bytes": 5310
+        },
+        {
+          "trial": 2,
+          "cmd": "./geth --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 37275 --port 60061 --authrpc.port 55775 --nodiscover --maxpeers 0 --ipcdisable",
+          "start_to_rpc_s": 0.33,
+          "idle_rss_mb": 70.6,
+          "peak_rss_mb": 71.2,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.104,
+              "p99_ms": 0.364,
+              "mean_ms": 0.123
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.155,
+              "p99_ms": 0.898,
+              "mean_ms": 0.21
+            }
+          ],
+          "datadir_bytes": 5310
+        },
+        {
+          "trial": 3,
+          "cmd": "./geth --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 43995 --port 57463 --authrpc.port 44701 --nodiscover --maxpeers 0 --ipcdisable",
+          "start_to_rpc_s": 0.375,
+          "idle_rss_mb": 69.3,
+          "peak_rss_mb": 69.3,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.11,
+              "p99_ms": 0.234,
+              "mean_ms": 0.115
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.135,
+              "p99_ms": 0.378,
+              "mean_ms": 0.154
+            }
+          ],
+          "datadir_bytes": 5310
+        }
+      ],
+      "median": {
+        "trials_ok": 3,
+        "start_to_rpc_s": 0.346,
+        "idle_rss_mb": 70.6,
+        "blockNumber_p50_ms": 0.104,
+        "blockNumber_p99_ms": 0.25,
+        "call_p50_ms": 0.135,
+        "call_p99_ms": 0.464
+      }
+    },
+    {
+      "client": "reth",
+      "binary": "./reth",
+      "binary_bytes": 135741640,
+      "version": "Reth Version: 2.11.0",
+      "version_ms_median": 9.1,
+      "runs": [
+        {
+          "trial": 1,
+          "cmd": "./reth node --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 58545 --port 40855 --discovery.port 40855 --authrpc.port 41625 --disable-discovery --ipcdisable",
+          "start_to_rpc_s": 0.123,
+          "idle_rss_mb": 247.0,
+          "peak_rss_mb": 247.0,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.084,
+              "p99_ms": 0.178,
+              "mean_ms": 0.083
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.097,
+              "p99_ms": 0.422,
+              "mean_ms": 0.108
+            }
+          ],
+          "datadir_bytes": 4296146803
+        },
+        {
+          "trial": 2,
+          "cmd": "./reth node --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 50145 --port 54345 --discovery.port 54345 --authrpc.port 48263 --disable-discovery --ipcdisable",
+          "start_to_rpc_s": 0.266,
+          "idle_rss_mb": 247.1,
+          "peak_rss_mb": 247.1,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.074,
+              "p99_ms": 0.148,
+              "mean_ms": 0.078
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.104,
+              "p99_ms": 0.312,
+              "mean_ms": 0.114
+            }
+          ],
+          "datadir_bytes": 4296146803
+        },
+        {
+          "trial": 3,
+          "cmd": "./reth node --dev --datadir {dd} --http --http.addr 127.0.0.1 --http.port 50401 --port 53459 --discovery.port 53459 --authrpc.port 42795 --disable-discovery --ipcdisable",
+          "start_to_rpc_s": 0.144,
+          "idle_rss_mb": 247.2,
+          "peak_rss_mb": 247.2,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.074,
+              "p99_ms": 0.145,
+              "mean_ms": 0.078
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.108,
+              "p99_ms": 0.479,
+              "mean_ms": 0.133
+            }
+          ],
+          "datadir_bytes": 4296146793
+        }
+      ],
+      "median": {
+        "trials_ok": 3,
+        "start_to_rpc_s": 0.144,
+        "idle_rss_mb": 247.1,
+        "blockNumber_p50_ms": 0.074,
+        "blockNumber_p99_ms": 0.148,
+        "call_p50_ms": 0.104,
+        "call_p99_ms": 0.422
+      }
+    },
+    {
+      "client": "nethermind",
+      "binary": "./nm/nethermind",
+      "binary_bytes": 289428179,
+      "version": "Version:     2.2.2+be201120",
+      "version_ms_median": 472.6,
+      "runs": [
+        {
+          "trial": 1,
+          "cmd": "./nm/nethermind -c spaceneth -dd {dd} --JsonRpc.Enabled true --JsonRpc.Host 127.0.0.1 --JsonRpc.Port 58703 --JsonRpc.EngineHost 127.0.0.1 --JsonRpc.EnginePort 49115 --Network.P2PPort 51833 --Network.DiscoveryPort 51833 --Network.MaxActivePeers 0 --Init.DiscoveryEnabled false --Init.WebSocketsEnabled false",
+          "start_to_rpc_s": 3.725,
+          "idle_rss_mb": 681.0,
+          "peak_rss_mb": 681.0,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.116,
+              "p99_ms": 0.628,
+              "mean_ms": 0.145
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.208,
+              "p99_ms": 1.031,
+              "mean_ms": 0.268
+            }
+          ],
+          "datadir_bytes": 12619
+        },
+        {
+          "trial": 2,
+          "cmd": "./nm/nethermind -c spaceneth -dd {dd} --JsonRpc.Enabled true --JsonRpc.Host 127.0.0.1 --JsonRpc.Port 35455 --JsonRpc.EngineHost 127.0.0.1 --JsonRpc.EnginePort 34419 --Network.P2PPort 51409 --Network.DiscoveryPort 51409 --Network.MaxActivePeers 0 --Init.DiscoveryEnabled false --Init.WebSocketsEnabled false",
+          "start_to_rpc_s": 3.504,
+          "idle_rss_mb": 680.4,
+          "peak_rss_mb": 680.4,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.106,
+              "p99_ms": 0.381,
+              "mean_ms": 0.133
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.209,
+              "p99_ms": 0.722,
+              "mean_ms": 0.238
+            }
+          ],
+          "datadir_bytes": 12324
+        },
+        {
+          "trial": 3,
+          "cmd": "./nm/nethermind -c spaceneth -dd {dd} --JsonRpc.Enabled true --JsonRpc.Host 127.0.0.1 --JsonRpc.Port 35517 --JsonRpc.EngineHost 127.0.0.1 --JsonRpc.EnginePort 57455 --Network.P2PPort 57983 --Network.DiscoveryPort 57983 --Network.MaxActivePeers 0 --Init.DiscoveryEnabled false --Init.WebSocketsEnabled false",
+          "start_to_rpc_s": 3.908,
+          "idle_rss_mb": 664.4,
+          "peak_rss_mb": 664.4,
+          "rpc": [
+            {
+              "method": "eth_blockNumber",
+              "n": 1000,
+              "p50_ms": 0.118,
+              "p99_ms": 0.487,
+              "mean_ms": 0.141
+            },
+            {
+              "method": "eth_call",
+              "n": 1000,
+              "p50_ms": 0.23,
+              "p99_ms": 0.636,
+              "mean_ms": 0.255
+            }
+          ],
+          "datadir_bytes": 12615
+        }
+      ],
+      "median": {
+        "trials_ok": 3,
+        "start_to_rpc_s": 3.725,
+        "idle_rss_mb": 680.4,
+        "blockNumber_p50_ms": 0.116,
+        "blockNumber_p99_ms": 0.487,
+        "call_p50_ms": 0.209,
+        "call_p99_ms": 0.722
+      }
+    }
+  ]
+}

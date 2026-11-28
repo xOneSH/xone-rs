@@ -1,0 +1,1 @@
+{"block":null,"class":"live","network":"net2040","request":{"id":1,"jsonrpc":"2.0","method":"eth_accounts","params":[]},"response":{"id":1,"jsonrpc":"2.0","result":["0xde6cb58717a09542d4681c1d7283a65b5ad98d98"]}}

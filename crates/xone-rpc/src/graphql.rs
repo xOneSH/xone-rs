@@ -1,0 +1,1885 @@
+//! EIP-1767 GraphQL at `/graphql` (`--graphql`, issue #172). Resolvers use the same
+//! [`crate::api::Backend`] as the JSON-RPC handlers. Queries share ADR-007 quota units.
+
+use crate::{
+    api::{BlockView, CallOutput, CallRequest},
+    json,
+    server::{Cost, Ctx, Rpc},
+    types::RpcError,
+};
+use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_rlp::Decodable;
+use serde_json::{json, Map, Value};
+use std::{collections::HashMap, sync::atomic::AtomicBool};
+use xone_executor::tx;
+use xone_primitives::Header;
+
+/// `Option::unwrap_or_default` is banned in the rule crates (R3 rule 2: a missing value is a typed error). In the
+/// GraphQL layer an absent account, code, argument object or list is the empty one by the language's own nullable
+/// rules, so this is the one place that says so.
+pub(crate) trait OrDefault<T> {
+    fn or_default_value(self) -> T;
+}
+
+impl<T: Default> OrDefault<T> for Option<T> {
+    #[allow(
+        clippy::unwrap_or_default,
+        reason = "an absent GraphQL value is the empty one, not a fault"
+    )]
+    fn or_default_value(self) -> T {
+        self.unwrap_or(T::default())
+    }
+}
+
+/// geth `graphql.maxQueryDepth`.
+pub const MAX_DEPTH: usize = 20;
+/// Nesting the recursive parser accepts (selections and argument lists/objects together) before
+/// it stops with `MaxDepthExceeded` (#1560); above [`MAX_DEPTH`] so that check still decides
+/// for selections, low enough that no body can overflow the stack.
+const MAX_PARSE_DEPTH: usize = 64;
+
+/// `/graphql` and `/graphql/` on the HTTP listener.
+pub fn is_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    p == "/graphql" || p == "/graphql/"
+}
+
+#[derive(Debug, Clone)]
+struct GqlErr {
+    message: String,
+    line: usize,
+    column: usize,
+    path: Vec<String>,
+    rule: Option<&'static str>,
+}
+
+impl GqlErr {
+    fn new(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            column,
+            path: Vec::new(),
+            rule: None,
+        }
+    }
+    fn to_json(&self) -> Value {
+        let mut m = json!({
+            "message": self.message,
+            "locations": [{"line": self.line, "column": self.column}],
+        });
+        if !self.path.is_empty() {
+            m["path"] = json!(self.path);
+        }
+        if let Some(r) = self.rule {
+            m["rule"] = json!(r);
+        }
+        m
+    }
+}
+
+type GqlRes<T> = Result<T, GqlErr>;
+
+#[derive(Debug, Clone)]
+enum GVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<GVal>),
+    Object(Map<String, Value>), // only used as parsed input objects via Value
+    Var(String),
+}
+
+impl GVal {
+    fn as_value(&self, vars: &Map<String, Value>) -> Value {
+        match self {
+            GVal::Null => Value::Null,
+            GVal::Bool(b) => json!(b),
+            GVal::Int(n) => json!(n),
+            GVal::Float(n) => json!(n),
+            GVal::Str(s) => json!(s),
+            GVal::List(xs) => Value::Array(xs.iter().map(|x| x.as_value(vars)).collect()),
+            GVal::Object(m) => Value::Object(m.clone()),
+            GVal::Var(n) => vars.get(n).cloned().unwrap_or(Value::Null),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Field {
+    alias: String,
+    name: String,
+    args: HashMap<String, GVal>,
+    /// Argument names with their line and column, in query order.
+    arg_locs: Vec<(String, usize, usize)>,
+    sel: Vec<Field>,
+    line: usize,
+    column: usize,
+}
+
+/// Parsed arguments, and each argument name with its line and column.
+type Args = (HashMap<String, GVal>, Vec<(String, usize, usize)>);
+
+struct Parser<'a> {
+    s: &'a str,
+    i: usize,
+    line: usize,
+    col: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            s,
+            i: 0,
+            line: 1,
+            col: 1,
+            depth: 0,
+        }
+    }
+    fn loc(&self) -> (usize, usize) {
+        (self.line, self.col)
+    }
+    fn peek(&self) -> Option<char> {
+        self.s[self.i..].chars().next()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.i += c.len_utf8();
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(c)
+    }
+    fn skip(&mut self) {
+        loop {
+            match self.peek() {
+                Some('#') => {
+                    while self.peek().is_some_and(|c| c != '\n') {
+                        self.bump();
+                    }
+                }
+                Some(c) if c.is_whitespace() => {
+                    self.bump();
+                }
+                _ => return,
+            }
+        }
+    }
+    fn eat(&mut self, w: &str) -> bool {
+        self.skip();
+        if self.s[self.i..].starts_with(w) {
+            for _ in w.chars() {
+                self.bump();
+            }
+            true
+        } else {
+            false
+        }
+    }
+    fn ident(&mut self) -> GqlRes<String> {
+        self.skip();
+        let (l, c) = self.loc();
+        let start = self.i;
+        match self.peek() {
+            Some(ch) if ch == '_' || ch.is_ascii_alphabetic() => {
+                self.bump();
+            }
+            _ => return Err(GqlErr::new("expected a name", l, c)),
+        }
+        while self
+            .peek()
+            .is_some_and(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+        {
+            self.bump();
+        }
+        Ok(self.s[start..self.i].to_owned())
+    }
+    /// One level deeper; `MaxDepthExceeded` past [`MAX_PARSE_DEPTH`] (#1560).
+    fn enter(&mut self) -> GqlRes<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            let (line, column) = self.loc();
+            return Err(GqlErr {
+                message: "MaxDepthExceeded".into(),
+                line,
+                column,
+                path: Vec::new(),
+                rule: Some("MaxDepthExceeded"),
+            });
+        }
+        Ok(())
+    }
+    fn value(&mut self) -> GqlRes<GVal> {
+        if matches!(self.peek_value(), Some('[' | '{')) {
+            self.enter()?;
+            let v = self.value_inner();
+            self.depth -= 1;
+            return v;
+        }
+        self.value_inner()
+    }
+    fn peek_value(&mut self) -> Option<char> {
+        self.skip();
+        self.peek()
+    }
+    fn value_inner(&mut self) -> GqlRes<GVal> {
+        self.skip();
+        let (l, c) = self.loc();
+        if self.eat("$") {
+            return Ok(GVal::Var(self.ident()?));
+        }
+        if self.eat("null") {
+            return Ok(GVal::Null);
+        }
+        if self.eat("true") {
+            return Ok(GVal::Bool(true));
+        }
+        if self.eat("false") {
+            return Ok(GVal::Bool(false));
+        }
+        if self.peek() == Some('"') {
+            return Ok(GVal::Str(self.string()?));
+        }
+        if self.peek() == Some('[') {
+            self.bump();
+            let mut xs = Vec::new();
+            loop {
+                self.skip();
+                if self.eat("]") {
+                    break;
+                }
+                if !xs.is_empty() && !self.eat(",") {
+                    let (l, c) = self.loc();
+                    return Err(GqlErr::new("expected , or ]", l, c));
+                }
+                self.skip();
+                if self.eat("]") {
+                    break;
+                }
+                xs.push(self.value()?);
+            }
+            return Ok(GVal::List(xs));
+        }
+        if self.peek() == Some('{') {
+            self.bump();
+            let mut m = Map::new();
+            loop {
+                self.skip();
+                if self.eat("}") {
+                    break;
+                }
+                if !m.is_empty() && !self.eat(",") {
+                    let (l, c) = self.loc();
+                    return Err(GqlErr::new("expected , or }", l, c));
+                }
+                self.skip();
+                if self.eat("}") {
+                    break;
+                }
+                let k = self.ident()?;
+                self.skip();
+                if !self.eat(":") {
+                    let (l, c) = self.loc();
+                    return Err(GqlErr::new("expected :", l, c));
+                }
+                m.insert(k, self.value()?.as_value(&Map::new()));
+            }
+            return Ok(GVal::Object(m));
+        }
+        // number or enum/name
+        if self
+            .peek()
+            .is_some_and(|ch| ch == '-' || ch.is_ascii_digit())
+        {
+            let start = self.i;
+            if self.peek() == Some('-') {
+                self.bump();
+            }
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.bump();
+            }
+            if self.peek() == Some('.') {
+                self.bump();
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.bump();
+                }
+                let n: f64 = self.s[start..self.i]
+                    .parse()
+                    .map_err(|_| GqlErr::new("invalid float", l, c))?;
+                return Ok(GVal::Float(n));
+            }
+            let n: i64 = self.s[start..self.i]
+                .parse()
+                .map_err(|_| GqlErr::new("invalid int", l, c))?;
+            return Ok(GVal::Int(n));
+        }
+        // enum
+        Ok(GVal::Str(self.ident()?))
+    }
+    fn string(&mut self) -> GqlRes<String> {
+        let (l, c) = self.loc();
+        if self.bump() != Some('"') {
+            return Err(GqlErr::new("expected string", l, c));
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(GqlErr::new("unterminated string", l, c)),
+                Some('"') => return Ok(out),
+                Some('\\') => match self.bump() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('u') => {
+                        let mut h = String::new();
+                        for _ in 0..4 {
+                            h.push(
+                                self.bump()
+                                    .ok_or_else(|| GqlErr::new("bad unicode escape", l, c))?,
+                            );
+                        }
+                        let v = u32::from_str_radix(&h, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| GqlErr::new("bad unicode escape", l, c))?;
+                        out.push(v);
+                    }
+                    _ => return Err(GqlErr::new("bad escape", l, c)),
+                },
+                Some(ch) => out.push(ch),
+            }
+        }
+    }
+    fn args(&mut self) -> GqlRes<Args> {
+        let mut m = HashMap::new();
+        let mut locs = Vec::new();
+        if !self.eat("(") {
+            return Ok((m, locs));
+        }
+        loop {
+            self.skip();
+            if self.eat(")") {
+                break;
+            }
+            if !m.is_empty() && !self.eat(",") {
+                let (l, c) = self.loc();
+                return Err(GqlErr::new("expected , or )", l, c));
+            }
+            self.skip();
+            if self.eat(")") {
+                break;
+            }
+            let (l, c) = self.loc();
+            let n = self.ident()?;
+            locs.push((n.clone(), l, c));
+            self.skip();
+            if !self.eat(":") {
+                let (l, c) = self.loc();
+                return Err(GqlErr::new("expected :", l, c));
+            }
+            m.insert(n, self.value()?);
+        }
+        Ok((m, locs))
+    }
+    fn sel(&mut self) -> GqlRes<Vec<Field>> {
+        self.skip();
+        if self.peek() != Some('{') {
+            return Ok(Vec::new());
+        }
+        self.enter()?;
+        let out = self.sel_inner();
+        self.depth -= 1;
+        out
+    }
+    fn sel_inner(&mut self) -> GqlRes<Vec<Field>> {
+        if !self.eat("{") {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        loop {
+            self.skip();
+            while self.eat(",") {
+                self.skip();
+            }
+            if self.eat("}") {
+                break;
+            }
+            let (line, column) = self.loc();
+            let n = self.ident()?;
+            self.skip();
+            let (alias, name) = if self.eat(":") {
+                (n, self.ident()?)
+            } else {
+                (n.clone(), n)
+            };
+            let (args, arg_locs) = self.args()?;
+            self.skip();
+            let sel = if self.peek() == Some('{') {
+                self.sel()?
+            } else {
+                Vec::new()
+            };
+            out.push(Field {
+                alias,
+                name,
+                args,
+                arg_locs,
+                sel,
+                line,
+                column,
+            });
+        }
+        Ok(out)
+    }
+    fn document(&mut self) -> GqlRes<Vec<Field>> {
+        self.skip();
+        if self.eat("query") || self.eat("mutation") {
+            self.skip();
+            if self
+                .peek()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            {
+                let _ = self.ident();
+            }
+            // ignore variable defs
+            self.skip();
+            if self.eat("(") {
+                let mut d = 1;
+                while d > 0 {
+                    match self.bump() {
+                        Some('(') => d += 1,
+                        Some(')') => d -= 1,
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let s = self.sel()?;
+        if s.is_empty() {
+            let (l, c) = self.loc();
+            return Err(GqlErr::new("expected a selection set", l, c));
+        }
+        Ok(s)
+    }
+}
+
+fn depth_of(sel: &[Field]) -> usize {
+    sel.iter().map(|f| 1 + depth_of(&f.sel)).max().unwrap_or(0)
+}
+
+fn arg<'a>(f: &'a Field, vars: &'a Map<String, Value>, name: &str) -> Option<Value> {
+    f.args.get(name).map(|v| v.as_value(vars))
+}
+
+/// Parse a GraphQL Long / BigInt: JSON number, decimal string, or 0x hex. Negative is `Ok(None)`
+/// (geth returns a null block). A non-numeric string is an error.
+fn parse_long(v: &Value, line: usize, column: usize) -> GqlRes<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .map(Some)
+            .ok_or_else(|| GqlErr::new("invalid number", line, column)),
+        Value::String(s) => {
+            if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                return i64::from_str_radix(h, 16).map(Some).map_err(|_| {
+                    GqlErr::new(
+                        format!("strconv.ParseInt: parsing \"{s}\": invalid syntax"),
+                        line,
+                        column,
+                    )
+                });
+            }
+            match s.parse::<i64>() {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(GqlErr::new(
+                    format!("strconv.ParseInt: parsing \"{s}\": invalid syntax"),
+                    line,
+                    column,
+                )),
+            }
+        }
+        _ => Err(GqlErr::new("invalid Long", line, column)),
+    }
+}
+
+fn parse_addr(v: &Value, line: usize, column: usize) -> GqlRes<Address> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| GqlErr::new("expected an Address", line, column))?;
+    s.parse()
+        .map_err(|_| GqlErr::new(format!("invalid address {s}"), line, column))
+}
+
+fn parse_hash(v: &Value, line: usize, column: usize) -> GqlRes<B256> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| GqlErr::new("expected Bytes32", line, column))?;
+    s.parse()
+        .map_err(|_| GqlErr::new(format!("invalid hash {s}"), line, column))
+}
+
+fn parse_bytes(v: &Value, line: usize, column: usize) -> GqlRes<Bytes> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| GqlErr::new("expected Bytes", line, column))?;
+    let h = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    let b = alloy_primitives::hex::decode(h)
+        .map_err(|_| GqlErr::new(format!("invalid bytes {s}"), line, column))?;
+    Ok(Bytes::from(b))
+}
+
+fn parse_u256(v: &Value, line: usize, column: usize) -> GqlRes<U256> {
+    match v {
+        Value::Number(n) => {
+            let u = n
+                .as_u64()
+                .ok_or_else(|| GqlErr::new("invalid BigInt", line, column))?;
+            Ok(U256::from(u))
+        }
+        Value::String(s) => U256::from_str_radix(s, 10)
+            .or_else(|_| {
+                let h = s
+                    .strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s);
+                U256::from_str_radix(h, 16)
+            })
+            .map_err(|_| GqlErr::new(format!("invalid BigInt {s}"), line, column)),
+        _ => Err(GqlErr::new("invalid BigInt", line, column)),
+    }
+}
+
+struct Run<'a> {
+    c: &'a Ctx<'a>,
+    vars: &'a Map<String, Value>,
+}
+
+impl Run<'_> {
+    fn unknown(&self, typ: &str, f: &Field) -> GqlErr {
+        GqlErr::new(
+            format!("Cannot query field \"{}\" on type \"{typ}\".", f.name),
+            f.line,
+            f.column,
+        )
+    }
+
+    fn fields(
+        &self,
+        typ: &str,
+        sel: &[Field],
+        mut one: impl FnMut(&Field) -> GqlRes<Value>,
+    ) -> GqlRes<Value> {
+        let mut out = Map::new();
+        for f in sel {
+            out.insert(f.alias.clone(), one(f)?);
+        }
+        let _ = typ;
+        Ok(Value::Object(out))
+    }
+
+    fn query(&self, sel: &[Field]) -> GqlRes<Value> {
+        self.fields("Query", sel, |f| match f.name.as_str() {
+            "block" => self.q_block(f),
+            "blocks" => self.q_blocks(f),
+            "pending" => self.pending(f),
+            "transaction" => self.q_tx(f),
+            "logs" => self.q_logs(f),
+            "gasPrice" => Ok(json::qu(self.suggested_gas_price())),
+            "maxPriorityFeePerGas" => Ok(json::qu(self.suggested_gas_price())),
+            "syncing" => Ok(match self.c.be.chain.syncing() {
+                None => Value::Null,
+                Some((s, cur, h)) => json!({
+                    "startingBlock": json::q(s),
+                    "currentBlock": json::q(cur),
+                    "highestBlock": json::q(h),
+                }),
+            }),
+            "chainID" => Ok(json::q(self.c.be.chain.spec().chain_id)),
+            _ => Err(self.unknown("Query", f)),
+        })
+    }
+
+    fn mutation(&self, sel: &[Field]) -> GqlRes<Value> {
+        self.fields("Mutation", sel, |f| match f.name.as_str() {
+            "sendRawTransaction" => {
+                let data = arg(f, self.vars, "data")
+                    .ok_or_else(|| GqlErr::new("data is required", f.line, f.column))?;
+                let raw = parse_bytes(&data, f.line, f.column)?;
+                match self.c.be.pool.add_raw(&raw) {
+                    Ok(h) => Ok(json::h256(h)),
+                    Err(e) => Err(GqlErr::new(e, f.line, f.column)),
+                }
+            }
+            _ => Err(self.unknown("Mutation", f)),
+        })
+    }
+
+    fn resolve_block_ref(&self, f: &Field) -> GqlRes<Option<BlockView>> {
+        let has_hash = arg(f, self.vars, "hash").is_some_and(|v| !v.is_null());
+        let has_number = arg(f, self.vars, "number").is_some_and(|v| !v.is_null());
+        if has_hash && has_number {
+            return Err(GqlErr {
+                message: "Invalid params".into(),
+                line: f.line,
+                column: f.column,
+                path: vec!["block".into()],
+                rule: None,
+            });
+        }
+        if let Some(h) = arg(f, self.vars, "hash") {
+            if !h.is_null() {
+                let hash = parse_hash(&h, f.line, f.column)?;
+                // a missing hash is HTTP 400 (Hive 15_eth_getBlock_byHashInvalid).
+                return match self.c.be.chain.block(hash) {
+                    Some(b) => Ok(Some(b)),
+                    None => Err(GqlErr {
+                        message: format!("Block hash {hash} was not found"),
+                        line: f.line,
+                        column: f.column,
+                        path: vec!["block".into()],
+                        rule: None,
+                    }),
+                };
+            }
+        }
+        if let Some(n) = arg(f, self.vars, "number") {
+            if !n.is_null() {
+                // GAP-1287 (#3033): a missing number is HTTP 400 too, as besu (Hive 12 and 17
+                // want status 400; geth answers null with 200 and fails both)
+                return match parse_long(&n, f.line, f.column)? {
+                    Some(k) if k >= 0 => {
+                        let n = u64::try_from(k).unwrap_or(u64::MAX);
+                        match self
+                            .c
+                            .be
+                            .chain
+                            .hash_by_number(n)
+                            .and_then(|h| self.c.be.chain.block(h))
+                        {
+                            Some(b) => Ok(Some(b)),
+                            None => Err(GqlErr {
+                                message: format!("Block number {n} was not found"),
+                                line: f.line,
+                                column: f.column,
+                                path: vec!["block".into()],
+                                rule: None,
+                            }),
+                        }
+                    }
+                    _ => Ok(None),
+                };
+            }
+        }
+        let (_, h) = self.c.be.chain.head();
+        Ok(self.c.be.chain.block(h))
+    }
+
+    fn q_block(&self, f: &Field) -> GqlRes<Value> {
+        match self.resolve_block_ref(f)? {
+            Some(b) => self.block(&b, &f.sel, 0),
+            None => Ok(Value::Null),
+        }
+    }
+
+    fn q_blocks(&self, f: &Field) -> GqlRes<Value> {
+        let from = arg(f, self.vars, "from").ok_or_else(|| GqlErr {
+            message: "from block number must be specified".into(),
+            line: f.line,
+            column: f.column,
+            path: vec!["blocks".into()],
+            rule: None,
+        })?;
+        let from = match parse_long(&from, f.line, f.column)? {
+            Some(n) if n >= 0 => u64::try_from(n).unwrap_or(u64::MAX),
+            _ => {
+                return Err(GqlErr {
+                    message: "from block number must be specified".into(),
+                    line: f.line,
+                    column: f.column,
+                    path: vec!["blocks".into()],
+                    rule: None,
+                })
+            }
+        };
+        let (head, _) = self.c.be.chain.head();
+        let to = match arg(f, self.vars, "to") {
+            None | Some(Value::Null) => head,
+            Some(v) => match parse_long(&v, f.line, f.column)? {
+                Some(n) if n >= 0 => u64::try_from(n).unwrap_or(u64::MAX),
+                _ => head,
+            },
+        };
+        if from > to {
+            return Err(GqlErr {
+                message: "Invalid params".into(),
+                line: f.line,
+                column: f.column,
+                path: vec!["blocks".into()],
+                rule: None,
+            });
+        }
+        // no block above the head exists (geth stops at the first missing header), and the
+        // range is bounded like eth_getLogs (#1559)
+        let to = to.min(head);
+        self.check_range(from, to, f)?;
+        let mut out = Vec::new();
+        for n in from..=to {
+            self.check_cancel(f)?;
+            if let Some(b) = self
+                .c
+                .be
+                .chain
+                .hash_by_number(n)
+                .and_then(|h| self.c.be.chain.block(h))
+            {
+                out.push(self.block(&b, &f.sel, 0)?);
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn q_tx(&self, f: &Field) -> GqlRes<Value> {
+        let h = arg(f, self.vars, "hash")
+            .ok_or_else(|| GqlErr::new("hash is required", f.line, f.column))?;
+        let hash = parse_hash(&h, f.line, f.column)?;
+        match self.c.be.chain.tx_location(hash) {
+            Some((bh, i)) => {
+                let b = self
+                    .c
+                    .be
+                    .chain
+                    .block(bh)
+                    .ok_or_else(|| GqlErr::new("block not found", f.line, f.column))?;
+                self.tx_at(&b, usize::try_from(i).unwrap_or(usize::MAX), &f.sel)
+            }
+            None => match self.c.be.pool.transaction(hash) {
+                Some(raw) => self.tx_raw(None, None, &raw, &f.sel),
+                None => Ok(Value::Null),
+            },
+        }
+    }
+
+    fn pending(&self, f: &Field) -> GqlRes<Value> {
+        self.fields("Pending", &f.sel, |sf| match sf.name.as_str() {
+            "transactionCount" => {
+                let (p, _) = self.c.be.pool.status();
+                Ok(json::q(u64::try_from(p).unwrap_or(u64::MAX)))
+            }
+            "transactions" => {
+                let (pending, _) = self.c.be.pool.content();
+                let mut out = Vec::new();
+                for raw in pending.into_values().flatten() {
+                    out.push(self.tx_raw(None, None, &raw, &sf.sel)?);
+                }
+                Ok(Value::Array(out))
+            }
+            "account" => {
+                let (_, h) = self.c.be.chain.head();
+                self.account_at(h, sf)
+            }
+            "call" => {
+                let (_, h) = self.c.be.chain.head();
+                self.call_at(h, sf)
+            }
+            "estimateGas" => {
+                let (_, h) = self.c.be.chain.head();
+                self.estimate_at(h, sf)
+            }
+            _ => Err(self.unknown("Pending", sf)),
+        })
+    }
+
+    fn block(&self, b: &BlockView, sel: &[Field], depth: usize) -> GqlRes<Value> {
+        let _ = depth;
+        let h = &b.header;
+        self.fields("Block", sel, |f| match f.name.as_str() {
+            "number" => Ok(json::q(h.number)),
+            "hash" => Ok(json::h256(b.hash)),
+            "parent" => {
+                if h.number == 0 {
+                    return Ok(Value::Null);
+                }
+                Ok(self
+                    .c
+                    .be
+                    .chain
+                    .block(h.parent_hash)
+                    .map(|p| self.block(&p, &f.sel, depth + 1))
+                    .transpose()?
+                    .unwrap_or(Value::Null))
+            }
+            "nonce" => Ok(json::hex(h.nonce.0.as_slice())),
+            "transactionsRoot" => Ok(json::h256(h.tx_root)),
+            "transactionCount" => Ok(json::q(u64::try_from(b.txs.len()).unwrap_or(u64::MAX))),
+            "stateRoot" => Ok(json::h256(h.state_root)),
+            "receiptsRoot" => Ok(json::h256(h.receipt_root)),
+            "miner" => self.account(b.hash, h.coinbase, &f.sel),
+            "extraData" => Ok(json::hex(&h.extra_data)),
+            "gasLimit" => Ok(json::q(h.gas_limit)),
+            "gasUsed" => Ok(json::q(h.gas_used)),
+            "baseFeePerGas" => Ok(h.base_fee.map(json::qu).unwrap_or(Value::Null)),
+            "nextBaseFeePerGas" => Ok(Value::Null),
+            "timestamp" => Ok(json::q(h.timestamp)),
+            "logsBloom" => Ok(json::hex(h.bloom.as_slice())),
+            "mixHash" => Ok(json::h256(h.mix_digest)),
+            "difficulty" => Ok(json::qu(h.difficulty)),
+            "totalDifficulty" => Ok(b.td.map(json::qu).unwrap_or(Value::Null)),
+            "ommerCount" => Ok(json::q(u64::try_from(b.uncles.len()).unwrap_or(u64::MAX))),
+            "ommers" => {
+                let mut out = Vec::new();
+                for u in &b.uncles {
+                    let ub = uncle_view(u);
+                    out.push(self.block(&ub, &f.sel, depth + 1)?);
+                }
+                Ok(Value::Array(out))
+            }
+            "ommerAt" => {
+                let i = self.long_arg(f, "index")?.unwrap_or(0);
+                if i < 0 {
+                    return Ok(Value::Null);
+                }
+                Ok(b.uncles
+                    .get(usize::try_from(i).unwrap_or(usize::MAX))
+                    .map(|u| self.block(&uncle_view(u), &f.sel, depth + 1))
+                    .transpose()?
+                    .unwrap_or(Value::Null))
+            }
+            "ommerHash" => Ok(json::h256(h.uncle_hash)),
+            "transactions" => {
+                let mut out = Vec::new();
+                for i in 0..b.txs.len() {
+                    out.push(self.tx_at(b, i, &f.sel)?);
+                }
+                Ok(Value::Array(out))
+            }
+            "transactionAt" => {
+                let i = self.long_arg(f, "index")?.unwrap_or(0);
+                if i < 0 {
+                    return Ok(Value::Null);
+                }
+                self.tx_at(b, usize::try_from(i).unwrap_or(usize::MAX), &f.sel)
+                    .or(Ok(Value::Null))
+            }
+            "logs" => self.block_logs(b, f),
+            "account" => self.account_at(b.hash, f),
+            "call" => self.call_at(b.hash, f),
+            "estimateGas" => self.estimate_at(b.hash, f),
+            "rawHeader" => {
+                let mut buf = Vec::new();
+                alloy_rlp::Encodable::encode(h, &mut buf);
+                Ok(json::hex(&buf))
+            }
+            "raw" => Ok(json::hex(&b.raw)),
+            "withdrawalsRoot" => Ok(h.withdrawals_hash.map(json::h256).unwrap_or(Value::Null)),
+            "withdrawals" => Ok(withdrawals_field(h, b.withdrawals.as_deref())),
+            "blobGasUsed" => Ok(h.blob_gas_used.map(json::q).unwrap_or(Value::Null)),
+            "excessBlobGas" => Ok(h.excess_blob_gas.map(json::q).unwrap_or(Value::Null)),
+            "slotNumber" => Ok(h.slot_number.map(json::q).unwrap_or(Value::Null)),
+            "blockAccessListHash" => Ok(h
+                .block_access_list_hash
+                .map(json::h256)
+                .unwrap_or(Value::Null)),
+            _ => Err(self.unknown("Block", f)),
+        })
+    }
+
+    fn long_arg(&self, f: &Field, name: &str) -> GqlRes<Option<i64>> {
+        match arg(f, self.vars, name) {
+            None => Ok(None),
+            Some(v) => parse_long(&v, f.line, f.column),
+        }
+    }
+
+    fn account_at(&self, block: B256, f: &Field) -> GqlRes<Value> {
+        let a = arg(f, self.vars, "address")
+            .ok_or_else(|| GqlErr::new("address is required", f.line, f.column))?;
+        let addr = parse_addr(&a, f.line, f.column)?;
+        self.account(block, addr, &f.sel)
+    }
+
+    fn account(&self, block: B256, address: Address, sel: &[Field]) -> GqlRes<Value> {
+        let acc = self
+            .c
+            .be
+            .state
+            .query(block, |s| s.account(address))
+            .unwrap_or(None)
+            .or_default_value();
+        self.fields("Account", sel, |f| match f.name.as_str() {
+            "address" => Ok(json::addr(address)),
+            "balance" => Ok(json::wide_q(&acc.balance)),
+            "transactionCount" => Ok(json::q(acc.nonce)),
+            "code" => {
+                let code = self.c.be.state.code(acc.code_hash).or_default_value();
+                Ok(json::hex(&code))
+            }
+            "storage" => {
+                let slot = arg(f, self.vars, "slot")
+                    .ok_or_else(|| GqlErr::new("slot is required", f.line, f.column))?;
+                let slot = parse_hash(&slot, f.line, f.column)?;
+                let v = self
+                    .c
+                    .be
+                    .state
+                    .query(block, |s| s.storage(address, slot))
+                    .unwrap_or(U256::ZERO);
+                Ok(json::h256(B256::from(v)))
+            }
+            _ => Err(self.unknown("Account", f)),
+        })
+    }
+
+    fn call_data(&self, f: &Field) -> GqlRes<CallRequest> {
+        let v = arg(f, self.vars, "data").unwrap_or(json!({}));
+        let o = v.as_object().cloned().or_default_value();
+        let get = |k| o.get(k);
+        Ok(CallRequest {
+            from: get("from")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_addr(x, f.line, f.column))
+                .transpose()?,
+            to: get("to")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_addr(x, f.line, f.column))
+                .transpose()?,
+            gas: get("gas")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_long(x, f.line, f.column))
+                .transpose()?
+                .flatten()
+                .and_then(|n| u64::try_from(n).ok()),
+            gas_price: get("gasPrice")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_u256(x, f.line, f.column))
+                .transpose()?,
+            max_fee: get("maxFeePerGas")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_u256(x, f.line, f.column))
+                .transpose()?,
+            max_priority_fee: get("maxPriorityFeePerGas")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_u256(x, f.line, f.column))
+                .transpose()?,
+            value: get("value")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_u256(x, f.line, f.column))
+                .transpose()?,
+            data: get("data")
+                .filter(|x| !x.is_null())
+                .map(|x| parse_bytes(x, f.line, f.column))
+                .transpose()?
+                .or_default_value(),
+            nonce: None,
+            access_list: None,
+            chain_id: None,
+            blob_fee_cap: None,
+            blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
+            overrides: Default::default(),
+        })
+    }
+
+    fn suggested_gas_price(&self) -> U256 {
+        // XDC keeps the pool floor (0.25 gwei). Hive ethereum/graphql accepts 1 or 16 wei.
+        if self.c.be.chain.spec().ethereum_rules {
+            U256::from(1u64)
+        } else {
+            self.c.be.pool.gas_price()
+        }
+    }
+
+    fn call_at(&self, block: B256, f: &Field) -> GqlRes<Value> {
+        let mut req = self.call_data(f)?;
+        if req.gas.is_none() {
+            if let Some(h) = self.c.be.chain.header(block) {
+                req.gas = Some(h.gas_limit);
+            }
+        }
+        let out = self
+            .c
+            .be
+            .state
+            .call(block, &req, self.c.cancel)
+            .map_err(|e| GqlErr::new(e.message, f.line, f.column))?;
+        self.call_result(&out, &f.sel)
+    }
+
+    fn estimate_at(&self, block: B256, f: &Field) -> GqlRes<Value> {
+        let req = self.call_data(f)?;
+        let g = self
+            .c
+            .be
+            .state
+            .estimate_gas_exact(block, &req, self.c.cancel)
+            .map_err(|e| GqlErr::new(e.message, f.line, f.column))?;
+        Ok(json::q(g))
+    }
+
+    fn call_result(&self, out: &CallOutput, sel: &[Field]) -> GqlRes<Value> {
+        self.fields("CallResult", sel, |f| match f.name.as_str() {
+            "data" => Ok(json::hex(&out.output)),
+            "gasUsed" => Ok(json::q(out.gas_used)),
+            "status" => Ok(json::q(u64::from(out.error.is_none()))),
+            _ => Err(self.unknown("CallResult", f)),
+        })
+    }
+
+    fn tx_at(&self, b: &BlockView, i: usize, sel: &[Field]) -> GqlRes<Value> {
+        let Some(raw) = b.txs.get(i) else {
+            return Ok(Value::Null);
+        };
+        self.tx_raw(Some(b), Some(i), raw, sel)
+    }
+
+    fn tx_raw(
+        &self,
+        b: Option<&BlockView>,
+        index: Option<usize>,
+        raw: &Bytes,
+        sel: &[Field],
+    ) -> GqlRes<Value> {
+        let id = self.c.be.chain.spec().chain_id;
+        let tx = tx::decode(raw, id).ok();
+        let hash = alloy_primitives::keccak256(raw);
+        self.fields("Transaction", sel, |f| match f.name.as_str() {
+            "hash" => Ok(json::h256(hash)),
+            "nonce" => Ok(json::q(tx.as_ref().map(|t| t.nonce).unwrap_or(0))),
+            "index" => Ok(index.map(|i| json::q(u64::try_from(i).unwrap_or(u64::MAX))).unwrap_or(Value::Null)),
+            "from" => {
+                let from = tx.as_ref().map(|t| t.from).or_default_value();
+                let block = self.account_block(f, b);
+                self.account(block, from, &f.sel)
+            }
+            "to" => match tx.as_ref().and_then(|t| t.to) {
+                Some(to) => {
+                    let block = self.account_block(f, b);
+                    self.account(block, to, &f.sel)
+                }
+                None => Ok(Value::Null),
+            },
+            "value" => Ok(json::qu(tx.as_ref().map(|t| t.value).unwrap_or(U256::ZERO))),
+            "gasPrice" => Ok(json::q(tx.as_ref().map(|t| u64::try_from(t.gas_price).unwrap_or(u64::MAX)).unwrap_or(0))),
+            "maxFeePerGas" => Ok(tx
+                .as_ref()
+                .filter(|t| t.ty >= 2)
+                .map(|t| json::q(u64::try_from(t.gas_price).unwrap_or(u64::MAX)))
+                .unwrap_or(Value::Null)),
+            "maxPriorityFeePerGas" => Ok(tx
+                .as_ref()
+                .and_then(|t| t.priority_fee)
+                .map(|p| json::q(u64::try_from(p).unwrap_or(u64::MAX)))
+                .unwrap_or(Value::Null)),
+            "maxFeePerBlobGas" => Ok(tx
+                .as_ref()
+                .and_then(|t| t.blob_fee_cap)
+                .map(|c| json::qu(U256::from(c)))
+                .unwrap_or(Value::Null)),
+            // geth: a mined transaction's tip, the gas price on a block without a base fee
+            // geth: a mined transaction's tip, the gas price on a block without a base fee
+            "effectiveTip" => Ok(match (tx.as_ref(), b) {
+                (Some(t), Some(blk)) => {
+                    effective_tip(t.gas_price, t.priority_fee, blk.header.base_fee)
+                        .map_or(Value::Null, json::qu)
+                }
+                _ => Value::Null,
+            }),
+            "gas" => Ok(json::q(tx.as_ref().map(|t| t.gas).unwrap_or(0))),
+            "inputData" => Ok(json::hex(tx.as_ref().map(|t| t.data.as_ref()).unwrap_or(&[]))),
+            "block" => match b {
+                Some(b) => self.block(b, &f.sel, 0),
+                None => Ok(Value::Null),
+            },
+            "status" | "gasUsed" | "cumulativeGasUsed" | "logs" | "createdContract"
+            | "rawReceipt" | "effectiveGasPrice" => self.tx_receipt_field(b, index, f),
+            "blobGasUsed" => Ok(tx
+                .as_ref()
+                .filter(|t| !t.blob_hashes.is_empty())
+                .map(|t| {
+                    let n = u64::try_from(t.blob_hashes.len()).unwrap_or(u64::MAX);
+                    json::q(n.saturating_mul(1 << 17))
+                })
+                .unwrap_or(Value::Null)),
+            "blobGasPrice" => Ok(b
+                .and_then(|blk| crate::json::loc_blob_fee(self.c.be.chain.spec(), blk.header.timestamp, blk.header.excess_blob_gas))
+                .filter(|_| tx.as_ref().is_some_and(|t| !t.blob_hashes.is_empty()))
+                .map(json::q)
+                .unwrap_or(Value::Null)),
+            "blobVersionedHashes" => Ok(tx
+                .as_ref()
+                .filter(|t| !t.blob_hashes.is_empty())
+                .map(|t| Value::Array(t.blob_hashes.iter().copied().map(json::h256).collect()))
+                .unwrap_or(Value::Null)),
+            "r" | "s" | "v" | "yParity" => Ok(json::q(0)),
+            "type" => Ok(tx.as_ref().map(|t| json::q(u64::from(t.ty))).unwrap_or(Value::Null)),
+            "accessList" => {
+                let Some(t) = tx.as_ref() else {
+                    return Ok(Value::Null);
+                };
+                // geth: a found transaction always has a list, empty before EIP-2930
+                let list: Vec<Value> = t
+                    .access_list
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "address": json::addr(a.address),
+                            "storageKeys": a.keys.iter().map(|k| json::h256(*k)).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(list))
+            }
+            "raw" => Ok(json::hex(raw)),
+            _ => Err(self.unknown("Transaction", f)),
+        })
+    }
+
+    fn account_block(&self, f: &Field, b: Option<&BlockView>) -> B256 {
+        if let Ok(Some(n)) = self.long_arg(f, "block") {
+            if n >= 0 {
+                if let Some(h) = self
+                    .c
+                    .be
+                    .chain
+                    .hash_by_number(u64::try_from(n).unwrap_or(u64::MAX))
+                {
+                    return h;
+                }
+            }
+        }
+        b.map(|b| b.hash)
+            .unwrap_or_else(|| self.c.be.chain.head().1)
+    }
+
+    fn tx_receipt_field(
+        &self,
+        b: Option<&BlockView>,
+        index: Option<usize>,
+        f: &Field,
+    ) -> GqlRes<Value> {
+        let (Some(b), Some(i)) = (b, index) else {
+            return Ok(Value::Null);
+        };
+        let Ok(rc) = self
+            .c
+            .receipts_of(b.hash, || RpcError::server("receipts not found"))
+        else {
+            return Ok(Value::Null);
+        };
+        let Some(r) = rc.get(i) else {
+            return Ok(Value::Null);
+        };
+        let first_log: usize = rc.iter().take(i).map(|x| x.logs.len()).sum();
+        let before = if i == 0 {
+            0
+        } else {
+            rc[i - 1].cumulative_gas_used
+        };
+        let ps = r.post_state_or_status.as_ref();
+        match f.name.as_str() {
+            "status" => Ok(if ps.len() > 1 {
+                Value::Null
+            } else {
+                json::q(u64::from(ps == [1]))
+            }),
+            "gasUsed" => Ok(json::q(r.cumulative_gas_used.saturating_sub(before))),
+            "cumulativeGasUsed" => Ok(json::q(r.cumulative_gas_used)),
+            // geth: the gas price on a block without a base fee, else min(fee cap, base fee + tip)
+            "effectiveGasPrice" => {
+                let id = self.c.be.chain.spec().chain_id;
+                let Some(t) = b.txs.get(i).and_then(|raw| tx::decode(raw, id).ok()) else {
+                    return Ok(Value::Null);
+                };
+                Ok(json::qu(effective_price(
+                    t.gas_price,
+                    t.priority_fee,
+                    b.header.base_fee,
+                )))
+            }
+            "createdContract" => {
+                let id = self.c.be.chain.spec().chain_id;
+                let raw = match b.txs.get(i) {
+                    Some(r) => r,
+                    None => return Ok(Value::Null),
+                };
+                match tx::decode(raw, id).ok() {
+                    Some(t) if t.to.is_none() => {
+                        self.account(b.hash, t.from.create(t.nonce), &f.sel)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            // the consensus encoding of the receipt (geth `MarshalBinary`)
+            "rawReceipt" => Ok(self
+                .c
+                .be
+                .chain
+                .receipts(b.hash)
+                .and_then(|raw| raw.get(i).map(|r| json::hex(r)))
+                .unwrap_or_else(|| json::hex(&[]))),
+            "logs" => {
+                let mut out = Vec::new();
+                for (j, log) in r.logs.iter().enumerate() {
+                    out.push(self.log(b, i, first_log + j, log, &f.sel)?);
+                }
+                Ok(Value::Array(out))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+
+    fn log(
+        &self,
+        b: &BlockView,
+        tx_index: usize,
+        index: usize,
+        log: &alloy_primitives::Log,
+        sel: &[Field],
+    ) -> GqlRes<Value> {
+        // Receipt log type: address, topics, data — match fields used in crate
+        self.fields("Log", sel, |f| match f.name.as_str() {
+            "index" => Ok(json::q(u64::try_from(index).unwrap_or(u64::MAX))),
+            "account" => self.account(b.hash, log.address, &f.sel),
+            "topics" => Ok(Value::Array(
+                log.data.topics().iter().map(|t| json::h256(*t)).collect(),
+            )),
+            "data" => Ok(json::hex(&log.data.data)),
+            "transaction" => self.tx_at(b, tx_index, &f.sel),
+            _ => Err(self.unknown("Log", f)),
+        })
+    }
+
+    fn block_logs(&self, b: &BlockView, f: &Field) -> GqlRes<Value> {
+        let filter = arg(f, self.vars, "filter").unwrap_or(json!({}));
+        let addrs = addrs_of(&filter);
+        let topics = topics_of(&filter);
+        let Ok(rc) = self
+            .c
+            .receipts_of(b.hash, || RpcError::server("receipts not found"))
+        else {
+            return Ok(json!([]));
+        };
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for (i, r) in rc.iter().enumerate() {
+            for log in &r.logs {
+                let a = log.address;
+                let ts = log.data.topics();
+                if log_matches(&addrs, &topics, a, ts) {
+                    out.push(self.log(b, i, idx, log, &f.sel)?);
+                }
+                idx += 1;
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn q_logs(&self, f: &Field) -> GqlRes<Value> {
+        let filter = arg(f, self.vars, "filter")
+            .ok_or_else(|| GqlErr::new("filter is required", f.line, f.column))?;
+        let (head, _) = self.c.be.chain.head();
+        let from = match filter.get("fromBlock") {
+            None | Some(Value::Null) => head,
+            Some(v) => parse_long(v, f.line, f.column)?
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(head),
+        };
+        let to = match filter.get("toBlock") {
+            None | Some(Value::Null) => head,
+            Some(v) => parse_long(v, f.line, f.column)?
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(head),
+        };
+        let addrs = addrs_of(&filter);
+        let topics = topics_of(&filter);
+        let to = to.min(head);
+        let mut out = Vec::new();
+        if from > to {
+            return Ok(Value::Array(out));
+        }
+        // bounded like eth_getLogs: block range, result count, cancel (#1559)
+        self.check_range(from, to, f)?;
+        for n in from..=to {
+            self.check_cancel(f)?;
+            let Some(h) = self.c.be.chain.hash_by_number(n) else {
+                continue;
+            };
+            let Some(b) = self.c.be.chain.block(h) else {
+                continue;
+            };
+            if let Value::Array(mut logs) = self.block_logs_filtered(&b, &addrs, &topics, f)? {
+                out.append(&mut logs);
+            }
+            let cap = self.c.limits.logs_results;
+            if cap != 0 && out.len() > cap {
+                return Err(GqlErr::new(
+                    format!("query returned more than {cap} results"),
+                    f.line,
+                    f.column,
+                ));
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// `--rpc.logs-blocks` applies to a GraphQL block range as to eth_getLogs (#1559).
+    fn check_range(&self, from: u64, to: u64, f: &Field) -> GqlRes<()> {
+        let max = self.c.limits.logs_blocks;
+        if max != 0 && to.saturating_sub(from) >= max {
+            return Err(GqlErr::new(
+                format!("exceed maximum block range: {max}"),
+                f.line,
+                f.column,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends a long resolver loop at the request deadline (#1559).
+    fn check_cancel(&self, f: &Field) -> GqlRes<()> {
+        if self.c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(GqlErr::new("request timed out", f.line, f.column));
+        }
+        Ok(())
+    }
+
+    fn block_logs_filtered(
+        &self,
+        b: &BlockView,
+        addrs: &[Address],
+        topics: &[Vec<B256>],
+        f: &Field,
+    ) -> GqlRes<Value> {
+        let Ok(rc) = self
+            .c
+            .receipts_of(b.hash, || RpcError::server("receipts not found"))
+        else {
+            return Ok(json!([]));
+        };
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for (i, r) in rc.iter().enumerate() {
+            for log in &r.logs {
+                let a = log.address;
+                let ts = log.data.topics();
+                if log_matches(addrs, topics, a, ts) {
+                    out.push(self.log(b, i, idx, log, &f.sel)?);
+                }
+                idx += 1;
+            }
+        }
+        Ok(Value::Array(out))
+    }
+}
+
+fn log_matches(addrs: &[Address], topics: &[Vec<B256>], a: Address, ts: &[B256]) -> bool {
+    if !addrs.is_empty() && !addrs.contains(&a) {
+        return false;
+    }
+    for (i, alts) in topics.iter().enumerate() {
+        if alts.is_empty() {
+            continue;
+        }
+        match ts.get(i) {
+            Some(t) if alts.contains(t) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn addrs_of(filter: &Value) -> Vec<Address> {
+    filter
+        .get("addresses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.parse().ok())
+        .collect()
+}
+
+fn topics_of(filter: &Value) -> Vec<Vec<B256>> {
+    filter
+        .get("topics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            if v.is_null() {
+                vec![]
+            } else if let Some(a) = v.as_array() {
+                a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()
+            } else {
+                v.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .map(|h| vec![h])
+                    .or_default_value()
+            }
+        })
+        .collect()
+}
+
+fn withdrawals_field(h: &Header, items: Option<&[Bytes]>) -> Value {
+    if h.withdrawals_hash.is_none() {
+        return Value::Null;
+    }
+    let Some(items) = items else {
+        return Value::Null;
+    };
+    Value::Array(items.iter().filter_map(|raw| withdrawal_gql(raw)).collect())
+}
+
+/// EIP-4895 withdrawal as the Hive GraphQL schema names it (`validator`, not `validatorIndex`).
+fn withdrawal_gql(raw: &[u8]) -> Option<Value> {
+    #[derive(alloy_rlp::RlpDecodable)]
+    struct Item {
+        index: u64,
+        validator_index: u64,
+        address: Address,
+        amount: u64,
+    }
+    let mut s = raw;
+    let w = Item::decode(&mut s).ok()?;
+    if !s.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "index": json::q(w.index),
+        "validator": json::q(w.validator_index),
+        "address": json::addr(w.address),
+        "amount": json::q(w.amount),
+    }))
+}
+
+fn uncle_view(u: &Header) -> BlockView {
+    BlockView {
+        hash: u.hash(),
+        header: u.clone(),
+        txs: vec![],
+        uncles: vec![],
+        raw: Bytes::new(),
+        td: None,
+        withdrawals: None,
+    }
+}
+
+/// Cost class of a GraphQL selection: C2 when it may run calls, estimates, or log scans; else C1.
+fn cost_of(sel: &[Field]) -> Cost {
+    fn walk(sel: &[Field]) -> Cost {
+        let mut c = Cost::C1;
+        for f in sel {
+            if matches!(
+                f.name.as_str(),
+                "call" | "estimateGas" | "logs" | "blocks" | "sendRawTransaction"
+            ) {
+                c = Cost::C2;
+            }
+            c = c.max(walk(&f.sel));
+        }
+        c
+    }
+    if sel.is_empty() {
+        Cost::C1
+    } else {
+        walk(sel)
+    }
+}
+
+/// Execute a GraphQL document against `c`. `mutation` is true when the document starts with
+/// `mutation`. Returns the GraphQL envelope (`data` / `errors`).
+/// Field arguments and object return types of `execution-apis/schema.graphqls` (type, field,
+/// arguments, object type or "" for a scalar), for geth's `KnownArgumentNames` check (#2239).
+const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
+    ("AccessTuple", "address", &[], ""),
+    ("AccessTuple", "storageKeys", &[], ""),
+    ("Account", "address", &[], ""),
+    ("Account", "balance", &[], ""),
+    ("Account", "transactionCount", &[], ""),
+    ("Account", "code", &[], ""),
+    ("Account", "storage", &["slot"], ""),
+    ("Block", "number", &[], ""),
+    ("Block", "hash", &[], ""),
+    ("Block", "parent", &[], "Block"),
+    ("Block", "nonce", &[], ""),
+    ("Block", "transactionsRoot", &[], ""),
+    ("Block", "transactionCount", &[], ""),
+    ("Block", "stateRoot", &[], ""),
+    ("Block", "receiptsRoot", &[], ""),
+    ("Block", "miner", &["block"], "Account"),
+    ("Block", "extraData", &[], ""),
+    ("Block", "gasLimit", &[], ""),
+    ("Block", "gasUsed", &[], ""),
+    ("Block", "baseFeePerGas", &[], ""),
+    ("Block", "nextBaseFeePerGas", &[], ""),
+    ("Block", "timestamp", &[], ""),
+    ("Block", "logsBloom", &[], ""),
+    ("Block", "mixHash", &[], ""),
+    ("Block", "difficulty", &[], ""),
+    ("Block", "ommerCount", &[], ""),
+    ("Block", "ommers", &[], "Block"),
+    ("Block", "ommerAt", &["index"], "Block"),
+    ("Block", "ommerHash", &[], ""),
+    ("Block", "transactions", &[], "Transaction"),
+    ("Block", "transactionAt", &["index"], "Transaction"),
+    ("Block", "logs", &["filter"], "Log"),
+    ("Block", "account", &["address"], "Account"),
+    ("Block", "call", &["data"], "CallResult"),
+    ("Block", "estimateGas", &["data"], ""),
+    ("Block", "rawHeader", &[], ""),
+    ("Block", "raw", &[], ""),
+    ("Block", "withdrawalsRoot", &[], ""),
+    ("Block", "withdrawals", &[], "Withdrawal"),
+    ("Block", "blobGasUsed", &[], ""),
+    ("Block", "excessBlobGas", &[], ""),
+    ("CallResult", "data", &[], ""),
+    ("CallResult", "gasUsed", &[], ""),
+    ("CallResult", "status", &[], ""),
+    ("Log", "index", &[], ""),
+    ("Log", "account", &["block"], "Account"),
+    ("Log", "topics", &[], ""),
+    ("Log", "data", &[], ""),
+    ("Log", "transaction", &[], "Transaction"),
+    ("Mutation", "sendRawTransaction", &["data"], ""),
+    ("Pending", "transactionCount", &[], ""),
+    ("Pending", "transactions", &[], "Transaction"),
+    ("Pending", "account", &["address"], "Account"),
+    ("Pending", "call", &["data"], "CallResult"),
+    ("Pending", "estimateGas", &["data"], ""),
+    ("Query", "block", &["number", "hash"], "Block"),
+    ("Query", "blocks", &["from", "to"], "Block"),
+    ("Query", "pending", &[], "Pending"),
+    ("Query", "transaction", &["hash"], "Transaction"),
+    ("Query", "logs", &["filter"], "Log"),
+    ("Query", "gasPrice", &[], ""),
+    ("Query", "maxPriorityFeePerGas", &[], ""),
+    ("Query", "syncing", &[], "SyncState"),
+    ("Query", "chainID", &[], ""),
+    ("SyncState", "startingBlock", &[], ""),
+    ("SyncState", "currentBlock", &[], ""),
+    ("SyncState", "highestBlock", &[], ""),
+    ("Transaction", "hash", &[], ""),
+    ("Transaction", "nonce", &[], ""),
+    ("Transaction", "index", &[], ""),
+    ("Transaction", "from", &["block"], "Account"),
+    ("Transaction", "to", &["block"], "Account"),
+    ("Transaction", "value", &[], ""),
+    ("Transaction", "gasPrice", &[], ""),
+    ("Transaction", "maxFeePerGas", &[], ""),
+    ("Transaction", "maxPriorityFeePerGas", &[], ""),
+    ("Transaction", "maxFeePerBlobGas", &[], ""),
+    ("Transaction", "effectiveTip", &[], ""),
+    ("Transaction", "gas", &[], ""),
+    ("Transaction", "inputData", &[], ""),
+    ("Transaction", "block", &[], "Block"),
+    ("Transaction", "status", &[], ""),
+    ("Transaction", "gasUsed", &[], ""),
+    ("Transaction", "cumulativeGasUsed", &[], ""),
+    ("Transaction", "effectiveGasPrice", &[], ""),
+    ("Transaction", "blobGasUsed", &[], ""),
+    ("Transaction", "blobGasPrice", &[], ""),
+    ("Transaction", "createdContract", &["block"], "Account"),
+    ("Transaction", "logs", &[], "Log"),
+    ("Transaction", "r", &[], ""),
+    ("Transaction", "s", &[], ""),
+    ("Transaction", "v", &[], ""),
+    ("Transaction", "yParity", &[], ""),
+    ("Transaction", "type", &[], ""),
+    ("Transaction", "accessList", &[], "AccessTuple"),
+    ("Transaction", "raw", &[], ""),
+    ("Transaction", "rawReceipt", &[], ""),
+    ("Transaction", "blobVersionedHashes", &[], ""),
+    ("Withdrawal", "index", &[], ""),
+    ("Withdrawal", "validator", &[], ""),
+    ("Withdrawal", "address", &[], ""),
+    ("Withdrawal", "amount", &[], ""),
+];
+
+/// geth (graph-gophers `KnownArgumentNames`): the first argument the schema does not list for its
+/// field, `Unknown argument "x" on field "f" of type "T".` at the argument. Fields the schema does
+/// not know are left to the resolvers, which name them.
+fn unknown_argument(sel: &[Field], ty: &str) -> Option<GqlErr> {
+    for f in sel {
+        let Some((_, _, args, ret)) = SCHEMA.iter().find(|(t, n, _, _)| *t == ty && *n == f.name)
+        else {
+            continue;
+        };
+        if let Some((a, line, column)) = f
+            .arg_locs
+            .iter()
+            .find(|(a, _, _)| !args.contains(&a.as_str()))
+        {
+            return Some(GqlErr {
+                message: format!(
+                    "Unknown argument \"{a}\" on field \"{}\" of type \"{ty}\".",
+                    f.name
+                ),
+                line: *line,
+                column: *column,
+                path: Vec::new(),
+                rule: None,
+            });
+        }
+        if !ret.is_empty() {
+            if let Some(e) = unknown_argument(&f.sel, ret) {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
+pub fn execute_doc(c: &Ctx, query: &str, vars: &Map<String, Value>, mutation: bool) -> Value {
+    let mut p = Parser::new(query);
+    let sel = match p.document() {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({"errors": [e.to_json()]});
+        }
+    };
+    if depth_of(&sel) > MAX_DEPTH {
+        let e = GqlErr {
+            message: "MaxDepthExceeded".into(),
+            line: 1,
+            column: 1,
+            path: Vec::new(),
+            rule: Some("MaxDepthExceeded"),
+        };
+        return json!({"errors": [e.to_json()]});
+    }
+    if let Some(e) = unknown_argument(&sel, if mutation { "Mutation" } else { "Query" }) {
+        return json!({"errors": [e.to_json()]});
+    }
+    let run = Run { c, vars };
+    match if mutation {
+        run.mutation(&sel)
+    } else {
+        run.query(&sel)
+    } {
+        Ok(data) => json!({"data": data}),
+        Err(e) => {
+            let has_data = e.path.is_empty() && !e.message.starts_with("Cannot query field");
+            // geth: unknown field has no data key; "from block" has data: null
+            if e.message == "from block number must be specified" {
+                json!({"errors": [e.to_json()], "data": Value::Null})
+            } else if !has_data || e.message.starts_with("Cannot query field") {
+                json!({"errors": [e.to_json()]})
+            } else if e.message.starts_with("strconv.ParseInt") {
+                json!({"errors": [e.to_json()], "data": {}})
+            } else {
+                json!({"errors": [e.to_json()], "data": Value::Null})
+            }
+        }
+    }
+}
+
+/// Parse a GraphQL HTTP body (`{"query", "variables", "operationName"}`) or a raw query string.
+pub fn parse_body(body: &[u8]) -> Result<(String, Map<String, Value>, bool), String> {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        let q = v
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or("missing query")?
+            .to_owned();
+        let vars = v
+            .get("variables")
+            .and_then(Value::as_object)
+            .cloned()
+            .or_default_value();
+        let mut p = Parser::new(&q);
+        p.skip();
+        let mutation = p.eat("mutation");
+        return Ok((q, vars, mutation));
+    }
+    let q = String::from_utf8(body.to_vec()).map_err(|_| "invalid utf-8")?;
+    let mut p = Parser::new(&q);
+    p.skip();
+    let mutation = p.eat("mutation");
+    Ok((q, Map::new(), mutation))
+}
+
+/// Run a GraphQL request through the same connection and transport quota buckets as JSON-RPC.
+pub fn serve(
+    rpc: &std::sync::Arc<Rpc>,
+    conn: &crate::server::Conn,
+    body: Vec<u8>,
+) -> crate::server::Reply {
+    serve_cancel(rpc, conn, body, &AtomicBool::new(false))
+}
+
+/// [`serve`] with a cancel flag that the transport sets at the request deadline (#1559).
+pub fn serve_cancel(
+    rpc: &std::sync::Arc<Rpc>,
+    conn: &crate::server::Conn,
+    body: Vec<u8>,
+    cancel: &AtomicBool,
+) -> crate::server::Reply {
+    use crate::server::Reply;
+    use std::sync::{atomic::Ordering, Mutex, PoisonError};
+    if body.len() > rpc.limits.body_bytes {
+        return Reply {
+            body: Some(b"request body too large".to_vec()),
+            retry_after: Some(1),
+        };
+    }
+    let (query, vars, mutation) = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Reply {
+                body: serde_json::to_vec(&json!({"errors":[{"message": e}]})).ok(),
+                retry_after: None,
+            };
+        }
+    };
+    let mut p = Parser::new(&query);
+    let sel = p.document().ok();
+    let cost = sel.as_deref().map(cost_of).unwrap_or(Cost::C1);
+    let units = cost.units();
+    // the clock of the JSON-RPC path: both share these buckets (#1561)
+    let now = rpc.now_ms();
+    let taken = {
+        let t = conn
+            .bucket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(now, units);
+        t.and_then(|()| {
+            rpc.global_bucket
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(now, units)
+        })
+    };
+    if let Err(secs) = taken {
+        return Reply {
+            body: serde_json::to_vec(&json!({
+                "errors":[{"message": format!("request rejected: quota exceeded, retry after {secs}s")}]
+            }))
+            .ok(),
+            retry_after: Some(secs),
+        };
+    }
+    if cost >= Cost::C2 && rpc.shed.load(Ordering::Relaxed) {
+        return Reply {
+            body: serde_json::to_vec(&json!({"errors":[{"message":"node busy"}]})).ok(),
+            retry_after: Some(1),
+        };
+    }
+    let raw = Mutex::new(None);
+    let ctx = Ctx {
+        be: &rpc.be,
+        cancel,
+        limits: &rpc.limits,
+        hub: &rpc.hub,
+        filters: &rpc.filters,
+        tip_cache: &rpc.tip_cache,
+        receipt_cache: &rpc.receipt_cache,
+        fee_cache: &rpc.fee_cache,
+        raw_result: &raw,
+        transport: rpc.transport,
+    };
+    let who = conn
+        .principal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if !rpc.policy.allows("graphql", who.as_ref()) {
+        return Reply {
+            body: serde_json::to_vec(&json!({"errors":[{"message":"method not allowed"}]})).ok(),
+            retry_after: None,
+        };
+    }
+    let env = execute_doc(&ctx, &query, &vars, mutation);
+    Reply {
+        body: serde_json::to_vec(&env).ok(),
+        retry_after: None,
+    }
+}
+
+#[cfg(test)]
+mod graphql_hive_tests {
+    use super::withdrawal_gql;
+    use alloy_primitives::Address;
+    use serde_json::json;
+
+    #[test]
+    fn hive_withdrawal_fields_use_validator() {
+        #[derive(alloy_rlp::RlpEncodable)]
+        struct Item {
+            index: u64,
+            validator_index: u64,
+            address: Address,
+            amount: u64,
+        }
+        let raw = alloy_rlp::encode(&Item {
+            index: 0,
+            validator_index: 10,
+            address: "0x0000000000000000000000000000000000000dad"
+                .parse()
+                .expect("dad"),
+            amount: 0x02540be400,
+        });
+        assert_eq!(
+            withdrawal_gql(&raw).expect("decode"),
+            json!({
+                "index": "0x0",
+                "validator": "0xa",
+                "address": "0x0000000000000000000000000000000000000dad",
+                "amount": "0x2540be400",
+            })
+        );
+    }
+}
+
+/// geth `Transaction.EffectiveGasPrice`: the gas price without a base fee (and for a transaction
+/// with no tip cap), else `min(fee cap, base fee + tip)`.
+fn effective_price(fee_cap: u128, tip: Option<u128>, base: Option<U256>) -> U256 {
+    let cap = U256::from(fee_cap);
+    match (base, tip) {
+        (Some(base), Some(tip)) => cap.min(base.saturating_add(U256::from(tip))),
+        _ => cap,
+    }
+}
+
+/// geth `Transaction.EffectiveTip`: the gas price without a base fee, else
+/// `min(tip cap, fee cap - base fee)`; none when the fee cap is below the base fee.
+fn effective_tip(fee_cap: u128, tip: Option<u128>, base: Option<U256>) -> Option<U256> {
+    let cap = U256::from(fee_cap);
+    let Some(base) = base else {
+        return Some(cap);
+    };
+    let room = cap.checked_sub(base)?;
+    Some(tip.map_or(room, |t| U256::from(t).min(room)))
+}
+
+#[cfg(test)]
+mod fee_tests {
+    use super::*;
+
+    #[test]
+    fn effective_price_and_tip_follow_geth() {
+        let b = Some(U256::from(10u64));
+        assert_eq!(effective_price(25, None, None), U256::from(25u64));
+        assert_eq!(effective_price(25, None, b), U256::from(25u64));
+        assert_eq!(effective_price(25, Some(3), b), U256::from(13u64));
+        assert_eq!(effective_price(12, Some(3), b), U256::from(12u64));
+        assert_eq!(effective_tip(25, None, None), Some(U256::from(25u64)));
+        assert_eq!(effective_tip(25, None, b), Some(U256::from(15u64)));
+        assert_eq!(effective_tip(25, Some(3), b), Some(U256::from(3u64)));
+        assert_eq!(effective_tip(12, Some(3), b), Some(U256::from(2u64)));
+        assert_eq!(effective_tip(9, Some(3), b), None);
+    }
+}

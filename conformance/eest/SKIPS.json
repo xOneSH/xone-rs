@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "comment": "Skips for official execution-spec fixtures (#10, #1497). Each entry cites an open issue; close the issue and the entry goes. Blob, withdrawals and Osaka fixtures run under --state.eth and are counted in baseline.json, not skipped. EOF has no open issue and no activated fork here, so it is not listed.",
+  "skips": [
+    {
+      "id": "engine_*",
+      "issue": 2982,
+      "reason": "Engine API fixtures (blockchain_tests_engine, _engine_x, _engine_reorg) are not run by this offline runner: Hive runs them with eels/consume-engine, consume-enginex and consume-reorg (conformance/hive/run.sh, #2631). Their open failures are tracked in #2982."
+    }
+  ]
+}

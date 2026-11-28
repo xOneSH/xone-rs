@@ -1,0 +1,1532 @@
+//! Opt-in deterministic parallel transaction execution with serial fallback (#260, GAP-0066).
+//!
+//! Serial `run_block` stays the default and the correctness oracle. When
+//! [`enabled`] is set, a block of plain EVM transactions may be speculated
+//! against the immutable parent view, validated in block order, re-executed
+//! on read/write or write/write conflicts, and applied as committed diffs.
+//! Special transactions, TRC21 fees and traces are not proven independent and
+//! fall back to the serial loop. An Amsterdam block runs here only with its
+//! verified access list ([`try_run_bal`], #2088); without one it runs serially. Workers never
+//! compute a state root or publish a head. A worker panic, a retry budget
+//! exhaustion, or an ineligible block also falls back. No throughput or
+//! resource measurement is claimed here.
+
+use super::{account_true_balance, check_denylist, evm_error, tx_env, Env, ExecError, Overlay, Tx};
+use crate::bal::Bal;
+use alloy_primitives::{Address, Bytes, B256, U256};
+use revm::{
+    context::{result::EVMError, ContextSetters},
+    context_interface::{result::ExecutionResult, JournalTr},
+    handler::Handler,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use xone_chainspec::ChainSpec;
+use xone_consensus::chain::{BlockReader, HeaderView, SignTx};
+use xone_evm::{
+    handler::{build_evm_inspected, XdcHandler},
+    route::{route, Route},
+    spec::{XdcBlock, XdcRules},
+    special::Receipt,
+};
+use xone_primitives::Header;
+use xone_primitives::WideBalance;
+use xone_state::{Account, OverlayRead, StateDiff, StateRead};
+
+/// Retry budget for conflict re-execution. Exhaustion falls back to serial.
+const RETRY_BUDGET: usize = 4;
+/// Bound on speculative worker threads.
+const WORKERS_MAX: usize = 8;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Turns the opt-in parallel path on or off. Default is off.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Whether `--exec.parallel` (or [`set_enabled`]) is on.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+struct SpecTx {
+    reads_accounts: BTreeSet<Address>,
+    reads_slots: BTreeSet<(Address, B256)>,
+    writes_accounts: BTreeSet<Address>,
+    writes_slots: BTreeSet<(Address, B256)>,
+    wiped: BTreeSet<Address>,
+    diff: StateDiff,
+    codes: BTreeMap<B256, Bytes>,
+    gas: u64,
+    success: bool,
+    logs: Vec<alloy_primitives::Log>,
+    /// The fee credit held back from the block author (#2358), applied in block order.
+    fee: Option<(Address, U256)>,
+}
+
+struct WriteSet {
+    accounts: BTreeSet<Address>,
+    slots: BTreeSet<(Address, B256)>,
+    wiped: BTreeSet<Address>,
+}
+
+impl WriteSet {
+    fn new() -> Self {
+        Self {
+            accounts: BTreeSet::new(),
+            slots: BTreeSet::new(),
+            wiped: BTreeSet::new(),
+        }
+    }
+
+    fn absorb(&mut self, s: &SpecTx) {
+        self.accounts.extend(s.writes_accounts.iter().copied());
+        self.slots.extend(s.writes_slots.iter().copied());
+        self.wiped.extend(s.wiped.iter().copied());
+    }
+}
+
+fn conflicts(s: &SpecTx, w: &WriteSet) -> bool {
+    s.reads_accounts
+        .iter()
+        .any(|a| w.accounts.contains(a) || w.wiped.contains(a))
+        || s.reads_slots
+            .iter()
+            .any(|k| w.slots.contains(k) || w.wiped.contains(&k.0))
+        || s.writes_accounts
+            .iter()
+            .any(|a| w.accounts.contains(a) || w.wiped.contains(a))
+        || s.writes_slots
+            .iter()
+            .any(|k| w.slots.contains(k) || w.wiped.contains(&k.0))
+        || s.wiped.iter().any(|a| {
+            w.accounts.contains(a) || w.wiped.contains(a) || w.slots.iter().any(|(x, _)| x == a)
+        })
+}
+
+/// Outcome of a successful parallel path: receipts and cumulative gas, with
+/// committed diffs already applied to `overlay`. A fallback (`Ok(None)`) or an error leaves
+/// `overlay` untouched (#1565).
+pub(crate) struct Done {
+    pub receipts: Vec<Receipt>,
+    pub used: u64,
+    pub tx_diffs: Vec<xone_state::StateDiff>,
+}
+
+enum Req {
+    Account(Address, Sender<Option<Account>>),
+    Storage(Address, B256, Sender<U256>),
+    Code(B256, Sender<Option<Bytes>>),
+    Analysis(B256, Sender<Option<Bytes>>),
+    HashOf(u64, Sender<Option<B256>>),
+    Masternodes(u64, Sender<Option<Vec<Address>>>),
+    Standby(u64, Sender<Option<Vec<Address>>>),
+    Burn(u64, Sender<Option<U256>>),
+    Header(B256, u64, Sender<Option<HeaderView>>),
+    Signs(B256, u64, Sender<Option<Vec<SignTx>>>),
+}
+
+#[derive(Clone)]
+struct Proxy {
+    tx: Sender<Req>,
+    wide: Vec<(Address, WideBalance)>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Proxy {
+    fn ask<T>(&self, build: impl FnOnce(Sender<T>) -> Req) -> Option<T> {
+        let (s, r) = mpsc::channel();
+        if self.tx.send(build(s)).is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+            return None;
+        }
+        match r.recv() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.failed.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+impl StateRead for Proxy {
+    fn account(&self, address: Address) -> Option<Account> {
+        self.ask(|s| Req::Account(address, s)).and_then(|x| x)
+    }
+    fn storage(&self, address: Address, slot: B256) -> U256 {
+        match self.ask(|s| Req::Storage(address, slot, s)) {
+            Some(v) => v,
+            None => U256::ZERO,
+        }
+    }
+}
+
+impl BlockReader for Proxy {
+    fn header(&self, hash: B256, number: u64) -> Option<HeaderView> {
+        self.ask(|s| Req::Header(hash, number, s)).and_then(|x| x)
+    }
+    fn sign_txs(&self, hash: B256, number: u64) -> Option<Vec<SignTx>> {
+        self.ask(|s| Req::Signs(hash, number, s)).and_then(|x| x)
+    }
+}
+
+impl Env for Proxy {
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        self.ask(|s| Req::HashOf(number, s)).and_then(|x| x)
+    }
+    fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
+        self.ask(|s| Req::Masternodes(checkpoint, s))
+            .and_then(|x| x)
+    }
+    fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
+        self.wide.clone()
+    }
+    fn code(&self, hash: B256) -> Option<Bytes> {
+        self.ask(|s| Req::Code(hash, s)).and_then(|x| x)
+    }
+    fn analysis(&self, hash: B256) -> Option<Bytes> {
+        self.ask(|s| Req::Analysis(hash, s)).and_then(|x| x)
+    }
+    fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
+        self.ask(|s| Req::Standby(switch, s)).and_then(|x| x)
+    }
+    fn burn(&self, number: u64) -> Option<U256> {
+        self.ask(|s| Req::Burn(number, s)).and_then(|x| x)
+    }
+}
+
+/// #2358: the parent state and environment, when both are `Sync`, read by the workers directly.
+#[derive(Clone, Copy)]
+struct Shared<'a> {
+    parent: &'a (dyn StateRead + Sync),
+    env: &'a (dyn Env + Sync),
+    wide: &'a [(Address, WideBalance)],
+}
+
+impl StateRead for Shared<'_> {
+    fn account(&self, address: Address) -> Option<Account> {
+        self.parent.account(address)
+    }
+    fn storage(&self, address: Address, slot: B256) -> U256 {
+        self.parent.storage(address, slot)
+    }
+}
+
+impl BlockReader for Shared<'_> {
+    fn header(&self, hash: B256, number: u64) -> Option<HeaderView> {
+        self.env.header(hash, number)
+    }
+    fn sign_txs(&self, hash: B256, number: u64) -> Option<Vec<SignTx>> {
+        self.env.sign_txs(hash, number)
+    }
+}
+
+impl Env for Shared<'_> {
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        self.env.hash_of(number)
+    }
+    fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
+        self.env.masternodes_at(checkpoint)
+    }
+    fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
+        self.wide.to_vec()
+    }
+    fn code(&self, hash: B256) -> Option<Bytes> {
+        self.env.code(hash)
+    }
+    fn analysis(&self, hash: B256) -> Option<Bytes> {
+        self.env.analysis(hash)
+    }
+    fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
+        self.env.standby_pool(switch)
+    }
+    fn burn(&self, number: u64) -> Option<U256> {
+        self.env.burn(number)
+    }
+    fn code_cache(&self) -> Option<&crate::code_cache::CodeCache> {
+        self.env.code_cache()
+    }
+}
+
+fn serve<V: StateRead, E: Env>(parent: &V, env: &E, rx: mpsc::Receiver<Req>) {
+    while let Ok(req) = rx.recv() {
+        match req {
+            Req::Account(a, s) => {
+                let _ = s.send(parent.account(a));
+            }
+            Req::Storage(a, k, s) => {
+                let _ = s.send(parent.storage(a, k));
+            }
+            Req::Code(h, s) => {
+                let _ = s.send(env.code(h));
+            }
+            Req::Analysis(h, s) => {
+                let _ = s.send(env.analysis(h));
+            }
+            Req::HashOf(n, s) => {
+                let _ = s.send(env.hash_of(n));
+            }
+            Req::Masternodes(n, s) => {
+                let _ = s.send(env.masternodes_at(n));
+            }
+            Req::Standby(n, s) => {
+                let _ = s.send(env.standby_pool(n));
+            }
+            Req::Burn(n, s) => {
+                let _ = s.send(env.burn(n));
+            }
+            Req::Header(h, n, s) => {
+                let _ = s.send(env.header(h, n));
+            }
+            Req::Signs(h, n, s) => {
+                let _ = s.send(env.sign_txs(h, n));
+            }
+        }
+    }
+}
+
+/// One worker: speculate each transaction of `part` (starting at block index `start`) on `v`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the speculate inputs; same shape as `speculate`"
+)]
+fn work<R: StateRead + Env>(
+    spec: &ChainSpec,
+    v: &R,
+    r: &XdcRules,
+    block: &XdcBlock,
+    owner: Option<Address>,
+    eip158: bool,
+    part: &[Tx],
+    start: usize,
+    out_tx: Sender<(usize, SpecTx)>,
+    err_tx: Sender<ExecError>,
+) {
+    for (i, t) in part.iter().enumerate() {
+        let index = start + i;
+        match speculate(spec, v, v, r, block, owner, eip158, t, index) {
+            Ok(st) => {
+                if out_tx.send((index, st)).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = err_tx.send(e);
+                return;
+            }
+        }
+    }
+}
+
+/// `Ok(None)` means fall back to the serial loop. `Err` is a real execution error.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the chain spec, the parent view, the block and its execution context; a struct would be a redesign of block execution"
+)]
+pub(crate) fn try_run<V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    parent_view: &V,
+    header: &Header,
+    txs: &[Tx],
+    env: &E,
+    r: &XdcRules,
+    block: &XdcBlock,
+    owner: Option<Address>,
+    eip158: bool,
+    overlay: &mut Overlay<'_, V, E>,
+) -> Result<Option<Done>, ExecError> {
+    if !eligible(spec, header, txs, r, parent_view) {
+        return Ok(None);
+    }
+
+    let wide = env.wide_balances();
+    let failed = Arc::new(AtomicBool::new(false));
+    let (req_tx, req_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let n = txs.len();
+    let cores = xone_primitives::cpus::cpus().min(WORKERS_MAX).min(n).max(1);
+    let chunk = n.div_ceil(cores);
+
+    let shared = parent_view.as_sync().zip(env.as_sync());
+    let panicked = std::thread::scope(|s| {
+        let mut joins = Vec::new();
+        for (c, part) in txs.chunks(chunk).enumerate() {
+            let start = c * chunk;
+            let out_tx = out_tx.clone();
+            let err_tx = err_tx.clone();
+            joins.push(match shared {
+                Some((parent, env)) => {
+                    let v = Shared {
+                        parent,
+                        env,
+                        wide: &wide,
+                    };
+                    s.spawn(move || {
+                        work(
+                            spec, &v, r, block, owner, eip158, part, start, out_tx, err_tx,
+                        )
+                    })
+                }
+                None => {
+                    let v = Proxy {
+                        tx: req_tx.clone(),
+                        wide: wide.clone(),
+                        failed: Arc::clone(&failed),
+                    };
+                    s.spawn(move || {
+                        work(
+                            spec, &v, r, block, owner, eip158, part, start, out_tx, err_tx,
+                        )
+                    })
+                }
+            });
+        }
+        drop(req_tx);
+        drop(out_tx);
+        drop(err_tx);
+        if shared.is_none() {
+            serve(parent_view, env, req_rx);
+        }
+        joins.into_iter().any(|h| h.join().is_err())
+    });
+    if panicked || failed.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    let mut specs: Vec<Option<SpecTx>> = (0..n).map(|_| None).collect();
+    for (index, st) in out_rx {
+        if index < specs.len() {
+            specs[index] = Some(st);
+        }
+    }
+    // #2509: a speculation runs on the parent state, so its error (a later nonce of a sender whose
+    // earlier transaction is in another chunk) is not final: the serial loop decides the block
+    if err_rx.try_recv().is_ok() {
+        return Ok(None);
+    }
+    if specs.iter().any(|s| s.is_none()) {
+        return Ok(None);
+    }
+
+    let mut writes = WriteSet::new();
+    let mut committed: Vec<StateDiff> = Vec::new();
+    // #1565: the caller's overlay is the live EVM state, and `Ok(None)` makes the caller run the
+    // serial loop on it from transaction 0. Nothing is written to it until every transaction has
+    // been validated; the re-speculation reads `committed`, not the overlay.
+    let mut codes: Vec<BTreeMap<B256, Bytes>> = Vec::new();
+    let mut receipts = Vec::with_capacity(n);
+    let mut used = 0u64;
+    let mut retries = 0usize;
+    let mut latest: BTreeMap<Address, Option<Account>> = BTreeMap::new();
+    for (index, t) in txs.iter().enumerate() {
+        check_denylist(spec, header.number, index, t.from, t.to)?;
+        if t.gas > header.gas_limit.saturating_sub(used) {
+            return Err(ExecError::GasLimitReached { index });
+        }
+        let mut st = match specs[index].take() {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        if conflicts(&st, &writes) {
+            retries += 1;
+            if retries > RETRY_BUDGET {
+                return Ok(None);
+            }
+            let base = OverlayRead {
+                base: parent_view,
+                diffs: committed.clone(),
+            };
+            st = speculate(spec, &base, env, r, block, owner, eip158, t, index)?;
+        }
+        if !credit_fee(&mut st, &latest, parent_view, eip158) {
+            return Ok(None);
+        }
+        latest.extend(st.diff.accounts.iter().map(|(a, v)| (*a, v.clone())));
+        used += st.gas;
+        receipts.push(Receipt::new(
+            t.ty,
+            st.success,
+            used,
+            st.gas,
+            st.logs.clone(),
+        ));
+        writes.absorb(&st);
+        committed.push(st.diff);
+        codes.push(st.codes);
+    }
+    for (diff, c) in committed.iter().zip(codes) {
+        overlay.apply_committed(diff.clone(), c);
+    }
+    Ok(Some(Done {
+        receipts,
+        used,
+        tx_diffs: committed,
+    }))
+}
+
+fn eligible<V: StateRead>(
+    spec: &ChainSpec,
+    header: &Header,
+    txs: &[Tx],
+    r: &XdcRules,
+    parent_view: &V,
+) -> bool {
+    if txs.len() < 2 {
+        return false;
+    }
+    if spec.amsterdam.is_active(header.number) {
+        return false;
+    }
+    // #2358: a sender with two transactions fails its later nonce on the parent state, and a
+    // transaction to another one's sender conflicts with it; either sends the block to the serial
+    // loop after every worker has speculated. Decide it before spawning any worker.
+    let senders: std::collections::HashSet<Address> = txs.iter().map(|t| t.from).collect();
+    if senders.len() != txs.len()
+        || txs
+            .iter()
+            .any(|t| t.to.is_some_and(|to| senders.contains(&to)))
+    {
+        return false;
+    }
+    plain_evm(spec, txs, r, parent_view)
+}
+
+/// Every transaction runs in the EVM and none pays its fee in a TRC21 token.
+fn plain_evm<V: StateRead>(spec: &ChainSpec, txs: &[Tx], r: &XdcRules, parent_view: &V) -> bool {
+    let issuer = xone_state::system_contracts::trc21_issuer::issuer(spec);
+    let tokens_fee = xone_state::system_contracts::trc21_issuer::capacities(parent_view, issuer);
+    for t in txs {
+        match route(r, t.to) {
+            Route::Evm => {}
+            _ => return false,
+        }
+        if t.to.is_some_and(|to| tokens_fee.contains_key(&to)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the chain spec, the parent view, the block and its execution context; a struct would be a redesign of block execution"
+)]
+fn speculate<V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    parent_view: &V,
+    env: &E,
+    r: &XdcRules,
+    block: &XdcBlock,
+    owner: Option<Address>,
+    eip158: bool,
+    t: &Tx,
+    index: usize,
+) -> Result<SpecTx, ExecError> {
+    let mut overlay = Overlay::new(parent_view, env);
+    overlay.record();
+    let tracer = super::TxTracer::new(None);
+    let mut evm = build_evm_inspected(overlay, spec, r.clone(), block, owner, tracer);
+    for (a, w) in env.wide_balances() {
+        evm.ctx.journaled_state.side.insert(a, w);
+    }
+    evm.ctx.chain.token_fee = None;
+    evm.ctx.chain.defer_fee = true;
+    evm.ctx.set_tx(tx_env(spec, t));
+    let mut handler = XdcHandler::<Overlay<'_, V, E>, super::TxTracer>::default();
+    let result = handler.run(&mut evm).map_err(|e| match e {
+        EVMError::Database(e) => ExecError::State(e),
+        other => evm_error(index, other),
+    })?;
+    let (gas, success, logs) = match result {
+        ExecutionResult::Success { gas, logs, .. } => (gas.tx_gas_used(), true, logs),
+        ExecutionResult::Revert { gas, .. } => (gas.tx_gas_used(), false, vec![]),
+        ExecutionResult::Halt { gas, .. } => (gas.tx_gas_used(), false, vec![]),
+    };
+    let fee = evm.ctx.chain.fee_out.take();
+    let state = evm.ctx.journaled_state.finalize();
+    let true_balances: BTreeMap<Address, WideBalance> = state
+        .iter()
+        .map(|(a, acct)| {
+            (
+                *a,
+                account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
+            )
+        })
+        .collect();
+    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+    db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
+    // no reads recorded is an empty set, not a fault (the R3 ban on unwrap_or_default is for values whose absence is an error)
+    #[allow(clippy::manual_unwrap_or_default)]
+    let reads = match db.take_reads() {
+        Some(r) => r,
+        None => crate::overlay::Reads::default(),
+    };
+    let (diff, codes) = db.take();
+    Ok(SpecTx {
+        reads_accounts: reads.accounts.keys().copied().collect(),
+        reads_slots: reads.slots.keys().copied().collect(),
+        writes_accounts: diff.accounts.keys().copied().collect(),
+        writes_slots: diff.storage.keys().copied().collect(),
+        wiped: diff.wiped.clone(),
+        diff,
+        codes,
+        gas,
+        success,
+        logs,
+        fee,
+    })
+}
+
+/// Applies the held-back fee credit of `st` on top of its own writes, the committed ones
+/// (`latest`) and the parent, as the serial handler's `incr_balance` would (#2358). `false` sends
+/// the block to the serial loop: a zero credit that would delete an empty account (EIP-161) or a
+/// balance above the bound.
+fn credit_fee<V: StateRead>(
+    st: &mut SpecTx,
+    latest: &BTreeMap<Address, Option<Account>>,
+    parent: &V,
+    eip158: bool,
+) -> bool {
+    let Some((who, amount)) = st.fee else {
+        return true;
+    };
+    let prior = match st.diff.accounts.get(&who) {
+        Some(a) => a.clone(),
+        None => match latest.get(&who) {
+            Some(a) => a.clone(),
+            None => parent.account(who),
+        },
+    };
+    if amount.is_zero() {
+        let empty = prior.as_ref().is_some_and(|a| {
+            a.nonce == 0
+                && a.balance == WideBalance::default()
+                && a.code_hash == alloy_primitives::KECCAK256_EMPTY
+        });
+        return !(eip158 && empty);
+    }
+    // an author that does not exist yet is created by the credit, as `Overlay::credit` does
+    #[allow(clippy::manual_unwrap_or_default)]
+    let mut acc = match prior {
+        Some(a) => a,
+        None => Account::default(),
+    };
+    acc.balance = match acc.balance.checked_add(amount) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    st.diff.accounts.insert(who, Some(acc));
+    st.writes_accounts.insert(who);
+    true
+}
+
+/// Mean gas per transaction below which an Amsterdam block runs serially (#2088): transfer
+/// blocks were 15-20 % slower BAL-scheduled than serial in `bal_bench`.
+/// The tests and `bal_bench` exercise the list path itself on every block shape (0).
+fn bal_min_gas_per_tx() -> u64 {
+    if cfg!(test) {
+        0
+    } else {
+        100_000
+    }
+}
+
+/// Blocks the BAL-scheduled path ran (#2088), for the benchmark and the fixture runner.
+static BAL_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many blocks the BAL-scheduled path (#2088) has run in this process.
+pub fn bal_blocks() -> u64 {
+    BAL_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// #2088: the state before block access index `upto + 1`: the parent with every change the
+/// verified list records at an index up to `upto`. Transaction `i` reads the writes of the ones
+/// before it from the list, so no transaction waits for another: the list resolves the dependency
+/// graph of the block. What each transaction then writes is checked against the list.
+#[derive(Clone, Copy)]
+struct BalView<'a> {
+    base: Shared<'a>,
+    bal: &'a Bal,
+    codes: &'a HashMap<B256, Bytes>,
+    upto: u32,
+}
+
+fn latest<T>(m: &BTreeMap<u32, T>, upto: u32) -> Option<&T> {
+    m.range(..=upto).next_back().map(|(_, v)| v)
+}
+
+impl StateRead for BalView<'_> {
+    fn account(&self, a: Address) -> Option<Account> {
+        let base = self.base.account(a);
+        let Some(x) = self.bal.get(a) else {
+            return base;
+        };
+        let balance = latest(&x.balance, self.upto);
+        let nonce = latest(&x.nonce, self.upto);
+        let code = latest(&x.code, self.upto);
+        if balance.is_none() && nonce.is_none() && code.is_none() {
+            return base;
+        }
+        // an account the list creates starts empty, as `Overlay` creates one
+        #[allow(clippy::manual_unwrap_or_default)]
+        let mut acc = match base {
+            Some(acc) => acc,
+            None => Account::default(),
+        };
+        if let Some(b) = balance {
+            acc.balance = WideBalance::from(*b);
+        }
+        if let Some(n) = nonce {
+            acc.nonce = *n;
+        }
+        if let Some(c) = code {
+            acc.code_hash = if c.is_empty() {
+                alloy_primitives::KECCAK256_EMPTY
+            } else {
+                alloy_primitives::keccak256(c)
+            };
+        }
+        Some(acc)
+    }
+    fn storage(&self, a: Address, k: B256) -> U256 {
+        match self
+            .bal
+            .get(a)
+            .and_then(|x| x.writes.get(&k))
+            .and_then(|w| latest(w, self.upto))
+        {
+            Some(v) => *v,
+            None => self.base.storage(a, k),
+        }
+    }
+}
+
+impl BlockReader for BalView<'_> {
+    fn header(&self, hash: B256, number: u64) -> Option<HeaderView> {
+        self.base.header(hash, number)
+    }
+    fn sign_txs(&self, hash: B256, number: u64) -> Option<Vec<SignTx>> {
+        self.base.sign_txs(hash, number)
+    }
+}
+
+impl Env for BalView<'_> {
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        self.base.hash_of(number)
+    }
+    fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
+        self.base.masternodes_at(checkpoint)
+    }
+    fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
+        vec![]
+    }
+    fn code(&self, hash: B256) -> Option<Bytes> {
+        match self.codes.get(&hash) {
+            Some(c) => Some(c.clone()),
+            None => self.base.code(hash),
+        }
+    }
+    fn analysis(&self, hash: B256) -> Option<Bytes> {
+        self.base.analysis(hash)
+    }
+    fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
+        self.base.standby_pool(switch)
+    }
+    fn burn(&self, number: u64) -> Option<U256> {
+        self.base.burn(number)
+    }
+    fn code_cache(&self) -> Option<&crate::code_cache::CodeCache> {
+        self.base.code_cache()
+    }
+}
+
+/// Whether every change of `diff` is the value the list gives after it (`after`). A wiped storage
+/// or a deleted account is left to the serial loop.
+fn agrees(after: &BalView<'_>, diff: &StateDiff) -> bool {
+    diff.wiped.is_empty()
+        && diff
+            .accounts
+            .iter()
+            .all(|(a, acc)| match (acc, after.account(*a)) {
+                (Some(x), Some(y)) => {
+                    x.balance == y.balance && x.nonce == y.nonce && x.code_hash == y.code_hash
+                }
+                (None, None) => true,
+                _ => false,
+            })
+        && diff
+            .storage
+            .iter()
+            .all(|((a, k), v)| after.storage(*a, *k) == *v)
+}
+
+struct BalTx {
+    gas: u64,
+    regular: u64,
+    state: u64,
+    success: bool,
+    logs: Vec<alloy_primitives::Log>,
+    diff: StateDiff,
+    codes: BTreeMap<B256, Bytes>,
+    bal: Bal,
+}
+
+/// Transaction `index` on the state the list gives before it; its own list is recorded as the
+/// serial loop records it (`finalise_bal`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the speculate inputs; same shape as `speculate`"
+)]
+fn bal_tx(
+    spec: &ChainSpec,
+    view: &BalView<'_>,
+    r: &XdcRules,
+    block: &XdcBlock,
+    owner: Option<Address>,
+    eip158: bool,
+    t: &Tx,
+    index: usize,
+) -> Result<BalTx, ExecError> {
+    let mut overlay = Overlay::new(view, view);
+    overlay.record();
+    let tracer = super::TxTracer::new(None);
+    let mut evm = build_evm_inspected(overlay, spec, r.clone(), block, owner, tracer);
+    evm.ctx.set_tx(tx_env(spec, t));
+    let mut handler =
+        XdcHandler::<Overlay<'_, BalView<'_>, BalView<'_>>, super::TxTracer>::default();
+    let result = handler.run(&mut evm).map_err(|e| match e {
+        EVMError::Database(e) => ExecError::State(e),
+        other => evm_error(index, other),
+    })?;
+    let (split, success, logs) = match result {
+        ExecutionResult::Success { gas, logs, .. } => (gas, true, logs),
+        ExecutionResult::Revert { gas, .. } => (gas, false, vec![]),
+        ExecutionResult::Halt { gas, .. } => (gas, false, vec![]),
+    };
+    let state = evm.ctx.journaled_state.finalize();
+    let true_balances: BTreeMap<Address, WideBalance> = state
+        .iter()
+        .map(|(a, acct)| {
+            (
+                *a,
+                account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
+            )
+        })
+        .collect();
+    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+    db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
+    let mut bal = Bal::default();
+    let at = u32::try_from(index + 1).map_err(|_| ExecError::Unsupported("block access index"))?;
+    super::finalise_bal(&mut bal, at, db, BTreeMap::new(), &[])?;
+    let (diff, codes) = db.take();
+    Ok(BalTx {
+        gas: split.tx_gas_used(),
+        regular: split.block_regular_gas_used(),
+        state: split.block_state_gas_used(),
+        success,
+        logs,
+        diff,
+        codes,
+        bal,
+    })
+}
+
+/// Outcome of the BAL-scheduled path: receipts, the two gas sums and the per-transaction lists to
+/// add to the block's list in order; the diffs are already applied to `overlay`.
+pub(crate) struct BalDone {
+    pub receipts: Vec<Receipt>,
+    pub used: u64,
+    pub regular: u64,
+    pub state: u64,
+    pub tx_diffs: Vec<StateDiff>,
+    pub bals: Vec<Bal>,
+}
+
+/// #2088: an Amsterdam block whose verified list is `list`. Every transaction runs at once on the
+/// state the list gives before it ([`BalView`]). The run is kept only when the changes of each
+/// transaction are exactly the list's at its index and agree with its diff, and the pre-execution
+/// changes in `overlay` (and in `built`, index 0) are the list's too: by induction every
+/// transaction then read the state the serial loop gives it. Anything else (a transaction error,
+/// a mismatch, a special or TRC21 transaction, a wide balance, a view that is not `Sync`) is
+/// `Ok(None)`, and the serial loop runs on the untouched overlay.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the chain spec, the parent view, the block and its execution context; a struct would be a redesign of block execution"
+)]
+pub(crate) fn try_run_bal<V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    parent_view: &V,
+    header: &Header,
+    txs: &[Tx],
+    env: &E,
+    r: &XdcRules,
+    block: &XdcBlock,
+    owner: Option<Address>,
+    eip158: bool,
+    list: &Bal,
+    built: &Bal,
+    overlay: &mut Overlay<'_, V, E>,
+) -> Result<Option<BalDone>, ExecError> {
+    let n = txs.len();
+    let Some((parent, env_sync)) = parent_view.as_sync().zip(env.as_sync()) else {
+        return Ok(None);
+    };
+    // ponytail: light transactions (transfers) run faster serially than the per-transaction
+    // overhead of a worker; a mean below this gas per transaction stays serial (bal_bench)
+    if n < 2
+        || header.gas_used / u64::try_from(n).unwrap_or(u64::MAX) < bal_min_gas_per_tx()
+        || u32::try_from(n + 1).is_err()
+        || !env.wide_balances().is_empty()
+        || !plain_evm(spec, txs, r, parent_view)
+        // Bogota adoptions and frame transactions are recorded by the serial loop only
+        || r.bogota
+    {
+        return Ok(None);
+    }
+    let codes: HashMap<B256, Bytes> = list
+        .iter()
+        .flat_map(|(_, x)| x.code.values())
+        .filter(|c| !c.is_empty())
+        .map(|c| (alloy_primitives::keccak256(c), c.clone()))
+        .collect();
+    let counts = list.change_counts();
+    let want = |i: u32| counts.get(&i).copied().unwrap_or(0);
+    let view = |upto: u32| BalView {
+        base: Shared {
+            parent,
+            env: env_sync,
+            wide: &[],
+        },
+        bal: list,
+        codes: &codes,
+        upto,
+    };
+    if !built.changes_match(list, 0, want(0)) || !agrees(&view(0), &overlay.peek_diff()) {
+        return Ok(None);
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (out_tx, out_rx) = mpsc::channel();
+    let cores = xone_primitives::cpus::cpus().min(WORKERS_MAX).min(n);
+    let panicked = std::thread::scope(|s| {
+        let joins: Vec<_> = (0..cores)
+            .map(|_| {
+                let out_tx = out_tx.clone();
+                let (next, stop, view, want) = (&next, &stop, &view, &want);
+                s.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        // `n + 1` fits a u32 (checked above)
+                        let (Some(t), Ok(at)) = (txs.get(i), u32::try_from(i)) else {
+                            return;
+                        };
+                        let ok = match bal_tx(spec, &view(at), r, block, owner, eip158, t, i) {
+                            Ok(x)
+                                if x.bal.changes_match(list, at + 1, want(at + 1))
+                                    && agrees(&view(at + 1), &x.diff) =>
+                            {
+                                out_tx.send((i, x)).is_ok()
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop(out_tx);
+        joins.into_iter().any(|h| h.join().is_err())
+    });
+    if panicked || stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut runs: Vec<Option<BalTx>> = (0..n).map(|_| None).collect();
+    for (i, x) in out_rx {
+        runs[i] = Some(x);
+    }
+    let mut done = BalDone {
+        receipts: Vec::with_capacity(n),
+        used: 0,
+        regular: 0,
+        state: 0,
+        tx_diffs: Vec::with_capacity(n),
+        bals: Vec::with_capacity(n),
+    };
+    let mut ready = Vec::with_capacity(n);
+    for ((index, t), x) in txs.iter().enumerate().zip(runs) {
+        let Some(x) = x else {
+            return Ok(None);
+        };
+        // the serial loop gives these errors their exact place in the block
+        if check_denylist(spec, header.number, index, t.from, t.to).is_err()
+            || !super::amsterdam_fits(t.gas, header.gas_limit, done.regular, done.state)
+        {
+            return Ok(None);
+        }
+        done.used += x.gas;
+        done.regular += x.regular;
+        done.state += x.state;
+        done.receipts
+            .push(Receipt::new(t.ty, x.success, done.used, x.gas, x.logs));
+        done.bals.push(x.bal);
+        ready.push((x.diff, x.codes));
+    }
+    for (diff, codes) in ready {
+        overlay.apply_committed(diff.clone(), codes);
+        done.tx_diffs.push(diff);
+    }
+    BAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_spec(reads: BTreeSet<Address>, writes: BTreeSet<Address>) -> SpecTx {
+        SpecTx {
+            reads_accounts: reads,
+            reads_slots: BTreeSet::new(),
+            writes_accounts: writes,
+            writes_slots: BTreeSet::new(),
+            wiped: BTreeSet::new(),
+            diff: StateDiff::default(),
+            codes: BTreeMap::new(),
+            gas: 0,
+            success: true,
+            logs: vec![],
+            fee: None,
+        }
+    }
+
+    #[test]
+    fn write_write_and_read_write_conflict() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let first = blank_spec(BTreeSet::from([a]), BTreeSet::from([a]));
+        let mut w = WriteSet::new();
+        w.absorb(&first);
+        let other = blank_spec(BTreeSet::from([b]), BTreeSet::from([b]));
+        assert!(!conflicts(&other, &w));
+        let collide = blank_spec(BTreeSet::from([a]), BTreeSet::from([a]));
+        assert!(conflicts(&collide, &w));
+    }
+
+    /// The flag is process-wide; the tests that read or set it run one at a time.
+    static FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn default_is_off() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!enabled());
+    }
+
+    #[derive(Default)]
+    struct Mem {
+        accounts: BTreeMap<Address, Account>,
+        /// Offer itself as a `Sync` view (the shared path); off, the workers use the proxy.
+        sync: bool,
+        /// The thread that runs the block; a read from any other thread is a worker's own read.
+        caller: Option<std::thread::ThreadId>,
+        codes: BTreeMap<B256, Bytes>,
+        slots: BTreeMap<(Address, B256), U256>,
+    }
+
+    /// Parent-state reads made off the caller thread (set under `FLAG`, #2358).
+    static WORKER_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    impl StateRead for Mem {
+        fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
+            self.sync.then_some(self)
+        }
+        fn account(&self, a: Address) -> Option<Account> {
+            if self
+                .caller
+                .is_some_and(|c| c != std::thread::current().id())
+            {
+                WORKER_READS.fetch_add(1, Ordering::Relaxed);
+            }
+            self.accounts.get(&a).cloned()
+        }
+        fn storage(&self, a: Address, k: B256) -> U256 {
+            self.slots.get(&(a, k)).copied().unwrap_or(U256::ZERO)
+        }
+        fn root_with(&self, _: &StateDiff) -> Result<B256, xone_state::Missing> {
+            // No trie here: the tests compare the diffs themselves.
+            Ok(B256::ZERO)
+        }
+    }
+    impl BlockReader for Mem {
+        fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
+            None
+        }
+        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
+            None
+        }
+    }
+    impl Env for Mem {
+        fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
+            self.sync.then_some(self)
+        }
+        fn hash_of(&self, _: u64) -> Option<B256> {
+            None
+        }
+        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
+            None
+        }
+        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
+            vec![]
+        }
+        fn code(&self, h: B256) -> Option<Bytes> {
+            self.codes.get(&h).cloned()
+        }
+        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
+            None
+        }
+        fn burn(&self, _: u64) -> Option<U256> {
+            None
+        }
+    }
+
+    /// `n` plain transfers from `n` funded senders on Ethereum mainnet rules between Berlin and
+    /// London. Every transaction pays its fee to the coinbase, which the parallel path credits in
+    /// block order (#2358). With `shared` they all pay one recipient, so every transaction after
+    /// the first conflicts with the earlier writes (#1565).
+    fn run_transfers(
+        n: u8,
+        parallel: bool,
+        shared: bool,
+        sync: bool,
+    ) -> Result<crate::BlockOutcome, ExecError> {
+        run_transfers_from(n, parallel, shared, sync, false)
+    }
+
+    /// [`run_transfers`]; with `one_sender` every transaction comes from one sender, nonces 0..n.
+    fn run_transfers_from(
+        n: u8,
+        parallel: bool,
+        shared: bool,
+        sync: bool,
+        one_sender: bool,
+    ) -> Result<crate::BlockOutcome, ExecError> {
+        let spec = xone_chainspec::EthereumNetwork::Mainnet
+            .spec()
+            .expect("mainnet spec");
+        let coinbase = Address::repeat_byte(0xcb);
+        WORKER_READS.store(0, Ordering::Relaxed);
+        let mut mem = Mem {
+            sync,
+            caller: Some(std::thread::current().id()),
+            ..Mem::default()
+        };
+        let mut raws = Vec::new();
+        let mut senders = Vec::new();
+        for i in 0..n {
+            let from = Address::with_last_byte(if one_sender { 0x10 } else { 0x10 + i });
+            mem.accounts.insert(
+                from,
+                Account {
+                    balance: WideBalance::from(U256::from(10u128.pow(18))),
+                    ..Account::default()
+                },
+            );
+            let tx = crate::tx::Tx {
+                ty: 1,
+                chain_id: Some(spec.chain_id),
+                nonce: if one_sender { u64::from(i) } else { 0 },
+                gas_price: 1_000_000_000,
+                priority_fee: None,
+                gas: 21_000,
+                to: Some(Address::with_last_byte(if shared {
+                    0xa0
+                } else {
+                    0xa0 + i
+                })),
+                value: U256::from(1_000u64 + u64::from(i)),
+                data: Bytes::new(),
+                access_list: vec![],
+                from,
+                blob_fee_cap: None,
+                blob_hashes: vec![],
+                authorizations: vec![],
+                frame: None,
+            };
+            raws.push(tx.unsigned_raw());
+            senders.push(from);
+        }
+        let parent = Header {
+            number: 12_499_999,
+            gas_limit: 15_000_000,
+            timestamp: 1_620_000_000,
+            difficulty: U256::from(1u64 << 40),
+            ..Header::default()
+        };
+        let header = Header {
+            number: 12_500_000,
+            gas_limit: 15_000_000,
+            timestamp: 1_620_000_013,
+            difficulty: U256::from(1u64 << 40),
+            coinbase,
+            parent_hash: parent.hash(),
+            ..Header::default()
+        };
+        let body = crate::Body {
+            transactions: raws,
+            uncles: vec![],
+            withdrawals: None,
+        };
+        set_enabled(parallel);
+        let out = crate::execute_simulated(
+            &spec,
+            &mem,
+            &header,
+            coinbase,
+            &body,
+            &senders,
+            &parent,
+            &mem,
+            crate::SimFlags::default(),
+        );
+        set_enabled(false);
+        out
+    }
+
+    fn same(a: &crate::BlockOutcome, b: &crate::BlockOutcome) {
+        assert_eq!(a.gas_used, b.gas_used);
+        assert_eq!(a.receipt_encodings, b.receipt_encodings);
+        assert_eq!(a.state_root, b.state_root);
+        assert_eq!(a.diff, b.diff);
+    }
+
+    #[test]
+    fn retry_budget_fallback_runs_serial_on_clean_state() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // 8 transfers: the fifth retry is at transaction 5, after 0..4 were validated, so the
+        // parallel path gives up. Before #1565 the serial loop then ran on an overlay that already
+        // held transactions 0..4 and refused the block with a nonce error.
+        let serial = run_transfers(8, false, true, false).expect("serial");
+        let parallel = run_transfers(8, true, true, false).expect("parallel falls back to serial");
+        same(&serial, &parallel);
+        assert_eq!(serial.receipts.len(), 8);
+    }
+
+    #[test]
+    fn parallel_path_matches_serial_within_the_retry_budget() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // 4 transfers to one recipient: 3 retries, within the budget, so the parallel result is used.
+        let serial = run_transfers(4, false, true, false).expect("serial");
+        let parallel = run_transfers(4, true, true, false).expect("parallel");
+        same(&serial, &parallel);
+    }
+
+    #[test]
+    fn shared_view_and_proxy_match_serial() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // #2358: the workers read a `Sync` view directly, or the proxy thread when there is none.
+        for shared in [true, false] {
+            let serial = run_transfers(4, false, shared, false).expect("serial");
+            for sync in [true, false] {
+                let parallel = run_transfers(4, true, shared, sync).expect("parallel");
+                // A `Sync` view is read by the workers; otherwise only the serve thread reads it.
+                assert_eq!(WORKER_READS.load(Ordering::Relaxed) > 0, sync);
+                same(&serial, &parallel);
+                assert_eq!(serial.receipts.len(), parallel.receipts.len());
+            }
+        }
+    }
+
+    #[test]
+    fn coinbase_fees_do_not_conflict_and_match_serial() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // #2358: 32 transfers all paying the coinbase, which used to exhaust the retry budget.
+        let serial = run_transfers(32, false, false, false).expect("serial");
+        let parallel = run_transfers(32, true, false, false).expect("parallel");
+        same(&serial, &parallel);
+    }
+
+    #[test]
+    fn a_sender_nonce_chain_across_chunks_matches_serial() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // #2509: nonces 1.. land in later chunks and speculate on the parent nonce 0; that must
+        // fall back to serial, not reject the block
+        let serial = run_transfers_from(32, false, false, false, true).expect("serial");
+        let parallel = run_transfers_from(32, true, false, false, true).expect("parallel");
+        same(&serial, &parallel);
+        assert_eq!(serial.receipts.len(), 32);
+    }
+
+    #[test]
+    fn held_back_fee_is_credited_on_the_latest_balance() {
+        let who = Address::repeat_byte(0xcb);
+        let mut st = blank_spec(BTreeSet::new(), BTreeSet::new());
+        st.fee = Some((who, U256::from(7u64)));
+        let mut latest = BTreeMap::new();
+        latest.insert(
+            who,
+            Some(Account {
+                balance: WideBalance::from(U256::from(5u64)),
+                ..Account::default()
+            }),
+        );
+        assert!(credit_fee(&mut st, &latest, &Mem::default(), true));
+        let got = st.diff.accounts[&who].clone().expect("credited");
+        assert_eq!(got.balance, WideBalance::from(U256::from(12u64)));
+        assert!(st.writes_accounts.contains(&who));
+        // a zero credit that would delete an empty author goes to the serial loop
+        let mut z = blank_spec(BTreeSet::new(), BTreeSet::new());
+        z.fee = Some((who, U256::ZERO));
+        let mut empty = BTreeMap::new();
+        empty.insert(who, Some(Account::default()));
+        assert!(!credit_fee(&mut z, &empty, &Mem::default(), true));
+    }
+
+    /// `PUSH1 0 SLOAD PUSH1 1 ADD PUSH1 0 SSTORE CALLER CALLER SSTORE STOP`: a shared counter in
+    /// slot 0 (each call reads the previous one's write) and a slot of the caller's own.
+    const COUNTER: &[u8] = &[
+        0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x33, 0x33, 0x55, 0x00,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum Shape {
+        /// distinct senders to distinct new accounts
+        Independent,
+        /// one sender, nonces 0..n
+        NonceChain,
+        /// four senders in turn, each paying the next: nonce chains and a recipient that is a sender
+        RoundRobin,
+        /// every transaction increments one shared slot
+        Counter,
+        /// counter calls interleaved with transfers to the next caller
+        Mixed,
+    }
+
+    fn who(i: usize) -> Address {
+        Address::from_word(B256::from(U256::from(0x1000 + i)))
+    }
+
+    /// An Amsterdam block (Sepolia rules, Amsterdam from genesis) of `n` transactions of `shape`.
+    fn amsterdam_block(
+        shape: Shape,
+        n: usize,
+    ) -> (ChainSpec, Mem, Header, Header, crate::Body, Vec<Address>) {
+        let mut spec = xone_chainspec::EthereumNetwork::Sepolia
+            .spec()
+            .expect("sepolia spec");
+        spec.amsterdam = xone_chainspec::ForkBlock::At(0);
+        let counter = Address::repeat_byte(0xc7);
+        let mut mem = Mem {
+            sync: true,
+            ..Mem::default()
+        };
+        let code = Bytes::from_static(COUNTER);
+        let h = alloy_primitives::keccak256(&code);
+        mem.codes.insert(h, code);
+        mem.accounts.insert(
+            counter,
+            Account {
+                nonce: 1,
+                code_hash: h,
+                ..Account::default()
+            },
+        );
+        mem.slots.insert((counter, B256::ZERO), U256::from(5u64));
+        for i in 0..n {
+            mem.accounts.insert(
+                who(i),
+                Account {
+                    balance: WideBalance::from(U256::from(10u128.pow(21))),
+                    ..Account::default()
+                },
+            );
+        }
+        let mut nonces = BTreeMap::new();
+        let txs: Vec<crate::tx::Tx> = (0..n)
+            .map(|i| {
+                let (from, to) = match shape {
+                    Shape::Independent => (who(i), who(1000 + i)),
+                    Shape::NonceChain => (who(0), who(n + i)),
+                    Shape::RoundRobin => (who(i % 4), who((i + 1) % 4)),
+                    Shape::Counter => (who(i), counter),
+                    Shape::Mixed if i % 2 == 0 => (who(i), counter),
+                    Shape::Mixed => (who(i), who(i + 1)),
+                };
+                let nonce = nonces.entry(from).or_insert(0u64);
+                *nonce += 1;
+                crate::tx::Tx {
+                    ty: 2,
+                    chain_id: Some(spec.chain_id),
+                    nonce: *nonce - 1,
+                    gas_price: 2_000_000_000,
+                    priority_fee: Some(1),
+                    gas: 1_000_000,
+                    to: Some(to),
+                    value: U256::from(1_000u64 + u64::try_from(i).unwrap()),
+                    data: Bytes::new(),
+                    access_list: vec![],
+                    from,
+                    blob_fee_cap: None,
+                    blob_hashes: vec![],
+                    authorizations: vec![],
+                    frame: None,
+                }
+            })
+            .collect();
+        let parent = Header {
+            number: 6_000_000,
+            timestamp: 1_677_557_088 + 86_400 - 12,
+            gas_limit: 30_000_000,
+            gas_used: 15_000_000,
+            base_fee: Some(U256::from(1_000_000_000u64)),
+            ethereum_layout: true,
+            withdrawals_hash: Some(alloy_trie::EMPTY_ROOT_HASH),
+            ..Header::default()
+        };
+        let header = Header {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            gas_limit: 30_000_000,
+            base_fee: parent.base_fee,
+            coinbase: Address::repeat_byte(0xcb),
+            ethereum_layout: true,
+            withdrawals_hash: Some(alloy_trie::EMPTY_ROOT_HASH),
+            ..Header::default()
+        };
+        let body = crate::Body {
+            transactions: txs.iter().map(crate::tx::Tx::unsigned_raw).collect(),
+            uncles: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let senders = txs.iter().map(|t| t.from).collect();
+        (spec, mem, header, parent, body, senders)
+    }
+
+    fn run_amsterdam(
+        b: &(ChainSpec, Mem, Header, Header, crate::Body, Vec<Address>),
+        header: &Header,
+        parallel: bool,
+    ) -> crate::BlockOutcome {
+        let (spec, mem, _, parent, body, senders) = b;
+        set_enabled(parallel);
+        let out = crate::execute_simulated(
+            spec,
+            mem,
+            header,
+            header.coinbase,
+            body,
+            senders,
+            parent,
+            mem,
+            crate::SimFlags {
+                disable_base_fee: false,
+                ..crate::SimFlags::default()
+            },
+        );
+        set_enabled(false);
+        out.expect("block runs")
+    }
+
+    /// #2088: every shape, conflicting ones included, run by the list gives the serial result
+    /// (diff, receipts, gas, list hash), and the list path did run.
+    #[test]
+    fn bal_scheduled_matches_serial_on_every_shape() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        for shape in [
+            Shape::Independent,
+            Shape::NonceChain,
+            Shape::RoundRobin,
+            Shape::Counter,
+            Shape::Mixed,
+        ] {
+            let b = amsterdam_block(shape, 24);
+            let serial = run_amsterdam(&b, &b.2, false);
+            let raw = serial.bal.clone().expect("an Amsterdam list");
+            let mut header = b.2.clone();
+            header.block_access_list_hash = serial.bal_hash;
+            assert!(crate::offer_hint(&header, &raw));
+            let before = bal_blocks();
+            let par = run_amsterdam(&b, &header, true);
+            assert_eq!(bal_blocks(), before + 1, "the list path ran");
+            same(&serial, &par);
+            assert_eq!(serial.bal_hash, par.bal_hash);
+            assert_eq!(serial.receipts.len(), 24);
+            assert!(serial.receipts.iter().all(|r| r.success));
+        }
+        // the counter ends at 5 + 24 (each call read the one before it)
+        let b = amsterdam_block(Shape::Counter, 24);
+        let out = run_amsterdam(&b, &b.2, false);
+        let c = Address::repeat_byte(0xc7);
+        assert_eq!(out.diff.storage[&(c, B256::ZERO)], U256::from(29u64));
+    }
+
+    /// #2088: a list that hashes to the header but is not what the block does (a changed balance,
+    /// a dropped change, an extra change) or no list at all: the block runs serially and gives the
+    /// serial result; the list hash of the run is the true one.
+    #[test]
+    fn inconsistent_or_missing_bal_falls_back_to_serial() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let b = amsterdam_block(Shape::Mixed, 12);
+        let serial = run_amsterdam(&b, &b.2, false);
+        let raw = serial.bal.clone().expect("an Amsterdam list");
+        let good = Bal::decode(&raw).expect("decodes");
+        let (target, _) = good
+            .iter()
+            .find(|(a, _)| *a == who(3))
+            .expect("sender 3 is listed");
+        let mut wrong_balance = Bal::decode(&raw).expect("decodes");
+        wrong_balance.balance(4, target, U256::from(7u64));
+        let mut extra = Bal::decode(&raw).expect("decodes");
+        extra.nonce(2, Address::repeat_byte(0xee), 9);
+        let mut extra_slot = Bal::decode(&raw).expect("decodes");
+        extra_slot.storage_write(
+            1,
+            Address::repeat_byte(0xc7),
+            B256::with_last_byte(9),
+            B256::with_last_byte(1),
+        );
+        let mut missing = Bal::default();
+        for (a, x) in good.iter() {
+            missing.read(a);
+            for k in x.reads.iter() {
+                missing.storage_read(a, *k);
+            }
+            // drop every change of transaction 0 (index 1)
+            for (i, v) in x.balance.iter().filter(|(i, _)| **i != 1) {
+                missing.balance(*i, a, *v);
+            }
+            for (i, v) in x.nonce.iter().filter(|(i, _)| **i != 1) {
+                missing.nonce(*i, a, *v);
+            }
+            for (k, w) in &x.writes {
+                for (i, v) in w.iter().filter(|(i, _)| **i != 1) {
+                    missing.storage_write(*i, a, *k, B256::from(v.to_be_bytes::<32>()));
+                }
+            }
+        }
+        for bad in [wrong_balance, extra, extra_slot, missing] {
+            assert_ne!(bad.hash(), good.hash());
+            let mut header = b.2.clone();
+            header.block_access_list_hash = Some(bad.hash());
+            assert!(crate::offer_hint(&header, &bad.encode()));
+            let before = bal_blocks();
+            let par = run_amsterdam(&b, &header, true);
+            assert_eq!(bal_blocks(), before, "fell back");
+            same(&serial, &par);
+            assert_eq!(par.bal_hash, serial.bal_hash, "the list of what ran");
+        }
+        // a committed hash but no list offered: serial, same result
+        let mut header = b.2.clone();
+        header.block_access_list_hash = serial.bal_hash;
+        let before = bal_blocks();
+        same(&serial, &run_amsterdam(&b, &header, true));
+        assert_eq!(bal_blocks(), before);
+    }
+}

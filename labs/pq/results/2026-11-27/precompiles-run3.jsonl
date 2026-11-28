@@ -1,0 +1,14 @@
+{"precompile":"ECRECOVER (k256)","case":"valid","input_bytes":128,"gas":3000,"p50_ns":148771,"p99_ns":311315,"mgas_per_s":20.2}
+{"precompile":"ECRECOVER (libsecp256k1)","case":"valid","input_bytes":128,"gas":3000,"p50_ns":31455,"p99_ns":42865,"mgas_per_s":95.4}
+{"precompile":"VERIFY_MLDSA44","case":"valid","input_bytes":3764,"gas":6506,"p50_ns":108766,"p99_ns":183470,"mgas_per_s":59.8}
+{"precompile":"VERIFY_MLDSA44","case":"invalid","input_bytes":3764,"gas":6506,"p50_ns":110285,"p99_ns":204634,"mgas_per_s":59.0}
+{"precompile":"VERIFY_MLDSA65","case":"valid","input_bytes":5293,"gas":9006,"p50_ns":169004,"p99_ns":243641,"mgas_per_s":53.3}
+{"precompile":"VERIFY_MLDSA65","case":"invalid","input_bytes":5293,"gas":9006,"p50_ns":167886,"p99_ns":189401,"mgas_per_s":53.6}
+{"precompile":"VERIFY_MLDSA87","case":"valid","input_bytes":7251,"gas":13506,"p50_ns":263936,"p99_ns":297415,"mgas_per_s":51.2}
+{"precompile":"VERIFY_MLDSA87","case":"invalid","input_bytes":7251,"gas":13506,"p50_ns":262637,"p99_ns":293377,"mgas_per_s":51.4}
+{"precompile":"FALCON_HASH_TO_POINT_SHAKE256","case":"valid","input_bytes":698,"gas":1000,"p50_ns":5658,"p99_ns":8154,"mgas_per_s":176.7}
+{"precompile":"FALCON_CORE (NIST KAT)","case":"valid","input_bytes":2458,"gas":2000,"p50_ns":20290,"p99_ns":24790,"mgas_per_s":98.6}
+{"precompile":"FALCON_HASH_TO_POINT_SHAKE256 + FALCON_CORE","case":"valid","input_bytes":3156,"gas":3000,"p50_ns":27044,"p99_ns":33475,"mgas_per_s":110.9}
+{"precompile":"FALCON_HASH_TO_POINT_KECCAKPRNG","case":"valid","input_bytes":698,"gas":1000,"p50_ns":3021,"p99_ns":3456,"mgas_per_s":331.0}
+{"precompile":"FALCON_CORE (ETHFALCON KAT)","case":"valid","input_bytes":2458,"gas":2000,"p50_ns":20323,"p99_ns":23852,"mgas_per_s":98.4}
+{"precompile":"FALCON_HASH_TO_POINT_KECCAKPRNG + FALCON_CORE","case":"valid","input_bytes":3156,"gas":3000,"p50_ns":24327,"p99_ns":28224,"mgas_per_s":123.3}

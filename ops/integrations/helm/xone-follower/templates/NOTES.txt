@@ -1,0 +1,6 @@
+xone-follower ({{ .Values.network }}) image {{ .Values.image.repository }}:{{ .Values.image.tag }}
+
+RPC is a {{ .Values.service.rpc.type }} Service on port {{ .Values.service.rpc.port }}.
+Probes use /livez and /readyz on the metrics port; a failed probe never deletes the PVC.
+/readyz reports stale_head after --metrics.readyz.maxheadage seconds (default 180, so one V2 timeout round does not fail the probe).
+This chart refuses replicaCount != 1, image tag "latest", mainnet, and mining flags.

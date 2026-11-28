@@ -1,0 +1,27 @@
+# Eth Docker adapter for an xone follower (#742). Add to COMPOSE_FILE in Eth Docker's .env, after the base files:
+#   COMPOSE_FILE=...:xone.yml
+# XDPoS has no beacon node and no execution/consensus split, so this service stands alone: it needs no
+# consensus-client service and no Engine API consumer. For Ethereum (--chain) use xone-el.yml (#2637). Set XONE_IMAGE and XONE_NETWORK in the same .env.
+services:
+  xone:
+    image: ${XONE_IMAGE:?set XONE_IMAGE to a pinned image, for example xone:0.1.0}
+    restart: unless-stopped
+    environment:
+      NETWORK: ${XONE_NETWORK:-apothem}
+      DATADIR: /data
+      XONE_HTTP_ADDR: 0.0.0.0
+      XONE_HTTP_VHOSTS: "*"
+    volumes:
+      - xone-data:/data
+    ports:
+      - ${HOST_IP:-}:${XONE_P2P_PORT:-30303}:30303/tcp
+      - ${HOST_IP:-}:${XONE_P2P_PORT:-30303}:30303/udp
+    expose:
+      - 8545
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+volumes:
+  xone-data:

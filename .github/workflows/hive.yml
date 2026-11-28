@@ -1,0 +1,48 @@
+name: hive
+
+# Nightly Ethereum-rules Hive gate (#1508, #2669, #2631): smoke, rpc-compat, graphql, engine, sync, devp2p, EEST
+# consume-engine (Osaka and Amsterdam), consume-rlp, -sync, -enginex, -reorg, -wirex and execute-blobs
+# against the xoners client at a pinned Hive commit. Fails when a suite passes fewer cases than
+# conformance/hive/expected-failures.json records or fails a case it does not list.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+env:
+  HIVE_COMMIT: 9a8517a3a0d97123806bfed57890d81d658145d8
+
+permissions:
+  contents: read
+
+jobs:
+  hive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: stable
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: hive-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo build --release --locked -p xone
+      - name: Fetch Hive at the pinned commit
+        run: |
+          git clone https://github.com/ethereum/hive "$RUNNER_TEMP/hive"
+          git -C "$RUNNER_TEMP/hive" checkout "$HIVE_COMMIT"
+      - name: Run the suites (conformance/hive/run.sh, same list as a local run)
+        run: conformance/hive/run.sh "$RUNNER_TEMP/hive" target/release/xone
+      - run: python3 -I conformance/hive/gate.py "$RUNNER_TEMP/hive/workspace/logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: hive-logs
+          path: ${{ runner.temp }}/hive/workspace/logs

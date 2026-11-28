@@ -1,0 +1,27 @@
+# Weekly dependency-update pull requests (#2964). Dependabot keeps the 40-character hash pins
+# that ci/check-workflows.sh requires. Merge after the local gates while hosted CI is on hold.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      alloy:
+        patterns: ["alloy*"]
+      revm:
+        patterns: ["revm*"]
+      tokio:
+        patterns: ["tokio*"]
+      rustls:
+        patterns: ["rustls*", "webpki*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly

@@ -1,0 +1,34 @@
+[package]
+name = "xone-signer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+alloy-primitives.workspace = true
+ctr.workspace = true
+getrandom.workspace = true
+k256.workspace = true
+pbkdf2.workspace = true
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xone-primitives.workspace = true
+zeroize.workspace = true
+# rustls + webpki-roots: HTTPS remote signers (#1166), same provider as xone-node telemetry.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

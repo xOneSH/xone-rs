@@ -1,0 +1,24 @@
+[package]
+name = "xone-rpc-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed blocking JSON-RPC client for xOneRS and XDC nodes (#546)"
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xone-primitives.workspace = true
+# https endpoints: the TLS stack the workspace already uses (xone-signer, xone-node), ring provider, no OpenSSL.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"

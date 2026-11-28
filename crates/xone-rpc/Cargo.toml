@@ -1,0 +1,58 @@
+[package]
+name = "xone-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Pure-Rust JS engine for geth-compatible debug_trace* custom tracers (#170).
+# Off by default so validator / default builds have no boa_engine in `cargo tree`.
+js-tracer = ["dep:boa_engine", "dep:scoped-tls-hkt"]
+
+# JSON-RPC 2.0 server (XB-22): core, handlers over traits, HTTP/WS/IPC transports, subscriptions.
+# The node wires the traits (chain, state, pool, peers, consensus) and the ADR-007 quotas' clock.
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+# `--rpc.jwtsecret` (HS256 JWT, geth `node/jwt_handler.go`); all three are already in the lock.
+base64 = "0.22"
+# gzip HTTP responses (#278); already in the lock, pure Rust backend
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hmac = "0.12"
+getrandom.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+crossbeam-channel = "0.5"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = "0.30"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+xone-chainspec.workspace = true
+xone-consensus.workspace = true
+xone-evm.workspace = true
+xone-executor.workspace = true
+xone-primitives.workspace = true
+xone-state.workspace = true
+xone-sync.workspace = true
+
+# Optional, behind `js-tracer`. Pure Rust (no C FFI). Not in the default tree.
+boa_engine = { version = "0.20", optional = true }
+# Optional, behind `js-tracer`. Safe scoped TLS so JS `db` can read the live journal
+# (the workspace forbids unsafe in this crate; the pointer lives in the dependency).
+scoped-tls-hkt = { version = "0.1.5", optional = true }
+
+[dev-dependencies]
+k256.workspace = true

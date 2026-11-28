@@ -1,0 +1,46 @@
+{
+ "run_id": "a",
+ "synthetic": true,
+ "host": {
+  "tier": "t1"
+ },
+ "client": {
+  "name": "xone",
+  "version_stamp": "v0.1.0",
+  "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "chain": {
+  "network": "apothem",
+  "start": {
+   "height": 100,
+   "hash": "0xaa"
+  },
+  "end": {
+   "height": 110,
+   "hash": "0xbb"
+  }
+ },
+ "node_mode": {
+  "role": "follower",
+  "sync_mode": "full",
+  "prune_mode": "archive"
+ },
+ "durability": {
+  "mdbx_sync_mode": "durable"
+ },
+ "workload": {
+  "id": "transfers",
+  "input_hash": "0x11"
+ },
+ "state": {
+  "cold_or_warm": "warm"
+ },
+ "samples": {
+  "csv": "a.csv",
+  "total": "latency_ms",
+  "stages": [
+   "exec_ms",
+   "commit_ms"
+  ]
+ }
+}

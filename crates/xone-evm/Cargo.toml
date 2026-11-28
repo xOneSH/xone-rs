@@ -1,0 +1,49 @@
+[package]
+name = "xone-evm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+revm = { version = "=43.0.3", default-features = false, features = [
+    "std",
+    # eth_call and eth_estimateGas (geth `SkipTransactionChecks`, the caller's gas pool)
+    "optional_eip3607",
+    "optional_block_gas_limit",
+    "optional_no_base_fee",
+    # EIP-4844 point evaluation (0x0a), Ethereum rules only, on blst (the "blst" feature below):
+    # with revm's "c-kzg" feature the precompile first loads c-kzg's trusted setup with
+    # precompute 8 (about 2.5 s), which a short run such as `xone evm blocktest` pays in full;
+    # the blst path needs only the tau point and costs the same per call (#2946).
+    # Blob proofs (kzg.rs) still use the c-kzg crate directly.
+    "portable",
+    # 0x01 on libsecp256k1 (the node core's ecrecover since #243) and 0x0b-0x11 on blst instead of
+    # k256 and arkworks (#2598); equal results: tests/precompile_backends.rs
+    "secp256k1",
+    "blst",
+] }
+c-kzg = { version = "2.1.8", default-features = false, features = ["std", "portable", "ethereum_kzg_settings"] }
+sha2.workspace = true
+thiserror.workspace = true
+xone-chainspec.workspace = true
+xone-primitives.workspace = true
+
+# The XDCx privacy verifiers (0x1e, 0x28) are a separately licensed LGPL-3.0-or-later component
+# (crates/xone-xdcx-precompiles/NOTICE). XDC chains need them to validate blocks below
+# TIPXDCXMinerDisable, so they are linked by default. A build with
+# RUSTFLAGS="--cfg xone_no_xdcx_privacy" leaves the crate out entirely; 0x1e and 0x28 then fail
+# fatally instead of diverging (see src/precompiles.rs).
+[target.'cfg(not(xone_no_xdcx_privacy))'.dependencies]
+xone-xdcx-precompiles.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+alloy-trie.workspace = true

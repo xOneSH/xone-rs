@@ -1,0 +1,6 @@
+[book]
+title = "xOneRS specification and decisions"
+src = "docs/book"
+
+[build]
+build-dir = "target/book"

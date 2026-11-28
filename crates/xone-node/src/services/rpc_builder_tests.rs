@@ -1,0 +1,1727 @@
+//! #1494: the Engine API payload builder on a Cancun devnet genesis.
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use alloy_rlp::Encodable;
+use secp256k1::{Message, SecretKey, SECP256K1};
+use xone_rpc::api::PoolApi;
+
+const CHAIN: u64 = 1337;
+const GWEI: u64 = 1_000_000_000;
+const FEE_TO: Address = Address::repeat_byte(0xfe);
+
+fn key(i: u8) -> (SecretKey, Address) {
+    let k = SecretKey::from_slice(&[i; 32]).unwrap();
+    let pk = k.public_key(SECP256K1).serialize_uncompressed();
+    (k, Address::from_slice(&keccak256(&pk[1..])[12..]))
+}
+
+fn list(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn sign(k: &SecretKey, digest: B256) -> (u8, U256, U256) {
+    let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(digest.0), k);
+    let (id, rs) = sig.serialize_compact();
+    let id = u8::try_from(i32::from(id)).unwrap();
+    (
+        id,
+        U256::from_be_slice(&rs[..32]),
+        U256::from_be_slice(&rs[32..]),
+    )
+}
+
+/// An EIP-155 transfer at 2 gwei; `signed: false` carries a signature that recovers no funded sender.
+fn legacy(k: &SecretKey, nonce: u64, signed: bool) -> Vec<u8> {
+    legacy_gas(k, nonce, signed, 21_000)
+}
+
+fn legacy_gas(k: &SecretKey, nonce: u64, signed: bool, gas: u64) -> Vec<u8> {
+    legacy_priced(k, nonce, signed, gas, 2 * GWEI)
+}
+
+fn legacy_priced(k: &SecretKey, nonce: u64, signed: bool, gas: u64, price: u64) -> Vec<u8> {
+    let fields = |v: u64, r: U256, s: U256| {
+        let mut p = vec![];
+        nonce.encode(&mut p);
+        price.encode(&mut p);
+        gas.encode(&mut p);
+        Address::repeat_byte(1).encode(&mut p);
+        U256::from(1).encode(&mut p);
+        Bytes::new().encode(&mut p);
+        v.encode(&mut p);
+        r.encode(&mut p);
+        s.encode(&mut p);
+        list(&p)
+    };
+    if !signed {
+        return fields(35 + 2 * CHAIN, U256::from(1), U256::from(1));
+    }
+    let (id, r, s) = sign(k, keccak256(fields(CHAIN, U256::ZERO, U256::ZERO)));
+    fields(35 + 2 * CHAIN + u64::from(id), r, s)
+}
+
+/// A type-3 transaction with one zero blob in the v0 network wrapper (its commitment and proof
+/// are the point at infinity).
+fn blob_tx(k: &SecretKey) -> Vec<u8> {
+    let mut inf = vec![0u8; 48];
+    inf[0] = 0xc0;
+    let vh = xone_evm::kzg::versioned_hash(&inf);
+    let body = |sig: Option<(u8, U256, U256)>| {
+        let mut p = vec![];
+        CHAIN.encode(&mut p);
+        0u64.encode(&mut p);
+        (2 * GWEI).encode(&mut p);
+        (3 * GWEI).encode(&mut p);
+        21_000u64.encode(&mut p);
+        Address::repeat_byte(1).encode(&mut p);
+        U256::ZERO.encode(&mut p);
+        Bytes::new().encode(&mut p);
+        p.push(0xc0); // empty access list
+        10u64.encode(&mut p);
+        vec![vh].encode(&mut p);
+        if let Some((y, r, s)) = sig {
+            y.encode(&mut p);
+            r.encode(&mut p);
+            s.encode(&mut p);
+        }
+        list(&p)
+    };
+    let mut pre = vec![3u8];
+    pre.extend(body(None));
+    let payload = body(Some(sign(k, keccak256(&pre))));
+    let mut w = payload;
+    vec![Bytes::from(vec![0u8; 131_072])].encode(&mut w);
+    vec![Bytes::from(inf.clone())].encode(&mut w);
+    vec![Bytes::from(inf)].encode(&mut w);
+    let mut out = vec![3u8];
+    out.extend(list(&w));
+    out
+}
+
+fn genesis(funded: &[Address], max_blobs: u64) -> String {
+    let alloc: Vec<String> = funded
+        .iter()
+        .map(|a| format!("\"{a:?}\": {{\"balance\": \"0x3635c9adc5dea00000\"}}"))
+        .collect();
+    format!(
+        r#"{{"config": {{"chainId": {CHAIN}, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
+        "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0,
+        "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0, "mergeNetsplitBlock": 0,
+        "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true, "shanghaiTime": 0,
+        "cancunTime": 0, "blobSchedule": {{"cancun": {{"target": 1, "max": {max_blobs},
+        "baseFeeUpdateFraction": 3338477}}}}}},
+        "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0", "nonce": "0x0",
+        "baseFeePerGas": "0x3b9aca00",
+        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "coinbase": "0x0000000000000000000000000000000000000000",
+        "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "extraData": "0x", "alloc": {{{}}}}}"#,
+        alloc.join(",")
+    )
+}
+
+fn rpc_chain(
+    tag: &str,
+    spec: xone_chainspec::ChainSpec,
+    g: &xone_chainspec::Genesis,
+) -> EngineBuilder {
+    let dir = std::env::temp_dir().join(format!("xone-builder-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core = Arc::new(Core::open(spec, g, &dir.join("xone"), 0).unwrap());
+    EngineBuilder::new(
+        core.clone(),
+        Arc::new(PoolShared::new(core).unwrap()),
+        super::super::producer::GasTargets::new(60_000_000, None),
+        Bytes::from_static(b"xone-test"),
+    )
+}
+
+fn eth_chain(tag: &str, funded: &[Address], max_blobs: u64) -> EngineBuilder {
+    let json = genesis(funded, max_blobs);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    assert!(spec.ethereum_rules);
+    rpc_chain(
+        tag,
+        spec,
+        &xone_chainspec::Genesis::from_json(&json).unwrap(),
+    )
+}
+
+fn attrs() -> EngineAttrs {
+    attrs_at(12)
+}
+
+fn attrs_at(timestamp: u64) -> EngineAttrs {
+    let mut p = vec![];
+    7u64.encode(&mut p);
+    9u64.encode(&mut p);
+    Address::repeat_byte(0x77).encode(&mut p);
+    5u64.encode(&mut p);
+    let w = list(&p);
+    EngineAttrs {
+        timestamp,
+        prev_randao: B256::repeat_byte(2),
+        suggested_fee_recipient: FEE_TO,
+        withdrawals: Some(vec![Bytes::from(w)]),
+        parent_beacon_root: Some(B256::repeat_byte(3)),
+        slot_number: None,
+        target_gas_limit: None,
+        inclusion_list: None,
+    }
+}
+
+/// Fails on main: the unsigned transaction made `forkchoiceUpdated` return a server error.
+#[test]
+fn one_bad_pool_tx_is_skipped_and_the_payload_is_valid() {
+    let (good, a) = key(1);
+    let (_, c) = key(3);
+    let st = eth_chain("bad-tx", &[a, c], 6);
+    let imp = Arc::new(crate::impersonate::Impersonation::new());
+    imp.start(c).unwrap();
+    st.pool.set_impersonation(imp);
+    let ok = legacy(&good, 0, true);
+    st.pool.add_raws(&[&ok])[0].as_ref().unwrap();
+    let bad = legacy(&good, 0, false);
+    st.pool.add_impersonated(c, &bad).unwrap();
+    // since #2270 an impersonated transaction executes as its sender; point this one at an
+    // unfunded account, so the execution refuses it as a bad pool transaction
+    xone_executor::dev_patch::impersonate(
+        xone_executor::tx::legacy_sighash(&bad).unwrap(),
+        Address::repeat_byte(0xee),
+    );
+    assert_eq!(st.pool.pending_count(), 2);
+
+    let genesis = st.core.head().1;
+    let (_, b) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(b.transactions, vec![Bytes::from(ok)]);
+    let h = &b.header;
+    assert_eq!(h.coinbase, FEE_TO);
+    assert_eq!(h.extra_data, Bytes::from_static(b"xone-test"));
+    assert_eq!(h.gas_used, 21_000);
+    // one parent/1024 step toward --miner.gaslimit (60M) from 30M
+    assert_eq!(h.gas_limit, 30_000_000 + 30_000_000 / 1024 - 1);
+    assert_eq!(b.withdrawals, attrs().withdrawals);
+    assert_eq!(
+        h.withdrawals_hash,
+        Some(alloy_trie::root::ordered_trie_root_encoded(
+            &attrs().withdrawals.unwrap()
+        ))
+    );
+    // blockValue: the tip over the base fee times the gas used
+    let base = h.base_fee.unwrap();
+    assert_eq!(
+        b.block_value,
+        (U256::from(2 * GWEI) - base) * U256::from(21_000)
+    );
+    assert!(b.blobs_bundle.blobs.is_empty());
+}
+
+/// #2086 phase 2 (EIP-7805): a listed transaction that is valid after the body is in the payload;
+/// one that is not (wrong nonce, unfunded sender, more gas than the block has, junk bytes, a
+/// transaction the body has already) is not, and the payload stays valid.
+#[test]
+fn the_payload_includes_the_listed_transactions_that_are_valid_after_it() {
+    let (ka, a) = key(1);
+    let (kb, b) = key(2);
+    let (kc, _unfunded) = key(3);
+    let (kd, d) = key(4);
+    let st = eth_chain("il", &[a, b, d], 6);
+    let pooled = legacy(&ka, 0, true);
+    st.pool.add_raws(&[&pooled])[0].as_ref().unwrap();
+    let want = legacy(&kb, 0, true);
+    let list = vec![
+        Bytes::from(want.clone()),
+        Bytes::from(pooled.clone()),
+        Bytes::from(legacy(&kc, 0, true)),
+        Bytes::from(legacy(&kd, 5, true)),
+        Bytes::from(legacy_gas(&kd, 0, true, 40_000_000)),
+        Bytes::from_static(&[0xde, 0xad]),
+        Bytes::new(),
+    ];
+    let genesis = st.core.head().1;
+    let mut at = attrs();
+    at.inclusion_list = Some(list);
+    let (_, built) = engine_build_payload(&st, genesis, at).unwrap();
+    assert_eq!(
+        built.transactions,
+        vec![Bytes::from(pooled), Bytes::from(want)]
+    );
+    assert_eq!(built.header.gas_used, 42_000);
+    // without a list the body is the pool's
+    let (_, plain) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(plain.transactions.len(), 1);
+}
+
+/// A listed transaction of a sender whose earlier transaction the body holds is valid after it
+/// when its nonce follows, and so is the next listed one once that is in, whatever the list order;
+/// a gap in the nonces stops the chain.
+#[test]
+fn listed_transactions_of_one_sender_follow_the_nonce() {
+    let (ka, a) = key(1);
+    let st = eth_chain("il-nonce", &[a], 6);
+    let pooled = legacy(&ka, 0, true);
+    st.pool.add_raws(&[&pooled])[0].as_ref().unwrap();
+    let tx = |n| Bytes::from(legacy(&ka, n, true));
+    let mut at = attrs();
+    at.inclusion_list = Some(vec![tx(4), tx(2), tx(1)]);
+    let genesis = st.core.head().1;
+    let (_, built) = engine_build_payload(&st, genesis, at).unwrap();
+    assert_eq!(built.transactions, vec![Bytes::from(pooled), tx(1), tx(2)]);
+}
+
+/// Fails on main: the third blob went over the fork's max and the bundle was always empty.
+#[test]
+fn blob_txs_fill_the_bundle_up_to_the_fork_schedule_max() {
+    let keys: Vec<(SecretKey, Address)> = (11..14).map(key).collect();
+    let st = eth_chain("blobs", &keys.iter().map(|k| k.1).collect::<Vec<_>>(), 2);
+    for (k, _) in &keys {
+        st.pool.add_raws(&[&blob_tx(k)])[0].as_ref().unwrap();
+    }
+    let genesis = st.core.head().1;
+    let (_, b) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(b.transactions.len(), 2);
+    assert_eq!(b.header.blob_gas_used, Some(2 * 131_072));
+    let bb = &b.blobs_bundle;
+    assert_eq!(
+        (bb.blobs.len(), bb.commitments.len(), bb.proofs.len()),
+        (2, 2, 2)
+    );
+    assert_eq!(bb.blobs[0].len(), 131_072);
+}
+
+/// XDC is unchanged: an XDC-rules chain builds no Engine API payload.
+#[test]
+fn xdc_rules_build_no_engine_payload() {
+    let net = xone_chainspec::Network::Apothem;
+    let st = rpc_chain("xdc", net.spec(), &net.genesis().unwrap());
+    let genesis = st.core.head().1;
+    let e = engine_build_payload(&st, genesis, attrs()).unwrap_err();
+    assert_eq!(e.code, -32601);
+}
+
+/// Fails before the #485-style refill: three 14M-gas declarations fill a 30M block after two,
+/// though each uses 21000.
+#[test]
+fn the_gas_the_txs_did_not_use_is_filled() {
+    let keys: Vec<(SecretKey, Address)> = (21..24).map(key).collect();
+    let st = eth_chain("refill", &keys.iter().map(|k| k.1).collect::<Vec<_>>(), 6);
+    for (k, _) in &keys {
+        st.pool.add_raws(&[&legacy_gas(k, 0, true, 14_000_000)])[0]
+            .as_ref()
+            .unwrap();
+    }
+    let genesis = st.core.head().1;
+    let (_, b) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(b.transactions.len(), 3);
+    assert_eq!(b.header.gas_used, 3 * 21_000);
+}
+
+/// A tx that arrives after `forkchoiceUpdated` is in the payload `getPayload` returns; the
+/// delivered payload is not changed after; the same attributes give the same id.
+#[test]
+fn the_payload_is_rebuilt_until_get_payload() {
+    let (k, a) = key(31);
+    let st = eth_chain("rebuild", &[a], 6);
+    let genesis = st.core.head().1;
+    let id = st.start(genesis, attrs()).unwrap();
+    assert!(st.jobs()[&id].built.transactions.is_empty());
+    st.pool.add_raws(&[&legacy(&k, 0, true)])[0]
+        .as_ref()
+        .unwrap();
+    std::thread::sleep(REBUILD_EVERY * 3);
+    assert_eq!(st.start(genesis, attrs()).unwrap(), id);
+    let got = st.get(id).unwrap();
+    assert_eq!(got.transactions.len(), 1);
+    assert!(got.block_value > U256::ZERO);
+    st.pool.add_raws(&[&legacy(&k, 1, true)])[0]
+        .as_ref()
+        .unwrap();
+    std::thread::sleep(REBUILD_EVERY * 2);
+    assert_eq!(st.get(id).unwrap().transactions.len(), 1);
+}
+
+/// #2080: `targetGasLimit` of `PayloadAttributesV4` replaces the ceiling of the gas limit step.
+#[test]
+fn target_gas_limit_moves_the_built_gas_limit() {
+    let st = eth_chain("target-gas", &[], 6);
+    let genesis = st.core.head().1;
+    let parent = st.core.engine_header(genesis).unwrap().gas_limit;
+    let mut a = attrs();
+    a.target_gas_limit = Some(parent.saturating_mul(4));
+    let up = engine_build_payload(&st, genesis, a.clone()).unwrap().1;
+    assert!(up.header.gas_limit > parent);
+    a.target_gas_limit = Some(parent / 4);
+    let down = engine_build_payload(&st, genesis, a).unwrap().1;
+    assert!(down.header.gas_limit < parent);
+    // before Amsterdam the build carries no access list
+    assert!(up.block_access_list.is_none());
+}
+
+/// The payload map keeps at most PAYLOADS_KEPT payloads, the oldest out first.
+#[test]
+fn old_payloads_are_evicted() {
+    let st = eth_chain("evict", &[], 6);
+    let genesis = st.core.head().1;
+    let ids: Vec<[u8; 8]> = (0..=PAYLOADS_KEPT as u64)
+        .map(|i| st.start(genesis, attrs_at(12 + i)).unwrap())
+        .collect();
+    assert_eq!(st.jobs().len(), PAYLOADS_KEPT);
+    assert_eq!(st.get(ids[0]).unwrap_err().code, -38001);
+    assert!(st.get(ids[PAYLOADS_KEPT]).is_ok());
+}
+
+fn store(st: &EngineBuilder, b: &EngineBuilt) -> B256 {
+    let body = xone_consensus::verify::Body {
+        transactions: b.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b.withdrawals.clone(),
+    };
+    st.core
+        .engine_store_payload(b.header.clone(), body, super::super::core::now())
+        .unwrap();
+    b.header.hash()
+}
+
+/// #1595: a forkchoice switch away from a block gives its transactions back to the pool (the
+/// same `BranchDelta` as `Core::adopt`); before, they were in neither the pool nor the chain.
+#[test]
+fn a_forkchoice_reorg_offers_the_dropped_transactions_again() {
+    let (k, a) = key(41);
+    let st = eth_chain("fcu-reorg", &[a], 6);
+    let genesis = st.core.head().1;
+    // the other branch first, while the pool is empty
+    let (_, other) = engine_build_payload(&st, genesis, attrs_at(13)).unwrap();
+    assert!(other.transactions.is_empty());
+    let other = store(&st, &other);
+    let tx = legacy(&k, 0, true);
+    st.pool.add_raws(&[&tx])[0].as_ref().unwrap();
+    let (_, ours) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(ours.transactions, vec![Bytes::from(tx.clone())]);
+    let ours = store(&st, &ours);
+    st.core
+        .engine_set_canonical(ours, super::super::core::now())
+        .unwrap();
+    assert_eq!(st.core.head().1, ours);
+    let _ = st.core.take_branch();
+
+    st.core
+        .engine_set_canonical(other, super::super::core::now())
+        .unwrap();
+    assert_eq!(st.core.head().1, other);
+    let delta = st.core.take_branch().expect("a branch delta for the pool");
+    assert_eq!(delta.discarded, vec![Bytes::from(tx)]);
+    assert!(delta.included.is_empty());
+    assert_eq!(delta.head, other);
+    assert_eq!(delta.depth, 0);
+}
+
+/// #1518: the pool at a clean stop and the pool of the node started again on the same datadir.
+fn restart(tag: &str, funded: &[Address]) -> impl Fn() -> (Arc<Core>, PoolShared) {
+    let dir = std::env::temp_dir().join(format!("xone-restart-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let json = genesis(funded, 6);
+    move || {
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+        let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+        let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+        let pool = PoolShared::new(core.clone()).unwrap();
+        (core, pool)
+    }
+}
+
+/// Fails on main: the pool starts empty after a stop (RPC-submitted funded tx is lost).
+#[test]
+fn an_rpc_submitted_tx_is_pending_again_after_a_restart() {
+    let (k, a) = key(1);
+    let open = restart("rpc", &[a]);
+    let raw = legacy(&k, 0, true);
+    let hash = {
+        let (_c, pool) = open();
+        let h = pool.add_raw(&raw).unwrap(); // the eth_sendRawTransaction path
+        assert_eq!(pool.pending_count(), 1);
+        assert_eq!(pool.backup().unwrap().unwrap(), 1);
+        h
+    }; // stop: the node and its store are dropped
+    let (_c, pool) = open();
+    assert_eq!(pool.pending_count(), 0, "a fresh pool is empty");
+    assert_eq!(pool.restore().unwrap().unwrap(), (1, 1));
+    assert_eq!(pool.pending_count(), 1);
+    assert_eq!(
+        pool.pending_raws(0, false).1.get(&hash),
+        Some(&Bytes::from(raw))
+    );
+}
+
+fn locals_cfg(dir: &std::path::Path) -> crate::services::pool::LocalCfg {
+    crate::services::pool::LocalCfg {
+        senders: vec![],
+        journal: Some(dir.join("txpool-locals.bin")),
+        rejournal_secs: 3600,
+    }
+}
+
+/// #2297: a local RPC submission is offered again when the pool loses it, and comes back from the
+/// journal after a restart.
+#[test]
+fn a_local_submission_comes_back_after_a_drop_and_from_the_journal() {
+    let (k, a) = key(1);
+    let open = restart("locals", &[a]);
+    let raw = legacy(&k, 0, true);
+    let hash = {
+        let (c, pool) = open();
+        pool.set_locals(locals_cfg(&c.dir));
+        let h = pool.add_raw(&raw).unwrap();
+        assert_eq!(pool.locals_tracked(), 1);
+        // the pool loses it (a reorg or an eviction): the next head adds it back
+        assert!(pool.remove_pending(h).unwrap());
+        assert_eq!(pool.pending_count(), 0);
+        assert_eq!(pool.resubmit_locals(), 1);
+        assert_eq!(pool.pending_count(), 1);
+        assert_eq!(pool.resubmit_locals(), 0, "held: nothing to do");
+        h
+    };
+    let (c, pool) = open();
+    pool.set_locals(locals_cfg(&c.dir));
+    assert_eq!(pool.load_journal().unwrap().unwrap(), (1, 1));
+    assert_eq!(pool.pending_count(), 1);
+    assert!(pool.pending_raws(0, false).1.contains_key(&hash));
+    assert_eq!(pool.locals_tracked(), 1);
+}
+
+/// #2297: `--txpool.nolocals` (no `set_locals`) keeps the behaviour before it.
+#[test]
+fn without_locals_nothing_is_tracked_or_journaled() {
+    let (k, a) = key(1);
+    let open = restart("nolocals", &[a]);
+    let (c, pool) = open();
+    pool.add_raw(&legacy(&k, 0, true)).unwrap();
+    assert_eq!(pool.locals_tracked(), 0);
+    assert_eq!(pool.resubmit_locals(), 0);
+    assert!(pool.load_journal().is_none() && pool.rejournal().is_none());
+    assert!(!c.dir.join("txpool-locals.bin").exists());
+}
+
+#[test]
+fn a_backup_older_than_the_pool_lifetime_is_not_restored() {
+    let (k, a) = key(1);
+    let open = restart("expired", &[a]);
+    {
+        let (_c, pool) = open();
+        pool.add_raw(&legacy(&k, 0, true)).unwrap();
+        pool.backup().unwrap().unwrap();
+    }
+    // age the file: the write time is bytes 4..12
+    let f = open().0.dir.join(super::super::pool_backup::FILE);
+    let mut b = std::fs::read(&f).unwrap();
+    b[4..12].copy_from_slice(&(crate::services::core::now() - 3 * 60 * 60 - 1).to_be_bytes());
+    std::fs::write(&f, b).unwrap();
+    let (_c, pool) = open();
+    assert_eq!(pool.restore().unwrap().unwrap(), (1, 0));
+    assert_eq!(pool.pending_count(), 0);
+}
+
+#[test]
+fn a_size_capped_backup_keeps_the_highest_tip() {
+    let ((k1, a), (k2, b)) = (key(1), key(2));
+    let open = restart("cap", &[a, b]);
+    let (core, pool) = open();
+    let (lo, hi) = (
+        legacy_priced(&k1, 0, true, 21_000, 2 * GWEI),
+        legacy_priced(&k2, 0, true, 21_000, 9 * GWEI),
+    );
+    pool.add_raws(&[&lo, &hi]);
+    assert_eq!(pool.pending_count(), 2);
+    let one = 12 + 4 + hi.len();
+    assert_eq!(pool.backup_capped(one).unwrap().unwrap(), 1);
+    let (_, raws) =
+        super::super::pool_backup::load(&core.dir.join(super::super::pool_backup::FILE)).unwrap();
+    assert_eq!(raws, vec![Bytes::from(hi)]);
+}
+
+/// #1512: `xone_txpool_dropped_total`: an admission refusal counts as `rejected` ("already known"
+/// does not), and a replacement by a higher price counts as `replaced`.
+#[test]
+fn pool_drops_are_counted_per_reason() {
+    let (k, a) = key(43);
+    let st = eth_chain("pool-drops", &[a], 6);
+    let first = legacy_priced(&k, 0, true, 21_000, 2 * GWEI);
+    st.pool.add_raws(&[&first])[0].as_ref().unwrap();
+    assert_eq!(st.pool.drops.get(), [0, 0, 0, 0]);
+    assert!(st.pool.add_raws(&[&first])[0].is_err(), "already known");
+    assert_eq!(
+        st.pool.drops.get(),
+        [0, 0, 0, 0],
+        "already known is not a drop"
+    );
+    assert!(st.pool.add_raws(&[&[0x01u8, 0x02][..]])[0].is_err());
+    assert_eq!(st.pool.drops.get()[0], 1, "rejected");
+    let bump = legacy_priced(&k, 0, true, 21_000, 4 * GWEI);
+    st.pool.add_raws(&[&bump])[0].as_ref().unwrap();
+    assert_eq!(st.pool.drops.get()[1], 1, "replaced");
+}
+
+/// #1520: an extension attached to the node gets the import of a block as a range, and a
+/// forkchoice switch as the undo and redo of that height; its finished height persists.
+#[test]
+fn an_extension_follows_imports_and_forkchoice_switches() {
+    use crate::exex::Notification;
+    let st = eth_chain("exex", &[], 6);
+    let genesis = st.core.head().1;
+    let x = st.core.exex_register("idx").unwrap();
+    let (_, a) = engine_build_payload(&st, genesis, attrs_at(13)).unwrap();
+    let (_, b) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    let (a, b) = (store(&st, &a), store(&st, &b));
+    st.core
+        .engine_set_canonical(a, super::super::core::now())
+        .unwrap();
+    assert_eq!(
+        x.rx.try_recv().unwrap(),
+        Notification::Committed {
+            from: 1,
+            to: 1,
+            tip: a
+        }
+    );
+    x.finish(1, a).unwrap();
+    st.core
+        .engine_set_canonical(b, super::super::core::now())
+        .unwrap();
+    let got: Vec<Notification> = x.rx.try_iter().collect();
+    assert_eq!(
+        got,
+        vec![
+            Notification::Reverted { from: 1, to: 1 },
+            Notification::Committed {
+                from: 1,
+                to: 1,
+                tip: b
+            },
+        ]
+    );
+    // the switch pulled the finished height back below block 1
+    assert_eq!(st.core.exex.prune_limit(), Some(0));
+    let ledger = std::fs::read_to_string(st.core.dir.join("exex-finished")).unwrap();
+    assert!(ledger.starts_with("idx 0 "), "{ledger}");
+}
+
+/// #1463 (Hive "Inconsistent Head/Safe/Finalized in ForkchoiceState"): a payload on a side parent
+/// is kept (VALID or ACCEPTED), so its own child finds it and is not answered SYNCING.
+#[test]
+fn a_payload_on_a_side_parent_is_kept_for_its_child() {
+    let st = eth_chain("side-child", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, ours) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    let ours = store(&st, &ours);
+    st.core
+        .engine_set_canonical(ours, super::super::core::now())
+        .unwrap();
+    let (_, side1) = engine_build_payload(&st, genesis, attrs_at(13)).unwrap();
+    let side1 = store(&st, &side1);
+    assert_eq!(st.core.head().1, ours);
+    // the builder runs on the head's branch only: build block 2 on `ours` and re-parent it on
+    // `side1` (both parents are empty block 1s with the same gas limit, so the same base fee)
+    let (_, mut side2) = engine_build_payload(&st, ours, attrs_at(14)).unwrap();
+    side2.header.parent_hash = side1;
+    let side2_hash = side2.header.hash();
+    let body = xone_consensus::verify::Body {
+        transactions: side2.transactions.clone(),
+        uncles: vec![],
+        withdrawals: side2.withdrawals.clone(),
+    };
+    let out = st
+        .core
+        .engine_store_payload(side2.header.clone(), body, super::super::core::now());
+    assert!(out.is_ok(), "{out:?}");
+    assert!(st.core.engine_has_block(side2_hash));
+    assert_eq!(st.core.head().1, ours);
+}
+
+/// #1463 (Hive `Fork ID ... BlocksBeforePeering=1`): after `forkchoiceUpdated` moves the head,
+/// the Status a new peer receives names that head, not genesis.
+#[test]
+fn forkchoice_moves_the_head_the_status_names() {
+    let st = eth_chain("fcu-status", &[], 6);
+    let core = st.core.clone();
+    let genesis = core.head().1;
+    let (_, built) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    let block1 = store(&st, &built);
+    let rpc = RpcChain {
+        core: core.clone(),
+        progress: Arc::new(Progress::default()),
+        peers: xone_net::peers::Peers::new(
+            xone_net::peers::Config::new("fcu-status", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0,
+        pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
+        mining: super::super::producer::MiningCtl::new(None, Default::default()),
+        engine_choice: Mutex::new((None, None)),
+        engine_invalid: Mutex::new(InvalidTips::default()),
+        builder: st,
+    };
+    assert_ne!(rpc.peers.local_head().0, block1);
+    let (status, _) = rpc
+        .forkchoice_status(block1, B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { .. }), "{status:?}");
+    assert_eq!(rpc.peers.local_head().0, block1);
+}
+
+/// #1463 (Hive `In-Order Consecutive Payload Execution`, `NewPayload with Missing
+/// ForkchoiceUpdated`): payloads 1 and 2 sent with no `forkchoiceUpdated` between them are both
+/// executed; 2's parent is the side block 1, and its root comes through 1's diff, not ACCEPTED.
+#[test]
+fn consecutive_payloads_without_forkchoice_are_all_executed() {
+    let producer = eth_chain("in-order-a", &[], 6);
+    let genesis = producer.core.head().1;
+    let (_, b1) = engine_build_payload(&producer, genesis, attrs()).unwrap();
+    let h1 = store(&producer, &b1);
+    producer
+        .core
+        .engine_set_canonical(h1, super::super::core::now())
+        .unwrap();
+    let (_, b2) = engine_build_payload(&producer, h1, attrs_at(13)).unwrap();
+    let h2 = store(&producer, &b2);
+    producer
+        .core
+        .engine_set_canonical(h2, super::super::core::now())
+        .unwrap();
+    let (_, b3) = engine_build_payload(&producer, h2, attrs_at(14)).unwrap();
+
+    let follower = eth_chain("in-order-b", &[], 6);
+    assert_eq!(follower.core.head().1, genesis);
+    let body = |b: &EngineBuilt| xone_consensus::verify::Body {
+        transactions: b.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b.withdrawals.clone(),
+    };
+    for b in [&b1, &b2, &b3] {
+        let out = follower
+            .core
+            .engine_store_payload(b.header.clone(), body(b), super::super::core::now())
+            .unwrap();
+        assert!(
+            !matches!(out, xone_sync::chain::insert::Outcome::Stateless),
+            "block {} kept without execution",
+            b.header.number
+        );
+    }
+    assert_eq!(
+        follower.core.head().1,
+        genesis,
+        "newPayload does not move the head"
+    );
+    // Hive `In-Order`: forkchoice to 2, then to its child 3 (one step at a time, as the
+    // CL does); the second step was refused with "no V1 snapshot of block 2 in memory"
+    follower
+        .core
+        .engine_set_canonical(h2, super::super::core::now())
+        .unwrap();
+    assert_eq!(follower.core.head().1, h2);
+    follower
+        .core
+        .engine_set_canonical(b3.header.hash(), super::super::core::now())
+        .unwrap();
+    assert_eq!(follower.core.head().1, b3.header.hash());
+    // and back to 1 (a re-org under Ethereum rules needs no XDPoS V1 snapshot)
+    follower
+        .core
+        .engine_set_canonical(h1, super::super::core::now())
+        .unwrap();
+    assert_eq!(follower.core.head().1, h1);
+    // and forward again to the blocks that re-org took off: they are still stored
+    follower
+        .core
+        .engine_set_canonical(b3.header.hash(), super::super::core::now())
+        .unwrap();
+    assert_eq!(follower.core.head().1, b3.header.hash());
+}
+
+/// #1463 (Hive `Invalid NewPayload, Number, Syncing=False`): a payload whose parent is known but
+/// whose number does not follow it is INVALID with the parent as latest valid, not SYNCING.
+#[test]
+fn a_wrong_number_on_a_known_parent_is_invalid() {
+    let st = eth_chain("bad-number", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, mut b1) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    b1.header.number = 2;
+    let body = xone_consensus::verify::Body {
+        transactions: b1.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b1.withdrawals.clone(),
+    };
+    let err = st
+        .core
+        .engine_store_payload(b1.header.clone(), body, super::super::core::now())
+        .unwrap_err();
+    match engine_insert_status(&st.core, genesis, &err).unwrap() {
+        EngineStatus::Invalid { latest_valid, .. } => assert_eq!(latest_valid, Some(genesis)),
+        other => panic!("{other:?}"),
+    }
+    // an unknown parent is still SYNCING
+    let (_, mut b2) = engine_build_payload(&st, genesis, attrs_at(13)).unwrap();
+    b2.header.parent_hash = B256::repeat_byte(5);
+    let body = xone_consensus::verify::Body {
+        transactions: b2.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b2.withdrawals.clone(),
+    };
+    let err = st
+        .core
+        .engine_store_payload(b2.header.clone(), body, super::super::core::now())
+        .unwrap_err();
+    assert!(matches!(
+        engine_insert_status(&st.core, B256::repeat_byte(5), &err),
+        Ok(EngineStatus::Syncing)
+    ));
+}
+
+/// #1509 (an era1 import of mainnet 0..=40959, then `export-era`): a disk-state datadir of an
+/// Ethereum chain reopens its head from the tables. It asked for an XDPoS V1 signer snapshot
+/// first ("V1 snapshot of block N: the epoch is zero") and replayed the blocks instead.
+#[test]
+fn an_ethereum_disk_datadir_reopens_its_head_without_replay() {
+    let json = genesis(&[], 6);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-eth-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let open =
+        || Core::open_full(spec.clone(), &g, &dir.join("xone"), 2, false, false, true).unwrap();
+    let head = {
+        let core = Arc::new(open());
+        let st = EngineBuilder::new(
+            core.clone(),
+            Arc::new(PoolShared::new(core.clone()).unwrap()),
+            super::super::producer::GasTargets::new(60_000_000, None),
+            Bytes::from_static(b"xone-test"),
+        );
+        let mut parent = core.head().1;
+        for i in 0..5u64 {
+            let (_, b) = engine_build_payload(&st, parent, attrs_at(12 + i)).unwrap();
+            parent = store(&st, &b);
+            core.engine_set_canonical(parent, super::super::core::now())
+                .unwrap();
+        }
+        core.head()
+    };
+    let core = open();
+    assert_eq!(core.head(), head);
+    assert_eq!(core.evm_replayed, 0, "the head reopened from the tables");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A contract in the genesis alloc with two slots, so the anchored state carries storage and code.
+const STORE_AT: Address = Address::repeat_byte(0x5a);
+
+fn genesis_with_storage(funded: &[Address]) -> String {
+    let json = genesis(funded, 6);
+    let contract = format!(
+        "\"{STORE_AT:?}\": {{\"balance\": \"0x1\", \"code\": \"0x600160005500\", \"storage\": {{\"0x01\": \"0x2a\", \"0x02\": \"0x0100\"}}}}"
+    );
+    let at = json.rfind("\"alloc\": {").unwrap() + "\"alloc\": {".len();
+    let sep = if funded.is_empty() { "" } else { "," };
+    format!("{}{contract}{sep}{}", &json[..at], &json[at..])
+}
+
+/// #1496/#1509, the shared fixture: an Ethereum chain of `n` blocks built through the Engine API
+/// (a transfer in the first). Memory state: a disk-state store copies no rows out.
+fn eth_disk_chain(tag: &str, n: u64) -> (Arc<Core>, String, Vec<EngineBuilt>) {
+    let (k, a) = key(1);
+    let json = genesis_with_storage(&[a]);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-anchor-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core =
+        Arc::new(Core::open_full(spec, &g, &dir.join("xone"), 2, false, false, false).unwrap());
+    let st = EngineBuilder::new(
+        core.clone(),
+        Arc::new(PoolShared::new(core.clone()).unwrap()),
+        super::super::producer::GasTargets::new(60_000_000, None),
+        Bytes::from_static(b"xone-test"),
+    );
+    let mut parent = core.head().1;
+    let mut built = vec![];
+    for i in 0..n {
+        if i == 0 {
+            st.pool.add_raws(&[&legacy(&k, 0, true)])[0]
+                .as_ref()
+                .unwrap();
+        }
+        let (_, b) = engine_build_payload(&st, parent, attrs_at(12 + i)).unwrap();
+        assert_eq!(b.transactions.len(), usize::from(i == 0));
+        parent = store(&st, &b);
+        core.engine_set_canonical(parent, super::super::core::now())
+            .unwrap();
+        built.push(b);
+    }
+    (core, json, built)
+}
+
+/// #1496/#1509, the shared step: a fresh Ethereum datadir anchored at `pivot` of `src`, from the
+/// state rows, codes, block and receipts `src` holds there (what snap/1 or a state dump gives).
+/// It opens as a minimal datadir, as after `--syncmode snap`: nothing below the pivot.
+fn anchored_copy(src: &Core, json: &str, pivot: B256, tag: &str) -> (Core, std::path::PathBuf) {
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(json).unwrap();
+    let header = src.engine_header(pivot).unwrap();
+    let rows = src.chain.with_store(|s| s.state_rows(pivot)).unwrap();
+    let codes = rows
+        .accounts
+        .iter()
+        .filter(|(_, x)| x.code_hash != alloy_primitives::KECCAK256_EMPTY)
+        .map(|(_, x)| (x.code_hash, src.code(x.code_hash).unwrap()))
+        .collect();
+    let (body, receipts) = src.records(header.number, pivot).unwrap();
+    let p = crate::eth_install::EthPivot {
+        window: vec![header.clone()],
+        record: xone_sync::store::Record {
+            block: xone_sync::store::Block::new(header, body),
+            receipts,
+            diff: Default::default(),
+            aux: Bytes::new(),
+        },
+        rows,
+        preimages: vec![],
+        codes,
+        td: U256::ZERO,
+    };
+    let dir = std::env::temp_dir().join(format!("xone-anchored-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::eth_install::install_eth(&dir.join("xone"), &spec, true, p, super::super::core::now())
+        .unwrap();
+    let core = Core::open_full(spec, &g, &dir.join("xone"), 2, true, false, true).unwrap();
+    (core, dir)
+}
+
+fn body_of(b: &EngineBuilt) -> xone_consensus::verify::Body {
+    xone_consensus::verify::Body {
+        transactions: b.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b.withdrawals.clone(),
+    }
+}
+
+/// #1496 (4a): the hand-off from an anchored Ethereum datadir to the Engine API. The datadir
+/// opens at the pivot with no replay, and the next payloads execute on the installed state and
+/// become canonical with the same hashes (so the same state roots) as on the source chain.
+#[test]
+fn an_anchored_ethereum_datadir_executes_the_next_payloads() {
+    let (src, json, built) = eth_disk_chain("handoff", 5);
+    let pivot = built[2].header.hash();
+    let (dst, dir) = anchored_copy(&src, &json, pivot, "handoff");
+    assert_eq!(dst.head(), (3, pivot), "the datadir opens at the pivot");
+    assert_eq!(dst.evm_replayed, 0);
+    assert_eq!(
+        dst.code(keccak256([0x60, 0x01, 0x60, 0x00, 0x55, 0x00])),
+        Some(Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]))
+    );
+    for b in &built[3..] {
+        let out = dst
+            .engine_store_payload(b.header.clone(), body_of(b), super::super::core::now())
+            .unwrap();
+        assert!(
+            !matches!(out, xone_sync::chain::insert::Outcome::Stateless),
+            "block {} kept without execution",
+            b.header.number
+        );
+        dst.engine_set_canonical(b.header.hash(), super::super::core::now())
+            .unwrap();
+    }
+    assert_eq!(dst.head(), src.head());
+    drop(dst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1509: `xone init-state` reads a JSONL dump (by address with storage, or by hashed key), checks
+/// its root against the block, and installs it; a dump whose root differs is refused.
+#[test]
+fn init_state_installs_a_jsonl_dump_at_its_block() {
+    let (src, json, built) = eth_disk_chain("initstate", 3);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let pivot = built[1].header.hash();
+    let rows = src.chain.with_store(|s| s.state_rows(pivot)).unwrap();
+    let mut dump = format!("{{\"root\": \"{:?}\"}}\n", built[1].header.state_root);
+    for (h, x) in &rows.accounts {
+        let bal = U256::from_be_slice(&x.balance.to_be_bytes());
+        if *h == keccak256(STORE_AT) {
+            dump.push_str(&format!(
+                "{{\"address\": \"{STORE_AT:?}\", \"balance\": \"{bal}\", \"nonce\": {}, \"code\": \"0x600160005500\", \"storage\": {{\"0x01\": \"2a\", \"0x0000000000000000000000000000000000000000000000000000000000000002\": \"0x0100\"}}}}\n",
+                x.nonce
+            ));
+        } else {
+            assert!(rows.storage.iter().all(|(a, _, _)| a != h));
+            dump.push_str(&format!(
+                "{{\"key\": \"{h:?}\", \"balance\": \"0x{bal:x}\", \"nonce\": {}}}\n",
+                x.nonce
+            ));
+        }
+    }
+    let (body, receipts) = src.records(2, pivot).unwrap();
+    let block = xone_sync::export::encode_block(&built[1].header, &body);
+    let mut rec = vec![];
+    alloy_rlp::encode_list::<Bytes, Bytes>(&receipts, &mut rec);
+
+    let d = crate::eth_install::read_state_dump(dump.as_bytes()).unwrap();
+    let p = crate::eth_install::init_state_pivot(&spec, d, &block, Some(&rec)).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-init-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::eth_install::install_eth(&dir.join("xone"), &spec, true, p, 0).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let dst = Core::open_full(spec.clone(), &g, &dir.join("xone"), 2, true, false, true).unwrap();
+    assert_eq!(dst.head(), (2, pivot));
+    let b = &built[2];
+    dst.engine_store_payload(b.header.clone(), body_of(b), super::super::core::now())
+        .unwrap();
+    dst.engine_set_canonical(b.header.hash(), super::super::core::now())
+        .unwrap();
+    assert_eq!(dst.head(), src.head());
+    drop(dst);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // one balance off: the root check refuses it before anything is written
+    let bad = dump.replacen("\"nonce\": 0}", "\"nonce\": 7}", 1);
+    assert_ne!(bad, dump);
+    let d = crate::eth_install::read_state_dump(bad.as_bytes()).unwrap();
+    let p = crate::eth_install::init_state_pivot(&spec, d, &block, Some(&rec)).unwrap();
+    let e = crate::eth_install::install_eth(&dir.join("xone"), &spec, true, p, 0).unwrap_err();
+    assert!(e.to_string().contains("root"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+    // the dump names another root than the block
+    let other = dump.replacen(
+        &format!("{:?}", built[1].header.state_root),
+        &format!("{:?}", B256::repeat_byte(9)),
+        1,
+    );
+    let d = crate::eth_install::read_state_dump(other.as_bytes()).unwrap();
+    assert!(crate::eth_install::init_state_pivot(&spec, d, &block, Some(&rec)).is_err());
+}
+
+#[test]
+fn a_state_dump_line_that_repeats_an_account_is_refused() {
+    let a = format!("{{\"address\": \"{STORE_AT:?}\", \"balance\": \"1\", \"nonce\": 0}}");
+    let dump = format!("{{\"root\": \"{:?}\"}}\n{a}\n{a}\n", B256::ZERO);
+    let e = crate::eth_install::read_state_dump(dump.as_bytes())
+        .err()
+        .unwrap();
+    assert!(e.contains("line 3") && e.contains("repeated"), "{e}");
+    assert!(crate::eth_install::read_state_dump(&b"{\"x\": 1}\n"[..]).is_err());
+}
+
+/// #1496 (3), the Ethereum-rules snap testkit case: the state of an Ethereum pivot is served by
+/// the real snap/1 server and downloaded by the real client (in process, `Loopback`), its rows go
+/// through the install that `--syncmode snap --snap.beacon` uses, and the anchored datadir then
+/// executes the next Engine API payloads to the source head.
+#[test]
+fn an_ethereum_state_synced_over_snap_installs_and_follows() {
+    use xone_state::FlatWrite;
+    let (src, json, built) = eth_disk_chain("snap-eth", 4);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let pivot = built[1].header.clone();
+    let rows = src
+        .chain
+        .with_store(|s| s.state_rows(pivot.hash()))
+        .unwrap();
+    let mut flat = xone_state::MemFlat::default();
+    let mut codes = std::collections::BTreeMap::new();
+    for (h, x) in &rows.accounts {
+        if x.code_hash != alloy_primitives::KECCAK256_EMPTY {
+            codes.insert(x.code_hash, src.code(x.code_hash).unwrap());
+        }
+        flat.set_hashed_account(*h, Some(x.clone()));
+    }
+    for (a, k, v) in &rows.storage {
+        flat.set_hashed_slot(*a, *k, *v);
+    }
+    let server = xone_snap::server::Server::new(
+        xone_snap::server::Snapshot::from_flat(&flat, codes),
+        xone_snap::server::Limits::default(),
+    );
+    assert_eq!(server.snapshot().root(), pivot.state_root);
+    let mut peer = xone_snap::testkit::Loopback::new(server);
+    let mut st = xone_snap::client::StateStore::new(pivot.state_root);
+    xone_snap::client::sync(&mut st, &mut peer, &xone_snap::client::Config::default()).unwrap();
+    assert_eq!(st.progress.verified, Some(pivot.state_root));
+    assert!(!st.storage.is_empty() && !st.codes.is_empty());
+
+    let (body, receipts) = src.records(pivot.number, pivot.hash()).unwrap();
+    let codes = st.codes.clone();
+    let p = crate::eth_install::EthPivot {
+        window: vec![pivot.clone()],
+        record: xone_sync::store::Record {
+            block: xone_sync::store::Block::new(pivot.clone(), body),
+            receipts,
+            diff: Default::default(),
+            aux: Bytes::new(),
+        },
+        rows: super::super::snapsync::rows_of(&mut st),
+        preimages: vec![],
+        codes,
+        td: U256::ZERO,
+    };
+    let dir = std::env::temp_dir().join(format!("xone-snap-eth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::eth_install::install_eth(&dir.join("xone"), &spec, true, p, 0).unwrap();
+    let dst = Core::open_full(spec, &g, &dir.join("xone"), 2, true, false, true).unwrap();
+    assert_eq!(dst.head(), (2, pivot.hash()));
+    for b in &built[2..] {
+        dst.engine_store_payload(b.header.clone(), body_of(b), super::super::core::now())
+            .unwrap();
+        dst.engine_set_canonical(b.header.hash(), super::super::core::now())
+            .unwrap();
+    }
+    assert_eq!(dst.head(), src.head());
+    drop(dst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1496 (3): the Ethereum-rules snap case under the faults of a long download. The peer drops
+/// mid-way (kill), the store resumes, the pivot moves to the next block (re-pivot, `set_root`),
+/// the heal pass repairs what changed, and the state of the NEW pivot verifies to its root.
+#[test]
+fn an_ethereum_snap_survives_a_kill_and_a_repivot() {
+    use xone_state::FlatWrite;
+    let (src, _json, built) = eth_disk_chain("snap-eth-repivot", 4);
+    let serve = |hash| {
+        let rows = src.chain.with_store(|s| s.state_rows(hash)).unwrap();
+        let mut flat = xone_state::MemFlat::default();
+        let mut codes = std::collections::BTreeMap::new();
+        for (h, x) in &rows.accounts {
+            if x.code_hash != alloy_primitives::KECCAK256_EMPTY {
+                codes.insert(x.code_hash, src.code(x.code_hash).unwrap());
+            }
+            flat.set_hashed_account(*h, Some(x.clone()));
+        }
+        for (a, k, v) in &rows.storage {
+            flat.set_hashed_slot(*a, *k, *v);
+        }
+        xone_snap::server::Server::new(
+            xone_snap::server::Snapshot::from_flat(&flat, codes),
+            xone_snap::server::Limits::default(),
+        )
+    };
+    let (old, new) = (built[1].header.clone(), built[2].header.clone());
+    let cfg = xone_snap::client::Config::default();
+    let mut st = xone_snap::client::StateStore::new(old.state_root);
+    // kill: the peer goes away after its first answer
+    let mut first = xone_snap::testkit::Loopback::new(serve(old.hash()));
+    first.budget = Some(1);
+    assert!(xone_snap::client::sync(&mut st, &mut first, &cfg).is_err());
+    // resume on the same store, then re-pivot to the next block's root and heal
+    st.set_root(new.state_root);
+    let mut second = xone_snap::testkit::Loopback::new(serve(new.hash()));
+    xone_snap::client::sync(&mut st, &mut second, &cfg).unwrap();
+    assert_eq!(st.progress.verified, Some(new.state_root));
+}
+
+/// #2460 (node-host-4, 2026-11-22): an anchored Ethereum disk datadir with no usable state checkpoint
+/// (the only file was refused) reopens at its head from the tables and the stored headers. It
+/// refused to open: "an anchored datadir without a state checkpoint at or below its head", after
+/// "block 1 is missing from the store".
+#[test]
+fn an_anchored_disk_datadir_reopens_without_a_checkpoint() {
+    const RUN: usize = 20;
+    let (src, json, built) = eth_disk_chain("nockpt", 3 + RUN as u64);
+    let pivot = built[2].header.hash();
+    let (dst, dir) = anchored_copy(&src, &json, pivot, "nockpt");
+    for b in &built[3..] {
+        dst.engine_store_payload(b.header.clone(), body_of(b), super::super::core::now())
+            .unwrap();
+        dst.engine_set_canonical(b.header.hash(), super::super::core::now())
+            .unwrap();
+    }
+    let head = dst.head();
+    drop(dst);
+    let state = dir.join("xone").join("state");
+    for e in std::fs::read_dir(&state).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("ckpt-") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let dst = Core::open_full(spec, &g, &dir.join("xone"), 2, true, false, true)
+        .unwrap_or_else(|e| panic!("reopen without a checkpoint: {e}"));
+    assert_eq!(dst.head(), head);
+    assert_eq!(dst.evm_replayed, 0);
+    for b in &built[2..] {
+        assert!(
+            dst.engine_has_block(b.header.hash()),
+            "block {}",
+            b.header.number
+        );
+    }
+    drop(dst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2448 (Hive `Invalid Missing Ancestor Syncing ReOrg`): the backfill refuses block 3 of a run
+/// (wrong state root). `forkchoiceUpdated` to it, and `newPayload` of it, then answer INVALID with
+/// block 2 as latest valid; before, the refused block was never stored nor remembered, so the
+/// answer was SYNCING for ever.
+#[test]
+fn a_block_the_backfill_refuses_is_invalid_for_forkchoice_and_new_payload() {
+    let producer = eth_chain("refused-a", &[], 6);
+    let genesis = producer.core.head().1;
+    let (_, b1) = engine_build_payload(&producer, genesis, attrs()).unwrap();
+    let h1 = store(&producer, &b1);
+    producer
+        .core
+        .engine_set_canonical(h1, super::super::core::now())
+        .unwrap();
+    let (_, b2) = engine_build_payload(&producer, h1, attrs_at(13)).unwrap();
+    let h2 = store(&producer, &b2);
+    producer
+        .core
+        .engine_set_canonical(h2, super::super::core::now())
+        .unwrap();
+    let (_, mut b3) = engine_build_payload(&producer, h2, attrs_at(14)).unwrap();
+    b3.header.state_root = B256::repeat_byte(9);
+    let h3 = b3.header.hash();
+    let body = |b: &EngineBuilt| xone_consensus::verify::Body {
+        transactions: b.transactions.clone(),
+        uncles: vec![],
+        withdrawals: b.withdrawals.clone(),
+    };
+
+    let st = eth_chain("refused-b", &[], 6);
+    let core = st.core.clone();
+    assert_eq!(core.head().1, genesis);
+    let rpc = RpcChain {
+        core: core.clone(),
+        progress: Arc::new(Progress::default()),
+        peers: xone_net::peers::Peers::new(
+            xone_net::peers::Config::new("refused", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0,
+        pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
+        mining: super::super::producer::MiningCtl::new(None, Default::default()),
+        engine_choice: Mutex::new((None, None)),
+        engine_invalid: Mutex::new(InvalidTips::default()),
+        builder: st,
+    };
+    // the walk executes the run from genesis: 1 and 2 are good, 3 is refused
+    let run = vec![
+        (b1.header.clone(), body(&b1)),
+        (b2.header.clone(), body(&b2)),
+        (b3.header.clone(), body(&b3)),
+    ];
+    let err = crate::services::engine_sync::execute_run_for_test(&core, run).unwrap_err();
+    assert!(err.contains("state root"), "{err}");
+    let (status, _) = rpc
+        .forkchoice_status(h3, B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    match status {
+        EngineStatus::Invalid { latest_valid, .. } => assert_eq!(latest_valid, Some(h2)),
+        other => panic!("forkchoice to a refused block answered {other:?}"),
+    }
+}
+
+/// #2709: a store fault during newPayload is an error object, never INVALID; a refused block still
+/// is INVALID.
+#[test]
+fn a_store_fault_is_an_error_not_invalid() {
+    use xone_sync::chain::insert::InsertError;
+    let st = eth_chain("store-fault", &[], 6);
+    let genesis = st.core.head().1;
+    let fault = |error| super::super::core::CoreError::Insert { number: 1, error };
+    let err = fault(InsertError::Store(xone_sync::store::StoreError::Unwind(1)));
+    assert!(engine_insert_status(&st.core, genesis, &err).is_err());
+    let err = fault(InsertError::MissingRecord(genesis));
+    assert!(engine_insert_status(&st.core, genesis, &err).is_err());
+    let err = fault(InsertError::GasUsed {
+        header: 1,
+        executed: 2,
+    });
+    assert!(matches!(
+        engine_insert_status(&st.core, genesis, &err),
+        Ok(EngineStatus::Invalid { .. })
+    ));
+}
+
+/// #2709: a cached INVALID answer is dropped on the 128th hit, with its descendants, and the
+/// payload runs again (geth `invalidBlockHitEviction`).
+#[test]
+fn an_invalid_tip_is_evicted_after_128_hits() {
+    let mut tips = InvalidTips::default();
+    let (bad, child) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    tips.note(bad, None, "x".into());
+    assert!(tips.status_of(child, bad).is_some());
+    for _ in 0..126 {
+        assert!(tips.status_of(bad, B256::ZERO).is_some());
+    }
+    assert!(tips.status_of(bad, B256::ZERO).is_none());
+    assert!(tips.status_of(child, B256::ZERO).is_none());
+}
+
+/// #2710: a header without an execution record is held, not executed: newPayload must not answer
+/// VALID for it.
+#[test]
+fn a_header_without_a_record_is_not_executed() {
+    let st = eth_chain("not-executed", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, b1) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    let h1 = b1.header.hash();
+    st.core.hist.note_side(b1.header.clone());
+    assert!(st.core.engine_has_block(h1));
+    assert!(!st.core.engine_is_executed(h1));
+    store(&st, &b1);
+    assert!(st.core.engine_is_executed(h1));
+}
+
+fn rpc_of(st: EngineBuilder, tag: &str) -> RpcChain {
+    let core = st.core.clone();
+    RpcChain {
+        core: core.clone(),
+        progress: Arc::new(Progress::default()),
+        peers: xone_net::peers::Peers::new(
+            xone_net::peers::Config::new(tag, core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0,
+        pool: Arc::new(PoolShared::new(core).unwrap()),
+        mining: super::super::producer::MiningCtl::new(None, Default::default()),
+        engine_choice: Mutex::new((None, None)),
+        engine_invalid: Mutex::new(InvalidTips::default()),
+        builder: st,
+    }
+}
+
+/// Builds `n` canonical blocks on the head; returns their hashes.
+fn extend(st: &EngineBuilder, n: u64) -> Vec<B256> {
+    let mut out = vec![];
+    for i in 0..n {
+        let parent = st.core.head().1;
+        let (_, b) = engine_build_payload(st, parent, attrs_at(12 + i)).unwrap();
+        let h = store(st, &b);
+        st.core
+            .engine_set_canonical(h, super::super::core::now())
+            .unwrap();
+        out.push(h);
+    }
+    out
+}
+
+/// #2705: a canonical head below the finalized block changes nothing and starts no build; the
+/// finalized number never moves backward.
+#[test]
+fn forkchoice_below_finalized_is_a_no_op() {
+    let st = eth_chain("fcu-below-final", &[], 6);
+    let hs = extend(&st, 3);
+    let rpc = rpc_of(st, "fcu-below-final");
+    rpc.forkchoice_status(hs[2], B256::ZERO, hs[1], None)
+        .unwrap();
+    assert_eq!(rpc.finalized(), Some(2));
+    let (status, id) = rpc
+        .forkchoice_status(hs[0], B256::ZERO, B256::ZERO, Some(attrs_at(1000)))
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { latest_valid } if latest_valid == hs[0]));
+    assert!(id.is_none());
+    assert_eq!(rpc.core.head().1, hs[2]);
+    // an older finalized hash on a later call does not lower the number
+    rpc.forkchoice_status(hs[2], B256::ZERO, hs[0], None)
+        .unwrap();
+    assert_eq!(rpc.finalized(), Some(2));
+}
+
+/// #2706: a head known by its header only (its payload still runs) is SYNCING, never INVALID.
+#[test]
+fn forkchoice_to_a_head_without_a_record_is_syncing() {
+    let st = eth_chain("fcu-inflight", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, b1) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    st.core.hist.note_side(b1.header.clone());
+    let rpc = rpc_of(st, "fcu-inflight");
+    let (status, _) = rpc
+        .forkchoice_status(b1.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    assert_eq!(rpc.core.head().1, genesis);
+}
+
+/// #2706: a reorg deeper than the history window is -38006 and the head stays.
+#[test]
+fn a_reorg_beyond_the_window_is_too_deep() {
+    let st = eth_chain("fcu-too-deep", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, side) = engine_build_payload(&st, genesis, attrs_at(5)).unwrap();
+    let side = store(&st, &side);
+    let hs = extend(&st, 200);
+    let rpc = rpc_of(st, "fcu-too-deep");
+    let err = rpc
+        .forkchoice_status(side, B256::ZERO, B256::ZERO, None)
+        .unwrap_err();
+    assert_eq!(err.code, -38006);
+    assert_eq!(rpc.core.head().1, hs[199]);
+}
+
+/// #2711: forkchoiceUpdated waits for the engine lock that newPayload holds.
+#[test]
+fn forkchoice_waits_for_the_engine_lock() {
+    let st = eth_chain("fcu-lock", &[], 6);
+    let genesis = st.core.head().1;
+    let rpc = rpc_of(st, "fcu-lock");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = rpc.core.engine_new_payload_lock();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            rpc.forkchoice_status(genesis, B256::ZERO, B256::ZERO, None)
+                .unwrap();
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(rx.try_recv().is_err(), "forkchoice ran under the lock");
+        drop(guard);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    });
+}
+
+/// GAP-1325 (Hive `Invalid NewPayload, PrevRandao, Syncing=True`): the backfill of an older,
+/// refused head makes the parent of that head canonical, which unwinds the head a
+/// `forkchoiceUpdated` chose. Run between that call's head switch and its payload build, it left
+/// the build reading a head that was no longer canonical: "header not found". The backfill takes
+/// the engine lock, so an engine call in flight sees one head from start to end. Fails on main:
+/// the backfill unwound the head while the lock was held.
+#[test]
+fn a_backfill_waits_for_the_engine_lock_before_it_moves_the_head() {
+    let st = eth_chain("backfill-lock", &[], 6);
+    let hs = extend(&st, 2);
+    let (_, mut stale) = engine_build_payload(&st, hs[0], attrs_at(99)).unwrap();
+    stale.header.state_root = B256::repeat_byte(9);
+    let run = vec![(
+        stale.header.clone(),
+        xone_consensus::verify::Body {
+            transactions: stale.transactions.clone(),
+            uncles: vec![],
+            withdrawals: stale.withdrawals.clone(),
+        },
+    )];
+    let rpc = rpc_of(st, "backfill-lock");
+    let core = rpc.core.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = core.engine_new_payload_lock();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let r = crate::services::engine_sync::execute_run_for_test(&core, run);
+            tx.send(r).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(rx.try_recv().is_err(), "the backfill ran under the lock");
+        assert_eq!(
+            core.head().1,
+            hs[1],
+            "the backfill moved the head under the lock"
+        );
+        assert!(core.hist.read().header_by_hash(hs[1]).is_some());
+        drop(guard);
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(r.unwrap_err().contains("state root"));
+    });
+    // the next forkchoice to the head the consensus client chose builds on it
+    let (status, id) = rpc
+        .forkchoice_status(hs[1], B256::ZERO, B256::ZERO, Some(attrs_at(500)))
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { latest_valid } if latest_valid == hs[1]));
+    assert!(id.is_some());
+    assert_eq!(core.head().1, hs[1]);
+}
+
+/// #2708: the first version has no pool transaction; a full build past its deadline on a refused
+/// transaction fails (the empty one stays); a finished full build replaces the empty one.
+#[test]
+fn empty_first_then_full_replaces() {
+    let (k, a) = key(41);
+    let st = eth_chain("empty-first", &[a], 6);
+    let genesis = st.core.head().1;
+    st.pool.add_raws(&[&legacy(&k, 0, true)])[0]
+        .as_ref()
+        .unwrap();
+    let (_, empty) = engine_build_payload_with(&st, genesis, attrs(), None).unwrap();
+    assert!(empty.transactions.is_empty());
+    assert_eq!(empty.block_value, U256::ZERO);
+    // the job starts empty and the background build replaces it
+    let id = st.start(genesis, attrs()).unwrap();
+    let mut full = false;
+    for _ in 0..30 {
+        full = st.jobs()[&id].built.transactions.len() == 1;
+        if full {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(full, "the full build did not replace the empty payload");
+    assert!(st.get(id).unwrap().block_value > U256::ZERO);
+}
+
+/// #2708: a refused pool transaction past the fill deadline fails the full build; the empty
+/// build of the same attributes still succeeds, so `getPayload` always has a valid payload.
+#[test]
+fn full_build_fails_late_but_empty_stays_valid() {
+    let (good, a) = key(1);
+    let (_, c) = key(3);
+    let st = eth_chain("fill-late", &[a, c], 6);
+    let imp = Arc::new(crate::impersonate::Impersonation::new());
+    imp.start(c).unwrap();
+    st.pool.set_impersonation(imp);
+    let bad = legacy(&good, 0, false);
+    st.pool.add_impersonated(c, &bad).unwrap();
+    xone_executor::dev_patch::impersonate(
+        xone_executor::tx::legacy_sighash(&bad).unwrap(),
+        Address::repeat_byte(0xee),
+    );
+    let genesis = st.core.head().1;
+    let now = std::time::Instant::now();
+    assert!(engine_build_payload_with(&st, genesis, attrs(), Some(now)).is_err());
+    let (_, empty) = engine_build_payload_with(&st, genesis, attrs(), None).unwrap();
+    assert!(empty.transactions.is_empty());
+}
+
+/// #2713: the tags a forkchoice sets are read back from the store as a restart reads them.
+#[test]
+fn the_finalized_and_safe_tags_survive_a_restart() {
+    let st = eth_chain("fcu-tags", &[], 6);
+    let hs = extend(&st, 3);
+    let rpc = rpc_of(st, "fcu-tags");
+    assert_eq!(saved_choice(&rpc.core), (None, None));
+    rpc.forkchoice_status(hs[2], hs[1], hs[0], None).unwrap();
+    assert_eq!(saved_choice(&rpc.core), (Some(2), Some(1)));
+    // only finalized saved: safe follows it
+    rpc.core
+        .chain
+        .with_store_mut(|s| s.put_engine_tags(None, Some(hs[1])))
+        .unwrap();
+    assert_eq!(saved_choice(&rpc.core), (Some(2), Some(2)));
+}
+
+/// #2712: side payloads at or below the finalized block are dropped from memory and the store.
+#[test]
+fn side_payloads_below_finalized_are_pruned() {
+    let st = eth_chain("fcu-prune", &[], 6);
+    let genesis = st.core.head().1;
+    let hs = extend(&st, 3);
+    let mut orphans = vec![];
+    for i in 0..5 {
+        let (_, b) = engine_build_payload(&st, genesis, attrs_at(100 + i)).unwrap();
+        orphans.push(store(&st, &b));
+    }
+    assert_eq!(st.core.chain.held_payloads(), 5);
+    let rpc = rpc_of(st, "fcu-prune");
+    rpc.forkchoice_status(hs[2], B256::ZERO, hs[0], None)
+        .unwrap();
+    assert_eq!(rpc.core.chain.held_payloads(), 0, "the orphans are gone");
+    rpc.core.chain.persist_held_payloads().unwrap();
+    assert_eq!(rpc.core.chain.with_store(|s| s.side_count()), 0);
+    assert!(orphans.iter().all(|h| !rpc.core.engine_has_block(*h)));
+}
+
+/// #2714: a forkchoice reorg keeps the dropped blocks as side records and runs none of them again
+/// (a run puts the record in the held set); a forkchoice back adopts them from the store, and the
+/// side pruning of #2712 still removes them.
+#[test]
+fn a_reorg_keeps_the_dropped_blocks_without_running_them_again() {
+    let st = eth_chain("fcu-keep", &[], 6);
+    let now = super::super::core::now();
+    let hs = extend(&st, 32);
+    let genesis_hash = st.core.hist.read().hash_at(0).unwrap();
+    assert_eq!(st.core.chain.held_payloads(), 0);
+    st.core.engine_set_canonical(genesis_hash, now).unwrap();
+    assert_eq!(st.core.head().0, 0);
+    assert_eq!(
+        st.core.chain.held_payloads(),
+        0,
+        "no dropped block ran again"
+    );
+    assert!(hs.iter().all(|h| st.core.chain.record_any(*h).is_some()));
+    // back to the tip: adopted from the store
+    st.core.engine_set_canonical(hs[31], now).unwrap();
+    assert_eq!(st.core.head(), (32, hs[31]));
+    assert_eq!(st.core.chain.held_payloads(), 0);
+    // and away again, then the side pruning takes the kept blocks
+    st.core.engine_set_canonical(genesis_hash, now).unwrap();
+    st.core.chain.prune_side(40).unwrap();
+    assert!(hs.iter().all(|h| st.core.chain.record_any(*h).is_none()));
+}
+
+/// #2716: the unlinked stash keeps the 64 newest payloads.
+#[test]
+fn the_unlinked_stash_keeps_the_newest_64() {
+    let st = eth_chain("stash-fifo", &[], 6);
+    let genesis = st.core.head().1;
+    let mut hs = vec![];
+    for i in 0..70 {
+        let (_, b) = engine_build_payload(&st, genesis, attrs_at(100 + i)).unwrap();
+        let body = xone_consensus::verify::Body {
+            transactions: b.transactions.clone(),
+            uncles: vec![],
+            withdrawals: b.withdrawals.clone(),
+        };
+        hs.push(b.header.hash());
+        st.core.engine_stash_unlinked(b.header, body);
+    }
+    assert!(hs[..6]
+        .iter()
+        .all(|h| st.core.engine_unlinked(*h).is_none()));
+    assert!(hs[6..]
+        .iter()
+        .all(|h| st.core.engine_unlinked(*h).is_some()));
+}
+
+/// #2646: a chain where our block includes a blob transaction and a sibling block does not.
+/// Returns the chain, the transaction wrapper, our block and the sibling, with `ours` canonical
+/// and the pool reset on it.
+fn blob_reorg_chain(tag: &str) -> (EngineBuilder, Vec<u8>, B256, B256) {
+    let (k, a) = key(42);
+    let st = eth_chain(tag, &[a], 6);
+    let genesis = st.core.head().1;
+    let (_, other) = engine_build_payload(&st, genesis, attrs_at(13)).unwrap();
+    let other = store(&st, &other);
+    let tx = blob_tx(&k);
+    st.pool.add_raws(&[&tx])[0].as_ref().unwrap();
+    let (_, ours) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    assert_eq!(ours.transactions.len(), 1);
+    let ours = store(&st, &ours);
+    st.core
+        .engine_set_canonical(ours, super::super::core::now())
+        .unwrap();
+    st.pool.reset();
+    assert_eq!(st.pool.status(), (0, 0));
+    (st, tx, ours, other)
+}
+
+/// Fails on main: the sidecar went at inclusion, so the reorg could not put the transaction back.
+#[test]
+fn a_reorged_out_blob_tx_comes_back_with_its_sidecar() {
+    let (st, tx, _, other) = blob_reorg_chain("blob-reorg");
+    assert_eq!(st.pool.limbo_len(), 1);
+    st.core
+        .engine_set_canonical(other, super::super::core::now())
+        .unwrap();
+    assert_eq!(st.pool.reset(), 1);
+    assert_eq!(st.pool.status(), (1, 0));
+    let mut c = vec![0u8; 48];
+    c[0] = 0xc0;
+    let vh = xone_evm::kzg::versioned_hash(&c);
+    assert_eq!(st.pool.blobs(&[vh])[0].as_ref().unwrap().0.len(), 131_072);
+    let h = keccak256(xone_executor::tx::consensus_encoding(&tx).unwrap());
+    assert_eq!(st.pool.transaction(h), Some(Bytes::from(tx)));
+    assert_eq!(st.pool.limbo_len(), 0);
+}
+
+/// Fails on main: the limbo did not exist. Finality drops the sidecar for good.
+#[test]
+fn finality_empties_the_blob_limbo() {
+    let (st, _, ours, other) = blob_reorg_chain("blob-final");
+    st.pool.finalize(0);
+    assert_eq!(st.pool.limbo_len(), 1);
+    let n = st.core.hist.read().number_of(ours).unwrap();
+    st.pool.finalize(n);
+    assert_eq!(st.pool.limbo_len(), 0);
+    st.core
+        .engine_set_canonical(other, super::super::core::now())
+        .unwrap();
+    assert_eq!(st.pool.reset(), 0);
+    assert_eq!(st.pool.status(), (0, 0));
+}
+
+/// #2987: an empty pruned datadir backfills a chain whose head moves while the run executes.
+/// Live pq-devnet-0 run: execution stopped at block 5056 when new heads came, and the step loop
+/// spun with no progress until a restart.
+#[test]
+fn a_backfill_from_genesis_reaches_a_head_that_moves_while_it_executes() {
+    use super::super::engine_sync::{BackfillForTest, StepForTest};
+    use std::collections::HashMap;
+    let src = eth_chain("backfill-src", &[], 6);
+    let json = genesis(&[], 6);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-backfill-moving-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dst = Core::open(spec, &g, &dir.join("xone"), 0).unwrap();
+    let mut chain: Vec<(Header, xone_consensus::verify::Body)> = vec![];
+    let grow = |chain: &mut Vec<(Header, xone_consensus::verify::Body)>| {
+        let parent = chain.last().map_or(src.core.head().1, |(h, _)| h.hash());
+        let ts = 12 * (chain.len() as u64 + 1);
+        let (_, b) = engine_build_payload(&src, parent, attrs_at(ts)).unwrap();
+        let hash = store(&src, &b);
+        src.core
+            .engine_set_canonical(hash, super::super::core::now())
+            .unwrap();
+        let body = xone_consensus::verify::Body {
+            transactions: b.transactions.clone(),
+            uncles: vec![],
+            withdrawals: b.withdrawals.clone(),
+        };
+        chain.push((b.header, body));
+    };
+    for _ in 0..1200 {
+        grow(&mut chain);
+    }
+    dst.engine_request_backfill(chain.last().unwrap().0.hash());
+    let mut bf = BackfillForTest::new(&dst);
+    let mut steps = 0u64;
+    let mut moved = 0;
+    let mut by_hash: HashMap<B256, usize> = HashMap::new();
+    loop {
+        steps += 1;
+        assert!(
+            steps < 20_000,
+            "no progress: head {} of {}",
+            dst.head().0,
+            chain.len()
+        );
+        for (i, (h, _)) in chain.iter().enumerate().skip(by_hash.len()) {
+            by_hash.insert(h.hash(), i);
+        }
+        let r = bf.step(
+            &dst,
+            |o| {
+                // a peer near the head answers few headers: a walk takes several steps
+                let i = by_hash[&o];
+                (i.saturating_sub(1)..=i)
+                    .rev()
+                    .map(|k| chain[k].0.clone())
+                    .collect()
+            },
+            |h| by_hash.get(&h).map(|&i| chain[i].1.clone()),
+        );
+        if let StepForTest::Err(e) = &r {
+            panic!("step {steps}: {e}");
+        }
+        // after the first 300 blocks run, a new head comes every other step (newPayload, then
+        // forkchoiceUpdated), 4 blocks above the last one, before the walk to the last one ends
+        if dst.head().0 >= 300 && moved < 30 && steps.is_multiple_of(2) {
+            for _ in 0..4 {
+                grow(&mut chain);
+            }
+            moved += 1;
+            let (h, b) = chain.last().unwrap().clone();
+            if !dst.engine_has_block(h.parent_hash) {
+                dst.engine_stash_unlinked(h.clone(), b);
+                dst.engine_request_backfill(h.parent_hash);
+            }
+            dst.engine_request_backfill(h.hash());
+        }
+        if matches!(r, StepForTest::Idle) && moved == 30 {
+            break;
+        }
+    }
+    assert_eq!(
+        dst.head(),
+        (chain.len() as u64, chain.last().unwrap().0.hash())
+    );
+    let _ = bf.executed();
+    drop(dst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

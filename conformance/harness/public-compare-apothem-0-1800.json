@@ -1,0 +1,142 @@
+{
+  "balance_mismatches": 0,
+  "chain_id": "0x33",
+  "client_version": "XDC/v3.0.0-testnet-2-8bea8665/linux-amd64/go1.25.14",
+  "head": 85435492,
+  "header_mismatches": 0,
+  "replay_blocks": 1800,
+  "replay_divergence": null,
+  "replay_last_ok": 1800,
+  "requests": 22,
+  "rpc": "https://earpc.apothem.network",
+  "rpc_errors": 0,
+  "samples": [
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 0,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 16,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 100,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 200,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 300,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 400,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 500,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 600,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 700,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 800,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 900,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1000,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1100,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1200,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1300,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1400,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1500,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1600,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1700,
+      "rpc_error": null
+    },
+    {
+      "balance_mismatches": [],
+      "header_mismatches": [],
+      "number": 1800,
+      "rpc_error": null
+    }
+  ],
+  "secs": 24.282362138
+}

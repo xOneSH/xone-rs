@@ -1,0 +1,165 @@
+[package]
+name = "xone-net-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# cargo-fuzz targets for the xone-net decoders (XB-12), the keystore-v3 unlock boundary (#61),
+# and persisted MDBX / segment codecs (#850). Own workspace: not part of `cargo test`. Nightly run: `ci/fuzz-nightly.sh` (#2082).
+# Run: cargo +nightly fuzz run mdbx_codec -- -max_total_time=300   (from this directory)
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xone-net = { path = "../crates/xone-net" }
+xone-signer = { path = "../crates/xone-signer" }
+xone-snap = { path = "../crates/xone-snap" }
+xone-primitives = { path = "../crates/xone-primitives" }
+xone-sync = { path = "../crates/xone-sync" }
+xone-db = { path = "../crates/xone-db" }
+xone-rpc = { path = "../crates/xone-rpc" }
+xone-chainspec = { path = "../crates/xone-chainspec" }
+xone-consensus = { path = "../crates/xone-consensus" }
+xone-builder = { path = "../crates/xone-builder" }
+xone-evm = { path = "../crates/xone-evm" }
+xone-executor = { path = "../crates/xone-executor" }
+xone-state = { path = "../crates/xone-state" }
+serde_json = "1"
+alloy-primitives = "1.7"
+alloy-rlp = "0.3"
+secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "recovery", "std"] }
+
+[[bin]]
+name = "net_status"
+path = "fuzz_targets/net_status.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "net_chain"
+path = "fuzz_targets/net_chain.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "net_bft"
+path = "fuzz_targets/net_bft.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "keystore_decrypt"
+path = "fuzz_targets/keystore_decrypt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "primitives_decode"
+path = "fuzz_targets/primitives_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snap_messages"
+path = "fuzz_targets/snap_messages.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mdbx_codec"
+path = "fuzz_targets/mdbx_codec.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rpc_params"
+path = "fuzz_targets/rpc_params.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "engine_payload"
+path = "fuzz_targets/engine_payload.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "era1_read"
+path = "fuzz_targets/era1_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "txpool_special"
+path = "fuzz_targets/txpool_special.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "net_discv4"
+path = "fuzz_targets/net_discv4.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "enr_record"
+path = "fuzz_targets/enr_record.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "enrtree_entry"
+path = "fuzz_targets/enrtree_entry.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pooled_hashes"
+path = "fuzz_targets/pooled_hashes.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "genesis_json"
+path = "fuzz_targets/genesis_json.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "bootstrap_pins"
+path = "fuzz_targets/bootstrap_pins.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "consensus_cert"
+path = "fuzz_targets/consensus_cert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "consensus_header"
+path = "fuzz_targets/consensus_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "txpool_add"
+path = "fuzz_targets/txpool_add.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "nat_parse"
+path = "fuzz_targets/nat_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "asmap_decode"
+path = "fuzz_targets/asmap_decode.rs"
+test = false
+doc = false

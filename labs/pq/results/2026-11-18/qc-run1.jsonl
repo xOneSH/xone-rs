@@ -1,0 +1,4 @@
+{"op":"hybrid_qc_verdict","masternodes":21,"rounds":20,"min_ns":3431766,"p50_ns":3674158,"max_ns":6451056,"qc_bytes":71085}
+{"op":"hybrid_qc_verdict","masternodes":73,"rounds":20,"min_ns":12058726,"p50_ns":12460959,"max_ns":13672604,"qc_bytes":247105}
+{"op":"hybrid_qc_verdict","masternodes":78,"rounds":20,"min_ns":12924910,"p50_ns":13603745,"max_ns":14424962,"qc_bytes":264030}
+{"op":"hybrid_qc_verdict","masternodes":108,"rounds":20,"min_ns":17522496,"p50_ns":18854392,"max_ns":19368474,"qc_bytes":365580}

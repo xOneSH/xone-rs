@@ -1,0 +1,42 @@
+{
+  "blocks": 2699,
+  "countersRun": 269,
+  "patterns": 30,
+  "selected": [
+    {
+      "block": 1,
+      "counters": 97,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 2,
+      "counters": 99,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 3,
+      "counters": 99,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 450,
+      "counters": 117,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 1195,
+      "counters": 166,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 1800,
+      "counters": 147,
+      "file": "apothem-0-1800.jsonl.gz"
+    },
+    {
+      "block": 811,
+      "counters": 202,
+      "file": "net2040-0-899.jsonl.gz"
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+# Eth Docker execution-client file for xone under --chain (#2637), in the shape of Eth Docker's
+# ethrex.yml / reth.yml: service `execution` (alias eth1), Eth Docker's variables, and the shared
+# JWT at /var/lib/ee-secret/jwtsecret, so every Eth Docker consensus client reaches it at
+# http://execution:8551. Copy it to the Eth Docker directory and add it to COMPOSE_FILE with a CL:
+#   COMPOSE_FILE=lighthouse-cl-only.yml:xone-el.yml
+# Eth Docker's NETWORK (mainnet, sepolia, hoodi) becomes --chain; the image's run-xone.sh is not
+# used, because it reads NETWORK as an XDC network. XDC followers keep xone.yml.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 100m
+      max-file: "3"
+      tag: '{{.ImageName}}|{{.Name}}|{{.ImageFullID}}|{{.FullID}}'
+
+services:
+  execution:
+    restart: unless-stopped
+    image: ${XONE_DOCKER_REPO:-xone}:${XONE_DOCKER_TAG:?set XONE_DOCKER_TAG to a pinned xone image tag}
+    stop_grace_period: 5m
+    stop_signal: SIGINT
+    environment:
+      - NETWORK=${NETWORK}
+      - EL_EXTRAS=${EL_EXTRAS:-}
+      - EL_NODE_TYPE=${EL_NODE_TYPE:-pruned-node}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - xone-el-data:/data
+      - jwtsecret:/var/lib/ee-secret
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - ${HOST_IP:-}:${EL_P2P_PORT:-30303}:${EL_P2P_PORT:-30303}/tcp
+      - ${HOST_IP:-}:${EL_P2P_PORT:-30303}:${EL_P2P_PORT:-30303}/udp
+    networks:
+      default:
+        aliases:
+          - eth1
+          - ${EL_ALIAS:-default-execution}
+    <<: *logging
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        case "$$NETWORK" in
+          mainnet|sepolia|hoodi) ;;
+          *) echo "xone-el.yml: NETWORK=$$NETWORK: xone runs Ethereum mainnet, sepolia or hoodi" >&2; exit 2 ;;
+        esac
+        case "$$LOG_LEVEL" in
+          error) V=1 ;; warn) V=2 ;; debug) V=4 ;; trace) V=5 ;; *) V=3 ;;
+        esac
+        case "$$EL_NODE_TYPE" in
+          archive) GC="--gcmode archive" ;;
+          pre-merge-expiry|aggressive-expiry) GC="--history.pre-merge drop" ;;
+          *) GC="" ;;
+        esac
+        # word splitting of GC and EL_EXTRAS is intended (Eth Docker passes extra flags this way)
+        exec /opt/xone/xone --chain "$$NETWORK" --datadir /data \
+          --port ${EL_P2P_PORT:-30303} \
+          --http --http.addr 0.0.0.0 --http.port ${EL_RPC_PORT:-8545} --http.vhosts '*' --http.api eth,net,web3 \
+          --ws --ws.addr 0.0.0.0 --ws.port ${EL_WS_PORT:-8546} --ws.origins '*' --ws.api eth,net,web3 \
+          --authrpc.addr 0.0.0.0 --authrpc.port ${EE_PORT:-8551} --authrpc.vhosts '*' \
+          --authrpc.jwtsecret /var/lib/ee-secret/jwtsecret \
+          --metrics --metrics.addr 0.0.0.0 --metrics.port 6060 \
+          --verbosity "$$V" $$GC $$EL_EXTRAS
+    labels:
+      - metrics.scrape=true
+      - metrics.path=/metrics
+      - metrics.port=6060
+      - metrics.instance=execution
+      - metrics.network=${NETWORK}
+
+volumes:
+  xone-el-data:
+  jwtsecret:

@@ -1,0 +1,26 @@
+name: extractor
+
+# The cryo extractor reads every block-range dataset from a dev node (#2584): ci/extractor-compat.sh
+# with a fixed transaction set and expected row counts. Weekly and on RPC changes.
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  pull_request:
+    paths: ["crates/xone-rpc/**", "ci/extractor-compat*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cryo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - run: pip install eth-account==0.13.7
+      - run: WORK="$RUNNER_TEMP/extractor" ci/extractor-compat.sh target/release/xone

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "note": "Source of the onboarding status. docs/ops/support-matrix.md is generated from it (ci/check-onboarding.py --write). A capability is 'working' only with a command and evidence a reader can open; 'planned' and 'not-qualified' never appear as a quickstart.",
+  "capabilities": [
+    {"id": "follow-apothem", "status": "working", "command": "xone --network", "guide": "docs/ops/apothem-follow.md", "evidence": ["conformance/harness/RUNS.md"]},
+    {"id": "follow-net2040", "status": "working", "command": "xone --network", "guide": "docs/ops/net2040-follow.md", "evidence": ["docs/ops/net2040-follow.md"]},
+    {"id": "snap-sync", "status": "working", "command": "xone --syncmode", "guide": "docs/ops/net2040-sync-modes.md", "evidence": ["docs/ops/net2040-sync-modes.md"]},
+    {"id": "snapshot", "status": "working", "command": "xone snapshot", "guide": "docs/ops/snapshot.md", "evidence": ["docs/ops/snapshot.md"]},
+    {"id": "archive", "status": "working", "command": "xone --gcmode", "guide": "docs/ops/archive.md", "evidence": ["docs/ops/archive.md"]},
+    {"id": "host-check", "status": "working", "command": "xone doctor", "guide": "docs/ops/first-node.md", "evidence": ["docs/cli/flags.md"]},
+    {"id": "follow-mainnet", "status": "not-qualified", "command": "xone --network mainnet", "guide": "docs/ops/first-node.md", "evidence": []},
+    {"id": "guided-setup", "status": "planned", "command": "xone setup", "guide": "docs/ops/first-node.md", "evidence": []}
+  ],
+  "networks": ["mainnet", "apothem", "net2040", "private"],
+  "roles": ["follow", "sync-modes", "archive", "rpc", "signing"],
+  "matrix": {
+    "mainnet": {
+      "follow": ["not-qualified", "README.md"],
+      "sync-modes": ["not-qualified", "README.md"],
+      "archive": ["not-qualified", "docs/ops/archive.md"],
+      "rpc": ["not-qualified", "docs/rpc/methods.md"],
+      "signing": ["refused", "docs/ops/first-mint-local.md"]
+    },
+    "apothem": {
+      "follow": ["working", "docs/ops/apothem-follow.md"],
+      "sync-modes": ["not-qualified", "docs/ops/net2040-sync-modes.md"],
+      "archive": ["not-qualified", "docs/ops/archive.md"],
+      "rpc": ["working", "docs/rpc/methods.md"],
+      "signing": ["owner-approval", "docs/ops/first-mint-local.md"]
+    },
+    "net2040": {
+      "follow": ["working", "docs/ops/net2040-follow.md"],
+      "sync-modes": ["working", "docs/ops/net2040-sync-modes.md"],
+      "archive": ["working", "docs/ops/archive.md"],
+      "rpc": ["working", "docs/rpc/methods.md"],
+      "signing": ["owner-approval", "docs/ops/first-mint-local.md"]
+    },
+    "private": {
+      "follow": ["working", "docs/ops/first-follow.md"],
+      "sync-modes": ["working", "docs/ops/snapshot.md"],
+      "archive": ["working", "docs/ops/archive.md"],
+      "rpc": ["working", "docs/rpc/methods.md"],
+      "signing": ["working", "docs/ops/first-mint-local.md"]
+    }
+  }
+}

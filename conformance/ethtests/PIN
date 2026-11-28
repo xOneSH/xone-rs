@@ -1,0 +1,11 @@
+# ethereum/tests and its LegacyTests submodule (#2668), the hand-written blockchain tests that
+# predate EEST. fetch.sh downloads the GitHub tarball of each commit (no submodule clone, not
+# vendored) and checks its sha256 before it extracts anything.
+tests_commit: c67e485ff8b5be9abc8ad15345ec21aa22e290d9
+# tag v17.2 (2025-06-04); its LegacyTests submodule points at:
+legacy_commit: 1f581b8ccdc4c63acf5f2c5c1b155c690c32a8eb
+# sha256 of https://codeload.github.com/ethereum/tests/tar.gz/<tests_commit> (105,688,266 bytes)
+tests_sha256: c87bdba75ef00e0de9d7206200d36552d0a88d74f4a7bd441d5ced854e3e02bf
+# sha256 of https://codeload.github.com/ethereum/legacytests/tar.gz/<legacy_commit> (126,768,895 bytes)
+legacy_sha256: ed16742e585db5ac4196bdf552ee126a68b777128e3e811bab179b36206dee35
+# Recorded 2026-11-26 from verified downloads.

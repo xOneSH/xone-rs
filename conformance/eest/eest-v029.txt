@@ -1,0 +1,67 @@
+# xOneRS v0.2.9 EEST state tests (Ethereum-rules mode)
+
+Compiled from the run's stdout. Only figures present in that stdout
+are included here. Host paths from the raw log have been removed; the
+binary is referred to as `xone`.
+
+## Binary
+
+- sha256: f077af9a127b21867011c06db781b342cc72dc6a37017e73be3af7a4291d5dfe
+- clientVersion (the `xone version` line from the same log):
+  xone/v0.2.9-fd9ba240-28112026/linux-x86_64/rustc1.94.0
+- Release tag v0.2.9 is commit fd9ba240bb0cd399dea1cadd44da136a9d0bf581
+- Published asset: https://dl.xone.sh/xone/v0.2.9/xone-rs-v0.2.9-linux-amd64
+
+The sha256 above was printed by the run (`binary sha256 ...`) after
+hashing the binary that executed the tests. A separate hash of the
+same published linux-amd64 asset on this machine matched it.
+
+## Fixtures
+
+- Release: ethereum/execution-specs tests@v21.0.3
+- Tarball: fixtures.tar.gz
+- sha256: 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24
+
+The run log records that sha256 of the streamed tarball (sha256sum
+filename `-`) and an `expected` line with the same digest. They
+matched. The fixture release is tests@v21.0.3, which is the pin whose
+fixtures.tar.gz has that digest (conformance/eest/PIN). Only the four
+state-test directories listed below were extracted and run.
+
+## Harness
+
+This is `xone evm statetest --state.eth` (one transaction on the
+fixture pre-state), not Hive `eels/consume-engine`. It is
+Ethereum-rules mode, not XDC rules.
+
+Run started: 2026-11-28T11:23:32Z
+
+Command used for each fork (as in the log, with the binary name
+scrubbed to `xone`):
+
+  nice -n 10 xone evm statetest --state.eth fixtures/state_tests/for_amsterdam
+  nice -n 10 xone evm statetest --state.eth fixtures/state_tests/for_osaka
+  nice -n 10 xone evm statetest --state.eth fixtures/state_tests/for_prague
+  nice -n 10 xone evm statetest --state.eth fixtures/state_tests/for_cancun
+
+Each command printed an empty JSON array of failures (`[]`) and then
+the summary line quoted below.
+
+## Results
+
+| fork       | files | cases run | passed | failed | unreadable |
+|------------|------:|----------:|-------:|-------:|-----------:|
+| Amsterdam  | 2,719 |    16,907 | 16,907 |      0 |          0 |
+| Osaka      | 2,192 |    14,664 | 14,664 |      0 |          0 |
+| Prague     | 2,228 |    13,919 | 13,919 |      0 |          0 |
+| Cancun     | 2,089 |    11,569 | 11,569 |      0 |          0 |
+
+Exact summary lines from the run:
+
+  statetest: 2719 file(s), 16907 case(s) run, 16907 passed, 0 failed, 0 unreadable file(s)
+  statetest: 2192 file(s), 14664 case(s) run, 14664 passed, 0 failed, 0 unreadable file(s)
+  statetest: 2228 file(s), 13919 case(s) run, 13919 passed, 0 failed, 0 unreadable file(s)
+  statetest: 2089 file(s), 11569 case(s) run, 11569 passed, 0 failed, 0 unreadable file(s)
+
+The 16,908 Amsterdam figure belongs to tests@v21.0.2, not to this
+v21.0.3 run.

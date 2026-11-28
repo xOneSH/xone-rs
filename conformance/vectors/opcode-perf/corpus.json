@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "spec": "apothem",
+  "fixtures": [
+    {
+      "id": "add-loop-1k",
+      "kind": "opcode",
+      "shape": "ADD x 1000 in a counted jump loop",
+      "code": "0x6103e85b60016001015060019003806003575000",
+      "input": "0x",
+      "to_precompile": null,
+      "expected_output": "0x",
+      "expected_gas": 58005,
+      "success": true
+    },
+    {
+      "id": "keccak-256b",
+      "kind": "opcode",
+      "shape": "SHA3 of 256 zero bytes, return 32-byte digest",
+      "code": "0x61010060002060005260206000f3",
+      "input": "0x",
+      "to_precompile": null,
+      "expected_output": "0xd397b3b043d87fcd6fad1291ff0bfd16401c274896d8c63a923727f077b8e0b5",
+      "expected_gas": 21120,
+      "success": true
+    },
+    {
+      "id": "sstore-cold",
+      "kind": "opcode",
+      "shape": "SSTORE slot 0 from zero to 1, then STOP",
+      "code": "0x600160005500",
+      "input": "0x",
+      "to_precompile": null,
+      "expected_output": "0x",
+      "expected_gas": 41006,
+      "success": true
+    },
+    {
+      "id": "mstore-mload-1k",
+      "kind": "opcode",
+      "shape": "MSTORE 32 words then RETURN the last word",
+      "code": "0x6100205b806020026011905260019003806003575060206020f3",
+      "input": "0x",
+      "to_precompile": null,
+      "expected_output": "0x0000000000000000000000000000000000000000000000000000000000000011",
+      "expected_gas": 22584,
+      "success": true
+    },
+    {
+      "id": "identity-128",
+      "kind": "precompile",
+      "shape": "identity (0x04) 128-byte input",
+      "code": null,
+      "input": "0x1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "to_precompile": "0x0000000000000000000000000000000000000004",
+      "expected_output": "0x1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "expected_gas": 29731,
+      "success": true
+    },
+    {
+      "id": "sha256-128",
+      "kind": "precompile",
+      "shape": "SHA256 (0x02) 128-byte 0xaa input",
+      "code": null,
+      "input": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "to_precompile": "0x0000000000000000000000000000000000000002",
+      "expected_output": "0x55dbd20dff3ae84c9bc6bcd1546194d272793727ca6c03585a8804178b640342",
+      "expected_gas": 29812,
+      "success": true
+    },
+    {
+      "id": "ripemd160-128",
+      "kind": "precompile",
+      "shape": "RIPEMD160 (0x03) 128-byte 0xaa input, left-padded to 32 bytes",
+      "code": null,
+      "input": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "to_precompile": "0x0000000000000000000000000000000000000003",
+      "expected_output": "0x00000000000000000000000021476a8fb2e8e097f99ab3b7a9e79ec32fb018fe",
+      "expected_gas": 30784,
+      "success": true
+    },
+    {
+      "id": "modexp-2-3-5",
+      "kind": "precompile",
+      "shape": "modexp (0x05) 2^3 mod 5, 1-byte lengths",
+      "code": null,
+      "input": "0x000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001020305",
+      "to_precompile": "0x0000000000000000000000000000000000000005",
+      "expected_output": "0x03",
+      "expected_gas": 21780,
+      "success": true
+    },
+    {
+      "id": "ecrecover-invalid",
+      "kind": "precompile",
+      "shape": "ecrecover (0x01) 128 zero bytes (invalid signature, empty output)",
+      "code": null,
+      "input": "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "to_precompile": "0x0000000000000000000000000000000000000001",
+      "expected_output": "0x",
+      "expected_gas": 24512,
+      "success": true
+    }
+  ]
+}

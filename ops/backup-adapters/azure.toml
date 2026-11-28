@@ -1,0 +1,5 @@
+# xone db backup/restore adapter (#2301): Azure Blob Storage, with the az CLI (login or SAS in the
+# environment, for example AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_SAS_TOKEN).
+put  = 'az storage blob upload --only-show-errors --overwrite -c CONTAINER -f "$FILE" -n "xone/$NAME"'
+get  = 'az storage blob download --only-show-errors -c CONTAINER -n "xone/$NAME" -f "$FILE"'
+list = 'az storage blob list -c CONTAINER --prefix xone/parts/ --query "[].name" -o tsv'

@@ -1,0 +1,7 @@
+# Generated fixtures, local run state, and result datadirs. The generator
+# reproduces the fixtures from go-ethereum v1.17.10; do not commit them.
+fixtures/
+.run/
+results/
+*.log
+__pycache__/

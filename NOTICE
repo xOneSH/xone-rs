@@ -1,0 +1,77 @@
+xOneRS
+Copyright (c) 2026 xOneSH
+
+xOneRS is licensed under the GNU Affero General Public License, version 3 or
+(at your option) any later version (AGPL-3.0-or-later; see LICENSE). xOneSH
+also offers xOneRS under a separate commercial license for uses that do not
+meet the AGPL terms; see LICENSING.md or contact hello@xone.sh. The separately
+licensed component and third-party material listed below keep their own
+licenses.
+
+=============================================================================
+1. Separately licensed component (LGPL-3.0-or-later, not dual-licensed)
+=============================================================================
+
+crates/xone-xdcx-precompiles  (LGPL-3.0-or-later)
+  The XDCx privacy precompile verifiers (0x1e ring signature, 0x28 bulletproof),
+  a port of XinFinOrg/XDPoSChain core/vm/privacy (LGPL-3.0-or-later).
+  License texts and obligations: crates/xone-xdcx-precompiles/NOTICE,
+  COPYING.LESSER and COPYING. The default xone build links it because XDC chains
+  need these precompiles to validate their history; build with
+  RUSTFLAGS="--cfg xone_no_xdcx_privacy" to leave it out.
+
+=============================================================================
+2. Third-party material inside AGPL-3.0-or-later files
+=============================================================================
+
+crates/xone-consensus/src/v1/gosort.rs
+  A step-by-step Rust port of the unstable quicksort in XinFinOrg/XDPoSChain
+  common/sort/slice.go, which is itself a copy of the Go standard library's
+  sort.Slice. That file carries the following notice:
+
+Copyright 2017 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+crates/xone-chainspec/tests/fork_vectors.rs
+  The EIP-2124 fork-id test rows (head block, head time, fork hash, next fork)
+  are taken from go-ethereum core/forkid/forkid_test.go (TestCreation) at commit
+  1223cf3a08. They are factual protocol values (CRC32 fork hashes and fork
+  activation points) defined by EIP-2124 and the networks' published
+  configurations. Attribution: Copyright The go-ethereum Authors; go-ethereum is
+  licensed under LGPL-3.0-or-later. Only the values are used; no go-ethereum code
+  is included.
+
+=============================================================================
+3. Dependencies
+=============================================================================
+
+Third-party Rust crates keep their own licenses (MIT, Apache-2.0, BSD, ISC,
+Zlib, Unicode-3.0, CC0-1.0, Unlicense, CDLA-Permissive-2.0, MPL-2.0). `xone
+license --notices` lists the crates of a build with version, source and
+checksum; each crate's license and notice files ship in its source. The MPL-2.0
+crates (libmdbx, mdbx-sys, fastrlp) are used unmodified.

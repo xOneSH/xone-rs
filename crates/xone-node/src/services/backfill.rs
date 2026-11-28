@@ -1,0 +1,591 @@
+//! History backfill after snap sync (#196).
+//!
+//! Downloads verified headers, bodies and receipts below the current manifest floors,
+//! down to `--history.bodies-from` / `--history.receipts-from`. Uses [`Peers::subscribe`]
+//! so the live follower keeps its own inflight and event queue.
+
+use std::{collections::HashMap, time::Duration};
+
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+    time::{timeout, Instant},
+};
+use xone_consensus::verify::Body;
+use xone_net::{
+    eth::{GetHeaders, Message, Origin},
+    peers::{Event, Peers},
+    rlpx::PeerId,
+};
+use xone_primitives::Header;
+use xone_sync::stages::backfill::{
+    next_range, require_contiguous, verify_bodies, verify_header_chain, verify_receipts, BATCH,
+};
+use xone_sync::store::Store;
+
+use super::{chain::to_body, core::Core, snapsync::receipts_of};
+use crate::lifecycle::{Service, ServiceError};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE: Duration = Duration::from_secs(5);
+/// Request ids are in a high band so an eth/101 follower cannot match them.
+const ID_BASE: u64 = 1 << 40;
+
+pub struct BackfillService {
+    core: std::sync::Arc<Core>,
+    peers: Peers,
+    rt: Handle,
+    bodies_from: Option<u64>,
+    receipts_from: Option<u64>,
+    stop: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BackfillService {
+    pub fn new(
+        core: std::sync::Arc<Core>,
+        peers: Peers,
+        rt: Handle,
+        bodies_from: Option<u64>,
+        receipts_from: Option<u64>,
+    ) -> Self {
+        let (stop, _) = watch::channel(false);
+        // #1509: under `--history.pre-merge=drop` peers are never asked for the blocks the node
+        // prunes (and advertises as not served): the barrier is at least the merge block
+        let floor = core.pre_merge_floor;
+        Self {
+            bodies_from: above_floor(bodies_from, floor),
+            receipts_from: above_floor(receipts_from, floor),
+            core,
+            peers,
+            rt,
+            stop,
+            task: None,
+        }
+    }
+}
+
+impl Service for BackfillService {
+    fn name(&self) -> &str {
+        "backfill"
+    }
+
+    fn start(&mut self) -> Result<(), ServiceError> {
+        if self.bodies_from.is_none() && self.receipts_from.is_none() {
+            return Ok(());
+        }
+        let events = self.peers.subscribe();
+        let mut stop = self.stop.subscribe();
+        let core = self.core.clone();
+        let peers = self.peers.clone();
+        let bodies_from = self.bodies_from;
+        let receipts_from = self.receipts_from;
+        self.task = Some(self.rt.spawn(async move {
+            run(core, peers, events, bodies_from, receipts_from, &mut stop).await;
+        }));
+        eprintln!(
+            "backfill: bodies-from {:?} receipts-from {:?}",
+            self.bodies_from, self.receipts_from
+        );
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stop.send_replace(true);
+        if let Some(t) = self.task.take() {
+            let _ = self
+                .rt
+                .block_on(async { timeout(Duration::from_millis(1500), t).await });
+        }
+    }
+}
+
+struct Peer {
+    version: u64,
+    /// #1617: set aside until then after a timeout or a short answer.
+    aside: Option<Instant>,
+}
+
+/// #1617: how long a peer that timed out or answered short is not picked.
+const ASIDE: Duration = Duration::from_secs(60);
+
+async fn run(
+    core: std::sync::Arc<Core>,
+    peers: Peers,
+    mut events: mpsc::Receiver<Event>,
+    bodies_from: Option<u64>,
+    receipts_from: Option<u64>,
+    stop: &mut watch::Receiver<bool>,
+) {
+    let mut known: HashMap<PeerId, Peer> = HashMap::new();
+    let mut next_id = ID_BASE;
+    let mut last_err = Instant::now() - Duration::from_secs(60);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        // drain events so a stalled loop still drops disconnected peers
+        while let Ok(ev) = events.try_recv() {
+            note(&mut known, ev);
+        }
+        match step(
+            &core,
+            &peers,
+            &mut events,
+            &mut known,
+            &mut next_id,
+            bodies_from,
+            receipts_from,
+            stop,
+        )
+        .await
+        {
+            Step::Done => {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    ev = events.recv() => {
+                        if let Some(ev) = ev { note(&mut known, ev); } else { return; }
+                    }
+                }
+            }
+            Step::Wait => {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = tokio::time::sleep(IDLE) => {}
+                    ev = events.recv() => {
+                        if let Some(ev) = ev { note(&mut known, ev); } else { return; }
+                    }
+                }
+            }
+            Step::Err(e) => {
+                if last_err.elapsed() > Duration::from_secs(10) {
+                    eprintln!("backfill: {e}");
+                    last_err = Instant::now();
+                }
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = tokio::time::sleep(IDLE) => {}
+                    ev = events.recv() => {
+                        if let Some(ev) = ev { note(&mut known, ev); } else { return; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Step {
+    Done,
+    Wait,
+    Err(String),
+}
+
+fn note(known: &mut HashMap<PeerId, Peer>, ev: Event) {
+    match ev {
+        Event::Connected { peer, version, .. } => {
+            known.insert(
+                peer,
+                Peer {
+                    version,
+                    aside: None,
+                },
+            );
+        }
+        Event::Disconnected { peer } => {
+            known.remove(&peer);
+        }
+        Event::Message { .. } => {}
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the step borrows the loop's own state piecewise; a struct would only rename the fields"
+)]
+async fn step(
+    core: &Core,
+    peers: &Peers,
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    next_id: &mut u64,
+    bodies_from: Option<u64>,
+    receipts_from: Option<u64>,
+    stop: &mut watch::Receiver<bool>,
+) -> Step {
+    let Some((h0, b0, r0)) = floors(core) else {
+        return Step::Wait;
+    };
+    let body_barrier = bodies_from.unwrap_or(b0);
+    let rec_barrier = receipts_from.unwrap_or(r0);
+    // headers must accompany any class we lower
+    let barrier = body_barrier.min(rec_barrier).min(h0);
+    let first = h0.min(b0).min(r0);
+    let Some((from, to)) = next_range(first, barrier, BATCH) else {
+        return Step::Done;
+    };
+    let Some(held) = header_at(core, to + 1) else {
+        return Step::Err(format!("no stored header for block {}", to + 1));
+    };
+    let Some(peer) = pick(known, Instant::now()) else {
+        return Step::Wait;
+    };
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    let amount = to - from + 1;
+    if peers
+        .send(
+            &peer,
+            Message::GetBlockHeaders {
+                id: Some(id),
+                query: GetHeaders {
+                    origin: Origin::Number(to),
+                    amount,
+                    skip: 0,
+                    reverse: true,
+                },
+            },
+        )
+        .is_err()
+    {
+        return Step::Wait;
+    }
+    let headers = match wait_headers(events, known, &peer, id, amount, stop).await {
+        Ok(h) => h,
+        Err(e) => return set_aside(known, peer, e),
+    };
+    if let Err(e) = verify_header_chain(&held, &headers) {
+        drop_peer(peers, known, peer, &e.to_string());
+        return Step::Err(e.to_string());
+    }
+    if let Err(e) = require_contiguous(&headers, first) {
+        drop_peer(peers, known, peer, &e.to_string());
+        return Step::Err(e.to_string());
+    }
+    let hashes: Vec<_> = headers.iter().map(|h| h.hash()).collect();
+    let id_b = *next_id;
+    *next_id = next_id.saturating_add(1);
+    if peers
+        .send(
+            &peer,
+            Message::GetBlockBodies {
+                id: Some(id_b),
+                hashes: hashes.clone(),
+            },
+        )
+        .is_err()
+    {
+        return Step::Wait;
+    }
+    let raw_bodies = match wait_bodies(events, known, &peer, id_b, hashes.len(), stop).await {
+        Ok(b) => b,
+        Err(e) => return set_aside(known, peer, e),
+    };
+    let bodies: Vec<Body> = raw_bodies.into_iter().map(|b| to_body(b).0).collect();
+    if let Err(e) = verify_bodies(&core.spec, &headers, &bodies) {
+        drop_peer(peers, known, peer, &e.to_string());
+        return Step::Err(e.to_string());
+    }
+    let id_r = *next_id;
+    *next_id = next_id.saturating_add(1);
+    if peers
+        .send(
+            &peer,
+            Message::GetReceipts {
+                id: Some(id_r),
+                first_index: 0,
+                hashes,
+            },
+        )
+        .is_err()
+    {
+        return Step::Wait;
+    }
+    let raw_recs = match wait_receipts(events, known, &peer, id_r, headers.len(), stop).await {
+        Ok(r) => r,
+        Err(e) => return set_aside(known, peer, e),
+    };
+    let mut receipts = Vec::with_capacity(raw_recs.len());
+    for r in &raw_recs {
+        match receipts_of(r) {
+            Ok(v) => receipts.push(v),
+            Err(e) => {
+                drop_peer(peers, known, peer, &e.to_string());
+                return Step::Err(format!("receipts decode: {e}"));
+            }
+        }
+    }
+    if let Err(e) = verify_receipts(&core.spec, &headers, &bodies, &receipts) {
+        drop_peer(peers, known, peer, &e.to_string());
+        return Step::Err(e.to_string());
+    }
+    let body_rows: Vec<(u64, Body)> = headers
+        .iter()
+        .zip(bodies)
+        .map(|(h, b)| (h.number, b))
+        .collect();
+    let rec_rows: Vec<(u64, Vec<alloy_primitives::Bytes>)> = headers
+        .iter()
+        .zip(receipts)
+        .map(|(h, r)| (h.number, r))
+        .collect();
+    // skip a class already at or below the barrier
+    let body_rows = if b0 > body_barrier { body_rows } else { vec![] };
+    let rec_rows = if r0 > rec_barrier { rec_rows } else { vec![] };
+    let r = core
+        .chain
+        .with_store_mut(|s| s.backfill_history(&headers, &body_rows, &rec_rows));
+    match r {
+        Ok(()) => {
+            eprintln!("backfill: stored {from}..={to}");
+            Step::Wait
+        }
+        Err(e) => Step::Err(e.to_string()),
+    }
+}
+
+fn floors(core: &Core) -> Option<(u64, u64, u64)> {
+    core.chain.with_store(|s| match s.scan().manifest {
+        xone_db::ManifestState::Ok(m) => Some((
+            m.entries[0].first_block,
+            m.entries[1].first_block,
+            m.entries[2].first_block,
+        )),
+        _ => None,
+    })
+}
+
+fn header_at(core: &Core, n: u64) -> Option<Header> {
+    core.chain.with_store(|s| {
+        let h = s.canonical_hash(n)?;
+        s.header(h)
+    })
+}
+
+/// #1617: an eth/101 peer that is not set aside. eth/101 carries request ids the follower cannot steal; an
+/// eth/100 reply has no id, so `wait_msg` could never match it and such a peer is not picked. A peer that
+/// timed out or answered short is set aside for [`ASIDE`], so the next request goes to another peer.
+fn pick(known: &HashMap<PeerId, Peer>, now: Instant) -> Option<PeerId> {
+    known
+        .iter()
+        .filter(|(_, p)| p.version >= 101 && p.aside.is_none_or(|t| t <= now))
+        .min_by_key(|(id, _)| *id)
+        .map(|(id, _)| *id)
+}
+
+/// #1617: a timeout or a short answer sets the peer aside (the peer stays connected; the follower still uses it).
+fn set_aside(known: &mut HashMap<PeerId, Peer>, peer: PeerId, why: String) -> Step {
+    if why != "stopped" {
+        if let Some(p) = known.get_mut(&peer) {
+            p.aside = Some(Instant::now() + ASIDE);
+        }
+    }
+    Step::Err(why)
+}
+
+fn drop_peer(peers: &Peers, known: &mut HashMap<PeerId, Peer>, peer: PeerId, why: &str) {
+    eprintln!("backfill: dropping peer after {why}");
+    let _ = peers.ban(peer);
+    known.remove(&peer);
+}
+
+async fn wait_headers(
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    id: u64,
+    amount: u64,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<Header>, String> {
+    let ev = wait_msg(events, known, peer, id, stop, |m| match m {
+        Message::BlockHeaders { headers, .. } => Some(headers.clone()),
+        _ => None,
+    })
+    .await?;
+    let mut headers = ev;
+    // reverse request arrives newest-first
+    if headers.len() >= 2 && headers[0].number > headers[headers.len() - 1].number {
+        headers.reverse();
+    }
+    if headers.len() as u64 != amount {
+        return Err(format!("got {} headers, wanted {amount}", headers.len()));
+    }
+    Ok(headers)
+}
+
+async fn wait_bodies(
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    id: u64,
+    n: usize,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<xone_net::eth::BlockBody>, String> {
+    let bodies = wait_msg(events, known, peer, id, stop, |m| match m {
+        Message::BlockBodies { bodies, .. } => Some(bodies.clone()),
+        _ => None,
+    })
+    .await?;
+    if bodies.len() != n {
+        return Err(format!("got {} bodies, wanted {n}", bodies.len()));
+    }
+    Ok(bodies)
+}
+
+async fn wait_receipts(
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    id: u64,
+    n: usize,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<xone_net::eth::Raw>, String> {
+    let recs = wait_msg(events, known, peer, id, stop, |m| match m {
+        Message::Receipts { per_block, .. } => Some(per_block.clone()),
+        _ => None,
+    })
+    .await?;
+    if recs.len() != n {
+        return Err(format!("got {} receipt lists, wanted {n}", recs.len()));
+    }
+    Ok(recs)
+}
+
+async fn wait_msg<T>(
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    id: u64,
+    stop: &mut watch::Receiver<bool>,
+    take: impl Fn(&Message) -> Option<T>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        if *stop.borrow() {
+            return Err("stopped".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("request timed out".into());
+        }
+        tokio::select! {
+            _ = stop.changed() => return Err("stopped".into()),
+            _ = tokio::time::sleep(left) => return Err("request timed out".into()),
+            ev = events.recv() => {
+                let Some(ev) = ev else { return Err("peer event stream closed".into()); };
+                match ev {
+                    Event::Message { peer: p, msg } if p == *peer => {
+                        if msg_id(&msg) == Some(id) {
+                            if let Some(v) = take(&msg) {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    ev => note(known, ev),
+                }
+            }
+        }
+    }
+}
+
+fn msg_id(msg: &Message) -> Option<u64> {
+    match msg {
+        Message::BlockHeaders { id, .. }
+        | Message::BlockBodies { id, .. }
+        | Message::Receipts { id, .. } => *id,
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod peer_pick_tests {
+    use super::*;
+
+    fn peer(version: u64) -> Peer {
+        Peer {
+            version,
+            aside: None,
+        }
+    }
+
+    #[test]
+    fn a_silent_peer_is_set_aside_and_the_next_request_goes_to_another() {
+        // #1617: two eth/101 peers, the first (lowest id) never answers
+        let (a, b) = (PeerId::from([1u8; 64]), PeerId::from([2u8; 64]));
+        let mut known = HashMap::from([(a, peer(101)), (b, peer(101))]);
+        let now = Instant::now();
+        assert_eq!(pick(&known, now), Some(a));
+        assert!(matches!(
+            set_aside(&mut known, a, "request timed out".into()),
+            Step::Err(_)
+        ));
+        assert_eq!(pick(&known, Instant::now()), Some(b));
+        // after the aside period the first peer can be picked again
+        assert_eq!(
+            pick(&known, Instant::now() + ASIDE + Duration::from_secs(1)),
+            Some(a)
+        );
+        // a stop is not the peer's fault
+        let mut known = HashMap::from([(a, peer(101))]);
+        let _ = set_aside(&mut known, a, "stopped".into());
+        assert_eq!(pick(&known, Instant::now()), Some(a));
+    }
+
+    #[test]
+    fn an_eth100_peer_whose_replies_carry_no_id_is_not_picked() {
+        // #1617: a bare (eth/100) reply has no request id, so it could never be matched
+        let a = PeerId::from([1u8; 64]);
+        let known = HashMap::from([(a, peer(100))]);
+        assert_eq!(pick(&known, Instant::now()), None);
+    }
+}
+
+/// The backfill barrier `from`, raised to the first block the node keeps (`floor`, 0 for none).
+fn above_floor(from: Option<u64>, floor: u64) -> Option<u64> {
+    from.map(|f| f.max(floor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::core::Opts;
+    use xone_chainspec::{EthereumNetwork, Network};
+
+    fn service(
+        spec: xone_chainspec::ChainSpec,
+        g: &xone_chainspec::Genesis,
+        tag: &str,
+    ) -> BackfillService {
+        let dir = std::env::temp_dir().join(format!("xone-backfill-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Opts {
+            pre_merge_drop: true,
+            ..Opts::default()
+        };
+        let core =
+            std::sync::Arc::new(Core::open_opts(spec, g, &dir.join("xone"), 0, opts).unwrap());
+        let peers = Peers::new(
+            xone_net::peers::Config::new("backfill", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        BackfillService::new(core, peers, rt.handle().clone(), Some(0), Some(7))
+    }
+
+    #[test]
+    fn a_pre_merge_drop_never_asks_peers_for_the_pruned_blocks() {
+        let net = EthereumNetwork::Mainnet;
+        let s = service(net.spec().unwrap(), &net.genesis().unwrap(), "eth");
+        let merge = xone_chainspec::merge_block(&s.core.spec);
+        assert!(merge > 15_000_000, "{merge}");
+        assert_eq!((s.bodies_from, s.receipts_from), (Some(merge), Some(merge)));
+        // XDC ignores the flag: the barriers stay as given
+        let x = Network::Apothem;
+        let s = service(x.spec(), &x.genesis().unwrap(), "xdc");
+        assert_eq!((s.bodies_from, s.receipts_from), (Some(0), Some(7)));
+        assert_eq!(above_floor(None, merge), None);
+        assert_eq!(above_floor(Some(merge + 5), merge), Some(merge + 5));
+    }
+}

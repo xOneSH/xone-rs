@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1.7
+# Public, binary-only image of xone built from source (docker.io/xonesh/xone).
+#
+# The root Dockerfile wraps a signed release tarball (make release && make docker). This one
+# compiles the workspace in a throwaway builder stage and copies ONLY the stripped `xone`
+# binary into a slim runtime stage: no sources, no cargo registry and no build tools reach the
+# final image. Build context is the repository root:
+#
+#   docker build -f docker/Dockerfile.source \
+#     --build-arg GIT_SHA=$(git rev-parse HEAD) \
+#     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+#     -t xonesh/xone:dev .
+#
+#   docker run --rm xonesh/xone:dev --version
+#   docker run -d -v xone-data:/data -p 30303:30303 -p 30303:30303/udp \
+#     xonesh/xone:dev --network apothem --datadir /data
+ARG RUST_IMAGE=rust:1.94.0-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+ARG GIT_SHA=unknown
+ARG SOURCE_DATE_EPOCH=0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang libclang-dev cmake pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+# build.rs takes the commit from GITHUB_SHA when there is no .git (the context excludes it) and
+# the stamp date from SOURCE_DATE_EPOCH, so `xone --version` names the exact commit.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    GITHUB_SHA="${GIT_SHA}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+    cargo build --locked --release -p xone \
+ && install -D -m 0755 target/release/xone /out/xone \
+ && /out/xone --version
+
+FROM ${RUNTIME_IMAGE}
+ARG VERSION
+ARG GIT_SHA=unknown
+ARG CREATED
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin xone \
+ && install -d -o xone -g xone -m 0700 /data
+COPY --from=builder /out/xone /usr/local/bin/xone
+# Licence texts travel with the binary. xOneRS is copyright xOneSH, AGPL-3.0-or-later, and also
+# offered under a commercial license from xOneSH (LICENSING.md); NOTICE lists attributions; the
+# xdcx-privacy precompiles linked by the default build are a separate LGPL-3.0-or-later component.
+COPY --from=builder /src/LICENSE /src/LICENSING.md /src/NOTICE /usr/share/doc/xone/
+COPY --from=builder /src/crates/xone-xdcx-precompiles/NOTICE /src/crates/xone-xdcx-precompiles/COPYING.LESSER /src/crates/xone-xdcx-precompiles/COPYING /usr/share/doc/xone/licenses/xone-xdcx-precompiles/
+USER xone
+WORKDIR /data
+VOLUME /data
+# HTTP-RPC, WS-RPC, Engine API (authrpc), P2P tcp+udp.
+EXPOSE 8545 8546 8551 30303/tcp 30303/udp
+LABEL org.opencontainers.image.title="xOne" \
+      org.opencontainers.image.description="xOne: Rust execution client for XDC Network and Ethereum" \
+      org.opencontainers.image.url="https://xone.sh" \
+      org.opencontainers.image.source="https://xone.sh" \
+      org.opencontainers.image.documentation="https://xone.sh" \
+      org.opencontainers.image.vendor="xOne.sh" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later AND LGPL-3.0-or-later" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.created="${CREATED}"
+ENTRYPOINT ["/usr/bin/tini", "--", "xone"]

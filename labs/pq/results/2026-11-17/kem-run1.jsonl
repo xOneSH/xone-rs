@@ -1,0 +1,5 @@
+{"scheme":"fips203/ML-KEM-768","op":"keygen","n":2000,"min_ns":42001,"p50_ns":43028,"p95_ns":51566,"p99_ns":59075,"max_ns":76424,"ek_bytes":1184,"ct_bytes":1088}
+{"scheme":"fips203/ML-KEM-768","op":"encaps","n":2000,"min_ns":45917,"p50_ns":47513,"p95_ns":56941,"p99_ns":64706,"max_ns":78080,"ek_bytes":1184,"ct_bytes":1088}
+{"scheme":"fips203/ML-KEM-768","op":"decaps","n":2000,"min_ns":59900,"p50_ns":61281,"p95_ns":72418,"p99_ns":83291,"max_ns":92465,"ek_bytes":1184,"ct_bytes":1088}
+{"scheme":"fips203/ML-KEM-768","op":"combine","n":2000,"min_ns":130,"p50_ns":141,"p95_ns":197,"p99_ns":259,"max_ns":3091,"ek_bytes":1184,"ct_bytes":1088}
+{"scheme":"fips203/ML-KEM-768","op":"hybrid_handshake","n":2000,"min_ns":304246,"p50_ns":307118,"p95_ns":363059,"p99_ns":403946,"max_ns":434654,"ek_bytes":1184,"ct_bytes":1088}

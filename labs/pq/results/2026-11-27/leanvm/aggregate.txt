@@ -1,0 +1,80 @@
+=== stable xmss=8 ===
+  generated 8 leanXMSS keys in 6.661 s
+  generated 8 leanXMSS signatures in 0.0867 s
+  passes                      : 0.063 s  0.075 s  0.082 s
+aggregation, 8 leanXMSS signatures
+  cycles (VM steps)           : 25,859 = 2^14.658
+    details                   : SET 2^14.082 (67.0%)  DEREF 2^11.855 (14.3%)  XOR 2^10.557 (5.8%)  KECCAK 2^10.548 (5.8%)  MUL 2^10.51 (5.6%)  JUMP 2^8.472 (1.4%)  MEMORY 2^14.89  BYTECODE 2^18.795  TOTAL_COMMITTED 2^20.143
+  proof size                  : 148.3 KiB
+  proving time                : 0.0737 s ± 28.7%      peak memory 0.286 GiB
+  per signature               : 108.581 signatures/s
+  verifying                   : 9.261 ms
+=== stable xmss=21 ===
+  generated 13 leanXMSS keys in 13.095 s
+  generated 13 leanXMSS signatures in 0.131 s
+  passes                      : 0.082 s  0.081 s  0.085 s
+aggregation, 21 leanXMSS signatures
+  cycles (VM steps)           : 36,304 = 2^15.148
+    details                   : SET 2^14.193 (51.6%)  DEREF 2^12.344 (14.3%)  KECCAK 2^11.937 (10.8%)  XOR 2^11.924 (10.7%)  MUL 2^11.845 (10.1%)  JUMP 2^9.798 (2.5%)  MEMORY 2^15.545  BYTECODE 2^18.795  TOTAL_COMMITTED 2^20.576
+  proof size                  : 159.4 KiB
+  proving time                : 0.0825 s ± 5.9%      peak memory 0.344 GiB
+  per signature               : 254.483 signatures/s
+  verifying                   : 8.926 ms
+=== stable xmss=73 ===
+  generated 32 leanXMSS keys in 28.718 s
+  generated 52 leanXMSS signatures in 0.568 s
+  passes                      : 0.172 s  0.152 s  0.183 s
+aggregation, 73 leanXMSS signatures
+  cycles (VM steps)           : 78,135 = 2^16.254
+    details                   : SET 2^14.571 (31.2%)  KECCAK 2^13.733 (17.4%)  XOR 2^13.716 (17.2%)  MUL 2^13.613 (16.0%)  DEREF 2^13.445 (14.3%)  JUMP 2^11.563 (3.9%)  MEMORY 2^16.839  BYTECODE 2^18.795  TOTAL_COMMITTED 2^21.683
+  proof size                  : 169.3 KiB
+  proving time                : 0.169 s ± 21.0%      peak memory 0.5 GiB
+  per signature               : 432.243 signatures/s
+  verifying                   : 8.885 ms
+=== stable xmss=108 ===
+  generated 32 leanXMSS keys in 28.828 s
+  generated 35 leanXMSS signatures in 0.231 s
+  passes                      : 0.233 s  0.179 s  0.244 s
+aggregation, 108 leanXMSS signatures
+  cycles (VM steps)           : 106,301 = 2^16.698
+    details                   : SET 2^14.78 (26.5%)  KECCAK 2^14.298 (18.9%)  XOR 2^14.281 (18.7%)  MUL 2^14.175 (17.4%)  DEREF 2^13.888 (14.3%)  JUMP 2^12.123 (4.2%)  MEMORY 2^17.323  BYTECODE 2^18.795  TOTAL_COMMITTED 2^22.455
+  proof size                  : 170.4 KiB
+  proving time                : 0.219 s ± 35.6%      peak memory 0.684 GiB
+  per signature               : 493.621 signatures/s
+  verifying                   : 9.198 ms
+=== experimental xmss=8 ===
+  passes                      : 0.330 s  0.044 s  0.047 s
+aggregation, 8 leanXMSS signatures
+  cycles (VM steps)           : 25,859 = 2^14.658
+    details                   : SET 2^14.082 (67.0%)  DEREF 2^11.855 (14.3%)  XOR 2^10.557 (5.8%)  KECCAK 2^10.548 (5.8%)  MUL 2^10.51 (5.6%)  JUMP 2^8.472 (1.4%)  MEMORY 2^14.89  BYTECODE 2^18.795  TOTAL_COMMITTED 2^20.143
+  proof size                  : 148.3 KiB
+  proving time                : 0.14 s ± 259.8%      peak memory 0.299 GiB
+  per signature               : 57.018 signatures/s
+  verifying                   : 8.993 ms
+=== experimental xmss=21 ===
+  passes                      : 0.062 s  0.058 s  0.059 s
+aggregation, 21 leanXMSS signatures
+  cycles (VM steps)           : 36,304 = 2^15.148
+    details                   : SET 2^14.193 (51.6%)  DEREF 2^12.344 (14.3%)  KECCAK 2^11.937 (10.8%)  XOR 2^11.924 (10.7%)  MUL 2^11.845 (10.1%)  JUMP 2^9.798 (2.5%)  MEMORY 2^15.545  BYTECODE 2^18.795  TOTAL_COMMITTED 2^20.576
+  proof size                  : 159.4 KiB
+  proving time                : 0.0595 s ± 6.5%      peak memory 0.341 GiB
+  per signature               : 352.9 signatures/s
+  verifying                   : 8.663 ms
+=== experimental xmss=73 ===
+  passes                      : 0.097 s  0.107 s  0.090 s
+aggregation, 73 leanXMSS signatures
+  cycles (VM steps)           : 78,135 = 2^16.254
+    details                   : SET 2^14.571 (31.2%)  KECCAK 2^13.733 (17.4%)  XOR 2^13.716 (17.2%)  MUL 2^13.613 (16.0%)  DEREF 2^13.445 (14.3%)  JUMP 2^11.563 (3.9%)  MEMORY 2^16.839  BYTECODE 2^18.795  TOTAL_COMMITTED 2^21.683
+  proof size                  : 169.3 KiB
+  proving time                : 0.0977 s ± 19.4%      peak memory 0.572 GiB
+  per signature               : 747.456 signatures/s
+  verifying                   : 8.914 ms
+=== experimental xmss=108 ===
+  passes                      : 0.134 s  0.199 s  0.122 s
+aggregation, 108 leanXMSS signatures
+  cycles (VM steps)           : 106,301 = 2^16.698
+    details                   : SET 2^14.78 (26.5%)  KECCAK 2^14.298 (18.9%)  XOR 2^14.281 (18.7%)  MUL 2^14.175 (17.4%)  DEREF 2^13.888 (14.3%)  JUMP 2^12.123 (4.2%)  MEMORY 2^17.323  BYTECODE 2^18.795  TOTAL_COMMITTED 2^22.455
+  proof size                  : 170.4 KiB
+  proving time                : 0.152 s ± 60.5%      peak memory 0.764 GiB
+  per signature               : 710.517 signatures/s
+  verifying                   : 8.814 ms

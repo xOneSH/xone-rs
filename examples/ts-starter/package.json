@@ -1,0 +1,15 @@
+{
+  "name": "xone-ts-starter",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Minimal viem starter for xOneRS local dev mode and Apothem (#705)",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "read": "node src/read.ts",
+    "write": "node src/write.ts",
+    "events": "node src/events.ts",
+    "test": "node --test test/units.test.ts"
+  },
+  "dependencies": { "viem": "2.57.19" }
+}

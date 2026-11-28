@@ -1,0 +1,78 @@
+{
+  "name": "amsterdam-2d-gas-21600",
+  "coupling": "EIP-8037 two-dimensional gas at the net2040 Amsterdam fork (issue 120). The program SSTOREs slot 0 from empty to 1. Header fields (number, timestamp, miner, gasLimit, difficulty, baseFee) are those of net2040 block 21,600 in conformance/vectors/headers/net2040.jsonl; the transaction is synthetic (that block has no transactions). gasUsed, executionGas and stateGas are the xone-sweep executor result, not an archive receipt.",
+  "network": "net2040",
+  "block": {
+    "number": 21600,
+    "timestamp": 1792457564,
+    "miner": "0x359908c3f79ac8e2d674f5bb040665501009b256",
+    "gas_limit": 419430656,
+    "difficulty": "0x1",
+    "base_fee": "0x9184e72a00"
+  },
+  "owner": "0x359908c3f79ac8e2d674f5bb040665501009b256",
+  "tx": {
+    "hash": "0x0000000000000000000000000000000000000000000000000000000000008037",
+    "index": 0,
+    "ty": 2,
+    "from": "0x1000000000000000000000000000000000000001",
+    "to": "0x1000000000000000000000000000000000000002",
+    "input": "0x",
+    "value": "0x0",
+    "gas": 200000,
+    "nonce": 0,
+    "gas_price": "0x9184e72a01",
+    "max_priority_fee": "0x1",
+    "access_list": []
+  },
+  "receipt": {
+    "status": 1,
+    "gas_used": 125026,
+    "contract_address": null,
+    "logs": []
+  },
+  "execution_gas": 27106,
+  "state_gas": 97920,
+  "pre": {
+    "0x1000000000000000000000000000000000000001": {
+      "balance": "0x8ac7230489e80000",
+      "nonce": 0
+    },
+    "0x1000000000000000000000000000000000000002": {
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x6001600055"
+    },
+    "0x359908c3f79ac8e2d674f5bb040665501009b256": {
+      "balance": "0x0",
+      "nonce": 0
+    }
+  },
+  "diff_pre": {
+    "0x1000000000000000000000000000000000000001": {
+      "balance": "0x8ac7230489e80000",
+      "nonce": 0
+    },
+    "0x1000000000000000000000000000000000000002": {
+      "balance": "0x0",
+      "nonce": 1
+    }
+  },
+  "diff_post": {
+    "0x1000000000000000000000000000000000000001": {
+      "balance": "0x89b185f70158039e",
+      "nonce": 1
+    },
+    "0x1000000000000000000000000000000000000002": {
+      "balance": "0x0",
+      "nonce": 1,
+      "storage": {
+        "0x0": "0x0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    },
+    "0x359908c3f79ac8e2d674f5bb040665501009b256": {
+      "balance": "0x1159d0d888ffc62"
+    }
+  },
+  "hashes": {}
+}

@@ -1,0 +1,36 @@
+# Rootless Podman Quadlet for an xone follower (#730). No privileged container, no --privileged, no host network.
+# Install as a normal user:
+#   mkdir -p ~/.config/containers/systemd && cp ops/podman/xone.* ~/.config/containers/systemd/
+#   systemctl --user daemon-reload && systemctl --user start xone
+#   loginctl enable-linger "$USER"      # keeps the user session, so the node starts at boot and survives logout
+# The image tag is pinned: change it on purpose when you upgrade (data stays in the volume).
+[Unit]
+Description=xone follower (rootless)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/xone:0.1.0
+ContainerName=xone-apothem
+Environment=NETWORK=apothem
+Environment=DATADIR=/data
+Environment=XONE_HTTP_ADDR=0.0.0.0
+Environment=XONE_HTTP_VHOSTS=*
+# :U maps ownership of the volume to the image user (uid 10001) inside the user namespace.
+Volume=xone-data.volume:/data:U
+PublishPort=30303:30303/tcp
+PublishPort=30303:30303/udp
+PublishPort=127.0.0.1:8545:8545/tcp
+# Secrets: a podman secret, never an Environment= line. `podman secret create xone-ethstats -`
+# Secret=xone-ethstats,type=env,target=ETHSTATS_SECRET
+LogDriver=journald
+HealthCmd=/opt/xone/xone wait-ready --rpc http://127.0.0.1:8545 --timeout 10 --interval 1 --json
+HealthStartPeriod=60s
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,20 @@
+[package]
+name = "xone-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+libmdbx.workspace = true
+thiserror.workspace = true
+xone-primitives.workspace = true
+zstd = "0.14"
+sha3 = "0.10"
+memmap2 = "0.9"
+
+[features]
+# In-memory fault-injectable stores for tests. Must not be enabled in a release artifact.
+fault-injection = []

@@ -1,0 +1,41 @@
+# #2696: build the operator book (docs/operator) and publish it to the gh-pages branch, which
+# GitHub Pages serves at https://xdcindia.github.io/xOneRS/ once Pages is set to deploy from that
+# branch (repository settings, owner only). mdbook is a pinned release checked by sha256; only
+# GITHUB_TOKEN is used.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "ci/check-operator-book.py", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  book:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I ci/check-operator-book.py
+      - name: mdbook 0.4.43
+        run: |
+          curl -sSfL -o mdbook.tgz https://github.com/rust-lang/mdBook/releases/download/v0.4.43/mdbook-v0.4.43-x86_64-unknown-linux-gnu.tar.gz
+          echo "d20c2f20eb1c117dc5ebeec120e2d2f6455c90fe8b4f21b7466625d8b67b9e60  mdbook.tgz" | sha256sum -c -
+          tar xzf mdbook.tgz && rm mdbook.tgz
+      - run: ./mdbook build docs/operator
+      - name: push to gh-pages
+        run: |
+          cd target/operator-book
+          touch .nojekyll
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "operator book from ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

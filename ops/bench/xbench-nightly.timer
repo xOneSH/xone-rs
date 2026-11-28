@@ -1,0 +1,11 @@
+# Daily at 02:00 IST (#3027). A missed night is not caught up: a late start could hit a busy host.
+[Unit]
+Description=xbench nightly at 02:00 IST
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Kolkata
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

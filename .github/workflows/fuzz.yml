@@ -1,0 +1,36 @@
+name: fuzz
+
+# Nightly cargo-fuzz run of every target in fuzz/ (#2082). Runs the same script as a local check:
+#   ci/fuzz-nightly.sh [seconds-per-target]
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "seconds per target"
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-03-24 --profile minimal
+      - run: cargo +nightly-2026-03-24 install cargo-fuzz --locked
+      - run: ci/fuzz-nightly.sh "$FUZZ_SECONDS"
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '300' }}
+          FUZZ_TOOLCHAIN: nightly-2026-03-24
+          FUZZ_JOBS: "2"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts

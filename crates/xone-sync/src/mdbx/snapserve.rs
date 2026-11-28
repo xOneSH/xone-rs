@@ -1,0 +1,1079 @@
+//! Snap/1 answers from paged table walks and streamed proofs (#285): serving a small
+//! range does not allocate memory proportional to the whole state.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use alloy_primitives::{Bytes, B256, U256};
+use xone_db::{
+    mdbx::{Env, T},
+    segments::SegDir,
+};
+use xone_snap::{
+    codec::{
+        AccountData, AccountRange, GetAccountRange, GetStorageRanges, GetTrieNodes, Message,
+        StorageData, StorageRanges, TrieNodes, MAX_LOOKUPS, SOFT_RESPONSE_LIMIT,
+    },
+    mpt::{self, from_compact, LeafProver},
+};
+use xone_state::{
+    mpt::{Flush, NodeRows, Trie, ACCOUNT_PREFIX, STORAGE_PREFIX},
+    pathpack, Account, Missing,
+};
+
+use super::{dec_account, history, trierows, MdbxStore};
+use crate::store::Store;
+
+fn hard_limit(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 10)
+}
+
+fn bound(b: &Bytes, default: B256) -> Option<B256> {
+    match b.len() {
+        0 => Some(default),
+        32 => Some(B256::from_slice(b)),
+        _ => None,
+    }
+}
+
+fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
+    let mut seen = std::collections::HashSet::new();
+    nodes
+        .into_iter()
+        .filter(|n| seen.insert(n.clone()))
+        .collect()
+}
+
+/// Changeset rows a window may hold; a longer window is refused (answered empty) (#2840).
+const MAX_WINDOW_ROWS: usize = 4_000_000;
+/// Rows read per page of a changeset or a head table.
+const WINDOW_PAGE: usize = 1024;
+
+/// The state after a block below the head of a node on disk state (#2840): the head tables with
+/// the values the changesets above the block give back, and the head trie rows with the nodes of
+/// the reverted paths on top. A pivot is a few dozen blocks below the serving node's head, so the
+/// window is what lets an xone-rs node serve snap/1 to a syncing node at all. It is built once per
+/// block and head trie root, and checked against the block's state root before it is used.
+pub struct Window {
+    number: u64,
+    /// `TRIEROOT` of the head it was built over: the rows under `nodes`.
+    base: B256,
+    accounts: BTreeMap<Vec<u8>, Option<Account>>,
+    /// `account || slot`; `None` is a slot that was empty after the block.
+    slots: BTreeMap<Vec<u8>, Option<U256>>,
+    /// Trie rows of the block that differ from the head's; `None` is a row the block does not have.
+    nodes: HashMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+/// The last window built: a syncing node asks many ranges of one pivot (#2840).
+static WINDOW: Mutex<Option<Arc<Window>>> = Mutex::new(None);
+
+fn head_root(rd: &xone_db::mdbx::Rd<'_>) -> Option<B256> {
+    rd.get(T::Meta, trierows::TRIEROOT_KEY)
+        .ok()
+        .flatten()
+        .filter(|r| r.len() == 32)
+        .map(|r| B256::from_slice(&r))
+}
+
+/// The value after block `number` of every key a changeset above it names: the prior value of the
+/// first change above the block.
+fn changes<V>(
+    rd: &xone_db::mdbx::Rd<'_>,
+    sets: T,
+    number: u64,
+    key_len: usize,
+    rows: &mut usize,
+    dec: impl Fn(&[u8]) -> Option<Option<V>>,
+) -> Result<BTreeMap<Vec<u8>, Option<V>>, Missing> {
+    let mut out = BTreeMap::new();
+    let mut at = super::be(number.saturating_add(1)).to_vec();
+    loop {
+        let page = rd
+            .range_limit(sets, &at, None, WINDOW_PAGE)
+            .map_err(|_| Missing::ReadFailed)?;
+        for (k, v) in &page {
+            if k.len() != 8 + key_len {
+                return Err(Missing::ReadFailed);
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = out.entry(k[8..].to_vec()) {
+                e.insert(dec(v).ok_or(Missing::ReadFailed)?);
+            }
+        }
+        *rows += page.len();
+        if *rows > MAX_WINDOW_ROWS {
+            return Err(Missing::ReadFailed);
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == WINDOW_PAGE => at = [k.as_slice(), &[0]].concat(),
+            _ => return Ok(out),
+        }
+    }
+}
+
+impl Window {
+    /// The window of block `number`, whose state root is `root`, over the head `rd` reads, from the
+    /// cache or built. An error: the changesets do not give `root` back (or the head moved meanwhile).
+    fn of(
+        env: &Arc<Env>,
+        rd: &xone_db::mdbx::Rd<'_>,
+        number: u64,
+        root: B256,
+    ) -> Result<Arc<Window>, Missing> {
+        let base = head_root(rd).ok_or(Missing::NoRoot)?;
+        let mut g = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = g.as_ref().filter(|w| w.number == number && w.base == base) {
+            return Ok(w.clone());
+        }
+        let w = Arc::new(Self::build(env, rd, number, root, base)?);
+        *g = Some(w.clone());
+        Ok(w)
+    }
+
+    fn build(
+        env: &Arc<Env>,
+        rd: &xone_db::mdbx::Rd<'_>,
+        number: u64,
+        root: B256,
+        base: B256,
+    ) -> Result<Window, Missing> {
+        let mut rows = 0;
+        let mut accounts = changes(
+            rd,
+            T::AccountChangeSets,
+            number,
+            32,
+            &mut rows,
+            |v| match v {
+                [0] => Some(None),
+                [1, rlp @ ..] => dec_account(rlp).map(Some),
+                _ => None,
+            },
+        )?;
+        let slots = changes(rd, T::StorageChangeSets, number, 64, &mut rows, |v| {
+            (v.len() <= 32).then(|| Some(U256::from_be_slice(v)).filter(|v| !v.is_zero()))
+        })?;
+        let rows: Arc<dyn NodeRows> = Arc::new(trierows::MdbxRows(env.clone()));
+        let mut flush = Flush::default();
+        let mut at = Trie::persisted(rows.clone(), vec![ACCOUNT_PREFIX], base);
+        // the head account of the trie: its storage root is true, an account row's may be older
+        // (an import writes the rows of the accounts a block changed, not of the slots)
+        let mut leaf = |ha: &[u8]| -> Result<Option<Account>, Missing> {
+            match at.get(B256::from_slice(ha)) {
+                None if at.failed() => Err(Missing::NoRoot),
+                None => Ok(None),
+                Some(l) => <Account as alloy_rlp::Decodable>::decode(&mut &l[..])
+                    .map(Some)
+                    .map_err(|_| Missing::ReadFailed),
+            }
+        };
+        let mut by_account: BTreeMap<&[u8], Vec<_>> = BTreeMap::new();
+        for (k, v) in &slots {
+            by_account.entry(&k[..32]).or_default().push((&k[32..], *v));
+        }
+        // the storage root of every account after the block: its storage trie reverted where
+        // its slots changed, else the head's
+        let mut roots: BTreeMap<Vec<u8>, B256> = BTreeMap::new();
+        let mut heads: BTreeMap<Vec<u8>, Account> = BTreeMap::new();
+        for ha in by_account
+            .keys()
+            .copied()
+            .chain(accounts.keys().map(Vec::as_slice))
+        {
+            if let Some(a) = leaf(ha)? {
+                heads.insert(ha.to_vec(), a);
+            }
+        }
+        for (ha, set) in by_account {
+            let now = heads
+                .get(ha)
+                .map_or(alloy_trie::EMPTY_ROOT_HASH, |a| a.storage_root);
+            let mut prefix = vec![STORAGE_PREFIX];
+            prefix.extend_from_slice(ha);
+            let mut t = Trie::persisted(rows.clone(), prefix, now);
+            for (hs, v) in set {
+                t.set(B256::from_slice(hs), v.map(alloy_rlp::encode));
+            }
+            let was = t.root();
+            if t.failed() {
+                return Err(Missing::NoRoot);
+            }
+            t.collect(&mut flush);
+            roots.insert(ha.to_vec(), was);
+            // a block that changed only the slots of an account has no account changeset
+            if let (false, Some(a)) = (accounts.contains_key(ha), heads.get(ha)) {
+                accounts.insert(ha.to_vec(), Some(a.clone()));
+            }
+        }
+        for (ha, a) in accounts.iter_mut() {
+            if let Some(a) = a {
+                if let Some(r) = roots
+                    .get(ha)
+                    .or_else(|| heads.get(ha).map(|h| &h.storage_root))
+                {
+                    a.storage_root = *r;
+                }
+            }
+        }
+        for (ha, a) in &accounts {
+            at.set(B256::from_slice(ha), a.as_ref().map(Account::rlp));
+        }
+        if at.root() != root || at.failed() {
+            return Err(Missing::NoRoot);
+        }
+        at.collect(&mut flush);
+        let mut nodes: HashMap<Vec<u8>, Option<Vec<u8>>> =
+            flush.put.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        for k in flush.del {
+            nodes.entry(k).or_insert(None);
+        }
+        Ok(Window {
+            number,
+            base,
+            accounts,
+            slots,
+            nodes,
+        })
+    }
+
+    /// The trie row at `key` (packed position) of the block.
+    fn node(&self, rd: &xone_db::mdbx::Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
+        match self.nodes.get(key) {
+            Some(n) => n.clone(),
+            None => trierows::trienode(rd, key),
+        }
+    }
+}
+
+/// Rows of `t` from `from` in key order with `over` on top (`Some` replaces a row, `None` removes
+/// it), until `f` returns false.
+fn walk_over<V: Clone>(
+    rd: &xone_db::mdbx::Rd<'_>,
+    t: T,
+    from: &[u8],
+    over: &BTreeMap<Vec<u8>, Option<V>>,
+    dec: impl Fn(&[u8]) -> Option<Option<V>>,
+    mut f: impl FnMut(&[u8], V) -> bool,
+) -> Result<(), Missing> {
+    let mut extra = over.range(from.to_vec()..).peekable();
+    let mut at = from.to_vec();
+    loop {
+        let page = rd
+            .range_limit(t, &at, None, WINDOW_PAGE)
+            .map_err(|_| Missing::ReadFailed)?;
+        for (k, v) in &page {
+            while let Some((ok, ov)) = extra.next_if(|(ok, _)| ok.as_slice() <= k.as_slice()) {
+                let here = ok == k;
+                if let Some(v) = ov {
+                    if !f(ok, v.clone()) {
+                        return Ok(());
+                    }
+                }
+                if here {
+                    break;
+                }
+            }
+            if over.contains_key(k) {
+                continue;
+            }
+            if let Some(v) = dec(v).ok_or(Missing::ReadFailed)? {
+                if !f(k, v) {
+                    return Ok(());
+                }
+            }
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == WINDOW_PAGE => at = [k.as_slice(), &[0]].concat(),
+            _ => break,
+        }
+    }
+    for (ok, ov) in extra {
+        if let Some(v) = ov {
+            if !f(ok, v.clone()) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A snap/1 view of one canonical state. It holds an environment clone, not the chain lock.
+pub struct DiskSnap {
+    env: Arc<Env>,
+    number: u64,
+    head: u64,
+    root: B256,
+    /// A block below the head of a node on disk state: served through a [`Window`] (#2840).
+    windowed: bool,
+}
+
+impl DiskSnap {
+    pub fn open<D: SegDir>(store: &MdbxStore<D>, hash: B256) -> Result<Self, Missing> {
+        let header = store.header(hash).ok_or(Missing::Block(hash))?;
+        if store.canonical_hash(header.number) != Some(hash) {
+            return Err(Missing::Block(hash));
+        }
+        let (head, _) = store.head();
+        let mut windowed = false;
+        if header.number != head {
+            let rd = store.env.read().map_err(|_| Missing::ReadFailed)?;
+            if !history::is_archive(&rd) {
+                // A history walk of a non-archive store spills the changesets and scans the whole
+                // table on every request: only a window over the trie rows of a node on disk state
+                // serves a block below the head (#2840), and only one whose changesets are kept.
+                if !store.cfg.disk_state || header.number < store.base {
+                    return Err(Missing::Block(hash));
+                }
+                windowed = true;
+            }
+        }
+        Ok(Self {
+            env: store.env.clone(),
+            number: header.number,
+            head,
+            root: header.state_root,
+            windowed,
+        })
+    }
+
+    pub fn root(&self) -> B256 {
+        self.root
+    }
+
+    fn rd(&self) -> Result<xone_db::mdbx::Rd<'_>, Missing> {
+        self.env.read().map_err(|_| Missing::ReadFailed)
+    }
+
+    /// The window of this block over the head `rd` reads; `None` at the head and on an archive.
+    fn window(&self, rd: &xone_db::mdbx::Rd<'_>) -> Result<Option<Arc<Window>>, Missing> {
+        if !self.windowed {
+            return Ok(None);
+        }
+        Window::of(&self.env, rd, self.number, self.root).map(Some)
+    }
+
+    /// Hashed accounts of this block from `from`, in key order, until `f` returns false.
+    fn walk_accounts(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        from: &[u8],
+        mut f: impl FnMut(B256, Account) -> bool,
+    ) -> Result<(), Missing> {
+        match self.window(rd)? {
+            None => history::walk_accounts_from(rd, self.number, self.head, from, f)
+                .map_err(|_| Missing::ReadFailed),
+            Some(w) => {
+                let mut bad = false;
+                walk_over(
+                    rd,
+                    T::HashedAccounts,
+                    from,
+                    &w.accounts,
+                    |v| dec_account(v).map(Some),
+                    |k, a| match B256::try_from(k) {
+                        Ok(h) => f(h, a),
+                        Err(_) => {
+                            bad = true;
+                            false
+                        }
+                    },
+                )?;
+                if bad {
+                    return Err(Missing::ReadFailed);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Hashed slots of this block from `account || slot` `from`, in key order, until `f` returns false.
+    fn walk_slots(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        from: &[u8],
+        mut f: impl FnMut(B256, B256, U256) -> bool,
+    ) -> Result<(), Missing> {
+        match self.window(rd)? {
+            None => history::walk_slots_from(rd, self.number, self.head, from, f)
+                .map_err(|_| Missing::ReadFailed),
+            Some(w) => {
+                let mut bad = false;
+                walk_over(
+                    rd,
+                    T::HashedStorages,
+                    from,
+                    &w.slots,
+                    |v| {
+                        (v.len() <= 32)
+                            .then(|| Some(U256::from_be_slice(v)).filter(|v| !v.is_zero()))
+                    },
+                    |k, v| match (k.get(..32), k.get(32..)) {
+                        (Some(a), Some(s)) if k.len() == 64 => {
+                            f(B256::from_slice(a), B256::from_slice(s), v)
+                        }
+                        _ => {
+                            bad = true;
+                            false
+                        }
+                    },
+                )?;
+                if bad {
+                    return Err(Missing::ReadFailed);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The account `ha` after this block.
+    fn account_at(&self, rd: &xone_db::mdbx::Rd<'_>, ha: B256) -> Result<Option<Account>, Missing> {
+        if let Some(w) = self.window(rd)? {
+            if let Some(a) = w.accounts.get(ha.as_slice()) {
+                return Ok(a.clone());
+            }
+        }
+        if self.windowed || self.number == self.head {
+            return match rd.get(T::HashedAccounts, ha.as_slice()) {
+                Ok(None) => Ok(None),
+                Ok(Some(v)) => dec_account(&v).map(Some).ok_or(Missing::ReadFailed),
+                Err(_) => Err(Missing::ReadFailed),
+            };
+        }
+        let mut found = None;
+        history::walk_accounts_from(rd, self.number, self.head, ha.as_slice(), |h, a| {
+            found = (h == ha).then_some(a);
+            false
+        })
+        .map_err(|_| Missing::ReadFailed)?;
+        Ok(found)
+    }
+
+    /// The trie row at packed `key` of this block: the window's, else the head's.
+    fn row(win: Option<&Window>, rd: &xone_db::mdbx::Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
+        match win {
+            Some(w) => w.node(rd, key),
+            None => trierows::trienode(rd, key),
+        }
+    }
+
+    /// Account trie of this snapshot, built from the flat state when the
+    /// `TrieNodes` table is empty (a `chain.rlp` import does not fill it).
+    fn account_trie(&self) -> Result<mpt::Trie, Missing> {
+        let rd = self.rd()?;
+        let mut leaves = BTreeMap::new();
+        let mut failed: Option<Missing> = None;
+        self.walk_accounts(&rd, &[], |h, acc| {
+            let rlp = match self.with_storage_root(h, acc) {
+                Ok(a) => a.rlp(),
+                Err(e) => {
+                    // #1629: a failed read fails the answer; no trie without the account
+                    failed = Some(e);
+                    return false;
+                }
+            };
+            leaves.insert(h, rlp);
+            true
+        })?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(mpt::Trie::build(&leaves))
+    }
+
+    fn storage_trie(&self, account: B256) -> Result<mpt::Trie, Missing> {
+        let rd = self.rd()?;
+        let mut leaves = BTreeMap::new();
+        let mut from = Vec::with_capacity(64);
+        from.extend_from_slice(account.as_slice());
+        from.extend_from_slice(&[0u8; 32]);
+        self.walk_slots(&rd, &from, |ha, hs, v| {
+            if ha != account {
+                return false;
+            }
+            if !v.is_zero() {
+                leaves.insert(hs, alloy_rlp::encode(v));
+            }
+            true
+        })?;
+        Ok(mpt::Trie::build(&leaves))
+    }
+
+    fn has_slots(&self, account: B256) -> Result<bool, Missing> {
+        let rd = self.rd()?;
+        let mut from = Vec::with_capacity(64);
+        from.extend_from_slice(account.as_slice());
+        from.extend_from_slice(&[0u8; 32]);
+        let mut any = false;
+        self.walk_slots(&rd, &from, |ha, _, v| {
+            if ha != account {
+                return false;
+            }
+            if !v.is_zero() {
+                any = true;
+                return false;
+            }
+            true
+        })?;
+        Ok(any)
+    }
+
+    /// The true `storage_root` of a contract. EOAs never have storage. With the trie rows it is
+    /// the one in the account trie: an account row keeps the storage root of the account's last
+    /// account change, not of its last slot change (an import writes the rows of the accounts a
+    /// block changed, #2840). Without them, only a synthetic `chain.rlp` contract with
+    /// `EMPTY_ROOT_HASH` and non-empty slots needs a rebuild.
+    fn with_storage_root(
+        &self,
+        account: B256,
+        mut acc: xone_state::Account,
+    ) -> Result<xone_state::Account, Missing> {
+        if acc.code_hash == alloy_primitives::KECCAK256_EMPTY {
+            return Ok(acc);
+        }
+        let rd = self.rd()?;
+        let win = self.window(&rd)?;
+        if win.is_some() || self.trie_root_matches(&rd) {
+            let row = |nibs: &[u8]| {
+                Self::row(
+                    win.as_deref(),
+                    &rd,
+                    &pathpack::pack_key_nibs(&[ACCOUNT_PREFIX], nibs),
+                )
+            };
+            let leaf = xone_state::rowproof::prove_from_rows(self.root, account, &row)
+                .ok()
+                .and_then(|(_, leaf)| leaf)
+                .ok_or(Missing::ReadFailed)?;
+            acc.storage_root = <Account as alloy_rlp::Decodable>::decode(&mut &leaf[..])
+                .map_err(|_| Missing::ReadFailed)?
+                .storage_root;
+            return Ok(acc);
+        }
+        if acc.storage_root != alloy_trie::EMPTY_ROOT_HASH {
+            return Ok(acc);
+        }
+        if !self.has_slots(account)? {
+            return Ok(acc);
+        }
+        acc.storage_root = self.storage_trie(account)?.root;
+        Ok(acc)
+    }
+
+    fn trie_root_matches(&self, rd: &xone_db::mdbx::Rd<'_>) -> bool {
+        self.number == self.head
+            && rd
+                .get(T::Meta, super::trierows::TRIEROOT_KEY)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(self.root.as_slice())
+    }
+
+    fn node_from_trie(trie: &mpt::Trie, compact: &Bytes) -> Bytes {
+        // a path that does not decode or is not in the trie is served as an empty node
+        match from_compact(compact).and_then(|p| trie.node(&p).cloned()) {
+            Some(n) => n,
+            None => Bytes::new(),
+        }
+    }
+
+    fn account_with_storage_root(&self, root: B256) -> Result<Option<B256>, Missing> {
+        let rd = self.rd()?;
+        let mut found = None;
+        history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
+            if found.is_none() && acc.storage_root == root {
+                found = Some(h);
+            }
+        })
+        .map_err(|_| Missing::ReadFailed)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        // An imported `chain.rlp` may leave `storage_root` at its default.
+        history::walk_accounts_at(&rd, self.number, self.head, |h, _| {
+            if found.is_none() {
+                if let Ok(t) = self.storage_trie(h) {
+                    if t.root == root {
+                        found = Some(h);
+                    }
+                }
+            }
+        })
+        .map_err(|_| Missing::ReadFailed)?;
+        Ok(found)
+    }
+
+    fn trie_nodes_from(&self, trie: &mpt::Trie, req: &GetTrieNodes) -> TrieNodes {
+        let mut nodes = Vec::new();
+        let (mut used, mut loads) = (0u64, 0usize);
+        let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
+        for set in &req.paths {
+            let Some((first, rest)) = set.split_first() else {
+                continue;
+            };
+            let items = if rest.is_empty() {
+                std::slice::from_ref(first)
+            } else {
+                rest
+            };
+            for compact in items {
+                // SEC-1295: an empty node costs no bytes, so the lookups are bounded as well
+                loads += 1;
+                let n = Self::node_from_trie(trie, compact);
+                used = used.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
+                nodes.push(n);
+                if used > budget || loads > MAX_LOOKUPS {
+                    return TrieNodes { id: req.id, nodes };
+                }
+            }
+        }
+        TrieNodes { id: req.id, nodes }
+    }
+
+    pub fn account_range(&self, req: &GetAccountRange) -> Result<AccountRange, Missing> {
+        let empty = AccountRange {
+            id: req.id,
+            accounts: vec![],
+            proof: vec![],
+        };
+        if req.root != self.root {
+            return Ok(empty);
+        }
+        let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
+        let rd = self.rd()?;
+        let (mut accounts, mut size, mut last) = (Vec::new(), 0u64, None);
+        let mut failed: Option<Missing> = None;
+        self.walk_accounts(&rd, req.origin.as_slice(), |h, acc| {
+            let acc = match self.with_storage_root(h, acc) {
+                Ok(a) => a,
+                Err(e) => {
+                    // #1629: abort the walk and fail the answer, not a short range
+                    failed = Some(e);
+                    return false;
+                }
+            };
+            let body = Bytes::from(acc.slim_rlp());
+            // geth includes the first account after `limit` (the next
+            // available key) so the tester can prove the range end.
+            let past = last.is_some() && h > req.limit;
+            size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
+            last = Some(h);
+            accounts.push(AccountData { hash: h, body });
+            !(past || h >= req.limit || size > budget)
+        })?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let mut keys = vec![req.origin];
+        if let Some(l) = last {
+            if l != req.origin {
+                keys.push(l);
+            }
+        }
+        let proof = self.account_proof(&keys)?;
+        Ok(AccountRange {
+            id: req.id,
+            accounts,
+            proof,
+        })
+    }
+
+    fn account_proof(&self, keys: &[B256]) -> Result<Vec<Bytes>, Missing> {
+        let rd = self.rd()?;
+        let win = self.window(&rd)?;
+        if win.is_some() || self.trie_root_matches(&rd) {
+            let row = |nibs: &[u8]| {
+                Self::row(
+                    win.as_deref(),
+                    &rd,
+                    &pathpack::pack_key_nibs(&[ACCOUNT_PREFIX], nibs),
+                )
+            };
+            let mut nodes = Vec::new();
+            let mut ok = true;
+            for key in keys {
+                match xone_state::rowproof::prove_from_rows(self.root, *key, &row) {
+                    Ok((p, _)) => {
+                        for (i, n) in p.into_iter().enumerate() {
+                            if i == 0 || n.len() >= 32 {
+                                nodes.push(n);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(dedup(nodes));
+            }
+            if win.is_some() {
+                // the window's rows are the block's trie: a key they do not prove is a fault
+                return Err(Missing::ReadFailed);
+            }
+        }
+        let mut prover = LeafProver::new(keys);
+        let mut failed: Option<Missing> = None;
+        history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
+            if failed.is_some() {
+                return;
+            }
+            let rlp = match self.with_storage_root(h, acc) {
+                Ok(a) => a.rlp(),
+                Err(e) => {
+                    // #1629: a failed read fails the answer; no trie without the account
+                    failed = Some(e);
+                    return;
+                }
+            };
+            prover.add(h, &rlp);
+        })
+        .map_err(|_| Missing::ReadFailed)?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(prover.finish(keys))
+    }
+
+    pub fn storage_ranges(&self, req: &GetStorageRanges) -> Result<StorageRanges, Missing> {
+        let empty = StorageRanges {
+            id: req.id,
+            slots: vec![],
+            proof: vec![],
+        };
+        let (Some(mut origin), Some(mut limit)) = (
+            bound(&req.origin, B256::ZERO),
+            bound(&req.limit, B256::repeat_byte(0xff)),
+        ) else {
+            return Ok(empty);
+        };
+        if req.root != self.root {
+            return Ok(empty);
+        }
+        let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
+        let hard = hard_limit(budget);
+        let rd = self.rd()?;
+        let (mut sets, mut proof, mut size) = (Vec::new(), Vec::new(), 0u64);
+        for account in req.accounts.iter().take(MAX_LOOKUPS) {
+            if size >= budget {
+                break;
+            }
+            let (o, l) = (
+                std::mem::take(&mut origin),
+                std::mem::replace(&mut limit, B256::repeat_byte(0xff)),
+            );
+            if self.account_at(&rd, *account)?.is_none() {
+                return Ok(empty);
+            }
+            let from = [account.as_slice(), o.as_slice()].concat();
+            let (mut set, mut last, mut abort) = (Vec::new(), None, false);
+            self.walk_slots(&rd, &from, |ha, hs, v| {
+                // the next account's slots: this one is whole, which needs no proof; a stop here
+                // marked as a cut gave every answer one account and its proof (#2840)
+                if ha != *account {
+                    return false;
+                }
+                if size >= hard {
+                    abort = true;
+                    return false;
+                }
+                let body = Bytes::from(alloy_rlp::encode(v));
+                last = Some(hs);
+                size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
+                set.push(StorageData { hash: hs, body });
+                if hs >= l {
+                    abort = true;
+                    return false;
+                }
+                true
+            })?;
+            let served = !set.is_empty();
+            if served {
+                sets.push(set);
+            }
+            if o != B256::ZERO || (abort && served) {
+                let mut keys = vec![o];
+                if let Some(x) = last {
+                    if x != o {
+                        keys.push(x);
+                    }
+                }
+                proof.extend(self.storage_proof(*account, &keys)?);
+                break;
+            }
+        }
+        Ok(StorageRanges {
+            id: req.id,
+            slots: sets,
+            proof: dedup(proof),
+        })
+    }
+
+    fn storage_proof(&self, account: B256, keys: &[B256]) -> Result<Vec<Bytes>, Missing> {
+        let rd = self.rd()?;
+        let win = self.window(&rd)?;
+        if win.is_some() || self.trie_root_matches(&rd) {
+            if let Some(acc) = self
+                .account_at(&rd, account)?
+                .map(|a| self.with_storage_root(account, a))
+                .transpose()?
+            {
+                if acc.storage_root != alloy_trie::EMPTY_ROOT_HASH {
+                    let mut prefix = Vec::with_capacity(33);
+                    prefix.push(STORAGE_PREFIX);
+                    prefix.extend_from_slice(account.as_slice());
+                    let row = |nibs: &[u8]| {
+                        Self::row(win.as_deref(), &rd, &pathpack::pack_key_nibs(&prefix, nibs))
+                    };
+                    let mut nodes = Vec::new();
+                    let mut ok = true;
+                    for key in keys {
+                        match xone_state::rowproof::prove_from_rows(acc.storage_root, *key, &row) {
+                            Ok((p, _)) => {
+                                for (i, n) in p.into_iter().enumerate() {
+                                    if i == 0 || n.len() >= 32 {
+                                        nodes.push(n);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Ok(dedup(nodes));
+                    }
+                    if win.is_some() {
+                        // the window's rows are the block's trie: a key they do not prove is a fault
+                        return Err(Missing::ReadFailed);
+                    }
+                }
+            }
+        }
+        let mut prover = LeafProver::new(keys);
+        let from = [account.as_slice(), &[0u8; 32][..]].concat();
+        self.walk_slots(&rd, &from, |ha, hs, v| {
+            if ha != account {
+                return false;
+            }
+            if !v.is_zero() {
+                prover.add(hs, &alloy_rlp::encode(v));
+            }
+            true
+        })?;
+        Ok(prover.finish(keys))
+    }
+
+    pub fn trie_nodes(&self, req: &GetTrieNodes) -> Result<TrieNodes, Missing> {
+        let out = TrieNodes {
+            id: req.id,
+            nodes: vec![],
+        };
+        // A request whose root is a storage trie of an account in this
+        // snapshot is answered from that trie (Hive GetTrieNodes test 2).
+        if req.root != self.root {
+            // a node with trie rows holds a full state: the search below walks every account (and
+            // builds storage tries) for one request, which on mainnet held the one serving task for
+            // hours while every other peer timed out (#2840); a root it does not hold is answered
+            // empty, as geth does
+            if self.trie_root_matches(&self.rd()?) {
+                return Ok(out);
+            }
+            return match self.account_with_storage_root(req.root)? {
+                Some(account) => Ok(self.trie_nodes_from(&self.storage_trie(account)?, req)),
+                None => Ok(out),
+            };
+        }
+        if self.number == self.head || self.windowed {
+            return self.trie_nodes_head(req);
+        }
+        self.trie_nodes_historical(req)
+    }
+
+    fn trie_nodes_head(&self, req: &GetTrieNodes) -> Result<TrieNodes, Missing> {
+        let mut out = TrieNodes {
+            id: req.id,
+            nodes: vec![],
+        };
+        let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
+        let (mut size, mut loads) = (0u64, 0usize);
+        let rd = self.rd()?;
+        let win = self.window(&rd)?;
+        let mut acc_trie: Option<mpt::Trie> = None;
+        let mut storage: BTreeMap<B256, mpt::Trie> = BTreeMap::new();
+        for set in &req.paths {
+            let Some((first, rest)) = set.split_first() else {
+                return Ok(out);
+            };
+            if rest.is_empty() {
+                loads += 1;
+                let mut n = node_at(win.as_deref(), &rd, &[ACCOUNT_PREFIX], first);
+                // a window's rows are the whole trie of the block: a miss is no node
+                if n.is_empty() && win.is_none() {
+                    let trie = match acc_trie.as_ref() {
+                        Some(t) => t,
+                        None => acc_trie.insert(self.account_trie()?),
+                    };
+                    n = Self::node_from_trie(trie, first);
+                }
+                size = size.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
+                out.nodes.push(n);
+            } else if first.len() == 32 {
+                loads += 2;
+                let account = B256::from_slice(first);
+                let mut prefix = vec![STORAGE_PREFIX];
+                prefix.extend_from_slice(first);
+                for path in rest {
+                    loads += 1;
+                    let mut n = node_at(win.as_deref(), &rd, &prefix, path);
+                    if n.is_empty() && win.is_none() {
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            storage.entry(account)
+                        {
+                            e.insert(self.storage_trie(account)?);
+                        }
+                        n = Self::node_from_trie(&storage[&account], path);
+                    }
+                    size = size.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
+                    out.nodes.push(n);
+                    if size > budget || loads > MAX_LOOKUPS {
+                        break;
+                    }
+                }
+            }
+            if size > budget || loads > MAX_LOOKUPS {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn trie_nodes_historical(&self, req: &GetTrieNodes) -> Result<TrieNodes, Missing> {
+        let mut out = TrieNodes {
+            id: req.id,
+            nodes: vec![],
+        };
+        let paths: Vec<_> = req
+            .paths
+            .iter()
+            .take(MAX_LOOKUPS)
+            .filter(|s| s.len() == 1)
+            .filter_map(|s| from_compact(&s[0]))
+            .collect();
+        let acc_nodes = if paths.is_empty() {
+            BTreeMap::new()
+        } else {
+            let rd = self.rd()?;
+            let mut prover = LeafProver::from_paths(paths);
+            let mut failed: Option<Missing> = None;
+            history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
+                if failed.is_some() {
+                    return;
+                }
+                let rlp = match self.with_storage_root(h, acc) {
+                    Ok(a) => a.rlp(),
+                    Err(e) => {
+                        // #1629: a failed read fails the answer; no trie without the account
+                        failed = Some(e);
+                        return;
+                    }
+                };
+                prover.add(h, &rlp);
+            })
+            .map_err(|_| Missing::ReadFailed)?;
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            prover.finish_paths(&[])
+        };
+        let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
+        let (mut size, mut loads) = (0u64, 0usize);
+        let mut storage: BTreeMap<B256, mpt::Trie> = BTreeMap::new();
+        for set in &req.paths {
+            let Some((first, rest)) = set.split_first() else {
+                continue;
+            };
+            if rest.is_empty() {
+                loads += 1;
+                #[allow(
+                    clippy::unwrap_or_default,
+                    reason = "an absent or damaged value is an empty one here; the clippy.toml ban on unwrap_or_default asks for a typed error where a miss is a fault"
+                )]
+                let n: Bytes = from_compact(first)
+                    .and_then(|p| acc_nodes.get(&p).cloned())
+                    .unwrap_or(Bytes::new());
+                size = size.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
+                out.nodes.push(n);
+            } else if first.len() == 32 {
+                loads += 2;
+                let account = B256::from_slice(first);
+                if let std::collections::btree_map::Entry::Vacant(e) = storage.entry(account) {
+                    e.insert(self.storage_trie(account)?);
+                }
+                let stor = &storage[&account];
+                for path in rest {
+                    loads += 1;
+                    let n = Self::node_from_trie(stor, path);
+                    size = size.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
+                    out.nodes.push(n);
+                    if size > budget || loads > MAX_LOOKUPS {
+                        break;
+                    }
+                }
+            }
+            if size > budget || loads > MAX_LOOKUPS {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn handle(&self, msg: &Message) -> Result<Message, Missing> {
+        Ok(match msg {
+            Message::GetAccountRange(r) => Message::AccountRange(self.account_range(r)?),
+            Message::GetStorageRanges(r) => Message::StorageRanges(self.storage_ranges(r)?),
+            Message::GetTrieNodes(r) => Message::TrieNodes(self.trie_nodes(r)?),
+            _ => return Err(Missing::Block(self.root)),
+        })
+    }
+}
+
+fn node_at(
+    win: Option<&Window>,
+    rd: &xone_db::mdbx::Rd<'_>,
+    prefix: &[u8],
+    compact: &Bytes,
+) -> Bytes {
+    let Some(pos) = from_compact(compact) else {
+        return Bytes::new();
+    };
+    let key = pathpack::pack_key(prefix, &pos);
+    if let Some(w) = win {
+        return w.node(rd, &key).map_or_else(Bytes::new, Bytes::from);
+    }
+    if let Ok(Some(v)) = rd.get(T::TrieNodes, &key) {
+        return Bytes::from(v);
+    }
+    let mut legacy = prefix.to_vec();
+    legacy.extend(pos.to_vec());
+    #[allow(
+        clippy::unwrap_or_default,
+        reason = "a missing legacy node is an empty node here; the clippy.toml ban on unwrap_or_default asks for a typed error where a miss is a fault"
+    )]
+    let node = rd
+        .get(T::TrieNodes, &legacy)
+        .ok()
+        .flatten()
+        .map(Bytes::from)
+        .unwrap_or(Bytes::new());
+    node
+}
+
+/// Header check plus an environment clone: the caller may drop the chain lock before `handle`.
+pub fn view<D: SegDir>(store: &MdbxStore<D>, hash: B256) -> Result<DiskSnap, Missing> {
+    DiskSnap::open(store, hash)
+}

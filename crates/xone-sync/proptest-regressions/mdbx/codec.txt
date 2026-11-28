@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 21d64a625b6bbfd237a6943809523cf7e8b89ffda6b5991dc4b354d07def3c4a # shrinks to d = StateDiff { accounts: {}, storage: {(0x0000000000000000000000000000000000000000, 0x0000000000000000000000000000000000000000000000000000000000000000): 0, (0x0000000000000000000000000000000000000000, 0x0000000000000000000000000000000000000000000000000000000000000001): 525272180288418299442370359253211055538266749065475599892} }, at = 10240677442209976792, x = 176

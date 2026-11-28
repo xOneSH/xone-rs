@@ -1,0 +1,424 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! #2313 (GAP-0463): `xone upgrade prepare|status|rollback|run` end-to-end tests:
+//! - unsigned and bad-signature binaries are refused
+//! - devnet switch at `--at <block>` halts cleanly at height and launches the staged binary
+//! - rollback restores the previous binary without touching `xone/safety/`
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{json, Value};
+
+fn xone_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_xone"))
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "xone-upgrade-it-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn rpc_call(port: u16, method: &str) -> Option<Value> {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let (_, json_part) = resp.split_once("\r\n\r\n")?;
+    let v: Value = serde_json::from_str(json_part.trim()).ok()?;
+    v.get("result").cloned()
+}
+
+fn eth_block_number(port: u16) -> Option<u64> {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    write!(
+        s,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let (_, json_body) = out.split_once("\r\n\r\n")?;
+    let v: Value = serde_json::from_str(json_body).ok()?;
+    let hex = v["result"].as_str()?;
+    u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+}
+
+fn make_gpg_key_and_sign(dir: &Path, target: &Path) -> (PathBuf, PathBuf) {
+    let gpghome = dir.join("gnupg");
+    fs::create_dir_all(&gpghome).unwrap();
+    fs::set_permissions(&gpghome, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let batch = dir.join("gpg-batch");
+    fs::write(
+        &batch,
+        "%no-protection\nKey-Type: eddsa\nKey-Curve: ed25519\nName-Real: xone-test\nName-Email: test@example.org\n%commit\n",
+    )
+    .unwrap();
+    let gen = Command::new("gpg")
+        .args(["--batch", "--homedir"])
+        .arg(&gpghome)
+        .arg("--gen-key")
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert!(
+        gen.status.success(),
+        "gpg gen-key: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let pubkey = dir.join("release.pub.gpg");
+    let exp = Command::new("gpg")
+        .args(["--batch", "--homedir"])
+        .arg(&gpghome)
+        .args(["--export", "-o"])
+        .arg(&pubkey)
+        .arg("test@example.org")
+        .output()
+        .unwrap();
+    assert!(exp.status.success());
+
+    let sig = dir.join(format!(
+        "{}.sig",
+        target.file_name().unwrap().to_string_lossy()
+    ));
+    let sign = Command::new("gpg")
+        .args(["--batch", "--yes", "--homedir"])
+        .arg(&gpghome)
+        .args(["--detach-sign", "-o"])
+        .arg(&sig)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "gpg sign: {}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    (pubkey, sig)
+}
+
+#[test]
+fn bad_signature_and_tampered_binary_are_refused() {
+    let dir = scratch("badsig");
+    let dd = dir.join("dd");
+    let bin = dir.join("xone-next");
+    fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (pubkey, sig) = make_gpg_key_and_sign(&dir, &bin);
+
+    // Tamper 1 byte after signing -> must be refused.
+    fs::write(&bin, b"#!/bin/sh\necho evil\n").unwrap();
+    let out = Command::new(xone_bin())
+        .args(["upgrade", "prepare"])
+        .arg(&bin)
+        .args(["--at", "5", "--sig"])
+        .arg(&sig)
+        .args(["--keyring"])
+        .arg(&pubkey)
+        .args(["--datadir"])
+        .arg(&dd)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "tampered binary unexpectedly accepted: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!dd.join("upgrades").join("upgrade-plan.json").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devnet_upgrade_switches_at_halt_height_and_supports_rollback() {
+    let dir = scratch("devswitch");
+    let prod_dd = dir.join("prod");
+    let dd = dir.join("dd");
+    fs::create_dir_all(&dd).unwrap();
+
+    // Start a seeded --dev producer node (halt.block is disallowed with --mine, so a follower
+    // node syncs from this producer and exercises the full --halt.block -> binary swap flow).
+    let prod_p2p = free_port();
+    let prod_http = free_port();
+    let mut prod = Command::new(xone_bin())
+        .args([
+            "--dev",
+            "--dev.period",
+            "1",
+            "--dev.seed",
+            "upgrade-test-seed",
+            "--datadir",
+        ])
+        .arg(&prod_dd)
+        .args(["--port"])
+        .arg(prod_p2p.to_string())
+        .args([
+            "--nat",
+            "extip:127.0.0.1",
+            "--nodiscover",
+            "--ipcdisable",
+            "--http",
+            "--http.port",
+        ])
+        .arg(prod_http.to_string())
+        .args(["--http.api", "eth,admin"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let prod_deadline = Instant::now() + Duration::from_secs(30);
+    let mut enode: Option<String> = None;
+    let mut prod_height = 0u64;
+    while Instant::now() < prod_deadline {
+        if enode.is_none() {
+            enode = rpc_call(prod_http, "admin_nodeInfo")
+                .and_then(|v| v.get("enode").and_then(|e| e.as_str()).map(str::to_owned));
+        }
+        if let Some(n) = eth_block_number(prod_http) {
+            prod_height = n;
+        }
+        if enode.is_some() && prod_height >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let enode = match enode {
+        Some(e) if prod_height >= 5 => e,
+        _ => {
+            let _ = prod.kill();
+            let _ = prod.wait();
+            panic!("producer did not reach block 5 with enode (height={prod_height})");
+        }
+    };
+
+    // Marker file proves the staged binary actually executed after block 3.
+    let marker = dir.join("staged-ran.txt");
+    let staged_src = dir.join("xone-vnext");
+    let script = format!(
+        "#!/bin/sh\necho \"staged:$*\" > \"{}\"\nexec \"{}\" \"$@\"\n",
+        marker.display(),
+        xone_bin().display()
+    );
+    fs::write(&staged_src, script).unwrap();
+    fs::set_permissions(&staged_src, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (pubkey, sig) = make_gpg_key_and_sign(&dir, &staged_src);
+    let prep = Command::new(xone_bin())
+        .args(["upgrade", "prepare"])
+        .arg(&staged_src)
+        .args(["--at", "3", "--name", "vnext", "--sig"])
+        .arg(&sig)
+        .args(["--keyring"])
+        .arg(&pubkey)
+        .args(["--datadir"])
+        .arg(&dd)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert!(
+        prep.status.success(),
+        "prepare failed: {}",
+        String::from_utf8_lossy(&prep.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&prep.stdout).unwrap();
+    assert_eq!(plan["status"], json!("staged"));
+    assert_eq!(plan["haltBlock"], json!(3));
+
+    // Seed a safety sentinel file to prove rollback never touches xone/safety/.
+    let safety_dir = dd.join("xone").join("safety");
+    fs::create_dir_all(&safety_dir).unwrap();
+    let sentinel = safety_dir.join("sentinel.keep");
+    fs::write(&sentinel, b"do-not-lower").unwrap();
+
+    let http = free_port();
+    let mut sup = Command::new(xone_bin())
+        .process_group(0)
+        .args(["upgrade", "run", "--datadir"])
+        .arg(&dd)
+        .args(["--bin"])
+        .arg(xone_bin())
+        .args(["--", "--datadir"])
+        .arg(&dd)
+        .args(["--override.genesis"])
+        .arg(prod_dd.join("dev").join("genesis.json"))
+        .args(["--chainspec"])
+        .arg(prod_dd.join("dev").join("forks.json"))
+        .args([
+            "--networkid",
+            "1337",
+            "--bootnodes",
+            &enode,
+            "--port",
+            "0",
+            "--nodiscover",
+            "--ipcdisable",
+            "--http",
+            "--http.port",
+        ])
+        .arg(http.to_string())
+        .args(["--http.api", "eth"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sup_pgid = sup.id();
+
+    // Wait until the staged wrapper ran AND follower chain head advanced past block 3 (to >= 5).
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut advanced = false;
+    while Instant::now() < deadline {
+        if marker.exists() {
+            if let Some(n) = eth_block_number(http) {
+                if n >= 5 {
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // `--` is required: procps-ng `kill -9 -1234` reads `-1234` as an option and, keeping only its
+    // first digit, sends SIGKILL to pid -1 (every process on the host). See strace of `kill -0 -1999999`.
+    let _ = Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{sup_pgid}")])
+        .status();
+    let _ = sup.wait();
+    let _ = prod.kill();
+    let _ = prod.wait();
+
+    assert!(marker.exists(), "staged binary wrapper did not execute");
+    assert!(advanced, "chain did not advance past halt block 3 to >= 5");
+
+    let status_out = Command::new(xone_bin())
+        .args(["upgrade", "status", "--datadir"])
+        .arg(&dd)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let active_plan: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(active_plan["status"], json!("active"));
+    assert_eq!(
+        active_plan["previousBinary"],
+        json!(xone_bin().to_string_lossy().as_ref())
+    );
+
+    // Explicit rollback restores previousBinary and leaves xone/safety/ intact.
+    let rb = Command::new(xone_bin())
+        .args(["upgrade", "rollback", "--datadir"])
+        .arg(&dd)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rb.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let rb_plan: Value = serde_json::from_slice(&rb.stdout).unwrap();
+    assert_eq!(rb_plan["status"], json!("rolled_back"));
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-lower");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_rollback_restores_previous_binary_on_failing_upgrade() {
+    let dir = scratch("autorollback");
+    let dd = dir.join("dd");
+    fs::create_dir_all(&dd).unwrap();
+
+    let prev_marker = dir.join("prev-ran.txt");
+    let prev_bin = dir.join("prev-xone.sh");
+    // Prev exits 0 on halt.block (first run), and writes marker + exits 0 on rollback run.
+    fs::write(
+        &prev_bin,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+            prev_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&prev_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bad_next = dir.join("bad-next.sh");
+    fs::write(&bad_next, "#!/bin/sh\nexit 42\n").unwrap();
+    fs::set_permissions(&bad_next, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (pubkey, sig) = make_gpg_key_and_sign(&dir, &bad_next);
+    let prep = Command::new(xone_bin())
+        .args(["upgrade", "prepare"])
+        .arg(&bad_next)
+        .args(["--at", "10", "--sig"])
+        .arg(&sig)
+        .args(["--keyring"])
+        .arg(&pubkey)
+        .args(["--datadir"])
+        .arg(&dd)
+        .output()
+        .unwrap();
+    assert!(prep.status.success());
+
+    let run = Command::new(xone_bin())
+        .args(["upgrade", "run", "--auto-rollback", "--datadir"])
+        .arg(&dd)
+        .args(["--bin"])
+        .arg(&prev_bin)
+        .args(["--", "--version"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "auto-rollback failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let log = fs::read_to_string(&prev_marker).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].contains("--halt.block 10"), "{lines:?}");
+    assert!(!lines[1].contains("--halt.block"), "{lines:?}");
+
+    let status_out = Command::new(xone_bin())
+        .args(["upgrade", "status", "--datadir"])
+        .arg(&dd)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    let plan: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(plan["status"], json!("rolled_back"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

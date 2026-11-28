@@ -1,0 +1,15 @@
+#!/bin/sh
+# Creates the xone user and the directories. It never starts, stops or restarts a unit, and it
+# never touches /etc/xone/*.env or the datadir contents (upgrade keeps both).
+# It reloads systemd's unit files (#704) so a changed xone@.service takes effect at the next
+# explicit start; a daemon reload changes no running process. Without a running systemd manager
+# (a container or an offline image root) the reload is skipped.
+set -e
+getent group xone >/dev/null || groupadd --system xone
+getent passwd xone >/dev/null || useradd --system --gid xone --home-dir /var/lib/xone --shell /usr/sbin/nologin xone
+install -d -o xone -g xone -m 0700 /var/lib/xone
+install -d -o root -g xone -m 0750 /etc/xone
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi
+exit 0

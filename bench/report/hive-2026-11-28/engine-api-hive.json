@@ -1,0 +1,10 @@
+{
+  "sourceCommit": "9a8517a3a0d97123806bfed57890d81d658145d8",
+  "sourceDate": "2026-11-25T15:40:01Z",
+  "buildDate": "2026-11-28T07:39:28Z",
+  "hiveVersion": {
+    "commit": "9a8517a3a0d97123806bfed57890d81d658145d8",
+    "commitDate": "2026-11-25T15:40:01Z",
+    "branch": "add-xone-client"
+  }
+}

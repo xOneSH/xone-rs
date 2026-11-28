@@ -1,0 +1,75 @@
+[package]
+name = "xone-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The node: config, datadir marker, bounded lifecycle (XB-19) and the services that wire xone-net,
+# xone-sync, xone-builder and xone-rpc into a runnable follower (`services`). The ADR-007 primitives live
+# in xone-primitives::limits and are re-exported here.
+# toml: the config file format. signal-hook: SIGTERM/SIGINT without unsafe code in this crate.
+# tokio: one runtime owned by the net service. flate2: the gzip checkpoint files of the replay
+# harness. secp256k1: the p2p identity key type of xone-net. getrandom: that key's entropy.
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+num-bigint.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+signal-hook.workspace = true
+getrandom.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+xone-builder.workspace = true
+xone-chainspec.workspace = true
+# Observability (XB-21), std threads like the rest of this crate. tungstenite: the ethstats
+# WebSocket client, sync, handshake only (already in the lock via xone-rpc). rustls with the
+# ring provider and webpki-roots: TLS to the stats and heartbeat servers over a plain TcpStream,
+# no async runtime. tracing and tracing-subscriber: the subscriber and its rate-limiting layer.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+tungstenite = "0.29"
+webpki-roots = "1"
+xone-consensus.workspace = true
+xone-db.workspace = true
+xone-evm.workspace = true
+xone-executor.workspace = true
+xone-net = { path = "../xone-net" }
+xone-primitives.workspace = true
+xone-rpc.workspace = true
+xone-signer.workspace = true
+xone-snap.workspace = true
+xone-state.workspace = true
+xone-sync = { workspace = true }
+schemars = { version = "1.2", features = ["derive"] }
+hmac = "0.12"
+pbkdf2.workspace = true
+sha2.workspace = true
+pprof = { version = "0.15", optional = true, default-features = false, features = ["prost-codec"] }
+discv5 = { version = "0.12.0", default-features = false }
+enr = { version = "0.14.0", default-features = false, features = ["k256"] }
+
+# rustix: safe getrlimit/setrlimit (already in the lock) for the descriptor limit at start (#2681),
+# and statvfs for the disk guard's free-space reading (no `df` child).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process", "fs", "std"] }
+
+[features]
+default = []
+# `--pprof` listener (#174). Off by default (#1412); the binary forwards this as `profiling`.
+profiling = ["dep:pprof"]
+
+[dev-dependencies]
+xone-snap = { workspace = true, features = ["testkit"] }
+k256.workspace = true
+
+[lints.rust]
+# #2616: ci/coverage-select.sh builds tests/coverage_blocks.rs with --cfg xone_coverage
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xone_coverage)"] }

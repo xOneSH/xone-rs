@@ -1,0 +1,38 @@
+# Follower quickstart (#618). One xone follower, one named volume, explicit network.
+#   cp ops/compose/follower.env.sample ops/compose/.env && edit XONE_IMAGE and NETWORK
+#   docker compose -f ops/compose/follower.yml --env-file ops/compose/.env up -d
+# `down` keeps the volume (chain data, nodekey, jwt.hex). Only `down -v` deletes it.
+# The image is the one `make docker` builds (`xone:<version>`); there is no `latest` default on purpose.
+services:
+  xone:
+    image: ${XONE_IMAGE:?set XONE_IMAGE to the pinned image, for example xone:0.1.0}
+    container_name: xone-${NETWORK:?set NETWORK, for example apothem}
+    restart: unless-stopped
+    environment:
+      NETWORK: ${NETWORK}
+      DATADIR: /data
+      SYNCMODE: ${SYNCMODE:-full}
+      # Inside the container the node must listen on all addresses; the host publication below
+      # stays on loopback.
+      XONE_HTTP_ADDR: 0.0.0.0
+      XONE_HTTP_VHOSTS: "*"
+    env_file:
+      # Optional: ETHSTATS_SECRET and other secrets. A missing file is allowed.
+      - path: ${XONE_SECRET_ENV:-/dev/null}
+        required: false
+    volumes:
+      - xone-data:/data
+    ports:
+      - "${P2P_PORT:-30303}:30303/tcp"
+      - "${P2P_PORT:-30303}:30303/udp"
+      - "127.0.0.1:${HTTP_PORT:-8545}:8545/tcp"
+    # #679: bounded container logs, 3 x 10 MB by default.
+    logging:
+      driver: json-file
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: ${LOG_MAX_FILE:-3}
+    stop_grace_period: 20s
+volumes:
+  xone-data:
+    name: xone-${NETWORK}-data

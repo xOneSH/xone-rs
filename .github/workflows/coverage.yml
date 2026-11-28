@@ -1,0 +1,43 @@
+name: coverage
+
+# Coverage-minimal real-history block set (#2616): ci/coverage-select.sh imports the committed
+# replay vectors with region coverage in xone-evm, xone-executor and xone-consensus, picks the
+# blocks that together run every region the range runs, and fails when the pick or the regions run
+# differ from conformance/coverage/blocks.json (then rerun the script and commit its output).
+on:
+  pull_request:
+    paths: ["crates/xone-evm/**", "crates/xone-executor/**", "crates/xone-consensus/**", "conformance/coverage/**", "ci/coverage-*.sh"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup component add llvm-tools
+      - run: OUT="$RUNNER_TEMP/coverage" ci/coverage-select.sh
+      - name: Compare with the committed set
+        run: |
+          python3 - "$RUNNER_TEMP/coverage/blocks.json" conformance/coverage/blocks.json <<'PY'
+          import json, sys
+          new, old = (json.load(open(p)) for p in sys.argv[1:])
+          key = lambda d: ([(s["file"], s["block"]) for s in d["selected"]], d["countersRun"])
+          if key(new) != key(old):
+              print("the block set or the regions run changed:", json.dumps(new, indent=1))
+              sys.exit(1)
+          print("block set unchanged:", len(new["selected"]), "blocks")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/coverage

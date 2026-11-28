@@ -1,0 +1,11 @@
+# #2383: wrap CC so libsecp256k1 builds with USE_ASM_X86_64 on x86_64 GNU/Clang
+# only (see scripts/cc-secp-asm.sh). This does not set a global CFLAGS value.
+#
+# `relative = true` is resolved from the workspace root (the directory that
+# contains `.cargo/`), so the value is `scripts/cc-secp-asm.sh`, not `../scripts`.
+#
+# Native Windows/MSVC builds must override this (ci/release-windows.sh exports
+# CC=cl). A Windows `cargo build` without that override will fail to run the
+# POSIX wrapper; use `cargo --config 'env.CC="cl"'` or export CC=cl.
+[env]
+CC = { value = "scripts/cc-secp-asm.sh", relative = true }

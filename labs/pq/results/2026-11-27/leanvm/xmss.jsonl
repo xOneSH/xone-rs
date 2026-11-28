@@ -1,0 +1,4 @@
+{"op":"key_gen","n":5,"p50_us":4651577.5,"p99_us":5173381.5,"pk_bytes":32,"sig_bytes":2404}
+{"op":"prepare_bottom_tree","n":3,"p50_us":4788720.1,"p99_us":4878029.8,"pk_bytes":32,"sig_bytes":2404}
+{"op":"sign","n":200,"p50_us":224879.1,"p99_us":1536219.8,"pk_bytes":32,"sig_bytes":2404}
+{"op":"verify","n":200,"p50_us":63.4,"p99_us":72.5,"pk_bytes":32,"sig_bytes":2404}

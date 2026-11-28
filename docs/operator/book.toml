@@ -1,0 +1,15 @@
+# The operator book (#2696): install, run, Ethereum, operations, CLI and JSON-RPC pages from
+# docs/ops, docs/cli and docs/rpc (symlinked here). `mdbook build docs/operator`;
+# links are checked by ci/check-operator-book.py.
+[book]
+title = "xone operator book"
+language = "en"
+src = "."
+
+[build]
+build-dir = "../../target/operator-book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/XDCIndia/xOneRS"
+site-url = "/xOneRS/"

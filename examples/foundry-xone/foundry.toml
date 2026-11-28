@@ -1,0 +1,12 @@
+# Foundry project for a local `xone --dev` node (#668).
+# Contracts compile here; broadcasts go only to the loopback dev endpoint.
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "0.8.24"
+evm_version = "shanghai"
+optimizer = true
+
+[rpc_endpoints]
+xone = "http://127.0.0.1:8545"

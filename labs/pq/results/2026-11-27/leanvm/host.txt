@@ -1,0 +1,5 @@
+Linux 6.12.113+ x86_64
+8
+model name	: Intel(R) Xeon(R) Processor
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+leanVM c5ee9d239e42d0bc8113eb4aee3e2cae5faf1764

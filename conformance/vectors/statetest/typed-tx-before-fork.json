@@ -1,0 +1,179 @@
+{
+ "tests/berlin/eip2930_access_list/test_tx_type.py::test_eip2930_tx_validity[fork_Byzantium-invalid-state_test]": {
+  "env": {
+   "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+   "currentGasLimit": "0x07270e00",
+   "currentNumber": "0x01",
+   "currentTimestamp": "0x03e8",
+   "currentDifficulty": "0x020000"
+  },
+  "pre": {
+   "0xf71a6ebdda97293cca845451206533cb6b440b68": {
+    "nonce": "0x01",
+    "balance": "0x00",
+    "code": "0x6001600055",
+    "storage": {
+     "0x00": "0xdeadbeef"
+    }
+   },
+   "0x2b65d9bc2c7fd3336a84c63b90324c3607b6123f": {
+    "nonce": "0x00",
+    "balance": "0x3635c9adc5dea00000",
+    "code": "0x",
+    "storage": {}
+   }
+  },
+  "transaction": {
+   "nonce": "0x00",
+   "gasPrice": "0x0a",
+   "gasLimit": [
+    "0x0186a0"
+   ],
+   "to": "0xf71a6ebdda97293cca845451206533cb6b440b68",
+   "value": [
+    "0x00"
+   ],
+   "data": [
+    "0x"
+   ],
+   "accessLists": [
+    []
+   ],
+   "sender": "0x2b65d9bc2c7fd3336a84c63b90324c3607b6123f",
+   "secretKey": "0xbdf3802b9b855fdedf146181f71a6ebdda97293cca845451206533cb6b440b68"
+  },
+  "post": {
+   "Byzantium": [
+    {
+     "hash": "0xe1ba68aab277d1bc2dbdd5573ff1524ecf1e132f6a52a7c6541ceb825b7d0837",
+     "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+     "txbytes": "0x01f86201800a830186a094f71a6ebdda97293cca845451206533cb6b440b688080c080a08b96dfcd8602ebbd06cf18265f201ec33f9b44d77bb96e0eee255fc1d2be4d82a00c0e736ccbacafb2eeef55c6162746da0d46339cbbb2ede908cf327d41b8d97a",
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     },
+     "state": {
+      "0xf71a6ebdda97293cca845451206533cb6b440b68": {
+       "nonce": "0x01",
+       "balance": "0x00",
+       "code": "0x6001600055",
+       "storage": {
+        "0x00": "0xdeadbeef"
+       }
+      },
+      "0x2b65d9bc2c7fd3336a84c63b90324c3607b6123f": {
+       "nonce": "0x00",
+       "balance": "0x3635c9adc5dea00000",
+       "code": "0x",
+       "storage": {}
+      }
+     },
+     "expectException": "TransactionException.TYPE_1_TX_PRE_FORK"
+    }
+   ]
+  },
+  "config": {
+   "chainid": "0x01"
+  },
+  "_info": {
+   "hash": "0x22f1c04d558bc989c86122348f9fbd8487af11aac08f805397230b77696889c3",
+   "comment": "`execution-specs` generated test",
+   "filling-transition-tool": "2.18.0rc6",
+   "description": "Tests that an EIP-2930 tx is correctly rejected before fork activation.",
+   "url": "https://github.com/ethereum/execution-specs/blob/tests-v5.4.0/tests/berlin/eip2930_access_list/test_tx_type.py#L38",
+   "fixture-format": "state_test",
+   "reference-spec": "https://github.com/ethereum/EIPs/blob/master/EIPS/eip-2930.md",
+   "reference-spec-version": "c9db53a936c5c9cbe2db32ba0d1b86c4c6e73534"
+  }
+ },
+ "tests/london/eip1559_fee_market_change/test_tx_type.py::test_eip1559_tx_validity[fork_Byzantium-invalid-state_test]": {
+  "env": {
+   "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+   "currentGasLimit": "0x07270e00",
+   "currentNumber": "0x01",
+   "currentTimestamp": "0x03e8",
+   "currentDifficulty": "0x020000"
+  },
+  "pre": {
+   "0xb8ad52861e26394fcf0dc9af11dc8a0d6d47641d": {
+    "nonce": "0x01",
+    "balance": "0x00",
+    "code": "0x6001600055",
+    "storage": {
+     "0x00": "0xdeadbeef"
+    }
+   },
+   "0x21c193fff59c78ca3d27db3a50b9db12bd2cc2c8": {
+    "nonce": "0x00",
+    "balance": "0x3635c9adc5dea00000",
+    "code": "0x",
+    "storage": {}
+   }
+  },
+  "transaction": {
+   "nonce": "0x00",
+   "maxPriorityFeePerGas": "0x01",
+   "maxFeePerGas": "0x07",
+   "gasLimit": [
+    "0x0186a0"
+   ],
+   "to": "0xb8ad52861e26394fcf0dc9af11dc8a0d6d47641d",
+   "value": [
+    "0x00"
+   ],
+   "data": [
+    "0x"
+   ],
+   "accessLists": [
+    []
+   ],
+   "sender": "0x21c193fff59c78ca3d27db3a50b9db12bd2cc2c8",
+   "secretKey": "0xb2af85765ac20260e5c5049eb8ad52861e26394fcf0dc9af11dc8a0d6d47641d"
+  },
+  "post": {
+   "Byzantium": [
+    {
+     "hash": "0x8604aacb277f3b06cb72c019eb03d481c91d1ecd58adb23adb18a5e1d2a520f3",
+     "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+     "txbytes": "0x02f86301800107830186a094b8ad52861e26394fcf0dc9af11dc8a0d6d47641d8080c080a01b5a5b77ded7a1c56e338dd2c2fb70c2e22587c0841b97df1f23883d93735449a06f2f2b7ddb7b17f6c12bb62b6a35569d327aa4d42b1ee6a606055621165c0acd",
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     },
+     "state": {
+      "0xb8ad52861e26394fcf0dc9af11dc8a0d6d47641d": {
+       "nonce": "0x01",
+       "balance": "0x00",
+       "code": "0x6001600055",
+       "storage": {
+        "0x00": "0xdeadbeef"
+       }
+      },
+      "0x21c193fff59c78ca3d27db3a50b9db12bd2cc2c8": {
+       "nonce": "0x00",
+       "balance": "0x3635c9adc5dea00000",
+       "code": "0x",
+       "storage": {}
+      }
+     },
+     "expectException": "TransactionException.TYPE_2_TX_PRE_FORK"
+    }
+   ]
+  },
+  "config": {
+   "chainid": "0x01"
+  },
+  "_info": {
+   "hash": "0x991d15e8972b9ec911a96ae0bb37db354710d18e192120532023c4db40366b5f",
+   "comment": "`execution-specs` generated test",
+   "filling-transition-tool": "2.18.0rc6",
+   "description": "Tests that an EIP-1559 tx has no effect before London.",
+   "url": "https://github.com/ethereum/execution-specs/blob/tests-v5.4.0/tests/london/eip1559_fee_market_change/test_tx_type.py#L38",
+   "fixture-format": "state_test",
+   "reference-spec": "https://github.com/ethereum/EIPs/blob/master/EIPS/eip-1559.md",
+   "reference-spec-version": "ba6c342c23164072adb500c3136e3ae6eabff306"
+  }
+ }
+}

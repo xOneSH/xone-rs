@@ -1,0 +1,11 @@
+# Official execution-spec fixtures for xone-replay (#10).
+# ethereum/execution-spec-tests was archived; current fixtures are released from
+# ethereum/execution-specs. Re-check the latest stable tag before a gate run.
+repository: https://github.com/ethereum/execution-specs
+tag: tests@v21.0.3
+# Published 2026-11-20 (#2630). Confirm the tag still exists before fetching.
+release_url: https://github.com/ethereum/execution-specs/releases/tag/tests@v21.0.3
+# sha256 of fixtures.tar.gz from the release (944,748,649 bytes). Recorded 2026-11-25
+# from a verified download; fetch.sh re-checks this hash before extract. The tarball is
+# not vendored.
+sha256: 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24

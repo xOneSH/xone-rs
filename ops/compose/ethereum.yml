@@ -1,0 +1,106 @@
+# Ethereum EL+CL profile (#1513): one xone execution client under --chain, one Lighthouse beacon
+# node with checkpoint sync, and a shared JWT secret. Guide: docs/ops/ethereum.md.
+#   cp ops/compose/ethereum.env.sample ops/compose/.env && edit XONE_IMAGE, CHAIN, CHECKPOINT_URL
+#   docker compose -f ops/compose/ethereum.yml --env-file ops/compose/.env up -d
+# `down` keeps the volumes (chain data and jwt.hex). Only `down -v` deletes them.
+# Status: experimental. xone under --chain is not yet qualified for production on any Ethereum
+# network (#1464); use it for testing, and pin both images by digest before you depend on them.
+services:
+  # Writes a 32-byte hex JWT secret once; both clients read the same file (execution-apis
+  # authentication.md). An existing non-empty secret is kept.
+  jwt:
+    image: ${INIT_IMAGE:-busybox:1.36}
+    restart: "no"
+    # Runs as root once: a new named volume is root-owned. The secret is then handed to the xone
+    # image user (uid 10001) and is not world-readable.
+    command:
+      - sh
+      - -c
+      - test -s /jwt/jwt.hex || (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /jwt/jwt.hex); chown 10001:10001 /jwt/jwt.hex && chmod 0440 /jwt/jwt.hex
+    volumes:
+      - jwt:/jwt
+
+  xone:
+    image: ${XONE_IMAGE:?set XONE_IMAGE to the pinned image, for example xone:0.1.0}
+    container_name: xone-${CHAIN:?set CHAIN to mainnet, sepolia or hoodi}
+    restart: unless-stopped
+    depends_on:
+      jwt:
+        condition: service_completed_successfully
+    # No NETWORK variable: run-xone.sh passes these arguments to xone unchanged.
+    command:
+      - --chain=${CHAIN}
+      - --datadir=/data
+      - --syncmode=full
+      - --port=${P2P_PORT:-30303}
+      - --http
+      - --http.addr=0.0.0.0
+      - --http.vhosts=*
+      - --http.api=eth,net,web3
+      - --authrpc.addr=0.0.0.0
+      - --authrpc.port=8551
+      - --authrpc.vhosts=*
+      - --authrpc.jwtsecret=/jwt/jwt.hex
+      - --metrics
+      - --metrics.addr=0.0.0.0
+    volumes:
+      - xone-data:/data
+      - jwt:/jwt:ro
+    ports:
+      - "${P2P_PORT:-30303}:${P2P_PORT:-30303}/tcp"
+      - "${P2P_PORT:-30303}:${P2P_PORT:-30303}/udp"
+      - "127.0.0.1:${HTTP_PORT:-8545}:8545/tcp"
+      - "127.0.0.1:${METRICS_PORT:-6060}:6060/tcp"
+    # The Engine API port 8551 is published to nobody: only the beacon node on this network
+    # reaches it.
+    logging:
+      driver: json-file
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: ${LOG_MAX_FILE:-3}
+    stop_grace_period: 30s
+
+  lighthouse:
+    image: ${LIGHTHOUSE_IMAGE:-sigp/lighthouse:v8.3.3}
+    container_name: lighthouse-${CHAIN}
+    restart: unless-stopped
+    depends_on:
+      jwt:
+        condition: service_completed_successfully
+      xone:
+        condition: service_started
+    # The image's default user: it owns its data volume and, as root, reads the 0440 secret.
+    command:
+      - lighthouse
+      - bn
+      - --network=${CHAIN}
+      - --datadir=/data
+      - --checkpoint-sync-url=${CHECKPOINT_URL:?set CHECKPOINT_URL, see docs/ops/ethereum.md}
+      - --execution-endpoint=http://xone:8551
+      - --execution-jwt=/jwt/jwt.hex
+      - --http
+      - --http-address=0.0.0.0
+      - --http-port=5052
+      - --port=${CL_P2P_PORT:-9000}
+      - --disable-upnp
+    volumes:
+      - lighthouse-data:/data
+      - jwt:/jwt:ro
+    ports:
+      - "${CL_P2P_PORT:-9000}:${CL_P2P_PORT:-9000}/tcp"
+      - "${CL_P2P_PORT:-9000}:${CL_P2P_PORT:-9000}/udp"
+      - "127.0.0.1:${CL_HTTP_PORT:-5052}:5052/tcp"
+    logging:
+      driver: json-file
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: ${LOG_MAX_FILE:-3}
+    stop_grace_period: 60s
+
+volumes:
+  jwt:
+    name: ethereum-${CHAIN}-jwt
+  xone-data:
+    name: xone-${CHAIN}-data
+  lighthouse-data:
+    name: lighthouse-${CHAIN}-data

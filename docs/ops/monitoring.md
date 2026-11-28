@@ -1,0 +1,218 @@
+# Monitoring: Prometheus and Grafana
+
+The node serves Prometheus text on `--metrics --metrics.addr A --metrics.port P` (default port
+6060): `/metrics`, `/livez`, `/readyz`. The metric families are listed in
+[spec/ops/metrics.md](../../spec/ops/metrics.md) and produced by
+`crates/xone-node/src/observe/metrics.rs`.
+
+## Shipped files
+
+| File | Content |
+|---|---|
+| `ops/grafana/xone-overview.json` | Grafana dashboard "xOne overview" (uid `xone-overview`): head and head age, peers, import rate, syncing, required-block refusals, txpool, RPC in flight per ADR-007 class, queue depth and overflows, consensus round and QC round, round timeouts, missed eligible turns, storage, watchdog lag, dropped log lines. Variables: data source and instance. |
+| `ops/grafana/dashboards/xone-sync.json` | "xOne sync and snap" (uid `xone-sync`): import stage time per second and lag (#2051 split), committed blocks and gas, import latency, and the `xone_snap_*` series of #2083 (phase, rows stored per second, pivot, pivot moves, snap peers, seconds since progress). |
+| `ops/grafana/dashboards/xone-database.json` | "xOne database" (uid `xone-database`): commit time, rate and slowest commit, readers and the oldest reader, table size and rows, storage bytes, process disk I/O. |
+| `ops/grafana/dashboards/xone-p2p.json` | "xOne p2p" (uid `xone-p2p`): peers, bytes and messages per protocol, handshakes by outcome, disconnects by reason and side, full queues, snap peers. |
+| `ops/grafana/dashboards/xone-rpc.json` | "xOne RPC and Engine" (uid `xone-rpc`): requests, errors and p50/p95 latency per method, in flight, unknown methods, Engine `newPayload`/`forkchoiceUpdated` by status, `getBlobs` hit and miss, transaction pool. |
+| `ops/grafana/dashboards/xone-state-growth.json` | "xOne state growth and resources" (uid `xone-state-growth`): table size, growth per day and rows, cache hit ratio, cgroup memory against its limit, disk I/O, watchdog lag, queue depth. |
+| `ops/prometheus/alerts.yml` | Alert rules: head older than 30 s, fewer than 3 peers, missed eligible turns, queue overflow, snap sync stalled (phase set, nothing stored for 15 min), round timeouts, datadir filesystem under 15 % free or its capacity unknown (node_exporter, in the local stack), `/metrics` down. |
+| `ops/prometheus/prometheus.yml` | Scrape config for the local stack (job `xone`). |
+| `ops/grafana/docker-compose.yml` | Local Prometheus and Grafana with the data source and the dashboard provisioned. |
+
+## Verify the path after install
+
+`ops/check-monitoring.py [--node HOST:PORT] [--prometheus URL] [--job xone]` checks three things and exits 0 only if
+all pass: the node serves `/metrics` with `xone_head_block_number`; Prometheus has an active target of the job on the
+node's port and it is `up` (a job that scrapes another port is named, with the ports it scrapes); and
+`xone_head_block_number` has a sample for that instance, so the dashboard is not empty. Per-stage gauges `xone_sync_stage_checkpoint` and `xone_sync_stage_lag` (label `stage`, one of `headers`, `bodies`, `senders`, `execution`, `finish`) are also exported (#1204); a scrape is read-only and does not advance the pipeline. It sends GET requests only
+and changes nothing on the node or in Prometheus. Failing fixtures: `ci/test-check-monitoring.sh`.
+
+## Local stack
+
+1. Start the node with `--metrics --metrics.addr 0.0.0.0`.
+2. Set the target in `ops/prometheus/prometheus.yml` if the node does not listen on
+   `host.docker.internal:6060`.
+3. Write a unique Grafana admin password to a file only you can read (it is git-ignored):
+   `install -m 600 /dev/null ops/grafana/grafana_admin_password && openssl rand -base64 24 > ops/grafana/grafana_admin_password`.
+   There is no default password: without this file `docker compose up` stops with
+   "secret file not found".
+4. `docker compose -f ops/grafana/docker-compose.yml up -d`
+5. Open Grafana on http://127.0.0.1:3000 as `admin` with that password; the dashboard is
+   "xOne overview". Prometheus alerts are on http://127.0.0.1:9090/alerts.
+
+Both ports bind to 127.0.0.1 only. For remote access, keep them on loopback and use an SSH
+tunnel (`ssh -L 3000:127.0.0.1:3000 host`) or an authenticated TLS reverse proxy; do not change
+the bindings to `0.0.0.0`. Grafana's password is read from the file only on first start and is
+then kept in the `grafana-data` volume, so `docker compose pull && docker compose up -d`
+keeps the password and any user changes; change it later in the Grafana UI or with
+`docker compose exec grafana grafana cli admin reset-admin-password <new>`. `docker compose
+down -v` deletes the volumes and so resets it.
+
+Several instances (#663): `ops/prometheus/xone-targets.sh set <name> <host:port> [network]` writes
+one file per instance under `ops/prometheus/targets/`, scraped with `node` and `network` labels
+without a restart; `remove <name>` stops its scrape and `list` shows them. Targets are host:port
+only, so credentials never reach a target or a label.
+
+Monitoring data (#662) lives in the `prometheus-data` and `grafana-data` volumes, so
+`docker compose down` / `up` and image upgrades keep dashboards and recent metrics; only
+`docker compose down -v` deletes them, and removing the node or its package never touches them.
+Prometheus keeps at most `PROMETHEUS_RETENTION_TIME` (default `15d`) and
+`PROMETHEUS_RETENTION_SIZE` (default `5GB`) of samples, whichever limit is reached first.
+
+To import into an existing Grafana, upload `ops/grafana/xone-overview.json` (and the files in `ops/grafana/dashboards/`) and choose the
+Prometheus data source; load `ops/prometheus/alerts.yml` as a rule file in Prometheus and route
+it through your Alertmanager.
+
+## Disk alert
+
+`XoneDiskAlmostFull` fires when the filesystem that holds the datadir has less than 15 % free
+(`node_filesystem_avail_bytes / node_filesystem_size_bytes`), so space used by other software on
+the same disk counts. It needs node_exporter: the local stack runs it (`node-exporter`, a
+read-only view of the host root under `/host`), and the `node` job in
+`ops/prometheus/prometheus.yml` labels the datadir filesystem `datadir="true"` with one
+mountpoint regex (default `/host`, `/host/var/lib/xone` or `/host/data`); set it to your
+datadir's mount. When no such series exists (node_exporter down, regex matches nothing),
+`XoneDiskCapacityUnknown` fires instead of the disk looking healthy.
+`cd ops/prometheus && promtool test rules alerts_test.yml` checks both rules with an xone target
+and a node_exporter target on different instances.
+
+## Check
+
+`cargo test -p xone-node --test monitoring` fails when a dashboard or the alert rules name a
+metric the node does not export, so a renamed family cannot leave a silent empty panel.
+
+`ops/check-monitoring.py` also reads every dashboard file and fails when a panel queries a metric
+the node's `/metrics` does not export (#2084).
+
+## Verify the whole metrics path (#696)
+
+After `docker compose up` of the monitoring stack, run
+`ops/prometheus/xone-verify-metrics.sh --node http://127.0.0.1:6060 --prometheus http://127.0.0.1:9090 [--grafana http://127.0.0.1:3000]`.
+It checks, read-only: the node serves `xone_*` metrics; Prometheus has an `xone` target and it
+is `up` (a target on another port than the node's is named); Prometheus holds a
+`xone_head_block_number` sample less than 2 minutes old, so an empty dashboard cannot pass;
+optionally Grafana's health. Exit 0 only when every step passes.
+
+## Alert delivery (#661)
+
+Prometheus evaluates `ops/prometheus/alerts.yml`; delivery is opt-in through Alertmanager
+(`docker compose -f ops/grafana/docker-compose.yml --profile alerts up -d`, loopback port 9093).
+No receiver is enabled by default. To enable the webhook receiver: write its URL into
+`ops/alertmanager/webhook_url` (`install -m 600`, gitignored), set `route.receiver: webhook` in
+`ops/alertmanager/alertmanager.yml`, restart the profile, then run
+`ops/alertmanager/xone-test-alert.sh`. It sends one synthetic `XoneTestAlert` and reports
+`ok` when the receiver accepted it, or `FAIL` when it refused (wrong URL or credentials) or
+nothing was routed; the URL is never printed.
+
+## Turning monitoring on and off (#722)
+
+`ops/xone-monitoring.sh plan` shows the ports (loopback 9090 and 3000), the disk budget
+(Prometheus retention size/time, Grafana, images) and the current state without changing
+anything. `enable` and `disable` show the same plan and ask first (`--yes` to skip; no answer or
+Ctrl-C cancels with nothing changed). They start and stop only the `ops/grafana` compose project,
+never the node. `disable` keeps the `prometheus-data` and `grafana-data` volumes, so a later
+`enable` continues with the old history; `disable --purge --yes` deletes them. `enable` refuses
+until `ops/grafana/grafana_admin_password` exists. State: `ops/grafana/.monitoring-state`
+(`version=1`, git-ignored).
+
+## Health webhooks without a monitoring stack (#725)
+
+`ops/xone-health-watch.sh --webhook-file /etc/xone/health.url --instance apothem` polls
+`/readyz` (default every 15 s) and posts one JSON event (`unhealthy`, `recovered`) per state
+change once `--debounce` (default 3) probes agree. Delivery: at most 4 tries with 2/4/8 s
+backoff, then the event is dropped and logged; only the latest event is pending, so a dead
+endpoint cannot grow memory. It is a separate process that only reads `/readyz`, so it never
+touches block import. The URL is read from a file and never printed; SIGTERM stops polling and
+any pending retry.
+
+## Local overview page (#731)
+
+`ops/xone-dashboard.py --rpc http://127.0.0.1:8545 --datadir /data/xone/NAME` serves a read-only
+page on http://127.0.0.1:8080/ with the datadir and free disk, client version, chain id, head
+block and its age, sync state, peers and the next action. `/api/status` returns the same as JSON.
+It listens on loopback by default, sends only read-only RPC methods, has no write endpoint and
+holds no secret; it runs as a separate unprivileged process.
+
+## RPC method metrics (#473)
+
+`/metrics` carries, per RPC method the node serves (a fixed set, so the label count is bounded):
+`xone_rpc_requests_total{method,outcome}` with outcome `ok`, `error` or `limited` (`-32005`, shed
+or over a limit), and the histogram `xone_rpc_request_duration_seconds{method}` of the handler's
+run time (buckets 1 ms to 30 s). Calls of methods the node does not serve add to
+`xone_rpc_unknown_method_total` only. Request bodies, parameters and callers are never labels.
+
+## Peers per autonomous system (#2335)
+
+With `--p2p.asmap` and `--metrics`, `xone_peers_by_asn{asn="<number>"}` counts the connected peers in each autonomous system. A peer the map does not cover counts as `asn="none"`. At most 64 ASNs get their own series (the 64 with the most peers). The rest are summed as `asn="other"`, so the series count stays bounded. Without a map, the metric has no series. How to get and refresh the map: [asmap](asmap.md).
+
+## Blob pool memory (#2351)
+
+On Ethereum-rules networks `xone_txpool_blob_bytes` is the sidecar bytes of the pooled blob transactions. They are held in memory, up to `--blobpool.datacap` (1G by default); `--blobpool.maxperaccount` (16) bounds one sender. A blob transaction over either limit is refused with `blob pool full` or `too many blob transactions`. XDC networks have no blob transactions and do not export the gauge.
+
+## Snap-sync metrics (#2083)
+
+During `--syncmode snap` the node exports `xone_snap_phase` (0 idle, 1 accounts, 2 reconcile, 3 storage, 4 codes, 5 heal, 6 codes after heal, 7 verify), the counters `xone_snap_accounts_total`, `xone_snap_slots_total`, `xone_snap_codes_total` and `xone_snap_heal_nodes_total` (rows stored by this process), `xone_snap_pivot_number`, `xone_snap_pivot_moves_total`, `xone_snap_peers` and `xone_snap_progress_timestamp_seconds` (Unix time of the last stored batch or phase change). `XoneSnapStalled` fires when the phase is not idle and that timestamp is 15 minutes old. A phase that makes no stored batch for long, such as the codes phase on a large state, shows in its own counters; the 30 s `codes progress` log line still gives the fetched and remaining numbers.
+
+## Health probes of other clients (#2265)
+
+A load balancer probe written for another client works against xOneRS unchanged. The probes on the HTTP JSON-RPC port pass the same Host, CORS and JWT checks as JSON-RPC.
+
+| Probe | Port | Matches | Answer |
+|---|---|---|---|
+| `GET /` with no body and no query | RPC | geth | 200, empty body |
+| `GET /liveness` | RPC | Besu | `{"status": "UP"}`, 200 |
+| `GET /readiness?minPeers=1&maxBlocksBehind=2` | RPC | Besu | `UP` 200 or `DOWN` 503, with `checks.peers`, `checks.initialSync` (`{"status": false, "complete": false}`) until the node first stops syncing with a peer, and, while syncing, `checks.sync`. A `--dev` node has no peers, so ask with `minPeers=0`; its initial sync counts as done. |
+| `GET /health` | RPC | Nethermind | HealthChecks report: `status` Healthy (200) or Unhealthy (503), `entries.node-health` with `IsSyncing`, `Errors` and the messages of `health_nodeStatus`. It uses the same causes as `/readyz`. |
+| `GET /health` with `X-ERIGON-HEALTHCHECK: synced`, `min_peer_count<N>`, `check_block<N>`, `max_seconds_behind<N>` | RPC | Erigon | Each check is `HEALTHY`, `DISABLED` or `ERROR: …`; 500 when any check fails. |
+| `POST /health` with `{"min_peer_count": N, "known_block": B}` | RPC | Erigon | `healthcheck_query`, `min_peer_count`, `check_block`, as above |
+| `GET /debug/metrics/prometheus` | metrics | geth | The same Prometheus text as `/metrics` |
+
+One difference from Erigon: a bare `GET /health`, with neither the Erigon header nor a body, gets the Nethermind report. Erigon answers that request with 500, because the empty body is not JSON.
+
+## Metric names of other clients (#2289)
+
+Dashboards and alerts written for geth or Besu read their own series names. `--metrics.compat geth,besu`
+adds those series to `/metrics` and `/debug/metrics/prometheus`, taking the values from the `xone_*`
+gauges. It is off by default, so a default scrape gets no new series.
+
+| `--metrics.compat` | series | same value as |
+|---|---|---|
+| `geth` | `chain_head_block`, `chain_head_header`, `chain_head_receipt` | `xone_head_block_number` |
+| `geth` | `p2p_peers` | `xone_peers` |
+| `geth` | `txpool_pending`, `txpool_queued` | `xone_txpool_pending`, `xone_txpool_queued` |
+| `besu` | `ethereum_blockchain_height` | `xone_head_block_number` |
+| `besu` | `ethereum_peer_count` | `xone_peers` |
+
+geth's `chain_head_finalized` / `chain_head_safe` and Besu's finalized, safe and best-known gauges are not
+served yet: the metrics snapshot does not carry those numbers. Any value other than `geth`, `besu` or
+`none` is refused at start.
+
+## Pausing block processing (#2278)
+
+With `admin` in the HTTP API list, Nethermind's `admin_pauseBlockProcessing` closes the import gate: sync and block production stop, as they do for a disk guard, and `/readyz` reports `paused` (503). `admin_isBlockProcessingPaused` reads the state, and `admin_resumeBlockProcessing` reopens the gate so the node catches up. A pause does not survive a restart. A disk guard that closes the gate still counts as `degraded`, whether or not a pause is set.
+
+`admin_verifyTrie(block)` recomputes the block's state root from the flat state and compares it with the header. It answers `Starting.` and writes the result to the node log (`verify trie: block N …: state root … matches`, or `MISMATCH` with both roots). The check holds the store for its whole run, so it starts only while block processing is paused, and only one runs at a time. Resume block processing after the result appears in the log.
+
+With `debug` enabled, Nethermind's `debug_deleteChainSlice(startNumber)` (#2281) needs the same pause: it rewinds the head to `startNumber - 1` and answers how many levels it deleted. It is refused with `-32002` while processing runs, and always on a node that produces blocks. `debug_getChainLevel(n)` lists the canonical block and the side blocks held at height `n`, and `debug_getFromDb(table, key)` reads one MDBX table as `debug_dbGet` does.
+
+## Consensus client (Ethereum rules)
+
+Under `--chain mainnet`, `sepolia` or `hoodi`, the node follows the chain only while a consensus client calls the Engine API on the authrpc port (default `127.0.0.1:8551`) with the JWT secret (`--authrpc.jwtsecret`, default `<datadir>/jwt.hex`). The node watches for this (#2640):
+
+- 30 s after start with no Engine API call, the log shows `engine: no consensus client seen on 127.0.0.1:8551 for 30 s; start one …`.
+- 120 s without `engine_forkchoiceUpdated`, the log shows `engine: consensus client on … is online but sent no forkchoice update for N s; check its logs`.
+- If the authrpc listener refused requests since the last warning, the line adds `N requests were refused at JWT authentication: the consensus client's JWT secret must match --authrpc.jwtsecret`.
+- The warning repeats at most every 5 min. When updates come back, the log shows `… is driving the node again`.
+- `/readyz` reports `no_consensus_client` (503) after 120 s without a forkchoice update.
+- `xone_engine_consensus_client_missing` is 1 in that state, and the alert `XoneConsensusClientMissing` fires after 3 min. `xone_engine_auth_failures_total` counts refused JWTs.
+
+XDC chains use XDPoS and have no consensus client, so none of this applies there. `--sync.beacon-light` drives the node in process and is not watched.
+
+## Heap profiles and continuous profiling (#2592)
+
+Both need a build with `--features profiling` (the default release binary has no profiler).
+
+- **Heap**: start the node with `_RJEM_MALLOC_CONF=prof:true,prof_active:false,lg_prof_sample:19`. jemalloc reads its options only at process start, and the binary forbids `unsafe`, so it cannot set them itself. `GET /debug/pprof/heap?seconds=N` on the `--pprof` listener turns allocation sampling on at the first request, waits N s (default 30), and answers the in-use heap as `profile.proto`. Later requests answer at once. Without the variable the endpoint answers 500 with this hint; a build without the profiler answers 501.
+  `go tool pprof -http :0 http://127.0.0.1:6060/debug/pprof/heap?seconds=60` (or `pprof -top`) reads it. `inuse_space` shows the live bytes per allocation stack.
+- **Push**: `--pprof.push.url http://pyroscope:4040` (and `--pprof.push.interval`, default 60 s, 10 to 3600) pushes a CPU profile of each interval to `POST <url>/ingest?name=xone{network=<chain id>,role=node|producer,version=<v>}&from&until&format=pprof`. Once heap sampling is on, the heap profile follows it. The `Authorization` header value comes only from `XONE_PPROF_PUSH_AUTH` (for example `Bearer <token>`, or `Basic <base64>` for Grafana Cloud). A failed push is logged once until a push works again.
+- **Overhead**: the CPU sampler runs at 100 Hz all the time while pushing. Heap sampling takes one stack sample per 512 KiB allocated on average (`lg_prof_sample:19`). The project has not measured either on net2040 yet. On a local `--dev` node (2026-11-25) with a 10 s interval, a CPU push was 12 to 32 KB and a heap push about 1.4 KB.

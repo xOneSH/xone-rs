@@ -1,0 +1,2241 @@
+//! Remote-signer client interface, an in-process test double, and the HTTP transport (#1165).
+//!
+//! Only the safety unit may call a [`RemoteSigner`]. The fencing token is a monotonically
+//! increasing `u64` that the signer ratchets: it refuses any token below the highest it has
+//! seen. ADR-010 section 8 decided on a quiet window instead of a token and says a lease
+//! "is another gate in front of `Fence::open`"; #40 asks for a token on the wire.
+//!
+//! The network transport posts a versioned XDC signing envelope (`algorithm`, `domain`,
+//! `digest`, `fence`) to an `http://` or `https://` URL (#1166). Non-loopback hosts require
+//! HTTPS unless `--signer.allow-http` is set. A request is retried only for a connect
+//! failure or HTTP 429/503; a timeout or drop after the request has been written is an
+//! ambiguous outcome and is not retried.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+use alloy_primitives::{hex, keccak256, Address, Bytes, B256};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use xone_primitives::{
+    AlgorithmId, CryptoError, Domain, Secp256k1Verifier, Signature, Signer, Verifier,
+};
+
+/// Wire version of the XDC remote-signing envelope.
+pub const ENVELOPE_VERSION: u8 = 1;
+
+/// Default request deadline.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Extra attempts after the first, for transient failures only.
+pub const DEFAULT_RETRIES: u32 = 2;
+
+const DOMAINS: &[Domain] = &[
+    Domain::TxLegacy,
+    Domain::TxEip155,
+    Domain::TxTyped,
+    Domain::Eip7702Auth,
+    Domain::SealV1,
+    Domain::ValidatorV1,
+    Domain::SealV2,
+    Domain::VoteV2,
+    Domain::TimeoutV2,
+    Domain::SyncInfoV2,
+    Domain::SignTx,
+    Domain::Rlpx,
+    Domain::Discv4,
+    Domain::EnrV4,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FencingToken(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignRequest {
+    pub domain: Domain,
+    pub digest: B256,
+    pub fence: FencingToken,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Refusal {
+    #[error("stale fencing token {presented:?}; the signer has seen {current:?}")]
+    StaleFence {
+        presented: FencingToken,
+        current: FencingToken,
+    },
+    #[error("signing failed: {0}")]
+    Backend(#[from] CryptoError),
+    #[error("remote signer timed out")]
+    Timeout,
+    #[error("remote signer outcome is uncertain ({0}); the request was not retried")]
+    Ambiguous(&'static str),
+    #[error("remote signer is unreachable after {attempts} attempt(s): {last}")]
+    Transient { attempts: u32, last: String },
+    #[error("remote signer protocol error: {0}")]
+    Protocol(String),
+    #[error("remote signer HTTP {0}")]
+    Http(u16),
+}
+
+pub trait RemoteSigner {
+    fn algorithm(&self) -> AlgorithmId;
+    fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal>;
+    /// Reachability check that never requests a signature (Teku `/upcheck`, #1167).
+    fn health(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// Public keys the remote will sign for, as XDC addresses (#1168). Default: none.
+    fn accounts(&self) -> Result<Vec<Address>, Refusal> {
+        Ok(Vec::new())
+    }
+}
+
+/// Path of the non-signing health probe on the same host as `--signer.remote`.
+pub const HEALTH_PATH: &str = "/upcheck";
+
+/// Path of the public-key discovery list on the same host as `--signer.remote` (#1168).
+pub const PUBLIC_KEYS_PATH: &str = "/v1/publicKeys";
+
+/// Maximum number of keys accepted from a discovery response.
+pub const MAX_PUBLIC_KEYS: usize = 256;
+
+/// TLS and plaintext policy for [`HttpRemoteSigner`] (#1166).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TlsOptions {
+    /// Extra CA PEM added on top of the webpki roots.
+    pub ca_path: Option<PathBuf>,
+    /// Client certificate PEM (mutual TLS). Requires [`Self::key_path`].
+    pub cert_path: Option<PathBuf>,
+    /// Client key PEM for [`Self::cert_path`].
+    pub key_path: Option<PathBuf>,
+    /// File whose first line is the key password. The password is never stored on this struct.
+    pub key_password_path: Option<PathBuf>,
+    /// Development-only: allow `http://` to a non-loopback host.
+    pub allow_http: bool,
+}
+
+impl TlsOptions {
+    fn has_material(&self) -> bool {
+        self.ca_path.is_some()
+            || self.cert_path.is_some()
+            || self.key_path.is_some()
+            || self.key_password_path.is_some()
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn url_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read TLS certificate file: {e}"))?;
+    CertificateDer::pem_slice_iter(&data)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cannot parse TLS certificate file: {e}"))
+        .and_then(|c| {
+            if c.is_empty() {
+                Err("TLS certificate file contains no certificates".into())
+            } else {
+                Ok(c)
+            }
+        })
+}
+
+/// The client key is read through `read_secret_file`: a file wider than 0600 is refused, as the
+/// keystore and node key are (#1622). Encrypted keys are not opened by this build, so the
+/// password file is never read.
+fn load_key(path: &Path, password_path: Option<&Path>) -> Result<PrivateKeyDer<'static>, String> {
+    const MAX_KEY_BYTES: u64 = 1 << 20;
+    let data = crate::secure_file::read_secret_file(path, None, MAX_KEY_BYTES)
+        .map_err(|e| format!("cannot read TLS key file: {e}"))?;
+    if data.windows(9).any(|w| w == b"ENCRYPTED") {
+        return Err(
+            "encrypted TLS client keys are not opened by this build (--signer.tls-key-password is not used); use an unencrypted PEM with file mode 0600"
+                .into(),
+        );
+    }
+    if password_path.is_some() {
+        tracing::warn!("--signer.tls-key-password is ignored: the TLS client key is not encrypted");
+    }
+    PrivateKeyDer::from_pem_slice(&data).map_err(|e| format!("cannot parse TLS key file: {e}"))
+}
+
+fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(ca) = &opts.ca_path {
+        for c in load_certs(ca)? {
+            roots
+                .add(c)
+                .map_err(|e| format!("cannot trust TLS CA: {e}"))?;
+        }
+    }
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("unsupported TLS versions: {e}"))?
+            .with_root_certificates(roots);
+    let cfg = match (&opts.cert_path, &opts.key_path) {
+        (None, None) => builder.with_no_client_auth(),
+        (Some(cert), Some(key)) => {
+            let certs = load_certs(cert)?;
+            let key = load_key(key, opts.key_password_path.as_deref())?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("client certificate is not usable: {e}"))?
+        }
+        (Some(_), None) => return Err("--signer.tls-key is required with --signer.tls-cert".into()),
+        (None, Some(_)) => return Err("--signer.tls-cert is required with --signer.tls-key".into()),
+    };
+    Ok(Arc::new(cfg))
+}
+
+/// Test double: wraps any local [`Signer`] and enforces the fence like a real remote would.
+#[derive(Debug)]
+pub struct InProcessSigner<S> {
+    inner: S,
+    highest: AtomicU64,
+}
+
+impl<S: Signer> InProcessSigner<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            highest: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<S: Signer> RemoteSigner for InProcessSigner<S> {
+    fn algorithm(&self) -> AlgorithmId {
+        self.inner.algorithm()
+    }
+
+    fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal> {
+        // A newer token fences out every older holder before it signs.
+        let seen = self.highest.fetch_max(req.fence.0, Ordering::SeqCst);
+        if req.fence.0 < seen {
+            return Err(Refusal::StaleFence {
+                presented: req.fence,
+                current: FencingToken(seen),
+            });
+        }
+        Ok(self.inner.sign(req.domain, &req.digest)?)
+    }
+}
+
+fn domain_from_tag(tag: &str) -> Result<Domain, Refusal> {
+    DOMAINS
+        .iter()
+        .copied()
+        .find(|d| d.tag() == tag)
+        .ok_or_else(|| Refusal::Protocol(format!("unknown domain {tag}")))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Envelope {
+    version: u8,
+    algorithm: u16,
+    domain: String,
+    digest: B256,
+    fence: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SignResponse {
+    version: u8,
+    algorithm: u16,
+    domain: String,
+    digest: B256,
+    signature: Bytes,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    error: String,
+    presented: Option<u64>,
+    current: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    tls: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+/// HTTP or HTTPS client for a remote signer (#1165, #1166).
+#[derive(Debug, Clone)]
+pub struct HttpRemoteSigner {
+    /// Redacted URL for logs and errors (no userinfo).
+    display: String,
+    target: Target,
+    timeout: Duration,
+    retries: u32,
+    algorithm: AlgorithmId,
+    expected: Option<Address>,
+    /// Unix milliseconds of the last successful `/upcheck` (#1167). Zero if never.
+    last_ok_ms: Arc<AtomicU64>,
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl HttpRemoteSigner {
+    /// `url` is `http://` on loopback, or `https://`. See [`Self::with_tls`] for CA and client identity.
+    pub fn new(
+        url: &str,
+        timeout: Duration,
+        retries: u32,
+        expected: Option<Address>,
+    ) -> Result<Self, String> {
+        Self::with_tls(url, timeout, retries, expected, &TlsOptions::default())
+    }
+
+    /// Same as [`Self::new`], with operator CA, optional client certificates, and the plaintext override.
+    pub fn with_tls(
+        url: &str,
+        timeout: Duration,
+        retries: u32,
+        expected: Option<Address>,
+        tls: &TlsOptions,
+    ) -> Result<Self, String> {
+        let target = parse_signer_url(url, tls.allow_http)?;
+        if !target.tls && tls.has_material() {
+            return Err("TLS certificate options require an https:// remote signer URL".into());
+        }
+        let display = format!(
+            "{}://{}:{}{}",
+            if target.tls { "https" } else { "http" },
+            url_host(&target.host),
+            target.port,
+            target.path
+        );
+        let tls = if target.tls {
+            Some(client_config(tls)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            display,
+            target,
+            timeout,
+            retries,
+            algorithm: AlgorithmId::Secp256k1Keccak,
+            expected,
+            last_ok_ms: Arc::new(AtomicU64::new(0)),
+            tls,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.display
+    }
+
+    /// Instant of the last successful health check, if any.
+    pub fn last_ok_ms(&self) -> Option<u64> {
+        let n = self.last_ok_ms.load(Ordering::SeqCst);
+        (n != 0).then_some(n)
+    }
+}
+
+fn parse_signer_url(url: &str, allow_http: bool) -> Result<Target, String> {
+    let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("remote signer URL must be http:// or https:// host[:port][/path]".into());
+    };
+    if rest.contains('@') {
+        return Err(
+            "credentials in the signer URL are not accepted; use TLS client certificates (#1166)"
+                .into(),
+        );
+    }
+    let (hostport, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, "/v1/sign".to_string()),
+    };
+    if hostport.is_empty() {
+        return Err("remote signer URL has no host".into());
+    }
+    let path = if path == "/" {
+        "/v1/sign".to_string()
+    } else {
+        path
+    };
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let (h, rest) = h
+            .split_once(']')
+            .ok_or_else(|| "remote signer URL has a bad IPv6 host".to_string())?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => parse_port(p)?,
+            None if rest.is_empty() => default_port,
+            _ => return Err("remote signer URL has a bad IPv6 host".into()),
+        };
+        (h.to_string(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_string(), parse_port(p)?)
+    } else {
+        (hostport.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err("remote signer URL has no host".into());
+    }
+    if !tls && !is_loopback(&host) && !allow_http {
+        return Err(
+            "plaintext HTTP to a non-loopback remote signer is refused; use https:// or --signer.allow-http for a private development network"
+                .into(),
+        );
+    }
+    Ok(Target {
+        tls,
+        host,
+        port,
+        path,
+    })
+}
+
+fn parse_port(p: &str) -> Result<u16, String> {
+    p.parse()
+        .map_err(|_| format!("remote signer URL has a bad port {p}"))
+}
+
+impl RemoteSigner for HttpRemoteSigner {
+    fn algorithm(&self) -> AlgorithmId {
+        self.algorithm
+    }
+
+    fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal> {
+        let body = serde_json::to_vec(&Envelope {
+            version: ENVELOPE_VERSION,
+            algorithm: self.algorithm.id(),
+            domain: req.domain.tag().to_string(),
+            digest: req.digest,
+            fence: req.fence.0,
+        })
+        .map_err(|e| Refusal::Protocol(e.to_string()))?;
+        let attempts = self.retries.saturating_add(1);
+        let mut last = String::new();
+        for i in 1..=attempts {
+            match http_reply(&self.target, "POST", &body, self.timeout, self.tls.as_ref()) {
+                Ok((status, _payload, after)) if status == 429 || status == 503 => {
+                    last = format!("HTTP {status}");
+                    if i < attempts {
+                        std::thread::sleep(retry_wait_after(i, after, self.timeout));
+                        continue;
+                    }
+                }
+                Ok((status, payload, _)) => {
+                    return interpret(status, &payload, req, self.algorithm, self.expected)
+                }
+                Err(PostError::Transient(msg)) => {
+                    last = msg;
+                    if i < attempts {
+                        std::thread::sleep(retry_wait(i, self.timeout));
+                        continue;
+                    }
+                }
+                Err(PostError::Timeout) => return Err(Refusal::Timeout),
+                Err(PostError::Ambiguous(why)) => return Err(Refusal::Ambiguous(why)),
+                Err(PostError::Protocol(e)) => return Err(Refusal::Protocol(e)),
+            }
+        }
+        Err(Refusal::Transient { attempts, last })
+    }
+
+    fn health(&self) -> Result<(), Refusal> {
+        let target = Target {
+            tls: self.target.tls,
+            host: self.target.host.clone(),
+            port: self.target.port,
+            path: HEALTH_PATH.to_string(),
+        };
+        let attempts = self.retries.saturating_add(1);
+        let mut last = String::new();
+        for i in 1..=attempts {
+            match http(&target, "GET", b"", self.timeout, self.tls.as_ref()) {
+                Ok((200, _)) => {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                        .unwrap_or(1)
+                        .max(1);
+                    self.last_ok_ms.store(ms, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Ok((status, _)) => return Err(Refusal::Http(status)),
+                Err(PostError::Transient(msg)) => {
+                    last = msg;
+                    if i < attempts {
+                        std::thread::sleep(retry_wait(i, self.timeout));
+                        continue;
+                    }
+                }
+                Err(PostError::Timeout) => return Err(Refusal::Timeout),
+                Err(PostError::Ambiguous(why)) => return Err(Refusal::Ambiguous(why)),
+                Err(PostError::Protocol(e)) => return Err(Refusal::Protocol(e)),
+            }
+        }
+        Err(Refusal::Transient { attempts, last })
+    }
+
+    fn accounts(&self) -> Result<Vec<Address>, Refusal> {
+        let target = Target {
+            tls: self.target.tls,
+            host: self.target.host.clone(),
+            port: self.target.port,
+            path: PUBLIC_KEYS_PATH.to_string(),
+        };
+        let attempts = self.retries.saturating_add(1);
+        let mut last = String::new();
+        for i in 1..=attempts {
+            match http(&target, "GET", b"", self.timeout, self.tls.as_ref()) {
+                Ok((200, payload)) => return parse_public_keys(&payload),
+                Ok((status, _)) => return Err(Refusal::Http(status)),
+                Err(PostError::Transient(msg)) => {
+                    last = msg;
+                    if i < attempts {
+                        std::thread::sleep(retry_wait(i, self.timeout));
+                        continue;
+                    }
+                }
+                Err(PostError::Timeout) => return Err(Refusal::Timeout),
+                Err(PostError::Ambiguous(why)) => return Err(Refusal::Ambiguous(why)),
+                Err(PostError::Protocol(e)) => return Err(Refusal::Protocol(e)),
+            }
+        }
+        Err(Refusal::Transient { attempts, last })
+    }
+}
+
+impl HttpRemoteSigner {
+    /// Confirm that `--signer.address` appears exactly once in the remote's key list (#1168).
+    pub fn verify_holder(&self) -> Result<Address, Refusal> {
+        let expected = self
+            .expected
+            .ok_or_else(|| Refusal::Protocol("remote signer address is not configured".into()))?;
+        verify_holder(&self.accounts()?, expected)?;
+        Ok(expected)
+    }
+}
+
+fn verify_holder(keys: &[Address], expected: Address) -> Result<(), Refusal> {
+    let n = keys.iter().filter(|a| **a == expected).count();
+    match n {
+        1 => Ok(()),
+        0 => Err(Refusal::Protocol(format!(
+            "remote signer does not hold {expected}"
+        ))),
+        _ => Err(Refusal::Protocol(format!(
+            "remote signer lists {expected} {n} times"
+        ))),
+    }
+}
+
+fn parse_public_keys(payload: &[u8]) -> Result<Vec<Address>, Refusal> {
+    let v: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|e| Refusal::Protocol(format!("public key list is not JSON: {e}")))?;
+    let list = if let Some(a) = v.as_array() {
+        a
+    } else if let Some(a) = v.get("keys").and_then(|k| k.as_array()) {
+        a
+    } else {
+        return Err(Refusal::Protocol(
+            "public key list must be a JSON array or an object with a keys field".into(),
+        ));
+    };
+    if list.len() > MAX_PUBLIC_KEYS {
+        return Err(Refusal::Protocol(format!(
+            "public key list is larger than {MAX_PUBLIC_KEYS}"
+        )));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        out.push(parse_key_item(item)?);
+    }
+    Ok(out)
+}
+
+fn parse_key_item(item: &serde_json::Value) -> Result<Address, Refusal> {
+    if let Some(s) = item.as_str() {
+        return parse_key_text(s);
+    }
+    let obj = item.as_object().ok_or_else(|| {
+        Refusal::Protocol("public key entry is neither a string nor an object".into())
+    })?;
+    if let Some(alg) = obj.get("algorithm") {
+        let n = alg
+            .as_u64()
+            .ok_or_else(|| Refusal::Protocol("public key algorithm is not a number".into()))?;
+        if n != 1 {
+            return Err(Refusal::Protocol(format!(
+                "unsupported remote-signer key algorithm {n}"
+            )));
+        }
+    }
+    if let Some(a) = obj.get("address").and_then(|v| v.as_str()) {
+        return parse_address_text(a);
+    }
+    if let Some(k) = obj
+        .get("publicKey")
+        .or_else(|| obj.get("pubkey"))
+        .and_then(|v| v.as_str())
+    {
+        return parse_pubkey_text(k);
+    }
+    Err(Refusal::Protocol(
+        "public key object needs address or publicKey".into(),
+    ))
+}
+
+fn parse_key_text(s: &str) -> Result<Address, Refusal> {
+    let raw = decode_hex(s)?;
+    match raw.len() {
+        20 => Ok(Address::from_slice(&raw)),
+        33 | 64 | 65 => address_from_secp(&raw),
+        _ => Err(Refusal::Protocol(format!(
+            "public key entry has an unexpected length {}",
+            raw.len()
+        ))),
+    }
+}
+
+fn parse_address_text(s: &str) -> Result<Address, Refusal> {
+    s.parse()
+        .map_err(|_| Refusal::Protocol("public key address is malformed".into()))
+}
+
+fn parse_pubkey_text(s: &str) -> Result<Address, Refusal> {
+    address_from_secp(&decode_hex(s)?)
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, Refusal> {
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    hex::decode(s).map_err(|_| Refusal::Protocol("public key entry is not hex".into()))
+}
+
+fn address_from_secp(bytes: &[u8]) -> Result<Address, Refusal> {
+    use k256::ecdsa::VerifyingKey;
+    let key = if bytes.len() == 64 {
+        let mut sec1 = Vec::with_capacity(65);
+        sec1.push(0x04);
+        sec1.extend_from_slice(bytes);
+        VerifyingKey::from_sec1_bytes(&sec1)
+    } else {
+        VerifyingKey::from_sec1_bytes(bytes)
+    }
+    .map_err(|_| Refusal::Protocol("public key is not a valid secp256k1 point".into()))?;
+    let point = key.to_encoded_point(false);
+    let hash = keccak256(&point.as_bytes()[1..]);
+    Ok(Address::from_slice(&hash[12..]))
+}
+
+enum PostError {
+    Transient(String),
+    Timeout,
+    Ambiguous(&'static str),
+    Protocol(String),
+}
+
+fn tls_io(e: std::io::Error, body_started: bool) -> PostError {
+    let msg = e.to_string();
+    if e.kind() == std::io::ErrorKind::InvalidData
+        || msg.contains("certificate")
+        || msg.contains("Certificate")
+        || msg.contains("peer is incompatible")
+    {
+        return PostError::Protocol(msg);
+    }
+    io_after_start(e, body_started)
+}
+
+/// The wait before retry `attempt + 1` after a 429, a 503 or a transient failure (#1621): 100 ms
+/// doubling per attempt, at most 500 ms and never more than the request timeout.
+fn retry_wait(attempt: u32, timeout: Duration) -> Duration {
+    let step = Duration::from_millis(100).saturating_mul(1u32 << attempt.saturating_sub(1).min(8));
+    step.min(Duration::from_millis(500)).min(timeout)
+}
+
+/// The wait before a retry after a 429 or 503 (#1621 follow-up): the signer's `Retry-After`
+/// when it asks for longer than the backoff, still at most 500 ms and never more than the
+/// request timeout, so a signer cannot push a signing attempt past the slot.
+fn retry_wait_after(attempt: u32, retry_after: Option<Duration>, timeout: Duration) -> Duration {
+    let base = retry_wait(attempt, timeout);
+    retry_after.map_or(base, |r| {
+        r.max(base).min(Duration::from_millis(500)).min(timeout)
+    })
+}
+
+/// `Retry-After` in delta-seconds from a raw reply; an HTTP-date or a bad value is ignored.
+fn parse_retry_after(buf: &[u8]) -> Option<Duration> {
+    let text = std::str::from_utf8(buf).ok()?;
+    let head = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .map_or(text, |(h, _)| h);
+    head.lines().skip(1).find_map(|line| {
+        let (n, v) = line.split_once(':')?;
+        if !n.trim().eq_ignore_ascii_case("retry-after") {
+            return None;
+        }
+        v.trim().parse::<u64>().ok().map(Duration::from_secs)
+    })
+}
+
+/// Each resolved address in order until one connects (#1621), so a dead first address does not
+/// fail every attempt.
+fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, PostError> {
+    let mut last = PostError::Transient("no address".into());
+    for a in addrs {
+        match TcpStream::connect_timeout(a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = PostError::Transient(e.to_string()),
+        }
+    }
+    Err(last)
+}
+
+fn http(
+    target: &Target,
+    method: &str,
+    body: &[u8],
+    timeout: Duration,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<(u16, Vec<u8>), PostError> {
+    http_reply(target, method, body, timeout, tls).map(|(status, b, _)| (status, b))
+}
+
+/// Status, body and `Retry-After` of one request.
+type Reply = (u16, Vec<u8>, Option<Duration>);
+
+fn http_reply(
+    target: &Target,
+    method: &str,
+    body: &[u8],
+    timeout: Duration,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<Reply, PostError> {
+    let addr = format!("{}:{}", target.host, target.port);
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| PostError::Transient(e.to_string()))?
+        .collect();
+    let tcp = connect_any(&addrs, timeout)?;
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|e| PostError::Transient(e.to_string()))?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|e| PostError::Transient(e.to_string()))?;
+    let default_port = if target.tls { 443 } else { 80 };
+    let host = if target.port == default_port {
+        url_host(&target.host)
+    } else {
+        format!("{}:{}", url_host(&target.host), target.port)
+    };
+    enum Stream {
+        Plain(TcpStream),
+        // boxed: a TLS stream is much larger than a plain one (clippy large_enum_variant)
+        Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    }
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Plain(s) => s.read(buf),
+                Self::Tls(s) => s.read(buf),
+            }
+        }
+    }
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Plain(s) => s.write(buf),
+                Self::Tls(s) => s.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Self::Plain(s) => s.flush(),
+                Self::Tls(s) => s.flush(),
+            }
+        }
+    }
+    let mut stream = if let Some(cfg) = tls {
+        let name = ServerName::try_from(target.host.clone()).map_err(|_| {
+            PostError::Protocol("remote signer URL is not a valid TLS server name".into())
+        })?;
+        let conn = ClientConnection::new(Arc::clone(cfg), name)
+            .map_err(|e| PostError::Protocol(e.to_string()))?;
+        Stream::Tls(Box::new(StreamOwned::new(conn, tcp)))
+    } else {
+        Stream::Plain(tcp)
+    };
+    let header = if method == "GET" && body.is_empty() {
+        format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n\r\n",
+            target.path, host
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n\r\n",
+            method, target.path, host, body.len()
+        )
+    };
+    if let Err(e) = stream.write_all(header.as_bytes()) {
+        return Err(tls_io(e, false));
+    }
+    if !body.is_empty() {
+        if let Err(e) = stream.write_all(body).and_then(|_| stream.flush()) {
+            return Err(tls_io(e, true));
+        }
+    } else if let Err(e) = stream.flush() {
+        return Err(tls_io(e, false));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(PostError::Timeout);
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(PostError::Timeout);
+            }
+            Err(_) if buf.is_empty() => {
+                return Err(PostError::Ambiguous(
+                    "connection dropped after the request was sent",
+                ));
+            }
+            Err(_) => break, // response already in buf; a RST after FIN is common
+        }
+        if buf.len() > 1_048_576 {
+            return Err(PostError::Protocol("response is larger than 1 MiB".into()));
+        }
+    }
+    if buf.is_empty() {
+        return Err(PostError::Ambiguous(
+            "empty response after the request was sent",
+        ));
+    }
+    let (status, b) = parse_http(&buf)?;
+    Ok((status, b, parse_retry_after(&buf)))
+}
+
+fn io_after_start(e: std::io::Error, body_started: bool) -> PostError {
+    if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+        if body_started {
+            PostError::Ambiguous("timed out while sending the signing request")
+        } else {
+            PostError::Timeout
+        }
+    } else if body_started {
+        PostError::Ambiguous("connection dropped while sending the signing request")
+    } else {
+        PostError::Transient(e.to_string())
+    }
+}
+
+fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
+    let text = std::str::from_utf8(buf)
+        .map_err(|_| PostError::Protocol("response is not UTF-8".into()))?;
+    let (head, rest) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| PostError::Protocol("HTTP response has no header terminator".into()))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let _ver = parts.next();
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| PostError::Protocol("HTTP status line is unreadable".into()))?;
+    let mut len: Option<usize> = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        let (n, v) = match line.split_once(':') {
+            Some((n, v)) => (n, v),
+            None => continue,
+        };
+        if n.eq_ignore_ascii_case("content-length") {
+            len =
+                Some(v.trim().parse().map_err(|_| {
+                    PostError::Protocol("HTTP Content-Length is unreadable".into())
+                })?);
+        } else if n.eq_ignore_ascii_case("transfer-encoding") {
+            // #1620: only chunked is understood; another coding is not read as plain bytes
+            if v.trim().eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else {
+                return Err(PostError::Protocol(
+                    "HTTP Transfer-Encoding is not supported".into(),
+                ));
+            }
+        }
+    }
+    let body = rest.as_bytes();
+    if chunked {
+        return Ok((status, dechunk(body)?));
+    }
+    let body = match len {
+        Some(n) if n <= body.len() => body[..n].to_vec(),
+        // #1620: a cut reply is an error, not a short body
+        Some(_) => {
+            return Err(PostError::Protocol(
+                "response body is shorter than Content-Length".into(),
+            ))
+        }
+        None => body.to_vec(),
+    };
+    Ok((status, body))
+}
+
+/// A `Transfer-Encoding: chunked` body (RFC 9112 section 7.1): hex size lines, data, CRLF, a
+/// final zero chunk. Extensions are ignored, trailers are not read (#1620).
+fn dechunk(mut b: &[u8]) -> Result<Vec<u8>, PostError> {
+    let bad = || PostError::Protocol("HTTP chunked body is malformed".into());
+    let mut out = Vec::new();
+    loop {
+        let eol = b.windows(2).position(|w| w == b"\r\n").ok_or_else(bad)?;
+        let line = std::str::from_utf8(&b[..eol]).map_err(|_| bad())?;
+        let size = line.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(size, 16).map_err(|_| bad())?;
+        b = &b[eol + 2..];
+        if n == 0 {
+            return Ok(out);
+        }
+        let end = n.checked_add(2).filter(|e| *e <= b.len()).ok_or_else(bad)?;
+        if &b[n..end] != b"\r\n" {
+            return Err(bad());
+        }
+        out.extend_from_slice(&b[..n]);
+        b = &b[end..];
+    }
+}
+
+fn interpret(
+    status: u16,
+    payload: &[u8],
+    req: &SignRequest,
+    algorithm: AlgorithmId,
+    expected: Option<Address>,
+) -> Result<Signature, Refusal> {
+    if status == 429 || status == 503 {
+        return Err(Refusal::Transient {
+            attempts: 1,
+            last: format!("HTTP {status}"),
+        });
+    }
+    if status == 409 {
+        if let Ok(err) = serde_json::from_slice::<ErrorBody>(payload) {
+            if err.error == "stale_fence" {
+                return Err(Refusal::StaleFence {
+                    presented: FencingToken(err.presented.unwrap_or(req.fence.0)),
+                    current: FencingToken(err.current.unwrap_or(req.fence.0)),
+                });
+            }
+        }
+        return Err(Refusal::Http(409));
+    }
+    if status != 200 {
+        return Err(Refusal::Http(status));
+    }
+    let rsp: SignResponse = serde_json::from_slice(payload)
+        .map_err(|e| Refusal::Protocol(format!("bad response JSON: {e}")))?;
+    if rsp.version != ENVELOPE_VERSION {
+        return Err(Refusal::Protocol(format!(
+            "unsupported envelope version {}",
+            rsp.version
+        )));
+    }
+    if rsp.algorithm != algorithm.id() {
+        return Err(Refusal::Protocol(format!(
+            "algorithm {} is not {}",
+            rsp.algorithm,
+            algorithm.id()
+        )));
+    }
+    let domain = domain_from_tag(&rsp.domain)?;
+    if domain != req.domain {
+        return Err(Refusal::Protocol(format!(
+            "response domain {} does not match the request {}",
+            rsp.domain,
+            req.domain.tag()
+        )));
+    }
+    if rsp.digest != req.digest {
+        return Err(Refusal::Protocol(
+            "response digest does not match the request".into(),
+        ));
+    }
+    let sig = Signature {
+        algorithm,
+        bytes: rsp.signature,
+    };
+    if let Some(want) = expected {
+        let got = Secp256k1Verifier
+            .recover(req.domain, &req.digest, &sig)
+            .map_err(Refusal::Backend)?;
+        if got != want {
+            return Err(Refusal::Protocol(format!(
+                "signature recovers {got}, not the configured address {want}"
+            )));
+        }
+    }
+    Ok(sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LocalSigner;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::Duration;
+
+    /// #1620: chunked replies decode; a cut body and an unknown coding are protocol errors.
+    #[test]
+    fn parse_http_decodes_chunked_and_refuses_short_bodies() {
+        let ok = |r: Result<(u16, Vec<u8>), PostError>| match r {
+            Ok(v) => v,
+            Err(_) => panic!("expected a body"),
+        };
+        let proto = |r: Result<(u16, Vec<u8>), PostError>| matches!(r, Err(PostError::Protocol(_)));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;x=1\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(ok(parse_http(chunked)), (200, b"{\"a\":1}".to_vec()));
+        assert!(proto(parse_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"
+        )));
+        assert!(proto(parse_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"a\":1}"
+        )));
+        assert!(proto(parse_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nxx"
+        )));
+        assert_eq!(
+            ok(parse_http(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}"
+            )),
+            (200, b"{\"a\":1}".to_vec())
+        );
+    }
+
+    /// #1621: retries wait a growing, capped step; a dead first address falls through to the next.
+    #[test]
+    fn retries_wait_and_every_address_is_tried() {
+        let t = Duration::from_secs(5);
+        assert_eq!(retry_wait(1, t), Duration::from_millis(100));
+        assert_eq!(retry_wait(2, t), Duration::from_millis(200));
+        assert_eq!(retry_wait(9, t), Duration::from_millis(500));
+        assert_eq!(
+            retry_wait(3, Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        let open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let addrs = [dead, open.local_addr().unwrap()];
+        assert!(connect_any(&addrs, Duration::from_secs(1)).is_ok());
+        assert!(connect_any(&addrs[..1], Duration::from_secs(1)).is_err());
+        assert!(connect_any(&[], Duration::from_secs(1)).is_err());
+    }
+
+    fn extract_body(buf: &[u8]) -> Vec<u8> {
+        let text = std::str::from_utf8(buf).unwrap_or("");
+        if let Some((_, rest)) = text.split_once("\r\n\r\n") {
+            rest.as_bytes().to_vec()
+        } else {
+            buf.to_vec()
+        }
+    }
+
+    /// Read a complete request so closing the socket cannot discard the response with a reset.
+    fn read_request(stream: &mut impl Read) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let complete = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|head| {
+                let text = std::str::from_utf8(&buf[..head]).unwrap_or("");
+                let body = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                head + 4 + body
+            });
+            if complete.is_some_and(|end| buf.len() >= end) {
+                break;
+            }
+        }
+        buf
+    }
+
+    fn serve_n(
+        n: usize,
+        mut handle: impl FnMut(&[u8]) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let h = thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let buf = read_request(&mut s);
+                let body = extract_body(&buf);
+                let (status, payload) = handle(&body);
+                let rsp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(rsp.as_bytes());
+                let _ = s.write_all(&payload);
+            }
+        });
+        (url, h)
+    }
+
+    fn req(signer: &LocalSigner, fence: u64) -> (SignRequest, Signature) {
+        let digest = B256::repeat_byte(7);
+        let domain = Domain::VoteV2;
+        let sig = signer.sign(domain, &digest).unwrap();
+        (
+            SignRequest {
+                domain,
+                digest,
+                fence: FencingToken(fence),
+            },
+            sig,
+        )
+    }
+
+    fn ok_body(req: &SignRequest, sig: &Signature) -> Vec<u8> {
+        serde_json::to_vec(&SignResponse {
+            version: ENVELOPE_VERSION,
+            algorithm: AlgorithmId::Secp256k1Keccak.id(),
+            domain: req.domain.tag().to_string(),
+            digest: req.digest,
+            signature: sig.bytes.clone(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_valid_envelope_is_signed_and_the_signature_recovers() {
+        let local = LocalSigner::generate().unwrap();
+        let want = local.address();
+        let (request, sig) = req(&local, 3);
+        let body = ok_body(&request, &sig);
+        let (url, h) = serve_n(1, move |_| (200, body.clone()));
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let got = client.sign(&request).unwrap();
+        assert_eq!(got, sig);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_stale_fence_is_refused() {
+        let (url, h) = serve_n(1, |_| {
+            (
+                409,
+                br#"{"error":"stale_fence","presented":1,"current":9}"#.to_vec(),
+            )
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        let err = client
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::ZERO,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Refusal::StaleFence {
+                presented: FencingToken(1),
+                current: FencingToken(9),
+            }
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_domain_mismatch_is_a_protocol_error() {
+        let local = LocalSigner::generate().unwrap();
+        let (request, sig) = req(&local, 1);
+        let mut body = ok_body(&request, &sig);
+        // swap the echoed domain
+        let mut rsp: SignResponse = serde_json::from_slice(&body).unwrap();
+        rsp.domain = Domain::TimeoutV2.tag().to_string();
+        body = serde_json::to_vec(&rsp).unwrap();
+        let (url, h) = serve_n(1, move |_| (200, body.clone()));
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        let err = client.sign(&request).unwrap_err();
+        assert!(
+            matches!(err, Refusal::Protocol(ref s) if s.contains("domain")),
+            "{err}"
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_timeout_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let h = thread::spawn(move || {
+            let _c = listener.accept();
+            thread::sleep(Duration::from_millis(400));
+        });
+        let client = HttpRemoteSigner::new(&url, Duration::from_millis(50), 3, None).unwrap();
+        let err = client
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::ZERO,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        assert_eq!(err, Refusal::Timeout);
+        let _ = h.join();
+    }
+
+    /// #1621 follow-up: `Retry-After` delta-seconds stretch the wait, capped at 500 ms and
+    /// the timeout; an HTTP-date falls back to the backoff.
+    #[test]
+    fn retry_after_is_read_and_capped() {
+        let r = |raw: &[u8]| parse_retry_after(raw);
+        assert_eq!(
+            r(b"HTTP/1.1 429 X\r\nretry-after: 2\r\nContent-Length: 0\r\n\r\n"),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            r(b"HTTP/1.1 503 X\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            r(b"HTTP/1.1 503 X\r\n\r\nRetry-After: 3"),
+            None,
+            "body is not a header"
+        );
+        let t = Duration::from_secs(2);
+        assert_eq!(retry_wait_after(1, None, t), retry_wait(1, t));
+        assert_eq!(
+            retry_wait_after(1, Some(Duration::from_secs(1)), t),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            retry_wait_after(1, Some(Duration::from_secs(1)), Duration::from_millis(200)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            retry_wait_after(2, Some(Duration::ZERO), t),
+            retry_wait(2, t)
+        );
+    }
+
+    #[test]
+    fn a_429_with_retry_after_waits_before_the_retry() {
+        let local = LocalSigner::generate().unwrap();
+        let want = local.address();
+        let (request, sig) = req(&local, 5);
+        let body = ok_body(&request, &sig);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/sign", listener.local_addr().unwrap());
+        let h = thread::spawn(move || {
+            let mut at = Vec::new();
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_request(&mut s);
+                at.push(std::time::Instant::now());
+                let rsp = if i == 0 {
+                    b"HTTP/1.1 429 X\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_vec()
+                } else {
+                    let mut v = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    v.extend_from_slice(&body);
+                    v
+                };
+                let _ = s.write_all(&rsp);
+            }
+            at[1].duration_since(at[0])
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 2, Some(want)).unwrap();
+        assert_eq!(client.sign(&request).unwrap(), sig);
+        let gap = h.join().unwrap();
+        assert!(
+            gap >= Duration::from_millis(450),
+            "retried after {gap:?}, not ~500 ms"
+        );
+    }
+
+    #[test]
+    fn a_transient_503_is_retried_then_signed() {
+        let local = LocalSigner::generate().unwrap();
+        let want = local.address();
+        let (request, sig) = req(&local, 4);
+        let body = ok_body(&request, &sig);
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits2 = hits.clone();
+        let (url, h) = serve_n(2, move |_| {
+            if hits2.fetch_add(1, Ordering::SeqCst) == 0 {
+                (503, b"busy".to_vec())
+            } else {
+                (200, body.clone())
+            }
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 2, Some(want)).unwrap();
+        assert_eq!(client.sign(&request).unwrap(), sig);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn an_empty_response_after_the_write_is_ambiguous_and_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits2 = hits.clone();
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            hits2.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            drop(s);
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 3, None).unwrap();
+        let err = client
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::ZERO,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Refusal::Ambiguous(_)), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must not retry");
+        let _ = h.join();
+    }
+
+    #[test]
+    fn a_connect_failure_is_transient() {
+        let client = HttpRemoteSigner::new(
+            "http://127.0.0.1:1/v1/sign",
+            Duration::from_millis(100),
+            1,
+            None,
+        )
+        .unwrap();
+        let err = client
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::ZERO,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Refusal::Transient { attempts: 2, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn userinfo_is_refused_and_plaintext_needs_an_override() {
+        let creds = HttpRemoteSigner::new(
+            "http://user:s3cret@127.0.0.1:9/sign",
+            DEFAULT_TIMEOUT,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(!creds.contains("s3cret"), "{creds}");
+        assert!(creds.contains("credentials"), "{creds}");
+        let https =
+            HttpRemoteSigner::new("https://signer.example/sign", DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(https.url(), "https://signer.example:443/sign");
+        let plain = HttpRemoteSigner::new("http://signer.example/sign", DEFAULT_TIMEOUT, 0, None)
+            .unwrap_err();
+        assert!(plain.contains("allow-http"), "{plain}");
+        assert!(!plain.contains("s3cret"), "{plain}");
+        let allowed = HttpRemoteSigner::with_tls(
+            "http://signer.example/sign",
+            DEFAULT_TIMEOUT,
+            0,
+            None,
+            &TlsOptions {
+                allow_http: true,
+                ..TlsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(allowed.url(), "http://signer.example:80/sign");
+    }
+
+    #[test]
+    fn display_and_errors_do_not_carry_userinfo() {
+        let s =
+            HttpRemoteSigner::new("http://127.0.0.1:9/v1/sign", DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(s.url(), "http://127.0.0.1:9/v1/sign");
+        let shown = format!("{s:?}");
+        assert!(!shown.contains("password"));
+        assert!(!shown.contains("secret"));
+    }
+
+    fn serve_http(
+        n: usize,
+        mut handle: impl FnMut(&str, &[u8]) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let h = thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let buf = read_request(&mut s);
+                let text = std::str::from_utf8(&buf).unwrap_or("");
+                let line = text.lines().next().unwrap_or("").to_string();
+                seen2.lock().unwrap().push(line.clone());
+                let body = extract_body(&buf);
+                let (status, payload) = handle(&line, &body);
+                let rsp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(rsp.as_bytes());
+                let _ = s.write_all(&payload);
+            }
+        });
+        (url, seen, h)
+    }
+
+    #[test]
+    fn health_does_not_request_a_signature() {
+        let (url, seen, h) = serve_http(1, |line, _| {
+            assert!(line.starts_with("GET /upcheck "), "{line}");
+            (200, b"OK".to_vec())
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        client.health().unwrap();
+        assert!(client.last_ok_ms().is_some());
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("GET /upcheck "), "{lines:?}");
+        assert!(!lines
+            .iter()
+            .any(|l| l.contains("POST") || l.contains("/v1/sign")));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn health_timeout_and_non_200_are_typed_and_recover() {
+        // non-200
+        let (url, _, h) = serve_http(1, |_, _| (503, b"busy".to_vec()));
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(client.health().unwrap_err(), Refusal::Http(503));
+        assert!(client.last_ok_ms().is_none());
+        h.join().unwrap();
+
+        // timeout
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let h = thread::spawn(move || {
+            let _c = listener.accept();
+            thread::sleep(Duration::from_millis(400));
+        });
+        let client = HttpRemoteSigner::new(&url, Duration::from_millis(50), 0, None).unwrap();
+        assert_eq!(client.health().unwrap_err(), Refusal::Timeout);
+        assert!(client.last_ok_ms().is_none());
+        let _ = h.join();
+
+        // recovery: 503 then 200
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits2 = hits.clone();
+        let (url, _, h) = serve_http(2, move |_, _| {
+            if hits2.fetch_add(1, Ordering::SeqCst) == 0 {
+                (500, b"down".to_vec())
+            } else {
+                (200, b"OK".to_vec())
+            }
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(client.health().unwrap_err(), Refusal::Http(500));
+        client.health().unwrap();
+        assert!(client.last_ok_ms().is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        h.join().unwrap();
+    }
+
+    fn openssl(args: &[&str]) {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl");
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    struct TlsFiles {
+        ca: PathBuf,
+        server: PathBuf,
+        server_key: PathBuf,
+        expired: PathBuf,
+        expired_key: PathBuf,
+        other: PathBuf,
+        other_key: PathBuf,
+        client: PathBuf,
+        client_key: PathBuf,
+        enc_key: PathBuf,
+        password: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    fn mint_tls() -> TlsFiles {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let s = |n: &str| p(n).to_str().unwrap().to_string();
+        std::fs::write(
+            p("san.cnf"),
+            "[v3]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        )
+        .unwrap();
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("ca.key"),
+            "-out",
+            &s("ca.pem"),
+            "-days",
+            "2",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-nodes",
+            "-subj",
+            "/CN=xone-test-ca",
+        ]);
+        openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("server.key"),
+            "-out",
+            &s("server.csr"),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &s("server.csr"),
+            "-CA",
+            &s("ca.pem"),
+            "-CAkey",
+            &s("ca.key"),
+            "-CAcreateserial",
+            "-out",
+            &s("server.pem"),
+            "-days",
+            "2",
+            "-extfile",
+            &s("san.cnf"),
+            "-extensions",
+            "v3",
+        ]);
+        openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("expired.key"),
+            "-out",
+            &s("expired.csr"),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        // An already expired certificate. `x509 -days -1` is refused by newer OpenSSL ("end date
+        // before start date"), so `openssl ca` signs it with explicit past dates instead.
+        std::fs::write(p("index.txt"), "").unwrap();
+        std::fs::write(p("serial"), "01\n").unwrap();
+        std::fs::write(
+            p("ca.cnf"),
+            format!(
+                "[ca]\ndefault_ca=d\n[d]\ndatabase={}\nnew_certs_dir={}\ncertificate={}\nprivate_key={}\nserial={}\ndefault_md=sha256\npolicy=p\nunique_subject=no\n[p]\ncommonName=supplied\n",
+                s("index.txt"),
+                dir.path().to_str().unwrap(),
+                s("ca.pem"),
+                s("ca.key"),
+                s("serial")
+            ),
+        )
+        .unwrap();
+        openssl(&[
+            "ca",
+            "-batch",
+            "-notext",
+            "-config",
+            &s("ca.cnf"),
+            "-startdate",
+            "20200101000000Z",
+            "-enddate",
+            "20200102000000Z",
+            "-in",
+            &s("expired.csr"),
+            "-out",
+            &s("expired.pem"),
+            "-extfile",
+            &s("san.cnf"),
+            "-extensions",
+            "v3",
+        ]);
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("other-ca.key"),
+            "-out",
+            &s("other-ca.pem"),
+            "-days",
+            "2",
+            "-nodes",
+            "-subj",
+            "/CN=other-ca",
+        ]);
+        openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("other.key"),
+            "-out",
+            &s("other.csr"),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &s("other.csr"),
+            "-CA",
+            &s("other-ca.pem"),
+            "-CAkey",
+            &s("other-ca.key"),
+            "-CAcreateserial",
+            "-out",
+            &s("other.pem"),
+            "-days",
+            "2",
+            "-extfile",
+            &s("san.cnf"),
+            "-extensions",
+            "v3",
+        ]);
+        openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            &s("client.key"),
+            "-out",
+            &s("client.csr"),
+            "-nodes",
+            "-subj",
+            "/CN=xone-client",
+        ]);
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &s("client.csr"),
+            "-CA",
+            &s("ca.pem"),
+            "-CAkey",
+            &s("ca.key"),
+            "-CAcreateserial",
+            "-out",
+            &s("client.pem"),
+            "-days",
+            "2",
+            "-extfile",
+            &s("san.cnf"),
+            "-extensions",
+            "v3",
+        ]);
+        openssl(&[
+            "pkcs8",
+            "-topk8",
+            "-in",
+            &s("client.key"),
+            "-out",
+            &s("client.enc.key"),
+            "-passout",
+            "pass:super-secret-pass-w0rd",
+        ]);
+        std::fs::write(p("key.pass"), "super-secret-pass-w0rd\n").unwrap();
+        for k in [
+            "server.key",
+            "expired.key",
+            "other.key",
+            "client.key",
+            "client.enc.key",
+        ] {
+            std::fs::set_permissions(p(k), std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+        }
+        TlsFiles {
+            ca: p("ca.pem"),
+            server: p("server.pem"),
+            server_key: p("server.key"),
+            expired: p("expired.pem"),
+            expired_key: p("expired.key"),
+            other: p("other.pem"),
+            other_key: p("other.key"),
+            client: p("client.pem"),
+            client_key: p("client.key"),
+            enc_key: p("client.enc.key"),
+            password: p("key.pass"),
+            _dir: dir,
+        }
+    }
+
+    fn pem_certs(path: &Path) -> Vec<CertificateDer<'static>> {
+        let data = std::fs::read(path).unwrap();
+        CertificateDer::pem_slice_iter(&data)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn pem_key(path: &Path) -> PrivateKeyDer<'static> {
+        let data = std::fs::read(path).unwrap();
+        PrivateKeyDer::from_pem_slice(&data).unwrap()
+    }
+
+    fn serve_tls(
+        n: usize,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_cas: Option<Vec<CertificateDer<'static>>>,
+        mut handle: impl FnMut(&str, &[u8]) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap();
+        let cfg = if let Some(cas) = client_cas {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in cas {
+                roots.add(c).unwrap();
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap();
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .unwrap()
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap()
+        };
+        let cfg = Arc::new(cfg);
+        let h = thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((tcp, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                let conn = rustls::ServerConnection::new(cfg.clone()).unwrap();
+                let mut s = rustls::StreamOwned::new(conn, tcp);
+                let buf = read_request(&mut s);
+                let text = std::str::from_utf8(&buf).unwrap_or("");
+                let line = text.lines().next().unwrap_or("").to_string();
+                let body = extract_body(&buf);
+                let (status, payload) = handle(&line, &body);
+                let rsp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(rsp.as_bytes());
+                let _ = s.write_all(&payload);
+                let _ = s.flush();
+            }
+        });
+        (port, h)
+    }
+
+    fn tls_opts(files: &TlsFiles) -> TlsOptions {
+        TlsOptions {
+            ca_path: Some(files.ca.clone()),
+            ..TlsOptions::default()
+        }
+    }
+
+    #[test]
+    fn trusted_https_health_succeeds_and_untrusted_or_expired_are_refused() {
+        let files = mint_tls();
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.server),
+            pem_key(&files.server_key),
+            None,
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let client =
+            HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &tls_opts(&files)).unwrap();
+        client.health().unwrap();
+        h.join().unwrap();
+
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.other),
+            pem_key(&files.other_key),
+            None,
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let err = HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &tls_opts(&files))
+            .unwrap()
+            .health()
+            .unwrap_err();
+        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        let _ = h.join();
+
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.expired),
+            pem_key(&files.expired_key),
+            None,
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let err = HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &tls_opts(&files))
+            .unwrap()
+            .health()
+            .unwrap_err();
+        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        let _ = h.join();
+    }
+
+    #[test]
+    fn client_certificate_is_required_when_the_server_asks() {
+        let files = mint_tls();
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.server),
+            pem_key(&files.server_key),
+            Some(pem_certs(&files.ca)),
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let err = HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &tls_opts(&files))
+            .unwrap()
+            .health()
+            .unwrap_err();
+        assert!(!matches!(err, Refusal::Http(200)), "{err}");
+        let _ = h.join();
+
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.server),
+            pem_key(&files.server_key),
+            Some(pem_certs(&files.ca)),
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let opts = TlsOptions {
+            ca_path: Some(files.ca.clone()),
+            cert_path: Some(files.client.clone()),
+            key_path: Some(files.client_key.clone()),
+            ..TlsOptions::default()
+        };
+        HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &opts)
+            .unwrap()
+            .health()
+            .unwrap();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_key_wider_than_0600_is_refused() {
+        let files = mint_tls();
+        std::fs::set_permissions(
+            &files.client_key,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        let opts = TlsOptions {
+            ca_path: Some(files.ca.clone()),
+            cert_path: Some(files.client.clone()),
+            key_path: Some(files.client_key.clone()),
+            ..TlsOptions::default()
+        };
+        let err = HttpRemoteSigner::with_tls(
+            "https://127.0.0.1:1/v1/sign",
+            DEFAULT_TIMEOUT,
+            0,
+            None,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(err.contains("wider than 0600"), "{err}");
+    }
+
+    #[test]
+    fn password_file_contents_are_never_in_errors_or_debug() {
+        let files = mint_tls();
+        const SECRET: &str = "super-secret-pass-w0rd";
+        let opts = TlsOptions {
+            ca_path: Some(files.ca.clone()),
+            cert_path: Some(files.client.clone()),
+            key_path: Some(files.enc_key.clone()),
+            key_password_path: Some(files.password.clone()),
+            allow_http: false,
+        };
+        let err = HttpRemoteSigner::with_tls(
+            "https://127.0.0.1:1/v1/sign",
+            DEFAULT_TIMEOUT,
+            0,
+            None,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(!err.contains(SECRET), "{err}");
+        assert!(
+            err.contains("encrypted") || err.contains("unencrypted"),
+            "{err}"
+        );
+        let shown = format!("{opts:?}");
+        assert!(!shown.contains(SECRET), "{shown}");
+    }
+
+    fn serve_keys(body: &str) -> (String, thread::JoinHandle<()>) {
+        let payload = body.as_bytes().to_vec();
+        let (url, _, h) = serve_http(1, move |line, _| {
+            assert!(line.starts_with("GET /v1/publicKeys "), "{line}");
+            (200, payload.clone())
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn accounts_present_missing_duplicate_malformed_unsupported_and_bounded() {
+        let want: Address = "0x0000000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
+        let other: Address = "0x0000000000000000000000000000000000000002"
+            .parse()
+            .unwrap();
+
+        let (url, h) = serve_keys(r#"["0x0000000000000000000000000000000000000001"]"#);
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        assert_eq!(c.verify_holder().unwrap(), want);
+        h.join().unwrap();
+
+        let (url, h) = serve_keys(&format!("[\"{other}\"]"));
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let err = c.verify_holder().unwrap_err();
+        assert!(format!("{err}").contains("does not hold"), "{err}");
+        h.join().unwrap();
+
+        let (url, h) = serve_keys(
+            r#"["0x0000000000000000000000000000000000000001","0x0000000000000000000000000000000000000001"]"#,
+        );
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let err = c.verify_holder().unwrap_err();
+        assert!(format!("{err}").contains("2 times"), "{err}");
+        h.join().unwrap();
+
+        let (url, h) = serve_keys(r#"["0xzz"]"#);
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let err = c.accounts().unwrap_err();
+        assert!(format!("{err}").contains("hex"), "{err}");
+        h.join().unwrap();
+
+        let (url, h) = serve_keys(r#"[{"algorithm":2,"publicKey":"0x11"}]"#);
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let err = c.accounts().unwrap_err();
+        assert!(format!("{err}").contains("unsupported"), "{err}");
+        h.join().unwrap();
+
+        let many = format!(
+            "[{}]",
+            (0..=MAX_PUBLIC_KEYS)
+                .map(|i| format!("\"0x{:040x}\"", i + 1))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let (url, h) = serve_keys(&many);
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(want)).unwrap();
+        let err = c.accounts().unwrap_err();
+        assert!(format!("{err}").contains("larger than"), "{err}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn accounts_map_secp256k1_pubkeys_and_objects() {
+        let local = LocalSigner::generate().unwrap();
+        let pk = local.public_key();
+        let body = format!(r#"{{"keys":[{{"algorithm":1,"publicKey":"{pk}"}}]}}"#);
+        let (url, h) = serve_keys(&body);
+        let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, Some(local.address())).unwrap();
+        assert_eq!(c.verify_holder().unwrap(), local.address());
+        h.join().unwrap();
+    }
+
+    /// #2439: a list of exactly `MAX_PUBLIC_KEYS` is accepted; a bare 64- or 65-byte public key
+    /// string maps to its address; an `address` object gives that address and a bad one is refused.
+    #[test]
+    fn key_lists_take_the_cap_public_key_strings_and_address_objects() {
+        let exactly = format!(
+            "[{}]",
+            (1..=MAX_PUBLIC_KEYS)
+                .map(|i| format!("\"0x{i:040x}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(
+            parse_public_keys(exactly.as_bytes()).map(|v| v.len()).ok(),
+            Some(MAX_PUBLIC_KEYS)
+        );
+        let local = LocalSigner::generate().unwrap();
+        let pk = local.public_key();
+        assert_eq!(parse_key_text(&format!("{pk}")).ok(), Some(local.address()));
+        let uncompressed = format!("0x04{}", &format!("{pk}")[2..]);
+        assert_eq!(parse_key_text(&uncompressed).ok(), Some(local.address()));
+        let a: Address = "0x0000000000000000000000000000000000000002"
+            .parse()
+            .unwrap();
+        let obj = serde_json::json!({ "address": format!("{a}") });
+        assert_eq!(parse_key_item(&obj).ok(), Some(a));
+        assert!(parse_key_item(&serde_json::json!({ "address": "0x12" })).is_err());
+    }
+
+    /// #2439: TLS and certificate failures are protocol errors; a timeout before the body is a
+    /// timeout, after it ambiguous; a dropped connection before the body is transient.
+    #[test]
+    fn io_errors_are_classified() {
+        use std::io::{Error, ErrorKind};
+        let proto = |e: PostError| matches!(e, PostError::Protocol(_));
+        assert!(proto(tls_io(
+            Error::new(ErrorKind::InvalidData, "x"),
+            false
+        )));
+        for m in [
+            "bad certificate",
+            "Certificate expired",
+            "peer is incompatible",
+        ] {
+            assert!(proto(tls_io(Error::other(m), false)), "{m}");
+        }
+        assert!(matches!(
+            tls_io(Error::other("reset"), false),
+            PostError::Transient(_)
+        ));
+        let after = |k: ErrorKind, started: bool| io_after_start(Error::from(k), started);
+        assert!(matches!(
+            after(ErrorKind::TimedOut, true),
+            PostError::Ambiguous(_)
+        ));
+        assert!(matches!(
+            after(ErrorKind::TimedOut, false),
+            PostError::Timeout
+        ));
+        assert!(matches!(
+            after(ErrorKind::WouldBlock, false),
+            PostError::Timeout
+        ));
+        assert!(matches!(
+            after(ErrorKind::ConnectionReset, true),
+            PostError::Ambiguous(_)
+        ));
+        assert!(matches!(
+            after(ErrorKind::ConnectionReset, false),
+            PostError::Transient(_)
+        ));
+    }
+
+    fn serve_raw(reply: Vec<u8>) -> (SocketAddr, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = read_request(&mut s);
+            let _ = s.write_all(&reply);
+            req
+        });
+        (addr, h)
+    }
+
+    /// #2439: a GET names the non-default port in `Host` and carries no body headers.
+    #[test]
+    fn a_get_names_the_port_and_carries_no_body_headers() {
+        let (addr, h) = serve_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec(),
+        );
+        let url = format!("http://{addr}/v1/sign");
+        HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None)
+            .unwrap()
+            .health()
+            .unwrap();
+        let req = String::from_utf8(h.join().unwrap()).unwrap();
+        assert!(req.starts_with("GET /upcheck HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains(&format!("\r\nHost: {addr}\r\n")), "{req}");
+        assert!(!req.to_ascii_lowercase().contains("content-"), "{req}");
+    }
+
+    /// #2439: a reply of exactly 1 MiB is read; one byte more is a protocol error.
+    #[test]
+    fn a_reply_of_one_mib_is_read_and_one_byte_more_is_refused() {
+        const MIB: usize = 1_048_576;
+        for (total, ok) in [(MIB, true), (MIB + 1, false)] {
+            let head = |n: usize| {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+            };
+            let mut n = total - head(total).len();
+            n = total - head(n).len();
+            let mut reply = head(n).into_bytes();
+            reply.resize(total, b'x');
+            let (addr, h) = serve_raw(reply);
+            let url = format!("http://{addr}/v1/sign");
+            let r = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None)
+                .unwrap()
+                .health();
+            if ok {
+                r.unwrap();
+            } else {
+                assert!(
+                    matches!(r, Err(Refusal::Protocol(ref m)) if m.contains("1 MiB")),
+                    "{r:?}"
+                );
+            }
+            h.join().unwrap();
+        }
+    }
+
+    /// #2439: `health` and `accounts` wait `retry_wait` before a retry and not after the last
+    /// attempt: with no retries a refused connection returns at once; with one retry a signer
+    /// that comes up 30 ms later answers the second attempt, made after the 100 ms wait.
+    #[test]
+    fn health_and_accounts_wait_before_a_retry_and_not_after_the_last() {
+        for accounts in [false, true] {
+            let dead = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let url = format!("http://{dead}/v1/sign");
+            let call = |c: &HttpRemoteSigner| {
+                if accounts {
+                    c.accounts().map(|_| ())
+                } else {
+                    c.health()
+                }
+            };
+            let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+            let t = Instant::now();
+            let r = call(&c);
+            assert!(matches!(r, Err(Refusal::Transient { .. })), "{r:?}");
+            assert!(t.elapsed() < Duration::from_millis(80), "{:?}", t.elapsed());
+
+            let h = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                let l = TcpListener::bind(dead).unwrap();
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                read_request(&mut s);
+                let body = if accounts { "[]" } else { "OK" };
+                let rsp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(rsp.as_bytes());
+            });
+            let c = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 1, None).unwrap();
+            let r = call(&c);
+            assert!(r.is_ok(), "accounts={accounts}: {r:?}");
+            h.join().unwrap();
+        }
+    }
+}

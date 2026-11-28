@@ -1,0 +1,8 @@
+# Context for docker/Dockerfile.source: only what `cargo build -p xone` needs.
+.git
+**/target
+dist
+fuzz/corpus
+fuzz/artifacts
+**/*.pdf
+docker

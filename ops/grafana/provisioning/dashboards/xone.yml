@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: xone
+    type: file
+    options:
+      # Grafana reads this directory recursively: the overview and the pack/ directory (#2084)
+      path: /var/lib/grafana/dashboards

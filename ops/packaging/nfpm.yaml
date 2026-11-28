@@ -1,0 +1,64 @@
+# nfpm config for the .rpm (ci/package.sh builds the .deb with dpkg-deb from the same staged tree).
+# ci/package.sh sets VERSION, ARCH (nfpm names: amd64, arm64) and STAGE; nothing here is host-specific.
+name: xone
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+maintainer: AnilChinchawale <29918376+AnilChinchawale@users.noreply.github.com>
+description: xOneRS, a Rust XDC Network client
+homepage: https://github.com/XDCIndia/xOne
+license: See /usr/share/doc/xone/LICENSE
+# #690: what postinst (getent, groupadd, useradd, install) and run-xone.sh (bash, coreutils:
+# head, od, tr, mkdir; grep) need. File paths for the user tools, so every RPM distro resolves
+# them to its own package (shadow-utils, glibc-common) before postinstall runs. The .deb
+# declares the same in ci/package.sh (passwd, libc-bin).
+depends:
+  - bash
+  - coreutils
+  - grep
+  - /usr/bin/getent
+  - /usr/sbin/useradd
+  - /usr/sbin/groupadd
+recommends:
+  - python3
+contents:
+  - src: ${STAGE}/usr/bin/xone
+    dst: /usr/bin/xone
+    file_info: {mode: 0755}
+  - src: ${STAGE}/usr/lib/xone/run-xone.sh
+    dst: /usr/lib/xone/run-xone.sh
+    file_info: {mode: 0755}
+  - src: ${STAGE}/usr/lib/xone/tools
+    dst: /usr/lib/xone/tools
+    type: tree
+  - src: /usr/lib/xone/tools/xone-ops
+    dst: /usr/bin/xone-ops
+    type: symlink
+  - src: ${STAGE}/usr/lib/systemd/system/xone@.service
+    dst: /usr/lib/systemd/system/xone@.service
+  - src: ${STAGE}/usr/share/xone
+    dst: /usr/share/xone
+    type: tree
+  - src: ${STAGE}/usr/share/doc/xone/LICENSE
+    dst: /usr/share/doc/xone/LICENSE
+  - src: ${STAGE}/usr/share/doc/xone/LICENSING.md
+    dst: /usr/share/doc/xone/LICENSING.md
+  - src: ${STAGE}/usr/share/doc/xone/NOTICE
+    dst: /usr/share/doc/xone/NOTICE
+  - src: ${STAGE}/usr/share/doc/xone/licenses
+    dst: /usr/share/doc/xone/licenses
+    type: tree
+  - src: ${STAGE}/usr/share/bash-completion/completions/xone
+    dst: /usr/share/bash-completion/completions/xone
+  - src: ${STAGE}/usr/share/zsh/vendor-completions/_xone
+    dst: /usr/share/zsh/vendor-completions/_xone
+  - src: ${STAGE}/usr/share/fish/vendor_completions.d/xone.fish
+    dst: /usr/share/fish/vendor_completions.d/xone.fish
+  - src: ${STAGE}/usr/share/man/man1/xone.1
+    dst: /usr/share/man/man1/xone.1
+  - dst: /etc/xone
+    type: dir
+    file_info: {mode: 0750}
+scripts:
+  postinstall: ops/packaging/postinst

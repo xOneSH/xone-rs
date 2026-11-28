@@ -1,0 +1,26 @@
+name: soak
+
+# Nightly dev-network soak with tx-fuzz transactions (#2672): ci/soak.sh, also run locally. The
+# node must stay live and every block it made must re-execute with the same gas and receipts.
+on:
+  schedule:
+    - cron: "7 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: stable
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - run: WORK="$RUNNER_TEMP/soak" ci/soak.sh target/release/xone 45

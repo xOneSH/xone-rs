@@ -1,0 +1,73 @@
+# Local Prometheus + Grafana for one xOne node (issue #627: private by default).
+#   install -m 600 /dev/null ops/grafana/grafana_admin_password
+#   openssl rand -base64 24 > ops/grafana/grafana_admin_password   # or your own unique password
+#   docker compose -f ops/grafana/docker-compose.yml up -d
+# Grafana: http://127.0.0.1:3000, user "admin" with the password from that file; dashboards
+# "xOne overview" and the pack "xOne sync and snap", "xOne database", "xOne p2p", "xOne RPC and Engine",
+# "xOne state growth and resources". Without the password file `up` fails (secret file not found): there is no
+# default password. Both ports bind to loopback only; see docs/ops/monitoring.md for remote access.
+# Grafana state (the admin password, user changes) lives in the grafana-data volume, so
+# `docker compose pull && docker compose up -d` keeps it; dashboards are re-provisioned from this
+# directory.
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    # #662: metrics persist in the prometheus-data volume and are bounded by age and size
+    # (whichever is reached first); change both to suit the disk.
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-5GB}
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/targets:/etc/prometheus/targets:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:9090:9090"
+  # Host filesystem metrics for the disk alerts (#666). Read-only view of the host root.
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    command: ["--path.rootfs=/host"]
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+  # #661: opt-in (`--profile alerts`); delivers nothing until a receiver is chosen in
+  # ops/alertmanager/alertmanager.yml. Loopback only. v0.28+: v0.27.0 panics when a url_file
+  # webhook answers with an error.
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    profiles: [alerts]
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ../alertmanager:/etc/alertmanager:ro
+    ports:
+      - "127.0.0.1:9093:9093"
+  grafana:
+    image: grafana/grafana:11.1.0
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./xone-overview.json:/var/lib/grafana/dashboards/xone-overview.json:ro
+      # the dashboard pack (#2084): sync and snap, database, p2p, RPC and Engine, state growth
+      - ./dashboards:/var/lib/grafana/dashboards/pack:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+secrets:
+  grafana_admin_password:
+    file: ./grafana_admin_password
+volumes:
+  grafana-data:
+  prometheus-data:

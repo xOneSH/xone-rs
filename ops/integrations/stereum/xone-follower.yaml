@@ -1,0 +1,63 @@
+# Stereum service definition for a qualified xone follower (#741).
+# Import this file into Stereum (or copy its fields into a custom service).
+# Upstream publication to stereum-dev/ethereum-node is a separate contribution.
+#
+# Qualified networks only: apothem and net2040. Mainnet is not listed as qualified
+# (docs/ops/support-matrix.md). Signing / mining modes cannot be selected.
+apiVersion: xone.xdcindia.com/v1
+kind: StereumService
+metadata:
+  name: xone-follower
+  version: "0.1.0"
+spec:
+  service: XoneFollower
+  image: "${XONE_IMAGE}" # pinned, for example xone:0.1.0 — no "latest"
+  networks:
+    allowed: [apothem, net2040]
+    default: apothem
+    refused: [mainnet, xdcmainnet] # not qualified in the support matrix
+  ports:
+    - name: p2p-tcp
+      containerPort: 30303
+      protocol: TCP
+      servicePort: 30303
+    - name: p2p-udp
+      containerPort: 30303
+      protocol: UDP
+      servicePort: 30303
+    - name: http
+      containerPort: 8545
+      protocol: TCP
+      host: "127.0.0.1"
+      servicePort: 8545
+    - name: metrics
+      containerPort: 6060
+      protocol: TCP
+      host: "127.0.0.1"
+      servicePort: 6060
+  volumes:
+    - name: xone-data
+      path: /data
+      persist: true
+  command:
+    - /opt/xone/xone
+    - --datadir
+    - /data
+    - --network
+    - "${NETWORK}"
+    - --http
+    - --http.addr
+    - 0.0.0.0
+    - --metrics
+    - --metrics.addr
+    - 0.0.0.0
+    - --metrics.port
+    - "6060"
+  health:
+    livez: "http://127.0.0.1:6060/livez"
+    readyz: "http://127.0.0.1:6060/readyz"
+  constraints:
+    replicaCount: 1
+    allowMine: false
+    allowValidatorKey: false
+  docs: docs/ops/first-node.md

@@ -1,0 +1,31 @@
+# ethereum-package args for xone with each consensus client (#2635, #2636). Run with a public xone
+# image (see #2936): kurtosis run github.com/ethpandaops/ethereum-package --args-file xone.yaml
+participants:
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: lighthouse
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: teku
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: prysm
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: nimbus
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: lodestar
+  - el_type: xone
+    el_image: xone:latest
+    cl_type: grandine
+  - el_type: geth
+    cl_type: lighthouse
+additional_services:
+  - assertoor
+  - spamoor
+assertoor_params:
+  run_stability_check: true
+  run_block_proposal_check: true
+  run_transaction_test: true
+  run_blob_transaction_test: true

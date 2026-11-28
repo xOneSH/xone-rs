@@ -1,0 +1,6 @@
+# zizmor rule config (GAP-1257, #2965). Every ignore names the workflow, the line, the rule and the reason.
+rules:
+  artipacked:
+    ignore:
+      # assurance job: the commit-trailer step runs `git fetch origin <base>` with the checkout token
+      - ci.yml:45

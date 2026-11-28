@@ -1,0 +1,24 @@
+# Pinned competitor binaries of the nightly xbench run (#3027). `archive_sha256` is checked after
+# the download, `binary_sha256` after the unpack. Change a pin only together with both values.
+# xOneRS itself is the build under test: nightly.py takes it from --xone or $XONE_BIN.
+
+[geth]
+version = "1.17.10"
+url = "https://gethstore.blob.core.windows.net/builds/geth-linux-amd64-1.17.10-1df30b18.tar.gz"
+archive_sha256 = "e016aca8cc391c8d5d14dc17c9af589488d99c37ed71d892213c80757935ba64"
+binary = "geth-linux-amd64-1.17.10-1df30b18/geth"
+binary_sha256 = "45335929e149413c9f680209c87fa14adc5750387da6f5f30b7b2bd24d2d54ea"
+
+[reth]
+version = "2.11.0"
+url = "https://github.com/paradigmxyz/reth/releases/download/v2.11.0/reth-v2.11.0-x86_64-unknown-linux-gnu.tar.gz"
+archive_sha256 = "3b4dc68d56c0690801b91f5c5aabc6014b40ac4da2ed6d8ee6209a170f6a8e11"
+binary = "reth"
+binary_sha256 = "4e3aa95116f3556d6d714c5ec823ea4aa7ab7975b7d01451b6275c6808257a64"
+
+[nethermind]
+version = "2.2.2"
+url = "https://github.com/NethermindEth/nethermind/releases/download/2.2.2/nethermind-2.2.2-be201120-linux-x64.zip"
+archive_sha256 = "ab37ee6900ca86db4209e8f44409897a32587b29084c19274cc54cf8b8e23d59"
+binary = "nethermind"
+binary_sha256 = "94ddb0438bea3146467e5f38e0550b780aa3d1f55f1f1ec3ea3cdf9f74e22074"

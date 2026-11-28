@@ -1,0 +1,885 @@
+//! Mainnet V1 checkpoint 27,307,800 election-parity regression (root-caused 2026-11-16).
+//!
+//! The wedged full-sync node reported `invalid signer list on checkpoint block` at 27,307,800.
+//! The candidate set + caps below were read from the 0x88 XDCValidator contract at the gap block
+//! 27,307,350, against the canonical-verified state root 0x4876485fd0aad4c6e2c9cde95fc11cece3bba8914cf9f976f34e0ef04dbc78ac
+//! (geth-XDC v1.17.10 and the node agree on that state root). There are 138 non-zero candidates
+//! (no duplicates) in 0x88 `candidates`-array order.
+//!
+//! What was proven:
+//!  * The caps collapse to three values: 5 at 10,050,000 XDC, 96 at 10,025,000, 37 at exactly
+//!    10,000,000. The masternode cap is 108, so selection turns entirely on which 7 of the 37
+//!    tied 10,000,000-cap candidates are kept.
+//!  * `select_candidates` reproduces the node's historical 108 exactly (NODE_SNAPSHOT), which is
+//!    also what geth's frozen `common/sort.Slice` yields (checked in real Go). So the election /
+//!    gosort port is FAITHFUL; the snapshot is not the bug.
+//!  * The canonical checkpoint header lists 105 masternodes (CANON_HEADER_105); its Penalties
+//!    field is empty, and the previous 4 epoch checkpoints carry 3 penalties (PREV4_PENALTIES).
+//!    geth's active set = snapshot − those penalties. The node's snapshot − the same 3 penalties
+//!    does NOT equal the header 105 (a 4-in/4-out swap among the tied 10,000,000-cap candidates),
+//!    because the tied 7 the geth-era producer kept are not the 7 a re-election keeps.
+//!  * geth resolves this by pinning 27,307,800 in `IsIgnoreSignerCheckBlock`
+//!    (`common/constants.mainnet.go:40`): `checkSignersOnCheckpoint` returns nil before comparing
+//!    the lists. xOneRS lacked that exemption and so rejected the block.
+//!
+//! The fix adds `checkpoint::is_ignore_signer_check_block`, wired into the V1 header verifier.
+
+#![allow(clippy::unwrap_used, reason = "test fixtures are literals")]
+
+use std::collections::BTreeSet;
+
+use alloy_primitives::{Address, U256};
+use xone_consensus::penalty::same_set;
+use xone_consensus::v1::checkpoint::{is_ignore_signer_check_block, select_candidates};
+
+/// (candidate, cap) in 0x88 `candidates`-array order at gap block 27,307,350.
+const ORDERED: &[(&str, &str)] = &[
+    (
+        "0x25c65b4b379ac37cf78357c4915f73677022eaff",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xc7d49d0a2cf198deebd6ce581af465944ec8b2bb",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xcfccdea1006a5cfa7d9484b5b293b46964c265c0",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x4398241671b3dd484fe3213a4fb7511f30e7d7c0",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x9a3787688fd210ec8f8d0224c6c50b8178d75bc0",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x7aa125338be075260e77c6a66a56c90a5dec4c58",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x664c4a7b15d91b07c468162f535909114c038b91",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xa65010026b83368ca05df6e8b467985d6de3eac5",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x065551f0dcac6f00cae11192d462db709be3758c",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xc67c2dec79da735d6587d8db3c23271d557196ab",
+        "0x8502b9777f1edc5400000",
+    ),
+    (
+        "0x595b8170eaf2e53e47cc20db47ad063a1e6e2c0f",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xa0caec455e7585d845bbf72420397774e52f3b74",
+        "0x8502b9777f1edc5400000",
+    ),
+    (
+        "0xed2ce9d056db8def2b4d877c9a80b6f988ae202e",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xdb2e141595d8edf6b1ce40b10d57ca5b83855ec5",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x0eaa5c2f0929c95ed0280e8840a2416c4ef16e9d",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x72fb467ef6da285b6b0d8f7a25abd6049385d5fd",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xd5bb37763625bc16f2ad0791d87e2726004241e4",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xeb1e5276682b6e8ce9eb0a8d773184824260efce",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x92d32364313c376dcae272e113fd04cea194d2c8",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x8f2fb5da850042b7da5097061f098493f8ec6dd8",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x9fce52c5c451599235c17bc37e99f846d25ee6ec",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xd2fefdd118aa2bea5991dc079fd341d3e7a92caf",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x4a088179fa1c5fa1fe6c4dddd8316dc13fc0a526",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x7c99cd5c63563359e346faf9b728d4c93a416a83",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x87adecc9ab1d9a539833c06f6db9d6cae6b2f2e8",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x9c54bc764c2e00717fbbf31b4dc962a72c47bdf6",
+        "0x8502b9777f1edc5400000",
+    ),
+    (
+        "0x8e455bb521212bdcf8cb326e32dc1183cb3fd887",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x2f86476faa31c3f5a3d5b9376282e1b02b4dfa00",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x1d393817ab218ebade3e8ad591593ec3b132b1f6",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xbd705d4ea370ab75af6622336afb7b685c64a751",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x360b9e5870fc91e375f902fc134f91739f4a99c7",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x08a8ae21f20799944871039743316fb7b4ac72ef",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x2d74d0125982bdc3a9f54a10216d82509379e821",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xccab2f5267bc66b69f1688560c2e075216908a2c",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe4710a854b24062ff37ab6636bd9a456e24c1635",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x450d714e65f4de007937c56fb1c4686efd4fb4ec",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xbaa1e25a1d87d418f2f6616e5bae242bab76427c",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x45745cd2376c452f9f44f64bcd82ace0cda22546",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xbbd2d417a8b6f1b1d7a267cd1d7402b443f35cfe",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe865a5b2bf699a4b498de8a8c55da14bb0d94b21",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x39ee018a85e4469a1b335efe014067e315bd6594",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x619f838ea2a12cdb508e759c3e0697e021d52ceb",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x497c44f4a22099109ad7d194aad4fbe78dceb788",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xd22fdac1459760f698618d927bbe22249e2b29b9",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xef3c018667aa871c02d3d6be10a9a8ccdd351294",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xcaeb8bef9689e70135023d4dfb85864832f968bf",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xb0cc3fd7fe1df0f3d2d962746725f01693c49b31",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x3056a8bff9a17b12d08f1837d0b44cf1e2018fbe",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x82259802528aadc1ddb56cb79693642c83133ff7",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xfd619e47527ab975f42bdbc9f75fb9c8f5c783f5",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x65c90c2d3e99d8366f90db7f4d25f23a0a569d49",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xed69a52ec69c872c54ec56828c5daf07174e74f3",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x22b2f4c9d6a1b7958b7315a25328984ba9a9d050",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x81b2ef52cc6ba6c046af701d94217cdbbd2746d5",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xd70ef43752571ba7dff8516863a12b7a26b3b45e",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x4e1b30f88c19786828f19b669881ae269dfee57f",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x153228715189a6317f7adbed4cc6cb5fa7d8b6df",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x1088c53e04d139a20a2f8998c586d27139a89a9b",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x3f0a77314cf0d9609fbf06b31c9dc50959d8ac7c",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xcabce70042847e347c22a1e32eec85a56d78fced",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xc98159fed7ee13d769f36d894e56db4061900485",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x90c60bd5a20bd2a3142e2c491b9a59c2c1e83e4d",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x1aff171caa8c1ea93bac4c27676f356d054412b4",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x70916660766043c23443479658008eeedad8cb94",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xb1efd51de35f2966c770cd35b953f4fdade3c3e8",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x296f771674987b4d465e3563daf2a75bfce811b6",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x72a0224245992792c75565bd3ab6caa6c8b95218",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x0b0afb41c14dd921a9a4511c226dc29254ba0d8f",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xb29b17b0a881d9da1f6976e4f22f8277d41bc065",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xdccd99da1c942a36c5dcaf26d19b98c815dfcb73",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xc3e2a9a73881fcce6fc9367a0a3ddbd658d20e37",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xa4657c02208797985adedcbd048efc82291dbdb2",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x03d9e17ae3ff2c6712e44e25b09ac5ee91f6c9ff",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xb9a3a97f6a02a86483bf02cb33f8b33d2d117708",
+        "0x8502b9777f1edc5400000",
+    ),
+    (
+        "0x1d25a7076993cfcd676237daea90d8edc99c7f46",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x4e111142fbf2edacc4ab122feb54b031dc3d95d9",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x241ff0d3096e2e0b477780f9f551918a06827c05",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x18d31511b8efbf4215c48c026c56ad469ce90374",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x35943387085224cd07efab4264e850ce6cdc99ac",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x48570e5de69db5203d259bbde6722bb1d3c3ee5a",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x1a7c3d7481adc7e067f2f73f35f44143d7bf02d4",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe3bc38418f89c386d1093aee89d606564012e329",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe230905c99aaa7b68402af8611b89ceda743191e",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x9043fafbe8833adafb449b559cef300a9632763f",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x24c0832d9df8189166d8e4e2cedc40ad69077b17",
+        "0x8502b9777f1edc5400000",
+    ),
+    (
+        "0x35898873c021f9f4fa01a76c7fa595159f5523e7",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x4b7076c988da8a0ef87f1af137f7abc39557b746",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xec4a5fbd2e46e97be98c212e668ef1d08d695440",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xf04f32c46f1a16663bc7f6409b35b33f3daa9a03",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xb38aba47a5563fa4aedc2a649ef819b9fb160b6a",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x52825e085ae7785ad9b42aaa98a630560593b7e2",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x609cc32e7513135349fbe9ebd78ea8cdcfd9f819",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe494fe5a38b7212ab999152d1d45adab8d84a8a7",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xe2bc9a03d5ae35e130c8bf99ea50c022de375db7",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xc02aed857b01b4d60b378096221db3b60afadc37",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xcb88e55ca02482dbc61ff09db970bbb4d6bf83cb",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0xdef4bd67f9e2627ca495b5f71794fab1bab40619",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x7525f63e5f739ef952fbea50c1dc97ef5d5bd984",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x1e0103ba7665d15328b3886927d4f0a85f8b2299",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x8b73c11e7b8e0cae2b00e425d406d5c6ab62ee0e",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x8e9976680f84fab8b1dff91716762855c1a975e1",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xe8e8194c0a8e5a32306c7a86052a4e8ca4b8729d",
+        "0x84ae056c5f99b07a00000",
+    ),
+    (
+        "0x74d3ac0efc4c22ea05150d7501c95c610b130c4b",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x2b9eb57b46a681c30437dce153b38fab45a64585",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x90c87c9ff588e9268a1c7c79a5986886e98c2f04",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xba96294248d34b90f5b893ef82fd736cc1cc00ad",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xb1847452a58a2e2a4ee658a192f0d5d511c6f3f2",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xd9d474b83c514920f44c519f83e23e7b6927d552",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x0b5ba833d689a2ec8a3f5275f2b033bdd2de337b",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x5c142f46cf856a255832945202f403fa964dc29c",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x047ffe1fc7f6d0b7168c4ccc312221089629f470",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xe68ec9aa384c8afc06d62d5ac2722f41a1867f26",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x418c9839222e7105d227281f2a69a6c9d19c297e",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xf24029a02cd60a998f2c2bc07e48a8291c8372cc",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xd9d4f525683b2b54508727ae44ac147e4f0db441",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xf082d2ee18d191426b3d77ba5a11a81edbac7917",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x721c40658239b9fc45db15c0fade3ce37d52b8d9",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xb20d8274d7aa8540a851a13f2bf433019c9272cd",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x5a39debded5481a5e5b73a1551fd31208b88da4e",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x1cad85be8d097ed7a9b74ef5fbc9c75f2e2aa3bb",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xc428369353c7de2782370ee634be1516d836ddad",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x7a55cc210b544e7a46fabfabc17bf5caf4cb5b49",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x172014137e918c84eac3229b0e28f9ea9aaf5ac8",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x5651290bdd3a952357066b324f9334b544100140",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x99acba3fbedcf366fda45ad7c041d4e9051f2dac",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x0278c350152e15fa6ffc712a5a73d704ce73e2e1",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x2c15b1f2f2eaec7a6d43406396d010788511d2c0",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xad7a2428c22df84303094d3f21633816e4b1bcd8",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x7bda7752b3533b3b71346ff02f6314b8fe77ec43",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x89f30f3b84f90d6cc53553edd716d083754d66f3",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xabf0ec074719d11500539175b33196d1fa275434",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x796e53c95bad0832f0a6b97b06f8ba5c1e8ac03c",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xee12106c295186565ea840fa0a64e8cb185e2472",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x49d3fa92eec838f644e8cacf2c93533d29b6c713",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x69a809f4d6e65792158c1bef35b316f6292eefb1",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xb1693d224d4fd70ad6c9c9bdc44faa3ce21fb40d",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0x20d6826ef6a151e327f5b5fc41e42fff08c07311",
+        "0x84595161401484a000000",
+    ),
+    (
+        "0xe0996d66a4b2b09dcb1ccfa9fd928c00c13ad0f2",
+        "0x84595161401484a000000",
+    ),
+];
+
+/// The 108 signers the node computed and stored at this gap (XDPoS_getSnapshotAtHash).
+const NODE_SNAPSHOT: &[&str] = &[
+    "0x0278c350152e15fa6ffc712a5a73d704ce73e2e1",
+    "0x03d9e17ae3ff2c6712e44e25b09ac5ee91f6c9ff",
+    "0x065551f0dcac6f00cae11192d462db709be3758c",
+    "0x08a8ae21f20799944871039743316fb7b4ac72ef",
+    "0x0b0afb41c14dd921a9a4511c226dc29254ba0d8f",
+    "0x0eaa5c2f0929c95ed0280e8840a2416c4ef16e9d",
+    "0x1088c53e04d139a20a2f8998c586d27139a89a9b",
+    "0x153228715189a6317f7adbed4cc6cb5fa7d8b6df",
+    "0x18d31511b8efbf4215c48c026c56ad469ce90374",
+    "0x1a7c3d7481adc7e067f2f73f35f44143d7bf02d4",
+    "0x1aff171caa8c1ea93bac4c27676f356d054412b4",
+    "0x1d25a7076993cfcd676237daea90d8edc99c7f46",
+    "0x1d393817ab218ebade3e8ad591593ec3b132b1f6",
+    "0x1e0103ba7665d15328b3886927d4f0a85f8b2299",
+    "0x22b2f4c9d6a1b7958b7315a25328984ba9a9d050",
+    "0x241ff0d3096e2e0b477780f9f551918a06827c05",
+    "0x24c0832d9df8189166d8e4e2cedc40ad69077b17",
+    "0x25c65b4b379ac37cf78357c4915f73677022eaff",
+    "0x296f771674987b4d465e3563daf2a75bfce811b6",
+    "0x2d74d0125982bdc3a9f54a10216d82509379e821",
+    "0x2f86476faa31c3f5a3d5b9376282e1b02b4dfa00",
+    "0x3056a8bff9a17b12d08f1837d0b44cf1e2018fbe",
+    "0x35898873c021f9f4fa01a76c7fa595159f5523e7",
+    "0x35943387085224cd07efab4264e850ce6cdc99ac",
+    "0x360b9e5870fc91e375f902fc134f91739f4a99c7",
+    "0x39ee018a85e4469a1b335efe014067e315bd6594",
+    "0x3f0a77314cf0d9609fbf06b31c9dc50959d8ac7c",
+    "0x4398241671b3dd484fe3213a4fb7511f30e7d7c0",
+    "0x450d714e65f4de007937c56fb1c4686efd4fb4ec",
+    "0x45745cd2376c452f9f44f64bcd82ace0cda22546",
+    "0x48570e5de69db5203d259bbde6722bb1d3c3ee5a",
+    "0x497c44f4a22099109ad7d194aad4fbe78dceb788",
+    "0x4a088179fa1c5fa1fe6c4dddd8316dc13fc0a526",
+    "0x4b7076c988da8a0ef87f1af137f7abc39557b746",
+    "0x4e111142fbf2edacc4ab122feb54b031dc3d95d9",
+    "0x4e1b30f88c19786828f19b669881ae269dfee57f",
+    "0x52825e085ae7785ad9b42aaa98a630560593b7e2",
+    "0x5651290bdd3a952357066b324f9334b544100140",
+    "0x595b8170eaf2e53e47cc20db47ad063a1e6e2c0f",
+    "0x609cc32e7513135349fbe9ebd78ea8cdcfd9f819",
+    "0x619f838ea2a12cdb508e759c3e0697e021d52ceb",
+    "0x65c90c2d3e99d8366f90db7f4d25f23a0a569d49",
+    "0x664c4a7b15d91b07c468162f535909114c038b91",
+    "0x70916660766043c23443479658008eeedad8cb94",
+    "0x72a0224245992792c75565bd3ab6caa6c8b95218",
+    "0x72fb467ef6da285b6b0d8f7a25abd6049385d5fd",
+    "0x74d3ac0efc4c22ea05150d7501c95c610b130c4b",
+    "0x7525f63e5f739ef952fbea50c1dc97ef5d5bd984",
+    "0x7a55cc210b544e7a46fabfabc17bf5caf4cb5b49",
+    "0x7aa125338be075260e77c6a66a56c90a5dec4c58",
+    "0x7c99cd5c63563359e346faf9b728d4c93a416a83",
+    "0x81b2ef52cc6ba6c046af701d94217cdbbd2746d5",
+    "0x82259802528aadc1ddb56cb79693642c83133ff7",
+    "0x87adecc9ab1d9a539833c06f6db9d6cae6b2f2e8",
+    "0x8b73c11e7b8e0cae2b00e425d406d5c6ab62ee0e",
+    "0x8e455bb521212bdcf8cb326e32dc1183cb3fd887",
+    "0x8f2fb5da850042b7da5097061f098493f8ec6dd8",
+    "0x9043fafbe8833adafb449b559cef300a9632763f",
+    "0x90c60bd5a20bd2a3142e2c491b9a59c2c1e83e4d",
+    "0x90c87c9ff588e9268a1c7c79a5986886e98c2f04",
+    "0x92d32364313c376dcae272e113fd04cea194d2c8",
+    "0x9a3787688fd210ec8f8d0224c6c50b8178d75bc0",
+    "0x9c54bc764c2e00717fbbf31b4dc962a72c47bdf6",
+    "0x9fce52c5c451599235c17bc37e99f846d25ee6ec",
+    "0xa0caec455e7585d845bbf72420397774e52f3b74",
+    "0xa4657c02208797985adedcbd048efc82291dbdb2",
+    "0xa65010026b83368ca05df6e8b467985d6de3eac5",
+    "0xb0cc3fd7fe1df0f3d2d962746725f01693c49b31",
+    "0xb1efd51de35f2966c770cd35b953f4fdade3c3e8",
+    "0xb29b17b0a881d9da1f6976e4f22f8277d41bc065",
+    "0xb38aba47a5563fa4aedc2a649ef819b9fb160b6a",
+    "0xb9a3a97f6a02a86483bf02cb33f8b33d2d117708",
+    "0xba96294248d34b90f5b893ef82fd736cc1cc00ad",
+    "0xbaa1e25a1d87d418f2f6616e5bae242bab76427c",
+    "0xbbd2d417a8b6f1b1d7a267cd1d7402b443f35cfe",
+    "0xbd705d4ea370ab75af6622336afb7b685c64a751",
+    "0xc02aed857b01b4d60b378096221db3b60afadc37",
+    "0xc3e2a9a73881fcce6fc9367a0a3ddbd658d20e37",
+    "0xc428369353c7de2782370ee634be1516d836ddad",
+    "0xc67c2dec79da735d6587d8db3c23271d557196ab",
+    "0xc7d49d0a2cf198deebd6ce581af465944ec8b2bb",
+    "0xc98159fed7ee13d769f36d894e56db4061900485",
+    "0xcabce70042847e347c22a1e32eec85a56d78fced",
+    "0xcaeb8bef9689e70135023d4dfb85864832f968bf",
+    "0xcb88e55ca02482dbc61ff09db970bbb4d6bf83cb",
+    "0xccab2f5267bc66b69f1688560c2e075216908a2c",
+    "0xcfccdea1006a5cfa7d9484b5b293b46964c265c0",
+    "0xd22fdac1459760f698618d927bbe22249e2b29b9",
+    "0xd2fefdd118aa2bea5991dc079fd341d3e7a92caf",
+    "0xd5bb37763625bc16f2ad0791d87e2726004241e4",
+    "0xd70ef43752571ba7dff8516863a12b7a26b3b45e",
+    "0xdb2e141595d8edf6b1ce40b10d57ca5b83855ec5",
+    "0xdccd99da1c942a36c5dcaf26d19b98c815dfcb73",
+    "0xdef4bd67f9e2627ca495b5f71794fab1bab40619",
+    "0xe230905c99aaa7b68402af8611b89ceda743191e",
+    "0xe2bc9a03d5ae35e130c8bf99ea50c022de375db7",
+    "0xe3bc38418f89c386d1093aee89d606564012e329",
+    "0xe4710a854b24062ff37ab6636bd9a456e24c1635",
+    "0xe494fe5a38b7212ab999152d1d45adab8d84a8a7",
+    "0xe865a5b2bf699a4b498de8a8c55da14bb0d94b21",
+    "0xe8e8194c0a8e5a32306c7a86052a4e8ca4b8729d",
+    "0xeb1e5276682b6e8ce9eb0a8d773184824260efce",
+    "0xec4a5fbd2e46e97be98c212e668ef1d08d695440",
+    "0xed2ce9d056db8def2b4d877c9a80b6f988ae202e",
+    "0xed69a52ec69c872c54ec56828c5daf07174e74f3",
+    "0xef3c018667aa871c02d3d6be10a9a8ccdd351294",
+    "0xf04f32c46f1a16663bc7f6409b35b33f3daa9a03",
+    "0xfd619e47527ab975f42bdbc9f75fb9c8f5c783f5",
+];
+
+/// The 105 masternodes the canonical checkpoint header carries in extraData.
+const CANON_HEADER_105: &[&str] = &[
+    "0x03d9e17ae3ff2c6712e44e25b09ac5ee91f6c9ff",
+    "0x065551f0dcac6f00cae11192d462db709be3758c",
+    "0x08a8ae21f20799944871039743316fb7b4ac72ef",
+    "0x0b0afb41c14dd921a9a4511c226dc29254ba0d8f",
+    "0x0eaa5c2f0929c95ed0280e8840a2416c4ef16e9d",
+    "0x1088c53e04d139a20a2f8998c586d27139a89a9b",
+    "0x153228715189a6317f7adbed4cc6cb5fa7d8b6df",
+    "0x172014137e918c84eac3229b0e28f9ea9aaf5ac8",
+    "0x18d31511b8efbf4215c48c026c56ad469ce90374",
+    "0x1a7c3d7481adc7e067f2f73f35f44143d7bf02d4",
+    "0x1aff171caa8c1ea93bac4c27676f356d054412b4",
+    "0x1cad85be8d097ed7a9b74ef5fbc9c75f2e2aa3bb",
+    "0x1d25a7076993cfcd676237daea90d8edc99c7f46",
+    "0x1d393817ab218ebade3e8ad591593ec3b132b1f6",
+    "0x1e0103ba7665d15328b3886927d4f0a85f8b2299",
+    "0x22b2f4c9d6a1b7958b7315a25328984ba9a9d050",
+    "0x241ff0d3096e2e0b477780f9f551918a06827c05",
+    "0x24c0832d9df8189166d8e4e2cedc40ad69077b17",
+    "0x25c65b4b379ac37cf78357c4915f73677022eaff",
+    "0x296f771674987b4d465e3563daf2a75bfce811b6",
+    "0x2b9eb57b46a681c30437dce153b38fab45a64585",
+    "0x2d74d0125982bdc3a9f54a10216d82509379e821",
+    "0x2f86476faa31c3f5a3d5b9376282e1b02b4dfa00",
+    "0x3056a8bff9a17b12d08f1837d0b44cf1e2018fbe",
+    "0x35898873c021f9f4fa01a76c7fa595159f5523e7",
+    "0x35943387085224cd07efab4264e850ce6cdc99ac",
+    "0x360b9e5870fc91e375f902fc134f91739f4a99c7",
+    "0x39ee018a85e4469a1b335efe014067e315bd6594",
+    "0x3f0a77314cf0d9609fbf06b31c9dc50959d8ac7c",
+    "0x4398241671b3dd484fe3213a4fb7511f30e7d7c0",
+    "0x450d714e65f4de007937c56fb1c4686efd4fb4ec",
+    "0x45745cd2376c452f9f44f64bcd82ace0cda22546",
+    "0x48570e5de69db5203d259bbde6722bb1d3c3ee5a",
+    "0x497c44f4a22099109ad7d194aad4fbe78dceb788",
+    "0x4a088179fa1c5fa1fe6c4dddd8316dc13fc0a526",
+    "0x4b7076c988da8a0ef87f1af137f7abc39557b746",
+    "0x4e111142fbf2edacc4ab122feb54b031dc3d95d9",
+    "0x4e1b30f88c19786828f19b669881ae269dfee57f",
+    "0x52825e085ae7785ad9b42aaa98a630560593b7e2",
+    "0x595b8170eaf2e53e47cc20db47ad063a1e6e2c0f",
+    "0x609cc32e7513135349fbe9ebd78ea8cdcfd9f819",
+    "0x619f838ea2a12cdb508e759c3e0697e021d52ceb",
+    "0x65c90c2d3e99d8366f90db7f4d25f23a0a569d49",
+    "0x70916660766043c23443479658008eeedad8cb94",
+    "0x72a0224245992792c75565bd3ab6caa6c8b95218",
+    "0x72fb467ef6da285b6b0d8f7a25abd6049385d5fd",
+    "0x7525f63e5f739ef952fbea50c1dc97ef5d5bd984",
+    "0x7aa125338be075260e77c6a66a56c90a5dec4c58",
+    "0x7bda7752b3533b3b71346ff02f6314b8fe77ec43",
+    "0x7c99cd5c63563359e346faf9b728d4c93a416a83",
+    "0x81b2ef52cc6ba6c046af701d94217cdbbd2746d5",
+    "0x82259802528aadc1ddb56cb79693642c83133ff7",
+    "0x87adecc9ab1d9a539833c06f6db9d6cae6b2f2e8",
+    "0x8b73c11e7b8e0cae2b00e425d406d5c6ab62ee0e",
+    "0x8e455bb521212bdcf8cb326e32dc1183cb3fd887",
+    "0x8f2fb5da850042b7da5097061f098493f8ec6dd8",
+    "0x9043fafbe8833adafb449b559cef300a9632763f",
+    "0x90c60bd5a20bd2a3142e2c491b9a59c2c1e83e4d",
+    "0x92d32364313c376dcae272e113fd04cea194d2c8",
+    "0x9a3787688fd210ec8f8d0224c6c50b8178d75bc0",
+    "0x9c54bc764c2e00717fbbf31b4dc962a72c47bdf6",
+    "0x9fce52c5c451599235c17bc37e99f846d25ee6ec",
+    "0xa0caec455e7585d845bbf72420397774e52f3b74",
+    "0xa4657c02208797985adedcbd048efc82291dbdb2",
+    "0xa65010026b83368ca05df6e8b467985d6de3eac5",
+    "0xb0cc3fd7fe1df0f3d2d962746725f01693c49b31",
+    "0xb1efd51de35f2966c770cd35b953f4fdade3c3e8",
+    "0xb29b17b0a881d9da1f6976e4f22f8277d41bc065",
+    "0xb38aba47a5563fa4aedc2a649ef819b9fb160b6a",
+    "0xb9a3a97f6a02a86483bf02cb33f8b33d2d117708",
+    "0xba96294248d34b90f5b893ef82fd736cc1cc00ad",
+    "0xbaa1e25a1d87d418f2f6616e5bae242bab76427c",
+    "0xbbd2d417a8b6f1b1d7a267cd1d7402b443f35cfe",
+    "0xbd705d4ea370ab75af6622336afb7b685c64a751",
+    "0xc02aed857b01b4d60b378096221db3b60afadc37",
+    "0xc3e2a9a73881fcce6fc9367a0a3ddbd658d20e37",
+    "0xc428369353c7de2782370ee634be1516d836ddad",
+    "0xc67c2dec79da735d6587d8db3c23271d557196ab",
+    "0xc7d49d0a2cf198deebd6ce581af465944ec8b2bb",
+    "0xc98159fed7ee13d769f36d894e56db4061900485",
+    "0xcabce70042847e347c22a1e32eec85a56d78fced",
+    "0xcaeb8bef9689e70135023d4dfb85864832f968bf",
+    "0xcb88e55ca02482dbc61ff09db970bbb4d6bf83cb",
+    "0xccab2f5267bc66b69f1688560c2e075216908a2c",
+    "0xcfccdea1006a5cfa7d9484b5b293b46964c265c0",
+    "0xd22fdac1459760f698618d927bbe22249e2b29b9",
+    "0xd2fefdd118aa2bea5991dc079fd341d3e7a92caf",
+    "0xd5bb37763625bc16f2ad0791d87e2726004241e4",
+    "0xd70ef43752571ba7dff8516863a12b7a26b3b45e",
+    "0xdb2e141595d8edf6b1ce40b10d57ca5b83855ec5",
+    "0xdccd99da1c942a36c5dcaf26d19b98c815dfcb73",
+    "0xdef4bd67f9e2627ca495b5f71794fab1bab40619",
+    "0xe230905c99aaa7b68402af8611b89ceda743191e",
+    "0xe2bc9a03d5ae35e130c8bf99ea50c022de375db7",
+    "0xe3bc38418f89c386d1093aee89d606564012e329",
+    "0xe4710a854b24062ff37ab6636bd9a456e24c1635",
+    "0xe494fe5a38b7212ab999152d1d45adab8d84a8a7",
+    "0xe865a5b2bf699a4b498de8a8c55da14bb0d94b21",
+    "0xeb1e5276682b6e8ce9eb0a8d773184824260efce",
+    "0xec4a5fbd2e46e97be98c212e668ef1d08d695440",
+    "0xed2ce9d056db8def2b4d877c9a80b6f988ae202e",
+    "0xed69a52ec69c872c54ec56828c5daf07174e74f3",
+    "0xef3c018667aa871c02d3d6be10a9a8ccdd351294",
+    "0xf04f32c46f1a16663bc7f6409b35b33f3daa9a03",
+    "0xfd619e47527ab975f42bdbc9f75fb9c8f5c783f5",
+];
+
+/// The penalties in the previous 4 epoch checkpoint headers (removed at this checkpoint).
+const PREV4_PENALTIES: &[&str] = &[
+    "0x664c4a7b15d91b07c468162f535909114c038b91",
+    "0x90c87c9ff588e9268a1c7c79a5986886e98c2f04",
+    "0xe8e8194c0a8e5a32306c7a86052a4e8ca4b8729d",
+];
+
+fn set(xs: &[&str]) -> BTreeSet<Address> {
+    xs.iter().map(|a| a.parse().unwrap()).collect()
+}
+fn vec(xs: &[&str]) -> Vec<Address> {
+    xs.iter().map(|a| a.parse().unwrap()).collect()
+}
+
+/// The election code is a faithful port of geth's frozen `sort.Slice`: on the real 27,307,350
+/// candidate state it yields the node's historical 108, not a strict re-sort. So the snapshot is
+/// correct; the divergence is elsewhere.
+#[test]
+fn select_candidates_reproduces_the_historical_snapshot() {
+    let cands: Vec<(Address, U256)> = ORDERED
+        .iter()
+        .map(|(a, c)| {
+            (
+                a.parse().unwrap(),
+                U256::from_str_radix(&c[2..], 16).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(cands.len(), 138);
+    let got: BTreeSet<Address> = select_candidates(&cands, 108)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        got,
+        set(NODE_SNAPSHOT),
+        "election must match the geth-era frozen-sort snapshot"
+    );
+}
+
+/// With the snapshot correct, the strict checkpoint check still fails here: node-snapshot minus
+/// this epoch's penalties is not the header's 105. This is the mismatch that wedged the node, and
+/// it is why geth exempts the block rather than trying to recompute the set.
+#[test]
+fn strict_signer_check_would_reject_this_checkpoint() {
+    let computed: Vec<Address> = set(NODE_SNAPSHOT)
+        .difference(&set(PREV4_PENALTIES))
+        .copied()
+        .collect();
+    assert_eq!(computed.len(), 105);
+    assert!(
+        !same_set(&vec(CANON_HEADER_105), &computed),
+        "the header 105 and the recomputed 105 differ, so the exemption is load-bearing"
+    );
+}
+
+/// geth `IsIgnoreSignerCheckBlock`: the four pinned checkpoints are exempt on the XDC networks
+/// (mainnet 50, Apothem 51, devnet 551) and nowhere else.
+#[test]
+fn ignore_signer_check_block_matches_geth() {
+    for n in [1_032_300u64, 1_033_200, 27_307_800, 28_270_800] {
+        assert!(
+            is_ignore_signer_check_block(50, n),
+            "mainnet {n} must be exempt"
+        );
+        assert!(is_ignore_signer_check_block(51, n));
+        assert!(is_ignore_signer_check_block(551, n));
+    }
+    // Not a pinned block, and not a pinned chain.
+    assert!(!is_ignore_signer_check_block(50, 27_307_799));
+    assert!(!is_ignore_signer_check_block(50, 27_308_700));
+    assert!(!is_ignore_signer_check_block(1, 27_307_800));
+    assert!(!is_ignore_signer_check_block(5551, 27_307_800));
+}

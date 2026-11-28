@@ -1,0 +1,18 @@
+# Alertmanager for the xOne monitoring stack (#661). No receiver is enabled by default: every
+# alert goes to "none" and is dropped. To deliver alerts, write the webhook URL (Slack incoming
+# webhook, a chat bridge, PagerDuty Events v2 via a relay, ...) into ops/alertmanager/webhook_url
+# (mode 600, gitignored), set `receiver: webhook` below, then
+#   docker compose -f ops/grafana/docker-compose.yml --profile alerts up -d
+#   ops/alertmanager/xone-test-alert.sh        # proves delivery with a synthetic alert
+route:
+  receiver: none
+  group_by: [alertname, instance]
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: none
+  - name: webhook
+    webhook_configs:
+      - url_file: /etc/alertmanager/webhook_url
+        send_resolved: true

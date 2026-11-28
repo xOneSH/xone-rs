@@ -1,0 +1,58 @@
+[package]
+name = "xone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+clap.workspace = true
+clap_complete = "4"
+clap_mangen = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+# `db backup` / `db restore` (#2301): part digests and the adapter file; both already in the lock.
+sha2.workspace = true
+toml.workspace = true
+secp256k1.workspace = true
+tracing.workspace = true
+xone-chainspec.workspace = true
+xone-consensus.workspace = true
+xone-db.workspace = true
+xone-executor.workspace = true
+xone-evm.workspace = true
+xone-node.workspace = true
+xone-rpc.workspace = true
+xone-rpc-client.workspace = true
+xone-primitives.workspace = true
+xone-state.workspace = true
+xone-sync.workspace = true
+
+# jemalloc as the global allocator of the binary only (rule crates keep the system allocator), with
+# its background purge thread (#249). A C build; not on MSVC. On by default again (#1480): glibc and
+# musl malloc keep freed memory, which raised the RSS of a full sync from 0.9 GB to 5-7 GB (#1432).
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "=0.7.0", optional = true, features = ["background_threads_runtime_support"] }
+tikv-jemalloc-ctl = { version = "=0.7.0", optional = true, features = ["stats"] }
+# heap profiles of a `profiling` build (#2592): jemalloc's sampler dumped as profile.proto
+jemalloc_pprof = { version = "0.9", optional = true }
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+# CPU profiles on `--pprof` (#174). Off by default (#1412) so the release binary does not link pprof.
+profiling = ["xone-node/profiling", "tikv-jemallocator?/profiling", "dep:jemalloc_pprof"]
+# Geth-compatible JS tracers (#170). Off by default; see xone-rpc/js-tracer.
+js-tracer = ["xone-rpc/js-tracer"]
+
+[dev-dependencies]
+tempfile = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints.rust]
+# `--cfg xone_no_xdcx_privacy` leaves out the LGPL XDCx privacy component (NOTICE).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xone_no_xdcx_privacy)"] }

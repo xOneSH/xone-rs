@@ -1,0 +1,140 @@
+{{- if ne (int .Values.replicaCount | default 1) 1 }}
+{{- fail "xone-follower: replicaCount must be 1 (a follower has one identity; do not scale it)" }}
+{{- end }}
+{{- if or (eq .Values.image.tag "latest") (eq .Values.image.tag "") }}
+{{- fail "xone-follower: pin image.tag; latest is refused" }}
+{{- end }}
+{{- $eth := ne (.Values.chain | default "") "" }}
+{{- if and $eth (ne (.Values.network | default "") "") }}
+{{- fail "xone-follower: set chain (Ethereum) or network (XDC), not both; set network: \"\" with chain" }}
+{{- end }}
+{{- if and $eth (not (has .Values.chain (list "mainnet" "sepolia" "hoodi"))) }}
+{{- fail "xone-follower: chain must be mainnet, sepolia or hoodi" }}
+{{- end }}
+{{- if and $eth (eq (.Values.engine.jwtSecretName | default "") "") }}
+{{- fail "xone-follower: Ethereum mode needs engine.jwtSecretName (a Secret with the JWT hex the consensus client shares)" }}
+{{- end }}
+{{- if and (not $eth) (eq (.Values.network | default "") "") }}
+{{- fail "xone-follower: set network (XDC) or chain (Ethereum)" }}
+{{- end }}
+{{- if has .Values.network (list "mainnet" "xdcmainnet" "xdc-mainnet") }}
+{{- fail "xone-follower: mainnet is not a qualified follower network in the support matrix" }}
+{{- end }}
+{{- range .Values.extraArgs }}
+{{- if or (contains "mine" .) (contains "etherbase" .) (contains "unlock" .) (contains "password" .) }}
+{{- fail "xone-follower: signing or mining flags are refused" }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "xone-follower.name" . }}
+  labels:
+    {{- include "xone-follower.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "xone-follower.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "xone-follower.labels" . | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: xone
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --datadir
+            - /data
+            {{- if $eth }}
+            - --chain
+            - {{ .Values.chain | quote }}
+            - --authrpc.addr
+            - 0.0.0.0
+            - --authrpc.port
+            - {{ .Values.engine.port | quote }}
+            - --authrpc.vhosts
+            - "*"
+            - --authrpc.jwtsecret
+            - /secrets/jwt/{{ .Values.engine.jwtSecretKey }}
+            {{- else }}
+            - --network
+            - {{ .Values.network | quote }}
+            {{- end }}
+            - --syncmode
+            - {{ .Values.syncmode | quote }}
+            - --http
+            - --http.addr
+            - 0.0.0.0
+            - --metrics
+            - --metrics.addr
+            - 0.0.0.0
+            - --metrics.port
+            - "6060"
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: p2p-tcp
+              containerPort: 30303
+              protocol: TCP
+            - name: p2p-udp
+              containerPort: 30303
+              protocol: UDP
+            - name: http
+              containerPort: 8545
+              protocol: TCP
+            - name: metrics
+              containerPort: 6060
+              protocol: TCP
+            {{- if $eth }}
+            - name: engine
+              containerPort: {{ .Values.engine.port }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 2"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $eth }}
+            - name: jwt
+              mountPath: /secrets/jwt
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if $eth }}
+        - name: jwt
+          secret:
+            secretName: {{ .Values.engine.jwtSecretName }}
+            defaultMode: 0400
+        {{- end }}
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "xone-follower.name" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

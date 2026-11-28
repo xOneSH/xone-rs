@@ -1,0 +1,1 @@
+{"block":null,"class":"live","network":"net2040","request":{"id":1,"jsonrpc":"2.0","method":"rpc_modules","params":[]},"response":{"id":1,"jsonrpc":"2.0","result":{"XDPoS":"1.0","admin":"1.0","debug":"1.0","eth":"1.0","net":"1.0","rpc":"1.0"}}}

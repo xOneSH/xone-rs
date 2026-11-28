@@ -1,0 +1,66 @@
+{
+ "name": "token-fee-stop",
+ "coupling": "a TRC21 token-fee transaction does not charge the sender XDC; gas is priced by trc21_gas_price (issue 120)",
+ "network": "net2040",
+ "block": {
+  "number": 1000,
+  "timestamp": 1700000000,
+  "miner": "0x1000000000000000000000000000000000000003",
+  "gas_limit": 420000000,
+  "difficulty": "0x0",
+  "base_fee": null
+ },
+ "owner": "0x1000000000000000000000000000000000000003",
+ "tx": {
+  "hash": "0x00000000000000000000000000000000000000000000000000000000000000aa",
+  "index": 0,
+  "ty": 0,
+  "from": "0x1000000000000000000000000000000000000001",
+  "to": "0x1000000000000000000000000000000000000002",
+  "input": "0x",
+  "value": "0x0",
+  "gas": 200000,
+  "nonce": 0,
+  "gas_price": "0x9c4",
+  "max_priority_fee": null,
+  "access_list": []
+ },
+ "receipt": {
+  "status": 1,
+  "gas_used": 21000,
+  "contract_address": null,
+  "logs": []
+ },
+ "pre": {
+  "0x1000000000000000000000000000000000000001": {
+   "balance": "0x8ac7230489e80000",
+   "nonce": 0
+  },
+  "0x1000000000000000000000000000000000000002": {
+   "balance": "0x0",
+   "nonce": 1,
+   "code": "0x00"
+  },
+  "0x1000000000000000000000000000000000000003": {
+   "balance": "0x0",
+   "nonce": 0
+  }
+ },
+ "diff_pre": {
+  "0x1000000000000000000000000000000000000001": {
+   "balance": "0x8ac7230489e80000",
+   "nonce": 0
+  }
+ },
+ "diff_post": {
+  "0x1000000000000000000000000000000000000001": {
+   "balance": "0x8ac7230489e80000",
+   "nonce": 1
+  },
+  "0x1000000000000000000000000000000000000003": {
+   "balance": "0x3211620"
+  }
+ },
+ "hashes": {},
+ "token_fee": "0x1dcd65000"
+}

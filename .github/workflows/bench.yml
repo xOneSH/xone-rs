@@ -1,0 +1,64 @@
+name: bench
+
+# Import speed of a pull request against its merge base on real mainnet blocks (#2588):
+# ci/bench-replay.sh, ABBA, fails above a 5 % slowdown. The same script runs locally.
+# xbench-nightly (#3027): xOneRS vs the clients.toml pins, results kept as a run artifact only.
+# The load guard of nightly.py is off here: a hosted runner is never a quiet, pinned host, so
+# these numbers are a smoke test, not the published series (ops/bench/xbench-nightly.timer).
+on:
+  pull_request:
+    paths: ["crates/**", "bin/**", "Cargo.lock"]
+  schedule:
+    - cron: "30 20 * * *"  # 02:00 IST
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Run xbench-nightly instead of the PR import bench"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Build head and merge base
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          cargo build --release --locked -p xone && cp target/release/xone "$RUNNER_TEMP/xone-head"
+          git checkout "$(git merge-base HEAD origin/$BASE_REF)"
+          cargo build --release --locked -p xone && cp target/release/xone "$RUNNER_TEMP/xone-base"
+          git checkout -
+      - run: WORK="$RUNNER_TEMP/bench" ci/bench-replay.sh "$RUNNER_TEMP/xone-base" "$RUNNER_TEMP/xone-head" 3
+      - name: RPC latency (#3026)
+        run: ci/bench-rpc.sh "$RUNNER_TEMP/xone-base" "$RUNNER_TEMP/xone-head" 3
+
+  xbench-nightly:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - name: xbench (pinned clients, sha256-checked)
+        run: |
+          XONE_BIN=target/release/xone bench/xbench/nightly.sh --max-load 1000 \
+            --results "$RUNNER_TEMP/xbench/results" --cache "$RUNNER_TEMP/xbench/cache"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: xbench-nightly
+          path: ${{ runner.temp }}/xbench/results

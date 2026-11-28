@@ -1,0 +1,47 @@
+{
+  "counts": {
+    "BlockchainTests/ValidBlocks": {
+      "run": 882,
+      "passed": 882
+    },
+    "BlockchainTests/InvalidBlocks": {
+      "run": 260,
+      "passed": 260
+    },
+    "LegacyTests/Constantinople/BlockchainTests/GeneralStateTests": {
+      "run": 20169,
+      "passed": 20169
+    },
+    "LegacyTests/Constantinople/BlockchainTests/InvalidBlocks": {
+      "run": 454,
+      "passed": 454
+    },
+    "LegacyTests/Constantinople/BlockchainTests/ValidBlocks": {
+      "run": 1102,
+      "passed": 1102
+    },
+    "LegacyTests/Cancun/BlockchainTests/GeneralStateTests": {
+      "run": 108994,
+      "passed": 108994
+    },
+    "LegacyTests/Cancun/BlockchainTests/InvalidBlocks": {
+      "run": 666,
+      "passed": 666
+    },
+    "LegacyTests/Cancun/BlockchainTests/TransitionTests": {
+      "run": 21,
+      "passed": 21
+    },
+    "LegacyTests/Cancun/BlockchainTests/ValidBlocks": {
+      "run": 1998,
+      "passed": 1998
+    },
+    "LegacyTests/Constantinople/GeneralStateTests": {
+      "run": 20714,
+      "passed": 20714
+    }
+  },
+  "allow": [],
+  "allow_max": 0,
+  "pin": "c67e485f"
+}

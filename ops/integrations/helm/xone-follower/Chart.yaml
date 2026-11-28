@@ -1,0 +1,9 @@
+# Follower-only Helm chart (#534). replicaCount is fixed at 1 so a signer
+# identity can never be duplicated across pods (there is no validator mode here).
+apiVersion: v2
+name: xone-follower
+description: Qualified xOneRS follower node
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"

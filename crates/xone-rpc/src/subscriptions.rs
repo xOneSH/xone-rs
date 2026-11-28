@@ -1,0 +1,1167 @@
+//! `newHeads`, `logs` and `newPendingTransactions` (geth `eth/filters/api.go`). The hub fans an event
+//! out to the out-queue of each subscribing connection. The queue is bounded (ADR-007 Q13, 1,024
+//! messages); a subscriber whose queue is full is dropped, never waited for. There is no replay:
+//! events published while a client is disconnected are gone (the documented event gap).
+
+use crate::{
+    json::{decode_receipts, h256, header_json, log_json, Loc},
+    types::{parse_address, parse_hash, RpcError},
+};
+use alloy_primitives::{keccak256, Address, Bytes, B256};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Condvar, Mutex, PoisonError,
+    },
+    time::Duration,
+};
+use tokio::sync::mpsc::{error::TrySendError, Sender};
+use xone_primitives::Header;
+
+/// geth `filters.FilterCriteria` for logs: any of `addresses` and, per position, any of the topics.
+/// geth `maxTopics`: LOG0 to LOG4.
+pub const MAX_TOPICS: usize = 4;
+/// geth `maxSubTopics`.
+pub const MAX_SUB_TOPICS: usize = 1000;
+/// geth-XDC `ethconfig.Defaults.LogQueryLimit`: addresses, and alternatives per position.
+pub const LOG_QUERY_LIMIT: usize = 1000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    pub addresses: Vec<Address>,
+    pub topics: Vec<Vec<B256>>,
+}
+
+impl LogFilter {
+    /// Parses `{"address": a | [a], "topics": [null | h | [h | null]]}` as geth-XDC
+    /// `FilterCriteria.UnmarshalJSON` and `GetLogs` do; `xdc` addresses are accepted. Shape errors
+    /// fail here, before any storage read:
+    /// - `blockHash` together with `fromBlock` or `toBlock`;
+    /// - `topics` that is not an array, more than [`MAX_TOPICS`] positions, a position that is
+    ///   not null, a hash or an array of them, or more than [`MAX_SUB_TOPICS`] alternatives;
+    /// - more than [`LOG_QUERY_LIMIT`] addresses or alternatives in one position.
+    ///
+    /// A null among alternatives makes the position a wildcard, and geth stops reading that
+    /// position there.
+    pub fn parse(o: &serde_json::Map<String, Value>) -> Result<Self, RpcError> {
+        let set = |k: &str| o.get(k).is_some_and(|v| !v.is_null());
+        if set("blockHash") && (set("fromBlock") || set("toBlock")) {
+            return Err(RpcError::invalid_params(
+                "cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other",
+            ));
+        }
+        let mut f = Self::default();
+        match o.get("address") {
+            Some(Value::String(s)) => f.addresses.push(parse_address(s)?),
+            Some(Value::Array(a)) => {
+                for x in a {
+                    let s = x
+                        .as_str()
+                        .ok_or_else(|| RpcError::invalid_params("invalid address"))?;
+                    f.addresses.push(parse_address(s)?);
+                }
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => return Err(RpcError::invalid_params("invalid addresses in query")),
+        }
+        let ts = match o.get("topics") {
+            Some(Value::Array(ts)) => ts.as_slice(),
+            Some(Value::Null) | None => &[],
+            Some(_) => return Err(RpcError::invalid_params("invalid topic(s)")),
+        };
+        if ts.len() > MAX_TOPICS {
+            return Err(RpcError::invalid_params("exceed max topics"));
+        }
+        for t in ts {
+            f.topics.push(match t {
+                Value::Null => vec![],
+                Value::String(s) => vec![parse_hash(s)?],
+                Value::Array(a) => {
+                    if a.len() > MAX_SUB_TOPICS {
+                        return Err(RpcError::invalid_params("exceed max topics"));
+                    }
+                    let mut alts = vec![];
+                    for x in a {
+                        match x {
+                            // null component: match all
+                            Value::Null => {
+                                alts.clear();
+                                break;
+                            }
+                            Value::String(s) => alts.push(parse_hash(s)?),
+                            _ => return Err(RpcError::invalid_params("invalid topic(s)")),
+                        }
+                    }
+                    alts
+                }
+                _ => return Err(RpcError::invalid_params("invalid topic(s)")),
+            });
+        }
+        if f.addresses.len() > LOG_QUERY_LIMIT || f.topics.iter().any(|t| t.len() > LOG_QUERY_LIMIT)
+        {
+            return Err(RpcError::invalid_params(
+                "exceed max addresses or topics per search position",
+            ));
+        }
+        Ok(f)
+    }
+
+    /// geth `bloomFilter`: false when the block bloom rules out every log this filter matches.
+    /// A true answer is no proof: [`Self::matches`] still decides each log.
+    pub fn may_match(&self, bloom: &alloy_primitives::Bloom) -> bool {
+        use alloy_primitives::BloomInput;
+        let has = |b: &[u8]| bloom.contains_input(BloomInput::Raw(b));
+        (self.addresses.is_empty() || self.addresses.iter().any(|a| has(a.as_slice())))
+            && self
+                .topics
+                .iter()
+                .all(|alts| alts.is_empty() || alts.iter().any(|t| has(t.as_slice())))
+    }
+
+    /// geth `filterLogs`.
+    pub fn matches(&self, address: Address, topics: &[B256]) -> bool {
+        if !self.addresses.is_empty() && !self.addresses.contains(&address) {
+            return false;
+        }
+        if self.topics.len() > topics.len() {
+            return false;
+        }
+        self.topics
+            .iter()
+            .zip(topics)
+            .all(|(want, have)| want.is_empty() || want.contains(have))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Kind {
+    NewHeads,
+    Logs(LogFilter),
+    /// geth `NewPendingTransactions(fullTx *bool)`: hashes, or `newRPCPendingTransaction` objects.
+    PendingTransactions {
+        full: bool,
+    },
+    /// geth `DownloaderAPI.Syncing`; the transport feeds it ([`syncing_status`]).
+    Syncing,
+    /// `admin_peerEvents` (#163): `{type, peer}` when a peer is added or dropped.
+    PeerEvents,
+    /// The block is on the device (store durability is `Durable`) (#793).
+    Persisted,
+    /// The highest QC-committed V2 block moved (the `finalized` tag) (#793).
+    Finalized,
+    /// Transaction lifecycle stream (`txLifecycle`) (#810): hashes and reasons only.
+    TxLifecycle,
+    /// `xdposEvents` (#2593): XDPoS V2 consensus events seen in canonical blocks; the mask holds
+    /// the selected [`XDPOS_KINDS`] bits.
+    Xdpos(u8),
+    /// geth `debug_subscribe("traceChain", start, end, config?)` (#2654): a per-subscription feed
+    /// (the transport's `trace_feeds`) sends one notification per block; no publisher fans to it.
+    TraceChain {
+        start: u64,
+        end: u64,
+        config: Option<Value>,
+    },
+    /// geth `transactionReceipts` (#2234): per new canonical block, the receipts (as
+    /// `eth_getTransactionReceipt`) of its transactions, or of the listed ones only. `chain_id`
+    /// is the listener's, set by the transport.
+    Receipts {
+        hashes: Vec<B256>,
+        chain_id: u64,
+    },
+}
+
+/// geth `maxTxHashes` of one `transactionReceipts` subscription.
+pub const MAX_RECEIPT_HASHES: usize = 200;
+
+/// geth `eth/downloader/api.go` `SyncingResult` (`{"syncing": true, "status": SyncProgress}`, the
+/// progress struct without JSON tags: Go field names, decimal numbers) while syncing, `false` once in
+/// sync. The fields xOne does not track are 0.
+pub fn syncing_status(s: Option<(u64, u64, u64)>) -> Value {
+    let Some((start, cur, high)) = s else {
+        return json!(false);
+    };
+    let mut st = serde_json::Map::new();
+    for k in [
+        "StartingBlock",
+        "CurrentBlock",
+        "HighestBlock",
+        "PulledStates",
+        "KnownStates",
+        "SyncedAccounts",
+        "SyncedAccountBytes",
+        "SyncedBytecodes",
+        "SyncedBytecodeBytes",
+        "SyncedStorage",
+        "SyncedStorageBytes",
+        "HealedTrienodes",
+        "HealedTrienodeBytes",
+        "HealedBytecodes",
+        "HealedBytecodeBytes",
+        "HealingTrienodes",
+        "HealingBytecode",
+        "SyncedAccessLists",
+        "TotalAccessLists",
+        "TrieGenProgress",
+        "TxIndexFinishedBlocks",
+        "TxIndexRemainingBlocks",
+        "StateIndexRemaining",
+        "TrienodeIndexRemaining",
+        "HistoryBackfillFinishedBlocks",
+        "HistoryBackfillRemainingBlocks",
+    ] {
+        st.insert(k.into(), json!(0));
+    }
+    st.insert("StartingBlock".into(), json!(start));
+    st.insert("CurrentBlock".into(), json!(cur));
+    st.insert("HighestBlock".into(), json!(high));
+    json!({"syncing": true, "status": st})
+}
+
+/// A log to publish: the filter fields and the full JSON.
+pub struct LogEvent {
+    pub address: Address,
+    pub topics: Vec<B256>,
+    pub json: Value,
+}
+
+struct Sub {
+    id: String,
+    conn: u64,
+    kind: Kind,
+    tx: Sender<String>,
+    /// Notifications start once the `eth_subscribe` reply is queued ([`Hub::activate`]).
+    active: bool,
+}
+
+/// Why [`Hub::subscribe_bounded`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubRefused {
+    PerConnection(usize),
+    Total(usize),
+}
+
+#[derive(Default)]
+pub struct Hub {
+    subs: Mutex<(u64, Vec<Sub>)>,
+    /// Blocks published so far; [`Hub::wait_block`] sleeps until it moves.
+    ticks: (Mutex<u64>, Condvar),
+    /// Requests inside `eth_sendRawTransactionSync`, see [`Hub::sync_slot`].
+    sync_waiters: AtomicUsize,
+}
+
+/// One waiting `eth_sendRawTransactionSync` request; the slot frees on drop.
+pub struct SyncSlot<'a>(&'a AtomicUsize);
+
+impl Drop for SyncSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Hub {
+    /// The number of blocks published so far.
+    pub fn ticks(&self) -> u64 {
+        *self.ticks.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the waiters: a block was published.
+    fn tick(&self) {
+        *self.ticks.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.ticks.1.notify_all();
+    }
+
+    /// Blocks until a block is published after `seen` or `max` passes; returns the tick count.
+    pub fn wait_block(&self, seen: u64, max: Duration) -> u64 {
+        let g = self.ticks.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .ticks
+            .1
+            .wait_timeout_while(g, max, |t| *t <= seen)
+            .unwrap_or_else(PoisonError::into_inner);
+        *g
+    }
+
+    /// A slot for a request that waits for a receipt, `None` when `max` requests already wait.
+    /// These waits do not hold a class permit, so this bound keeps them from filling the pool of
+    /// handler threads.
+    pub fn sync_slot(&self, max: usize) -> Option<SyncSlot<'_>> {
+        let n = self.sync_waiters.fetch_add(1, Ordering::AcqRel);
+        if n >= max {
+            self.sync_waiters.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(SyncSlot(&self.sync_waiters))
+    }
+
+    /// Registers a subscription that writes notifications to `tx`; returns its id (a hex quantity).
+    pub fn subscribe(&self, conn: u64, kind: Kind, tx: Sender<String>) -> String {
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        g.0 += 1;
+        let id = format!("{:#034x}", u128::from(g.0) << 64 | u128::from(conn));
+        g.1.push(Sub {
+            id: id.clone(),
+            conn,
+            kind,
+            tx,
+            active: true,
+        });
+        id
+    }
+
+    /// Registers an inactive subscription when the connection holds fewer than `per_conn` and the
+    /// hub fewer than `total`; [`Hub::activate`] starts its notifications. Unsubscribing or closing
+    /// the connection frees the capacity.
+    pub fn subscribe_bounded(
+        &self,
+        conn: u64,
+        kind: Kind,
+        tx: Sender<String>,
+        per_conn: usize,
+        total: usize,
+    ) -> Result<String, SubRefused> {
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.1.len() >= total {
+            return Err(SubRefused::Total(total));
+        }
+        if g.1.iter().filter(|s| s.conn == conn).count() >= per_conn {
+            return Err(SubRefused::PerConnection(per_conn));
+        }
+        g.0 += 1;
+        let id = format!("{:#034x}", u128::from(g.0) << 64 | u128::from(conn));
+        g.1.push(Sub {
+            id: id.clone(),
+            conn,
+            kind,
+            tx,
+            active: false,
+        });
+        Ok(id)
+    }
+
+    /// Queues `reply` on `tx` and starts the notifications of `ids`, under the lock every
+    /// notification is sent under: no event of `ids` precedes the reply. A full queue queues
+    /// nothing, removes `ids` and returns `false` (the connection is a slow consumer).
+    pub fn reply_then_activate(
+        &self,
+        conn: u64,
+        ids: &[String],
+        tx: &Sender<String>,
+        reply: Option<String>,
+    ) -> bool {
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = reply {
+            if tx.try_send(r).is_err() {
+                g.1.retain(|s| !(s.conn == conn && ids.contains(&s.id)));
+                return false;
+            }
+        }
+        for s in
+            g.1.iter_mut()
+                .filter(|s| s.conn == conn && ids.contains(&s.id))
+        {
+            s.active = true;
+        }
+        true
+    }
+
+    pub fn unsubscribe(&self, conn: u64, id: &str) -> bool {
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = g.1.len();
+        g.1.retain(|s| !(s.conn == conn && s.id == id));
+        g.1.len() != n
+    }
+
+    /// A closed connection cancels all of its subscriptions: no worker or filter outlives it.
+    pub fn drop_conn(&self, conn: u64) {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .retain(|s| s.conn != conn);
+    }
+
+    pub fn len(&self) -> usize {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .len()
+    }
+
+    /// Whether `id` is a live `syncing` subscription.
+    pub fn is_syncing(&self, id: &str) -> bool {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .iter()
+            .any(|s| s.id == id && matches!(s.kind, Kind::Syncing))
+    }
+
+    /// The range and config of `id` when it is a live `traceChain` subscription.
+    pub fn trace_chain(&self, id: &str) -> Option<(u64, u64, Option<Value>)> {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| match &s.kind {
+                Kind::TraceChain { start, end, config } => Some((*start, *end, config.clone())),
+                _ => None,
+            })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Sends `result` to every subscription `pick` selects. A full queue drops the subscription and
+    /// its id is returned (the slow consumers); a closed queue is removed silently.
+    fn fan(&self, pick: impl Fn(&Kind) -> Option<Value>) -> Vec<String> {
+        let mut dropped = vec![];
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        g.1.retain(|s| {
+            if !s.active {
+                return true;
+            }
+            let Some(result) = pick(&s.kind) else { return true };
+            let msg = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": s.id, "result": result}});
+            match s.tx.try_send(msg.to_string()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    dropped.push(s.id.clone());
+                    false
+                }
+                Err(TrySendError::Closed(_)) => false,
+            }
+        });
+        dropped
+    }
+
+    /// `header` is the `RPCMarshalHeader` object, validators and penalties included.
+    pub fn publish_head(&self, header: &Value) -> Vec<String> {
+        self.tick();
+        self.fan(|k| matches!(k, Kind::NewHeads).then(|| header.clone()))
+    }
+
+    /// A block whose store commit is durable (`newPersistedHeads`).
+    pub fn publish_persisted(&self, header: &Value) -> Vec<String> {
+        self.fan(|k| matches!(k, Kind::Persisted).then(|| header.clone()))
+    }
+
+    /// The finalized (QC-committed) head moved (`newFinalizedHeads`).
+    pub fn publish_finalized(&self, header: &Value) -> Vec<String> {
+        self.fan(|k| matches!(k, Kind::Finalized).then(|| header.clone()))
+    }
+
+    /// geth `adminAPI.PeerEvents`.
+    pub fn publish_peer(&self, ev: &Value) -> Vec<String> {
+        self.tick();
+        self.fan(|k| matches!(k, Kind::PeerEvents).then(|| ev.clone()))
+    }
+
+    /// One lifecycle event (replacement, eviction, mining, …). Slow subscribers are dropped.
+    pub fn publish_tx_lifecycle(&self, ev: &Value) -> Vec<String> {
+        self.fan(|k| matches!(k, Kind::TxLifecycle).then(|| ev.clone()))
+    }
+
+    /// The XDPoS V2 events one canonical block shows (#2593), in this order: `timeout` when the
+    /// block's round skips past its QC round (a timeout certificate opened it), `qc` for the
+    /// certificate the block carries, `epoch` when it is an epoch-switch block. Blocks at or below
+    /// the V2 switch and chains without V2 publish nothing. `commit` comes from
+    /// [`Hub::publish_xdpos_commit`].
+    pub fn publish_xdpos_block(
+        &self,
+        spec: &xone_chainspec::ChainSpec,
+        header: &Header,
+        hash: B256,
+    ) -> Vec<String> {
+        let Some(v2) = spec.xdpos.v2.as_ref() else {
+            return vec![];
+        };
+        if spec.ethereum_rules || header.number <= v2.switch_block {
+            return vec![];
+        }
+        let Ok(f) = header.extra_fields_v2() else {
+            return vec![];
+        };
+        let now = now_ms();
+        let qc = &f.quorum_cert;
+        let info = &qc.proposed_block_info;
+        let mut evs = vec![];
+        if f.round > info.round.saturating_add(1) {
+            evs.push((XDPOS_TIMEOUT, json!({"kind": "timeout", "round": format!("{:#x}", f.round - 1),
+                "highQcRound": format!("{:#x}", info.round), "blockNumber": format!("{:#x}", header.number),
+                "blockHash": h256(hash), "observedAtMs": now})));
+        }
+        evs.push((
+            XDPOS_QC,
+            json!({"kind": "qc", "round": format!("{:#x}", info.round),
+            "blockHash": h256(info.hash), "blockNumber": format!("{:#x}", info.number),
+            "signatures": qc.signatures.len(), "gapNumber": format!("{:#x}", qc.gap_number),
+            "carriedBy": h256(hash), "observedAtMs": now}),
+        ));
+        if !header.validators.is_empty() {
+            let masternodes: Vec<String> = header
+                .validators
+                .chunks_exact(20)
+                .map(|c| format!("{:#x}", Address::from_slice(c)))
+                .collect();
+            let epoch = f.round / spec.xdpos.epoch.max(1);
+            evs.push((
+                XDPOS_EPOCH,
+                json!({"kind": "epoch", "epoch": format!("{epoch:#x}"),
+                "round": format!("{:#x}", f.round), "switchBlock": format!("{:#x}", header.number),
+                "blockHash": h256(hash), "masternodes": masternodes, "observedAtMs": now}),
+            ));
+        }
+        let mut dropped = vec![];
+        for (bit, ev) in &evs {
+            dropped.extend(
+                self.fan(|k| matches!(k, Kind::Xdpos(m) if m & bit != 0).then(|| ev.clone())),
+            );
+        }
+        dropped
+    }
+
+    /// `commit` (#2593): the QC-committed (finalized) block moved to `number`/`hash` at `round`.
+    pub fn publish_xdpos_commit(&self, number: u64, hash: B256, round: u64) -> Vec<String> {
+        let ev = json!({"kind": "commit", "blockNumber": format!("{number:#x}"), "blockHash": h256(hash),
+            "round": format!("{round:#x}"), "observedAtMs": now_ms()});
+        self.fan(|k| matches!(k, Kind::Xdpos(m) if m & XDPOS_COMMIT != 0).then(|| ev.clone()))
+    }
+
+    /// `removed` is true for the logs of blocks a reorg took off the canonical chain; they are sent
+    /// before the logs of the new branch (geth `filters.go` `rmLogsCh` before `logsCh`).
+    pub fn publish_logs(&self, logs: &[LogEvent], removed: bool) -> Vec<String> {
+        let mut dropped = vec![];
+        for l in logs {
+            let mut j = l.json.clone();
+            j["removed"] = json!(removed);
+            dropped.extend(self.fan(|k| match k {
+                Kind::Logs(f) if f.matches(l.address, &l.topics) => Some(j.clone()),
+                _ => None,
+            }));
+        }
+        dropped
+    }
+
+    /// One block that became canonical (geth `handleChainEvent`, `eth/filters/filter_system.go:453`,
+    /// and the `logsFeed` of `core/blockchain.go:2447-2454`): its header to `newHeads`, its logs to
+    /// `logs`. With `removed` the block left the canonical chain: only its logs are sent, marked
+    /// removed (geth `RemovedLogsEvent`, `core/blockchain.go:3572-3653`). `txs` are the consensus
+    /// encodings of the body, `receipts` the stored receipts. Returns the dropped slow subscriptions.
+    pub fn publish_block(
+        &self,
+        spec: &xone_chainspec::ChainSpec,
+        header: &Header,
+        hash: B256,
+        txs: &[Bytes],
+        receipts: &[Bytes],
+        removed: bool,
+    ) -> Result<Vec<String>, RpcError> {
+        self.tick();
+        if self.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut dropped = if removed {
+            vec![]
+        } else {
+            self.publish_head(&Value::Object(header_json(header, hash)))
+        };
+        let mut logs = vec![];
+        let mut idx = 0u64;
+        for (i, r) in decode_receipts(receipts)?.iter().enumerate() {
+            let at = Loc {
+                block: hash,
+                number: header.number,
+                time: header.timestamp,
+                index: u64::try_from(i).unwrap_or(u64::MAX),
+                base_fee: header.base_fee,
+                blob_base_fee: crate::json::loc_blob_fee(
+                    spec,
+                    header.timestamp,
+                    header.excess_blob_gas,
+                ),
+            };
+            let tx = txs
+                .get(i)
+                .map(keccak256)
+                .ok_or_else(|| RpcError::internal("receipt without transaction"))?;
+            for l in &r.logs {
+                logs.push(LogEvent {
+                    address: l.address,
+                    topics: l.data.topics().to_vec(),
+                    json: log_json(l, &at, tx, at.index, idx, removed),
+                });
+                idx += 1;
+            }
+        }
+        dropped.extend(self.publish_logs(&logs, removed));
+        if !removed {
+            dropped.extend(self.publish_receipts(spec, header, hash, txs, receipts)?);
+        }
+        Ok(dropped)
+    }
+
+    /// The `transactionReceipts` notifications of one canonical block: one array per subscriber,
+    /// only when it matches at least one receipt (geth `eth/filters/api.go` `TransactionReceipts`).
+    fn publish_receipts(
+        &self,
+        spec: &xone_chainspec::ChainSpec,
+        header: &Header,
+        hash: B256,
+        txs: &[Bytes],
+        receipts: &[Bytes],
+    ) -> Result<Vec<String>, RpcError> {
+        let chain_id = {
+            let g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+            g.1.iter().find_map(|s| match &s.kind {
+                Kind::Receipts { chain_id, .. } => Some(*chain_id),
+                _ => None,
+            })
+        };
+        let Some(chain_id) = chain_id else {
+            return Ok(vec![]);
+        };
+        let decoded = decode_receipts(receipts)?;
+        let loc = Loc {
+            block: hash,
+            number: header.number,
+            time: header.timestamp,
+            index: 0,
+            base_fee: header.base_fee,
+            blob_base_fee: crate::json::loc_blob_fee(
+                spec,
+                header.timestamp,
+                header.excess_blob_gas,
+            ),
+        };
+        let mut all = Vec::with_capacity(txs.len());
+        for (i, raw) in txs.iter().enumerate().take(decoded.len()) {
+            let at = Loc {
+                index: u64::try_from(i).unwrap_or(u64::MAX),
+                ..loc
+            };
+            all.push((
+                keccak256(raw),
+                crate::json::receipt_json(raw, &decoded, i, &at, chain_id)?,
+            ));
+        }
+        Ok(self.fan(|k| match k {
+            Kind::Receipts { hashes, .. } => {
+                let v: Vec<Value> = all
+                    .iter()
+                    .filter(|(h, _)| hashes.is_empty() || hashes.contains(h))
+                    .map(|(_, j)| j.clone())
+                    .collect();
+                (!v.is_empty()).then_some(Value::Array(v))
+            }
+            _ => None,
+        }))
+    }
+
+    /// One transaction the pool made executable (geth `NewTxsEvent`): its hash to every
+    /// `newPendingTransactions` subscription, the full object to those that asked for it. `raw` is
+    /// the consensus encoding; the object is built once, and only when a subscriber wants it.
+    pub fn publish_pending(&self, tx_hash: B256, raw: &[u8], chain_id: u64) -> Vec<String> {
+        let wants_full = self
+            .subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .iter()
+            .any(|s| matches!(s.kind, Kind::PendingTransactions { full: true }));
+        // a transaction the decoder refuses goes out as its hash
+        let full = wants_full
+            .then(|| crate::json::tx_json(raw, chain_id, None))
+            .and_then(Result::ok);
+        let hash = h256(tx_hash);
+        self.fan(|k| match k {
+            Kind::PendingTransactions { full: true } => {
+                Some(full.clone().unwrap_or_else(|| hash.clone()))
+            }
+            Kind::PendingTransactions { full: false } => Some(hash.clone()),
+            _ => None,
+        })
+    }
+}
+
+/// The JSON type name `encoding/json` reports in an unmarshal error.
+fn go_json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// geth `TransactionReceiptsQuery`: null or `{transactionHashes: [..]}`, at most 200 hashes.
+fn parse_receipts_query(v: Option<&Value>) -> Result<Kind, RpcError> {
+    let mut hashes = vec![];
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            if let Some(list) = o.get("transactionHashes").filter(|v| !v.is_null()) {
+                let list = list
+                    .as_array()
+                    .ok_or_else(|| RpcError::invalid_params("invalid transactionHashes"))?;
+                for h in list {
+                    let h = h
+                        .as_str()
+                        .ok_or_else(|| RpcError::invalid_params("invalid transaction hash"))?;
+                    hashes.push(parse_hash(h)?);
+                }
+            }
+        }
+        Some(_) => return Err(RpcError::invalid_params("invalid filter")),
+    }
+    if hashes.len() > MAX_RECEIPT_HASHES {
+        return Err(RpcError::server(
+            "exceed max number of transaction hashes allowed per transactionReceipts subscription",
+        ));
+    }
+    Ok(Kind::Receipts {
+        hashes,
+        chain_id: 0,
+    })
+}
+
+/// `eth_subscribe` params to a [`Kind`].
+pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
+    match params.first().and_then(Value::as_str) {
+        Some("newHeads") => Ok(Kind::NewHeads),
+        Some("newPersistedHeads") | Some("persisted") => Ok(Kind::Persisted),
+        Some("newFinalizedHeads") | Some("finalized") => Ok(Kind::Finalized),
+        Some("txLifecycle") => Ok(Kind::TxLifecycle),
+        Some("xdposEvents") => parse_xdpos_kinds(params.get(1)),
+        Some("syncing") => Ok(Kind::Syncing),
+        Some("newPendingTransactions") => match params.get(1) {
+            None | Some(Value::Null) => Ok(Kind::PendingTransactions { full: false }),
+            Some(Value::Bool(full)) => Ok(Kind::PendingTransactions { full: *full }),
+            // geth's decoding error for a `*bool` argument
+            Some(v) => Err(RpcError::invalid_params(format!(
+                "invalid argument 1: json: cannot unmarshal {} into Go value of type bool",
+                go_json_kind(v)
+            ))),
+        },
+        Some("transactionReceipts") => parse_receipts_query(params.get(1)),
+        Some("logs") => match params.get(1) {
+            None | Some(Value::Null) => Ok(Kind::Logs(LogFilter::default())),
+            Some(Value::Object(o)) => Ok(Kind::Logs(LogFilter::parse(o)?)),
+            Some(_) => Err(RpcError::invalid_params("invalid filter")),
+        },
+        Some(other) => Err(RpcError::new(
+            -32601,
+            format!("no \"{other}\" subscription in eth namespace"),
+        )),
+        None => Err(RpcError::invalid_params(
+            "missing value for required argument 0",
+        )),
+    }
+}
+
+const XDPOS_QC: u8 = 1;
+const XDPOS_COMMIT: u8 = 2;
+const XDPOS_TIMEOUT: u8 = 4;
+const XDPOS_EPOCH: u8 = 8;
+/// The `xdposEvents` kinds and their mask bits.
+pub const XDPOS_KINDS: [(&str, u8); 4] = [
+    ("qc", XDPOS_QC),
+    ("commit", XDPOS_COMMIT),
+    ("timeout", XDPOS_TIMEOUT),
+    ("epoch", XDPOS_EPOCH),
+];
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// `{"kinds": [..]}` or nothing (every kind).
+fn parse_xdpos_kinds(arg: Option<&Value>) -> Result<Kind, RpcError> {
+    let all = XDPOS_KINDS.iter().fold(0, |m, (_, b)| m | b);
+    let list = match arg {
+        None | Some(Value::Null) => return Ok(Kind::Xdpos(all)),
+        Some(Value::Object(o)) => match o.get("kinds") {
+            None | Some(Value::Null) => return Ok(Kind::Xdpos(all)),
+            Some(Value::Array(a)) => a,
+            Some(_) => return Err(RpcError::invalid_params("kinds must be an array")),
+        },
+        Some(_) => return Err(RpcError::invalid_params("invalid xdposEvents options")),
+    };
+    let mut mask = 0;
+    for k in list {
+        let Some((_, b)) = XDPOS_KINDS.iter().find(|(n, _)| Some(*n) == k.as_str()) else {
+            return Err(RpcError::invalid_params(format!(
+                "unknown xdposEvents kind {k}, want qc, commit, timeout or epoch"
+            )));
+        };
+        mask |= b;
+    }
+    if mask == 0 {
+        return Err(RpcError::invalid_params("kinds is empty"));
+    }
+    Ok(Kind::Xdpos(mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_notification_precedes_the_reply_and_bounds_hold() {
+        let hub = Hub::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let a = hub
+            .subscribe_bounded(1, Kind::NewHeads, tx.clone(), 2, 3)
+            .unwrap();
+        let head = json!({"number": "0x1"});
+        // inactive: the head is not sent
+        hub.publish_head(&head);
+        assert!(rx.try_recv().is_err());
+        assert!(hub.reply_then_activate(1, std::slice::from_ref(&a), &tx, Some("reply".into())));
+        hub.publish_head(&head);
+        assert_eq!(rx.try_recv().unwrap(), "reply");
+        assert!(rx.try_recv().unwrap().contains("eth_subscription"));
+        // two per connection, three in all; unsubscribe frees the place
+        let _b = hub
+            .subscribe_bounded(1, Kind::NewHeads, tx.clone(), 2, 3)
+            .unwrap();
+        assert_eq!(
+            hub.subscribe_bounded(1, Kind::NewHeads, tx.clone(), 2, 3),
+            Err(SubRefused::PerConnection(2))
+        );
+        let _c = hub
+            .subscribe_bounded(2, Kind::NewHeads, tx.clone(), 2, 3)
+            .unwrap();
+        assert_eq!(
+            hub.subscribe_bounded(3, Kind::NewHeads, tx.clone(), 2, 3),
+            Err(SubRefused::Total(3))
+        );
+        assert!(hub.unsubscribe(1, &a));
+        assert!(hub.subscribe_bounded(1, Kind::NewHeads, tx, 2, 3).is_ok());
+    }
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn pending_subscriptions_get_hashes_or_full_objects_as_asked() {
+        assert!(matches!(
+            parse_kind(&[json!("newPendingTransactions")]),
+            Ok(Kind::PendingTransactions { full: false })
+        ));
+        assert!(matches!(
+            parse_kind(&[json!("newPendingTransactions"), json!(false)]),
+            Ok(Kind::PendingTransactions { full: false })
+        ));
+        assert!(matches!(
+            parse_kind(&[json!("newPendingTransactions"), json!(true)]),
+            Ok(Kind::PendingTransactions { full: true })
+        ));
+        let e = parse_kind(&[json!("newPendingTransactions"), json!("yes")]).unwrap_err();
+        assert_eq!(
+            e.message,
+            "invalid argument 1: json: cannot unmarshal string into Go value of type bool"
+        );
+        let hub = Hub::default();
+        let (htx, mut hrx) = mpsc::channel(4);
+        let (ftx, mut frx) = mpsc::channel(4);
+        let (xtx, mut xrx) = mpsc::channel(4);
+        hub.subscribe(1, Kind::PendingTransactions { full: false }, htx);
+        hub.subscribe(2, Kind::PendingTransactions { full: true }, ftx);
+        hub.subscribe(3, Kind::NewHeads, xtx);
+        // a legacy transfer signed for chain 1 (EIP-155)
+        let raw = alloy_primitives::hex::decode(
+            "f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83",
+        )
+        .unwrap();
+        let h = alloy_primitives::keccak256(&raw);
+        assert!(hub.publish_pending(h, &raw, 1).is_empty());
+        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+            serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
+                .clone()
+        };
+        assert_eq!(got(&mut hrx), json!(format!("{h:#x}")));
+        let full = got(&mut frx);
+        assert_eq!(full["hash"], json!(format!("{h:#x}")));
+        assert_eq!(full["blockHash"], Value::Null);
+        assert_eq!(full["nonce"], json!("0x9"));
+        assert!(xrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn slow_consumer_is_dropped_and_others_keep_receiving() {
+        let hub = Hub::default();
+        let (slow_tx, mut slow_rx) = mpsc::channel(2);
+        let (fast_tx, mut fast_rx) = mpsc::channel(8);
+        let slow = hub.subscribe(1, Kind::NewHeads, slow_tx);
+        hub.subscribe(2, Kind::NewHeads, fast_tx);
+        assert!(hub.publish_head(&json!({"number": "0x1"})).is_empty());
+        assert!(hub.publish_head(&json!({"number": "0x2"})).is_empty());
+        // The third event finds the slow queue full: its subscription is dropped, not waited for.
+        assert_eq!(hub.publish_head(&json!({"number": "0x3"})), vec![slow]);
+        assert_eq!(hub.len(), 1);
+        assert!(
+            slow_rx.try_recv().is_ok() && slow_rx.try_recv().is_ok() && slow_rx.try_recv().is_err()
+        );
+        for _ in 0..3 {
+            assert!(fast_rx.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn log_filter_semantics() {
+        let a = Address::repeat_byte(1);
+        let (t1, t2) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let f = LogFilter {
+            addresses: vec![a],
+            topics: vec![vec![], vec![t2]],
+        };
+        assert!(f.matches(a, &[t1, t2]));
+        assert!(!f.matches(a, &[t1]));
+        assert!(!f.matches(Address::ZERO, &[t1, t2]));
+        assert!(!f.matches(a, &[t1, t1]));
+    }
+
+    #[test]
+    fn closed_connection_removes_subscriptions_and_removed_flag_is_set() {
+        let hub = Hub::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        hub.subscribe(7, Kind::Logs(LogFilter::default()), tx);
+        let ev = LogEvent {
+            address: Address::ZERO,
+            topics: vec![],
+            json: json!({"logIndex": "0x0"}),
+        };
+        hub.publish_logs(&[ev], true);
+        let m: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(m["params"]["result"]["removed"], json!(true));
+        hub.drop_conn(7);
+        assert!(hub.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bloom_tests {
+    use super::*;
+    use alloy_primitives::{logs_bloom, Log, LogData};
+
+    #[test]
+    fn bloom_never_rules_out_a_matching_log() {
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (t1, t2) = (B256::repeat_byte(3), B256::repeat_byte(4));
+        let log = Log {
+            address: a,
+            data: LogData::new_unchecked(vec![t1, t2], Default::default()),
+        };
+        let bloom = logs_bloom([&log]);
+        let f = |addresses: Vec<Address>, topics: Vec<Vec<B256>>| LogFilter { addresses, topics };
+        for (flt, want) in [
+            (f(vec![], vec![]), true),
+            (f(vec![a], vec![]), true),
+            (f(vec![b, a], vec![vec![], vec![t2]]), true),
+            (f(vec![], vec![vec![t2, t1]]), true),
+            (f(vec![b], vec![]), false),
+            (f(vec![a], vec![vec![B256::repeat_byte(9)]]), false),
+        ] {
+            assert_eq!(flt.may_match(&bloom), want, "{flt:?}");
+            if flt.matches(log.address, log.data.topics()) {
+                assert!(flt.may_match(&bloom));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(v: Value) -> Result<LogFilter, RpcError> {
+        LogFilter::parse(v.as_object().expect("object"))
+    }
+
+    #[test]
+    fn filter_shapes_follow_geth_xdc() {
+        let h = format!("{:#x}", B256::repeat_byte(1));
+        let h2 = format!("{:#x}", B256::repeat_byte(2));
+        assert!(parse(json!({"blockHash": h, "fromBlock": "0x1"})).is_err());
+        assert!(parse(json!({"blockHash": h, "toBlock": "latest"})).is_err());
+        assert!(parse(json!({"blockHash": h, "fromBlock": null})).is_ok());
+        assert!(parse(json!({"topics": h})).is_err());
+        assert!(parse(json!({"topics": 1})).is_err());
+        assert!(parse(json!({"topics": null})).is_ok());
+        assert!(parse(json!({"topics": [null, null, null, null, null]})).is_err());
+        assert!(parse(json!({"topics": [[1]]})).is_err());
+        assert!(parse(json!({"topics": [{}]})).is_err());
+        // null among alternatives: the position is a wildcard
+        let f = parse(json!({"topics": [[h, null, h2], [h2]]})).expect("null alternative");
+        assert_eq!(f.topics, vec![vec![], vec![B256::repeat_byte(2)]]);
+        let many: Vec<String> = (0..1001).map(|_| h.clone()).collect();
+        assert!(parse(json!({"topics": [many]})).is_err());
+        let addrs: Vec<String> = (0..1001).map(|_| format!("{:#x}", Address::ZERO)).collect();
+        assert!(parse(json!({"address": addrs})).is_err());
+    }
+
+    #[test]
+    fn a_published_block_wakes_a_waiter_and_the_wait_is_bounded() {
+        let hub = std::sync::Arc::new(Hub::default());
+        let seen = hub.ticks();
+        // nothing published: the wait ends at its bound with the same count
+        let t = std::time::Instant::now();
+        assert_eq!(hub.wait_block(seen, Duration::from_millis(40)), seen);
+        assert!(t.elapsed() >= Duration::from_millis(40));
+        let h = hub.clone();
+        let w = std::thread::spawn(move || h.wait_block(seen, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = hub.publish_head(&json!({"number": "0x1"}));
+        assert!(w.join().unwrap() > seen);
+    }
+
+    #[test]
+    fn sync_slots_are_bounded_and_free_on_drop() {
+        let hub = Hub::default();
+        let a = hub.sync_slot(2);
+        let b = hub.sync_slot(2);
+        assert!(a.is_some() && b.is_some());
+        assert!(hub.sync_slot(2).is_none());
+        drop(a);
+        assert!(hub.sync_slot(2).is_some());
+    }
+
+    #[test]
+    fn persisted_and_finalized_are_distinct_from_canonical_heads() {
+        assert!(matches!(
+            parse_kind(&[json!("newPersistedHeads")]).unwrap(),
+            Kind::Persisted
+        ));
+        assert!(matches!(
+            parse_kind(&[json!("newFinalizedHeads")]).unwrap(),
+            Kind::Finalized
+        ));
+        use tokio::sync::mpsc;
+        let hub = Hub::default();
+        let (ptx, mut prx) = mpsc::channel(4);
+        let (ftx, mut frx) = mpsc::channel(4);
+        let (htx, mut hrx) = mpsc::channel(4);
+        hub.subscribe(1, Kind::Persisted, ptx);
+        hub.subscribe(2, Kind::Finalized, ftx);
+        hub.subscribe(3, Kind::NewHeads, htx);
+        let persisted = json!({"number": "0xa", "kind": "persisted"});
+        let finalized = json!({"number": "0x8", "kind": "finalized"});
+        let head = json!({"number": "0xa", "kind": "canonical"});
+        hub.publish_persisted(&persisted);
+        hub.publish_finalized(&finalized);
+        hub.publish_head(&head);
+        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+            serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
+                .clone()
+        };
+        assert_eq!(got(&mut prx), persisted);
+        assert_eq!(got(&mut frx), finalized);
+        assert_eq!(got(&mut hrx), head);
+        assert!(prx.try_recv().is_err());
+        assert!(frx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tx_lifecycle_events_reach_only_lifecycle_subscribers() {
+        use tokio::sync::mpsc;
+        assert!(matches!(
+            parse_kind(&[json!("txLifecycle")]).unwrap(),
+            Kind::TxLifecycle
+        ));
+        let hub = Hub::default();
+        let (ltx, mut lrx) = mpsc::channel(4);
+        let (htx, mut hrx) = mpsc::channel(4);
+        hub.subscribe(1, Kind::TxLifecycle, ltx);
+        hub.subscribe(2, Kind::NewHeads, htx);
+        let ev = json!({"hash": "0x01", "event": "replaced", "oldHash": "0x00"});
+        hub.publish_tx_lifecycle(&ev);
+        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+            serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
+                .clone()
+        };
+        assert_eq!(got(&mut lrx), ev);
+        assert!(hrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn xdpos_events_follow_the_block_and_the_kind_mask() {
+        use alloy_rlp::Encodable;
+        use tokio::sync::mpsc;
+        use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
+        let spec = xone_chainspec::mainnet();
+        let switch = spec.xdpos.v2.as_ref().unwrap().switch_block;
+        let f = ExtraFieldsV2 {
+            round: 12,
+            quorum_cert: QuorumCert {
+                proposed_block_info: BlockInfo {
+                    hash: B256::repeat_byte(9),
+                    round: 9,
+                    number: switch + 9,
+                },
+                signatures: vec![Bytes::from(vec![1u8; 65]); 3],
+                gap_number: 450,
+            },
+        };
+        let mut extra = vec![2u8];
+        f.encode(&mut extra);
+        let h = Header {
+            number: switch + 10,
+            extra_data: extra.into(),
+            validators: [[0xaa; 20], [0xbb; 20]].concat().into(),
+            ..Header::default()
+        };
+        assert!(matches!(
+            parse_kind(&[json!("xdposEvents")]).unwrap(),
+            Kind::Xdpos(15)
+        ));
+        assert!(parse_kind(&[json!("xdposEvents"), json!({"kinds": ["vote"]})]).is_err());
+        assert!(parse_kind(&[json!("xdposEvents"), json!({"kinds": []})]).is_err());
+        let hub = Hub::default();
+        let (atx, mut arx) = mpsc::channel(8);
+        let (qtx, mut qrx) = mpsc::channel(8);
+        let (stx, _srx) = mpsc::channel(1);
+        hub.subscribe(1, parse_kind(&[json!("xdposEvents")]).unwrap(), atx);
+        let k = parse_kind(&[json!("xdposEvents"), json!({"kinds": ["qc", "commit"]})]).unwrap();
+        hub.subscribe(2, k, qtx);
+        hub.subscribe(3, Kind::Xdpos(15), stx);
+        let dropped = hub.publish_xdpos_block(&spec, &h, B256::repeat_byte(1));
+        hub.publish_xdpos_commit(switch + 8, B256::repeat_byte(8), 8);
+        let next = |rx: &mut mpsc::Receiver<String>| -> Value {
+            serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
+                .clone()
+        };
+        let all: Vec<_> = (0..4).map(|_| next(&mut arx)).collect();
+        let kinds: Vec<_> = all
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["timeout", "qc", "epoch", "commit"]);
+        assert_eq!(all[0]["round"], "0xb");
+        assert_eq!(all[0]["highQcRound"], "0x9");
+        assert_eq!(all[1]["signatures"], 3);
+        assert_eq!(all[2]["masternodes"].as_array().unwrap().len(), 2);
+        assert_eq!(all[2]["epoch"], format!("{:#x}", 12 / spec.xdpos.epoch));
+        assert_eq!(next(&mut qrx)["kind"], "qc");
+        assert_eq!(next(&mut qrx)["kind"], "commit");
+        assert!(qrx.try_recv().is_err());
+        // the one-slot subscriber lags on the second event and is dropped
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(hub.len(), 2);
+        // blocks at the switch publish nothing
+        let at = Header {
+            number: switch,
+            ..h
+        };
+        hub.publish_xdpos_block(&spec, &at, B256::ZERO);
+        assert!(arx.try_recv().is_err());
+    }
+}

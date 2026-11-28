@@ -1,0 +1,31 @@
+# Nightly xbench run (#3027). Install on one dedicated, otherwise idle benchmark host: never on a
+# validator, producer, RPC or other fleet host. The run skips itself when the 1-minute load
+# average is above 1.0. Results stay in /var/lib/xbench/results; nothing is published.
+#   install -d /opt/xoners && cp -r bench /opt/xoners/   (from a checkout of this repo)
+#   cp ops/bench/xbench-nightly.{service,timer} /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now xbench-nightly.timer
+[Unit]
+Description=xbench nightly client comparison (xOneRS vs pinned geth, reth, nethermind)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=xbench
+CacheDirectory=xbench
+Environment=XONE_BIN=/usr/local/bin/xone
+Environment=XBENCH_RESULTS=/var/lib/xbench/results
+Environment=XBENCH_CACHE=/var/cache/xbench
+Environment=XBENCH_LOCK=/var/lib/xbench/nightly.lock
+ExecStartPre=/usr/bin/install -d /var/lib/xbench/results
+ExecStart=/opt/xoners/bench/xbench/nightly.sh
+# exit 1: xOneRS regressed (regression.json in the day folder); 3: a pinned sha256 did not match
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
