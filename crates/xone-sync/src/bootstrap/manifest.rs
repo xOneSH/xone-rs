@@ -328,7 +328,8 @@ pub enum PinsError {
 
 /// A pins file: one `<block number> <0x block hash>` per line, `#` starts a comment. A pin is the
 /// number and hash of an epoch-switch header (or of the checkpoint): the one fact a manifest cannot
-/// carry about itself (`spec/bootstrap-anchor.md`, "What is still trusted").
+/// carry about itself (`spec/bootstrap-anchor.md`, "What is still trusted"). A `chunk ...` line
+/// pins a seeded history chunk and is read by `xone_node::history_seed::parse_chunk_pins` (#3122).
 pub fn parse_pins(text: &str) -> Result<Vec<(u64, B256)>, PinsError> {
     let mut out = Vec::new();
     for (i, l) in text.lines().enumerate() {
@@ -338,6 +339,9 @@ pub fn parse_pins(text: &str) -> Result<Vec<(u64, B256)>, PinsError> {
         }
         let bad = PinsError::Line { line: i + 1 };
         let mut it = l.split_whitespace();
+        if l.split_whitespace().next() == Some("chunk") {
+            continue;
+        }
         let (Some(n), Some(h), None) = (it.next(), it.next(), it.next()) else {
             return Err(bad);
         };

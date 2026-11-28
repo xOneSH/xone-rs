@@ -15,8 +15,8 @@ use alloy_rlp::Decodable;
 use sha2::{Digest, Sha256};
 use xone_primitives::Header;
 
-use crate::e2store::{self, entries, put, snappy, u256_le, unsnappy, Entry};
 pub use crate::e2store::MAX_ENTRY;
+use crate::e2store::{self, entries, put, snappy, u256_le, unsnappy, Entry};
 
 pub const VERSION: u16 = 0x3265;
 pub const COMPRESSED_HEADER: u16 = 0x03;
@@ -229,8 +229,6 @@ pub fn verify(e: &Era1) -> Result<(), Era1Error> {
     }
     Ok(())
 }
-
-
 
 /// Write an era1 file of up to 8192 consecutive blocks (`xone export-era`). The accumulator is
 /// computed from the blocks.

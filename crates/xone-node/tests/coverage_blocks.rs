@@ -34,21 +34,26 @@ mod counters {
         fn __llvm_profile_reset_counters();
     }
 
-    fn all() -> &'static mut [u64] {
-        // SAFETY: the profiler runtime's counter section, one u64 per region counter; the import
-        // runs on this thread and the test reads it between blocks only
+    /// Bounds of the process profiler counter section (one u64 per region).
+    fn counter_range() -> (*mut u64, usize) {
+        // SAFETY: begin/end bound the profiler counter section. take/set use the range
+        // only between imported blocks on this thread, then reset it.
         unsafe {
-            let (b, e) = (
-                __llvm_profile_begin_counters(),
-                __llvm_profile_end_counters(),
-            );
-            std::slice::from_raw_parts_mut(b, e.offset_from(b) as usize)
+            let b = __llvm_profile_begin_counters();
+            let e = __llvm_profile_end_counters();
+            (b, e.offset_from(b) as usize)
         }
+    }
+
+    fn counters_slice<'a>() -> &'a mut [u64] {
+        let (b, n) = counter_range();
+        // SAFETY: the range is the profiler section; the caller uses it on this thread only.
+        unsafe { std::slice::from_raw_parts_mut(b, n) }
     }
 
     /// The counters that ran since the last call, as a bitmap; the counters are reset.
     pub fn take() -> Vec<u64> {
-        let c = all();
+        let c = counters_slice();
         let mut bits = vec![0u64; c.len().div_ceil(64)];
         for (i, v) in c.iter().enumerate() {
             if *v != 0 {
@@ -62,7 +67,7 @@ mod counters {
 
     /// Sets the counters to `bits` (1 where a bit is set), for the profile written at exit.
     pub fn set(bits: &[u64]) {
-        for (i, v) in all().iter_mut().enumerate() {
+        for (i, v) in counters_slice().iter_mut().enumerate() {
             *v = u64::from(bits[i / 64] >> (i % 64) & 1 == 1);
         }
     }
@@ -129,8 +134,7 @@ fn coverage_minimal_block_set() {
         .join("../../conformance/vectors/replay");
     for (file, net, last) in SETS {
         let dir = scratch(&format!("coverage-{net:?}"));
-        let core =
-            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap();
+        let core = Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap();
         let blocks = read_vectors(&base.join(file), *last);
         let _ = counters::take();
         for b in &blocks[1..] {

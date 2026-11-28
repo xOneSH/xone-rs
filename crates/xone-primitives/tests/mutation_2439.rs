@@ -9,10 +9,15 @@ use xone_primitives::{Header, HeaderLayout, SealedHeader, WideBalance, HYBRID_FR
 #[test]
 fn wide_balance_subtracts_its_whole_value_and_converts_only_when_narrow() {
     let w = WideBalance::from(U256::from(7u64));
-    assert_eq!(w.checked_sub(U256::from(7u64)).unwrap().to_u256(), Some(U256::ZERO));
+    assert_eq!(
+        w.checked_sub(U256::from(7u64)).unwrap().to_u256(),
+        Some(U256::ZERO)
+    );
     assert!(w.checked_sub(U256::from(8u64)).is_err());
     assert_eq!(w.to_u256(), Some(U256::from(7u64)));
-    let wide = WideBalance::from(U256::MAX).checked_add(U256::from(1u64)).unwrap();
+    let wide = WideBalance::from(U256::MAX)
+        .checked_add(U256::from(1u64))
+        .unwrap();
     assert!(wide.is_wide());
     assert_eq!(wide.to_u256(), None);
 }
@@ -50,7 +55,10 @@ fn a_hash_placeholder_decodes_to_none_and_trailing_bytes_are_left() {
     let d = <Header as alloy_rlp::Decodable>::decode(&mut buf).unwrap();
     assert_eq!(d.withdrawals_hash, None);
     assert_eq!(d.blob_gas_used, Some(0));
-    assert!(d.ethereum_layout, "a short extraData that decodes both ways is Ethereum");
+    assert!(
+        d.ethereum_layout,
+        "a short extraData that decodes both ways is Ethereum"
+    );
     assert_eq!(buf, &[0xc0, 0x01]);
     let mut short = &raw[..raw.len() - 4];
     assert!(Header::decode_as(&mut short, HeaderLayout::Ethereum).is_err());

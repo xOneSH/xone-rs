@@ -1332,7 +1332,13 @@ fn phase_line(name: &str, at: &mut Option<(String, Instant)>) -> String {
     line.push(')');
     if !name.contains("progress") {
         // a long line (a heal pass) names the phase by its first words
-        let short: String = name.split(':').next().unwrap_or(name).chars().take(40).collect();
+        let short: String = name
+            .split(':')
+            .next()
+            .unwrap_or(name)
+            .chars()
+            .take(40)
+            .collect();
         *at = Some((short, Instant::now()));
     }
     line

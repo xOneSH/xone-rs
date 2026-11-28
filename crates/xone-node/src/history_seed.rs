@@ -1,6 +1,8 @@
 //! Seeded XSEG history distribution (#195): a node may serve closed chunks
 //! read-only, and an importer may fetch them from several seeds, verifying
-//! each file by keccak256 and the manifest against the pins.
+//! each file by keccak256 and the manifest against the pins. Every chunk of
+//! the manifest must match a `chunk` line of the pins file (segment, range and
+//! keccak256), so the digests come from the pins, not from the seed (#3122).
 //!
 //! Serving is off by default. BitTorrent is out of scope (plan #1 B3.7).
 //! The active chunk and MDBX are never served. No p99 or throughput figure
@@ -89,6 +91,67 @@ pub enum SeedError {
     BadHash { segment: String, first: u64 },
     #[error("no seed remains for chunk {} first {}", .segment, .first)]
     NoSeed { segment: String, first: u64 },
+    #[error("chunk {} first {} is not in the pins", .segment, .first)]
+    ChunkNotPinned { segment: String, first: u64 },
+    #[error("chunk {} first {} range or digest does not match its pin", .segment, .first)]
+    ChunkPinMismatch { segment: String, first: u64 },
+}
+
+/// A `chunk <segment> <first> <last> <0x keccak256>` line of the pins file (#3122).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkPin {
+    pub segment: String,
+    pub first: u64,
+    pub last: u64,
+    pub keccak: B256,
+}
+
+/// The `chunk` lines of a pins file; other lines (block pins) are left to
+/// `xone_sync::bootstrap::manifest::parse_pins`. `#` starts a comment.
+pub fn parse_chunk_pins(text: &str) -> Result<Vec<ChunkPin>, SeedError> {
+    let mut out: Vec<ChunkPin> = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        let l = l.split('#').next().map_or("", str::trim);
+        let mut it = l.split_whitespace();
+        if it.next() != Some("chunk") {
+            continue;
+        }
+        let bad = || {
+            SeedError::Msg(format!(
+                "pins line {}: expected chunk <segment> <first> <last> <0x keccak>",
+                i + 1
+            ))
+        };
+        let (Some(seg), Some(first), Some(last), Some(k), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(bad());
+        };
+        if segment_of(seg).is_none() {
+            return Err(bad());
+        }
+        let first: u64 = first.parse().map_err(|_| bad())?;
+        let last: u64 = last.parse().map_err(|_| bad())?;
+        let keccak: B256 = k.parse().map_err(|_| bad())?;
+        if last < first || out.iter().any(|p| p.segment == seg && p.first == first) {
+            return Err(bad());
+        }
+        out.push(ChunkPin {
+            segment: seg.into(),
+            first,
+            last,
+            keccak,
+        });
+    }
+    Ok(out)
+}
+
+/// The chunk lines that bind `m`, one per chunk, for a pins file (from a node you trust).
+pub fn chunk_pin_lines(m: &Manifest) -> String {
+    m.chunks
+        .iter()
+        .map(|c| format!("chunk {} {} {} {}\n", c.segment, c.first, c.last, c.keccak))
+        .collect()
 }
 
 impl From<String> for SeedError {
@@ -241,7 +304,14 @@ pub fn resolve_pin(flag: Option<&str>, datadir: &Path) -> Result<PinRef, SeedErr
     })
 }
 
-pub fn verify_manifest(m: &Manifest, pins: &[(u64, B256)]) -> Result<(), SeedError> {
+/// The manifest must name a pinned checkpoint, and every chunk must match its
+/// `chunk` pin exactly (segment, first, last, keccak256). A chunk with no pin,
+/// another range or another digest refuses the whole manifest (#3122).
+pub fn verify_manifest(
+    m: &Manifest,
+    pins: &[(u64, B256)],
+    chunk_pins: &[ChunkPin],
+) -> Result<(), SeedError> {
     if m.version != VERSION {
         return Err(SeedError::Msg(format!(
             "unsupported manifest version {}",
@@ -253,6 +323,24 @@ pub fn verify_manifest(m: &Manifest, pins: &[(u64, B256)]) -> Result<(), SeedErr
         .any(|(n, h)| *n == m.pin.number && *h == m.pin.hash)
     {
         return Err(SeedError::NotPinned);
+    }
+    let mut seen: Vec<(&str, u64)> = Vec::with_capacity(m.chunks.len());
+    for c in &m.chunks {
+        let (segment, first) = (c.segment.clone(), c.first);
+        let Some(p) = chunk_pins
+            .iter()
+            .find(|p| p.segment == c.segment && p.first == c.first)
+        else {
+            return Err(SeedError::ChunkNotPinned { segment, first });
+        };
+        if p.last != c.last
+            || p.keccak != c.keccak
+            || c.last < c.first
+            || seen.contains(&(c.segment.as_str(), c.first))
+        {
+            return Err(SeedError::ChunkPinMismatch { segment, first });
+        }
+        seen.push((c.segment.as_str(), c.first));
     }
     Ok(())
 }
@@ -586,6 +674,7 @@ fn resolve_chunk(root: &Path, path: &str) -> Option<PathBuf> {
 pub fn fetch_from_seeds(
     seeds: &[String],
     pins: &[(u64, B256)],
+    chunk_pins: &[ChunkPin],
     dest: &Path,
 ) -> Result<Manifest, SeedError> {
     if seeds.is_empty() {
@@ -596,7 +685,7 @@ pub fn fetch_from_seeds(
     let mut failed = Vec::new();
     for url in &live {
         match fetch_manifest(url) {
-            Ok(m) => match verify_manifest(&m, pins) {
+            Ok(m) => match verify_manifest(&m, pins, chunk_pins) {
                 Ok(()) => {
                     chosen = Some((url.clone(), m));
                     break;
@@ -1046,6 +1135,7 @@ mod tests {
         let bad_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let bad_addr = bad_l.local_addr().unwrap();
         let good_man = build_manifest(&good, p.clone()).unwrap();
+        let cp = parse_chunk_pins(&chunk_pin_lines(&good_man)).unwrap();
         let bad_th = thread::spawn(move || {
             for _ in 0..16 {
                 let Ok((mut c, _)) = bad_l.accept() else {
@@ -1105,8 +1195,8 @@ mod tests {
 
         fs::create_dir_all(&dest_a).unwrap();
         fs::create_dir_all(&dest_b).unwrap();
-        fetch_from_seeds(&[url2, url3, url1.clone()], &pins(), &dest_a).unwrap();
-        fetch_from_seeds(std::slice::from_ref(&url1), &pins(), &dest_b).unwrap();
+        fetch_from_seeds(&[url2, url3, url1.clone()], &pins(), &cp, &dest_a).unwrap();
+        fetch_from_seeds(std::slice::from_ref(&url1), &pins(), &cp, &dest_b).unwrap();
 
         for s in Segment::ALL {
             let name = format!("{:010}.seg", 0);
@@ -1166,9 +1256,122 @@ mod tests {
             chunks: vec![],
         };
         assert!(matches!(
-            verify_manifest(&m, &[(1, B256::ZERO)]),
+            verify_manifest(&m, &[(1, B256::ZERO)], &[]),
             Err(SeedError::NotPinned)
         ));
-        assert!(verify_manifest(&m, &pins()).is_ok());
+        assert!(verify_manifest(&m, &pins(), &[]).is_ok());
+    }
+
+    fn seeded_manifest(tag: u8, name: &str) -> (PathBuf, Manifest) {
+        let root = std::env::temp_dir().join(format!("xone-seed-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_chunks(&root, 2, tag);
+        let m = build_manifest(&root, pin()).unwrap();
+        (root, m)
+    }
+
+    #[test]
+    fn every_chunk_must_match_its_pin() {
+        let (root, m) = seeded_manifest(3, "bind");
+        let cp = parse_chunk_pins(&chunk_pin_lines(&m)).unwrap();
+        assert_eq!(cp.len(), m.chunks.len());
+        // a valid manifest is accepted
+        assert!(verify_manifest(&m, &pins(), &cp).is_ok());
+        // a tampered digest
+        let mut t = m.clone();
+        t.chunks[1].keccak = B256::repeat_byte(0xee);
+        assert!(matches!(
+            verify_manifest(&t, &pins(), &cp),
+            Err(SeedError::ChunkPinMismatch { .. })
+        ));
+        // a wrong range: same start, another end
+        let mut r = m.clone();
+        r.chunks[0].last += 1;
+        assert!(matches!(
+            verify_manifest(&r, &pins(), &cp),
+            Err(SeedError::ChunkPinMismatch { .. })
+        ));
+        // a wrong range: another start has no pin
+        let mut f = m.clone();
+        f.chunks[0].first += 1;
+        assert!(matches!(
+            verify_manifest(&f, &pins(), &cp),
+            Err(SeedError::ChunkNotPinned { .. })
+        ));
+        // a chunk with no pin
+        let short: Vec<ChunkPin> = cp[1..].to_vec();
+        assert!(matches!(
+            verify_manifest(&m, &pins(), &short),
+            Err(SeedError::ChunkNotPinned { .. })
+        ));
+        // the same chunk listed twice
+        let mut d = m.clone();
+        d.chunks.push(d.chunks[0].clone());
+        assert!(matches!(
+            verify_manifest(&d, &pins(), &cp),
+            Err(SeedError::ChunkPinMismatch { .. })
+        ));
+        // no chunk pins at all fails closed
+        assert!(matches!(
+            verify_manifest(&m, &pins(), &[]),
+            Err(SeedError::ChunkNotPinned { .. })
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_seed_echoing_the_pin_with_other_chunks_installs_nothing() {
+        let (good, gm) = seeded_manifest(4, "echo-good");
+        let (bad, _) = seeded_manifest(5, "echo-bad");
+        let cp = parse_chunk_pins(&chunk_pin_lines(&gm)).unwrap();
+        let dest = good.with_extension("dest");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        // the bad seed names the pinned checkpoint and digests that match its own files
+        let (mut sb, url_bad) = serve_dir(bad.clone(), pin(), "127.0.0.1:0").unwrap();
+        let err =
+            fetch_from_seeds(std::slice::from_ref(&url_bad), &pins(), &cp, &dest).unwrap_err();
+        assert!(err.to_string().contains("pinned manifest"), "{err}");
+        for c in &gm.chunks {
+            let f = dest.join(&c.segment).join(format!("{:010}.seg", c.first));
+            assert!(!f.exists(), "unbound chunk installed: {}", f.display());
+        }
+        // an honest seed still imports, after the bad one is skipped
+        let (mut sg, url_good) = serve_dir(good.clone(), pin(), "127.0.0.1:0").unwrap();
+        let got = fetch_from_seeds(&[url_bad, url_good], &pins(), &cp, &dest).unwrap();
+        assert_eq!(got, gm);
+        sb.stop();
+        sg.stop();
+        for d in [&good, &bad, &dest] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn chunk_pin_lines_parse_strictly() {
+        let k = B256::repeat_byte(0x22);
+        let text = format!(
+            "# pins\n900 {}\nchunk headers 0 99999 {k} # c\n",
+            B256::repeat_byte(0x11)
+        );
+        let cp = parse_chunk_pins(&text).unwrap();
+        assert_eq!(
+            cp,
+            vec![ChunkPin {
+                segment: "headers".into(),
+                first: 0,
+                last: 99_999,
+                keccak: k
+            }]
+        );
+        for bad in [
+            format!("chunk state 0 9 {k}"),
+            format!("chunk headers 9 0 {k}"),
+            "chunk headers 0 9 0x12".to_owned(),
+            format!("chunk headers 0 9 {k} extra"),
+            format!("chunk headers 0 9 {k}\nchunk headers 0 9 {k}"),
+        ] {
+            assert!(parse_chunk_pins(&bad).is_err(), "{bad}");
+        }
     }
 }

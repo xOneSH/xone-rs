@@ -450,6 +450,9 @@ fn a_pins_file_is_required_and_is_the_trust_root() {
     assert_eq!(parse_pins(&text).unwrap().len(), 2);
     assert!(parse_pins("85000100\n").is_err());
     assert!(parse_pins("x 0x00\n").is_err());
+    // a seeded-chunk pin line (#3122) is not a block pin
+    let with_chunk = format!("{text}chunk headers 0 99999 0x{}\n", "22".repeat(32));
+    assert_eq!(parse_pins(&with_chunk).unwrap().len(), 2);
 }
 
 /// Each malicious manifest of XA-09 is refused with its typed error, and nothing is written: not

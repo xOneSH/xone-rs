@@ -7,10 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [lints.rust]
-# #863: restore analysed bytecode via revm's unsafe `new_analyzed`. Not workspace.lints
-# (that forbids all unsafe); clippy rules stay the workspace set.
+# #863: restore analysed bytecode via revm's unsafe `new_analyzed`. Not
+# `[lints] workspace = true`: Cargo forbids lint overrides when that is set,
+# and the workspace forbids unsafe. Clippy rules stay the workspace set.
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(xone_no_xdcx_privacy)"] }
 
 [lints.clippy]
 unwrap_used = "deny"

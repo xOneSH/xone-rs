@@ -1704,10 +1704,12 @@ mod tests {
         core.engine_note_refused(
             r,
             parent,
-            &err(I::Body(xone_consensus::verify::BodyError::ReceiptRootMismatch {
-                header: B256::ZERO,
-                computed: B256::from([1; 32]),
-            })),
+            &err(I::Body(
+                xone_consensus::verify::BodyError::ReceiptRootMismatch {
+                    header: B256::ZERO,
+                    computed: B256::from([1; 32]),
+                },
+            )),
         );
         core.engine_note_refused(
             b,

@@ -222,7 +222,14 @@ mod header_pool_tests {
     /// Mainnet rules; the switches carry `who(k)` for the epoch they open.
     fn window(spec: &ChainSpec) -> impl Fn(u64) -> Option<Header> {
         let sw = spec.xdpos.v2.as_ref().unwrap().switch_block;
-        move |n| (n > sw).then(|| header(n, &[who(1), who(2), who(u8::try_from(n / E % 200).unwrap() + 3)]))
+        move |n| {
+            (n > sw).then(|| {
+                header(
+                    n,
+                    &[who(1), who(2), who(u8::try_from(n / E % 200).unwrap() + 3)],
+                )
+            })
+        }
     }
 
     #[test]

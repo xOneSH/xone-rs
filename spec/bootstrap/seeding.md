@@ -24,6 +24,13 @@ The `pin` names a checkpoint. The manifest is data. The importer's pins file
 (`<number> <0x hash>` lines, `spec/bootstrap-anchor.md`) is the authority: a
 manifest whose `pin` is not in that list is refused.
 
+The pins file also binds the chunks (#3122): one
+`chunk <segment> <first> <last> <0x keccak256>` line per chunk. Every chunk of
+the manifest must match one such line exactly. A chunk with no line, another
+`first`/`last` or another digest refuses the whole manifest, and so does a
+chunk listed twice. The digests the importer checks therefore come from the
+pins, not from the seed.
+
 ## Serving
 
 `--history.serve <addr>` starts a read-only HTTP listener, off by default.
@@ -39,8 +46,8 @@ claimed.
 ## Import
 
 `xone snapshot import --seed <url> --seed <url> --pins <file>` fetches each
-seed's manifest, keeps the first that matches the pins, assigns chunks
+seed's manifest, keeps the first whose checkpoint and chunks match the pins, assigns chunks
 round-robin, resumes with `Range`, and verifies keccak256 against the
-manifest before renaming the file into the datadir. A seed that sends one
+pinned digest before renaming the file into the datadir. A seed that sends one
 bad chunk, or that drops the connection, is not used again. After three
 failed seeds for a chunk the import stops with a typed error.

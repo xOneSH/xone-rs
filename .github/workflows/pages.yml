@@ -4,10 +4,10 @@
 # GITHUB_TOKEN is used.
 name: pages
 
+# Manual only. A push trigger published a gh-pages branch on the public snapshot
+# repository; keep dispatch so a maintainer can still publish the operator book
+# when they want to.
 on:
-  push:
-    branches: [main]
-    paths: ["docs/**", "ci/check-operator-book.py", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:

@@ -222,18 +222,31 @@ mod index_tests {
     #[allow(clippy::print_stdout, clippy::disallowed_methods)]
     fn point_read_timing() {
         let mut f = MemFlat::default();
-        let key = |i: u64| (keccak256(i.to_be_bytes()), keccak256((i ^ 0x5a5a).to_be_bytes()));
+        let key = |i: u64| {
+            (
+                keccak256(i.to_be_bytes()),
+                keccak256((i ^ 0x5a5a).to_be_bytes()),
+            )
+        };
         for i in 0..1_000_000u64 {
             f.set_hashed_slot(key(i % 1000).0, key(i).1, U256::from(i + 1));
         }
         // half hits, half misses (fresh slots), as on the storage fixture
-        let probes: Vec<_> = (0..2_000_000u64).map(|i| (key(i % 1000).0, key(i).1)).collect();
+        let probes: Vec<_> = (0..2_000_000u64)
+            .map(|i| (key(i % 1000).0, key(i).1))
+            .collect();
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            let a: u64 = probes.iter().map(|k| f.storage.get(k).map_or(0, |v| v.as_limbs()[0])).sum();
+            let a: u64 = probes
+                .iter()
+                .map(|k| f.storage.get(k).map_or(0, |v| v.as_limbs()[0]))
+                .sum();
             let ordered = t.elapsed();
             let t = std::time::Instant::now();
-            let b: u64 = probes.iter().map(|k| f.index.get(k).map_or(0, |v| v.as_limbs()[0])).sum();
+            let b: u64 = probes
+                .iter()
+                .map(|k| f.index.get(k).map_or(0, |v| v.as_limbs()[0]))
+                .sum();
             let hashed = t.elapsed();
             assert_eq!(a, b);
             println!(

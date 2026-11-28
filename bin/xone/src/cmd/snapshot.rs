@@ -323,12 +323,19 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                         .map_err(|e| format!("{}: {e}", pins_path.display()))?;
                     let pin_list = xone_sync::bootstrap::manifest::parse_pins(&text)
                         .map_err(|e| format!("--pins: {e}"))?;
+                    let chunk_pins = xone_node::history_seed::parse_chunk_pins(&text)
+                        .map_err(|e| format!("--pins: {e}"))?;
                     let tree = xone_db::segments::static_root_of(&datadir.join("xone"))
                         .map_err(|e| e.to_string())?;
                     std::fs::create_dir_all(&tree)
                         .map_err(|e| format!("{}: {e}", tree.display()))?;
-                    let man = xone_node::history_seed::fetch_from_seeds(&seeds, &pin_list, &tree)
-                        .map_err(|e| e.to_string())?;
+                    let man = xone_node::history_seed::fetch_from_seeds(
+                        &seeds,
+                        &pin_list,
+                        &chunk_pins,
+                        &tree,
+                    )
+                    .map_err(|e| e.to_string())?;
                     println!(
                         "seeded {} closed XSEG chunks into {}",
                         man.chunks.len(),

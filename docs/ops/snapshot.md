@@ -106,11 +106,17 @@ MDBX. `--history.serve-pin` (or `<datadir>/history.pin`) is the checkpoint
 written into the manifest.
 
 `xone snapshot import --seed URL --seed URL --pins FILE` fetches those
-chunks from several seeds, verifies the manifest against the pins and each
-file against its keccak256, and only then renames it into
-`<datadir>/xone/static/`. A seed that sends one bad chunk is dropped. A
-chunk whose hash does not match is deleted, not installed. No import-p99
-or bandwidth figure is claimed; see `spec/bootstrap/seeding.md`.
+chunks from several seeds. The pins file must hold, besides the checkpoint
+pin, one line per chunk: `chunk <segment> <first> <last> <0x keccak256>`.
+A manifest is used only when its checkpoint is pinned and every chunk it
+lists matches a `chunk` line exactly (segment, range and digest); a chunk
+with no line, another range or another digest refuses the manifest. Each
+file is then checked against that pinned keccak256 and only then renamed
+into `<datadir>/xone/static/`. A seed that sends one bad chunk is dropped. A
+chunk whose hash does not match is deleted, not installed. Take the `chunk`
+lines from a node you trust, not from the seed, for example
+`curl -s <trusted node>/manifest | jq -r '.chunks[] | "chunk \(.segment) \(.first) \(.last) \(.keccak)"'`.
+No import-p99 or bandwidth figure is claimed; see `spec/bootstrap/seeding.md`.
 
 
 ## Export a selected state as genesis JSON (#1203)

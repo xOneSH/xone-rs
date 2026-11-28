@@ -350,5 +350,8 @@ fn local_signer_debug_shows_the_address_only() {
 #[test]
 fn an_in_process_signer_lists_no_accounts() {
     let remote = InProcessSigner::new(LocalSigner::generate().unwrap());
-    assert_eq!(remote.accounts().unwrap(), Vec::<alloy_primitives::Address>::new());
+    assert_eq!(
+        remote.accounts().unwrap(),
+        Vec::<alloy_primitives::Address>::new()
+    );
 }
