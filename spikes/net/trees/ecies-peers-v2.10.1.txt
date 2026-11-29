@@ -1,4 +1,4 @@
-p v0.0.0 (/mnt/data/tmp/xa03/tp-v2.10.1)
+p v0.0.0 (<tmp>/tp-v2.10.1)
 ├── reth-ecies v2.10.1 (https://github.com/paradigmxyz/reth?rev=58ebce14ae63dab040beae301e1578cd0dc55e8a#58ebce14)
 │   ├── aes v0.8.4
 │   │   ├── cfg-if v1.0.5

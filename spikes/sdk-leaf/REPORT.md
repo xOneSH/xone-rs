@@ -2,7 +2,7 @@
 
 Issue XDCIndia/xOne#8. Plan item: R4 change C4. Evidence from XA-02 (`spikes/wide-balance/REPORT.md`) is reused,
 not repeated. Source read: reth `v2.8.1` (`d763342fa185e4e90ee79dc65f6a5706168b0bcb`, the last revm tag), checked out at
-`/mnt/data/tmp/xa03/reth-pins/v2.8.1` (paths below are relative to it); `reth-primitives-traits 0.8.2` and `alloy-trie 0.9.9`
+`<tmp>/reth-pins/v2.8.1` (paths below are relative to it); `reth-primitives-traits 0.8.2` and `alloy-trie 0.9.9`
 from the crates.io registry (the versions reth pins, `Cargo.toml:402`); and the XDC fork `reth-apothem-spec`
 (HEAD `0995c2519745`, reth 2.9.0) for what reth-xdc had to do.
 

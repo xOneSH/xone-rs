@@ -2,7 +2,7 @@
 (0x88 storage words of the gap block, and the three lists of XDPoS_getMasternodesByNumber), and real sign transactions
 to 0x89 sent by masternodes and by penalised candidates, rebuilt from the RPC fields (the hash is checked).
 
-  python3 -I special.py apothem ../special-apothem.json    (needs ssh archive-host; read-only; <= 4 requests per second, cached)
+  python3 -I special.py apothem ../special-apothem.json    (needs ssh $XONE_ARCHIVE_SSH; read-only; <= 4 requests per second, cached)
   python3 -I special.py net2040 ../special-net2040.json
 """
 import sys, os, json

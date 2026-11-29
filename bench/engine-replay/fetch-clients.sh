@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Fetch the official release binaries used by the box-local engine-replay bench.
-# Default destination is /workspace/bench-clients, outside the git work tree.
+# Default destination is ~/bench-clients, outside the git work tree.
 set -euo pipefail
 
-DEST="${1:-/workspace/bench-clients}"
+DEST="${1:-$HOME/bench-clients}"
 TMP="${TMPDIR:-/tmp}/engine-replay-clients"
 mkdir -p "$DEST" "$TMP"
 

@@ -92,7 +92,7 @@ Run from a worktree of `origin/main` `a99fcf7` with `CARGO_TARGET_DIR` outside t
 | `cargo test --locked -p xone-evm --test wide_matrix` | `matrix_equals_geth` ok (production adapter, 40 rows, no divergence list) |
 | `cargo test --locked -p xone-state --test oracle` | 6 passed, 0 failed (includes `account_leaf_and_slim_equal_geth`, both `fifty_mutations_*`, `narrowing_a_wide_balance_changes_the_root`) |
 
-Not run: `cargo test --release -p wide-balance-spike --test perf -- --ignored` (a timing test, ignored by default), the Go oracle (`oracle/run.sh`, needs a geth-XDC checkout and was not re-run, so the vectors are read as committed), and the archive tools (need the read-only archive host `archive-host`, not used in this lane). The `perf.rs` and archive numbers in section 5 and 7 are therefore the ones recorded in `REPORT.md`, not re-measured.
+Not run: `cargo test --release -p wide-balance-spike --test perf -- --ignored` (a timing test, ignored by default), the Go oracle (`oracle/run.sh`, needs a geth-XDC checkout and was not re-run, so the vectors are read as committed), and the archive tools (need the read-only archive host `$XONE_ARCHIVE_SSH`, not used in this lane). The `perf.rs` and archive numbers in section 5 and 7 are therefore the ones recorded in `REPORT.md`, not re-measured.
 
 ## 9. What is not proved
 

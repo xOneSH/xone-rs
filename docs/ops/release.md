@@ -172,8 +172,8 @@ Two builders, musl release target (#2441, 2026-11-24): commit `98f0bae4`, `cargo
 
 | builder | host | checkout path, CARGO_HOME | sha256 of `xone` |
 |---|---|---|---|
-| A | node-host-1 (192.0.2.16) | `/root/xone-sec/repro/{one,two/deeper}/src`, `/root/xone-sec/cargo` (two builds) | `aaac2baec87d36eacdb820a234e2c5a50fed7bf3625d66ace25e2c6cfb885d51` |
-| B | dev box (another machine) | `/mnt/data/repro2441/b/deeper/src`, `/root/.cargo` | `aaac2baec87d36eacdb820a234e2c5a50fed7bf3625d66ace25e2c6cfb885d51` |
+| A | builder A (192.0.2.16) | `<dir-a>/repro/{one,two/deeper}/src`, `<cargo-home-a>` (two builds) | `aaac2baec87d36eacdb820a234e2c5a50fed7bf3625d66ace25e2c6cfb885d51` |
+| B | dev box (another machine) | `<dir-b>/deeper/src`, `~/.cargo` | `aaac2baec87d36eacdb820a234e2c5a50fed7bf3625d66ace25e2c6cfb885d51` |
 
 The same hash on two machines with different checkout paths and cargo homes. Not covered: the aarch64 binary, and a builder on a different distribution or user. The same toolchain (`rust-toolchain.toml`, 1.94.0) and the same zig version are required. The host libc no longer
 matters: the binary is static.

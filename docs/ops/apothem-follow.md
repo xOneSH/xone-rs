@@ -3,7 +3,7 @@
 `xone --network apothem` follows chain 51 from genesis: it dials geth-XDC's Apothem bootnodes, imports
 every block through header verification and execution on its own state (state root, receipts root, bloom
 and gas used compared with each header; a block that differs is refused and the peer is set aside),
-serves JSON-RPC and reports to the SkyNet board as `xone-rs-apothem-follow-host`. It never mines or signs.
+serves JSON-RPC and reports to the SkyNet board as `xone-rs-apothem-follow`. It never mines or signs.
 
 Before it could, the node's history had to stop growing with the chain (section 1): Apothem has about
 85 million blocks, and the history of the net2040 run held every header and every transaction hash in
@@ -46,7 +46,7 @@ below it; an unwind deletes the rows above its target.
 Build `xOne/v0.1.0-af707ce7-dirty-12112026` (this branch), beside the live node, which was not touched:
 
 ```
-/mnt/data/xone-net2040/mdbx2-xone --network net2040 --datadir /mnt/data/xone-net2040/mdbx-data2 \
+$DATA/xone-net2040/mdbx2-xone --network net2040 --datadir $DATA/xone-net2040/mdbx-data2 \
     --bootnodes enode://0337f630...a9@192.0.2.11:35071 --port 30316 \
     --http --http.addr 127.0.0.1 --http.port 18555 --http.api eth,net,web3,XDPoS \
     --ws --ws.addr 127.0.0.1 --ws.port 18557 --identity xone-rs-net2040-mdbx2
@@ -71,7 +71,7 @@ MDBX file that the B-tree walks touch, which grows with the database (the state 
 33 million rows) and which the kernel reclaims under pressure; the heap does not grow with the chain.
 Datadir at the head: 20 GB.
 
-Local against the archive (`ssh archive-host curl ... :10071`, read only, at most 4 requests per second), whole
+Local against the archive (`ssh $XONE_ARCHIVE_SSH curl ... :10071`, read only, at most 4 requests per second), whole
 JSON, `eth_getBlockByNumber [h, false]` and `eth_getTransactionByHash` of the first and the last
 transaction of each block that has any, at 2026-11-12T02:33:18Z:
 
@@ -114,12 +114,12 @@ node).
 ### Host layout
 
 ```
-/mnt/data/xone-apothem/run.sh         restart-on-exit loop (below); never mines or signs
-/mnt/data/xone-apothem/xone           the binary (`xone --version` is logged at each start)
-/mnt/data/xone-apothem/bootnodes.txt  geth-XDC's Apothem bootnodes (ops/bootnodes/apothem.txt)
-/mnt/data/xone-apothem/node.log       stdout and stderr of every run, with start and exit lines
-/mnt/data/xone-apothem/sample.log     every 60 s: time, pid, VmRSS, RssAnon, RssFile (kB), head, peers
-/mnt/data/xone-apothem/data/          the datadir
+$DATA/xone-apothem/run.sh         restart-on-exit loop (below); never mines or signs
+$DATA/xone-apothem/xone           the binary (`xone --version` is logged at each start)
+$DATA/xone-apothem/bootnodes.txt  geth-XDC's Apothem bootnodes (ops/bootnodes/apothem.txt)
+$DATA/xone-apothem/node.log       stdout and stderr of every run, with start and exit lines
+$DATA/xone-apothem/sample.log     every 60 s: time, pid, VmRSS, RssAnon, RssFile (kB), head, peers
+$DATA/xone-apothem/data/          the datadir
 ```
 
 ### Command
@@ -128,17 +128,17 @@ The board secret is the `ETHSTATS_SECRET` default of `xOneGo/ops/deploy/run-xone
 environment of the loop at launch and reaches only the command line of the process.
 
 ```
-XONE_ETHSTATS="xone-rs-apothem-follow-host:<secret>@stats.xdcindia.com:443" \
-  setsid nohup /mnt/data/xone-apothem/run.sh >/dev/null 2>&1 </dev/null &
+XONE_ETHSTATS="xone-rs-apothem-follow:<secret>@stats.xdcindia.com:443" \
+  setsid nohup $DATA/xone-apothem/run.sh >/dev/null 2>&1 </dev/null &
 ```
 
 `run.sh` runs, and reruns 5 s after any exit:
 
 ```
-xone --network apothem --datadir /mnt/data/xone-apothem/data --port 30307 \
+xone --network apothem --datadir $DATA/xone-apothem/data --port 30307 \
      --bootnodes "$(paste -sd, bootnodes.txt)" \
      --http --http.addr 0.0.0.0 --http.port 8547 --http.api eth,net,web3,XDPoS \
-     --ws --ws.addr 0.0.0.0 --ws.port 8548 --identity xone-rs-apothem-follow-host \
+     --ws --ws.addr 0.0.0.0 --ws.port 8548 --identity xone-rs-apothem-follow \
      --metrics --metrics.addr 127.0.0.1 --metrics.port 6061 \
      --ethstats "$XONE_ETHSTATS"
 ```
@@ -164,12 +164,12 @@ SkyNet (`https://skynet.xdcindia.com/old/stats?net=51`, chain id 51; `/api/v1/se
 at 02:34:44Z:
 
 ```
-name "xone-rs-apothem-follow-host"  network "apothem"  chainId "51"  status "active"  isActive true
+name "xone-rs-apothem-follow"  network "apothem"  chainId "51"  status "active"  isActive true
 blockHeight "1064555"  lastHeartbeat "2026-11-12T02:34:43.276Z"
 node-advancement: deltaBlocks 1040512 over 4853 s
 ```
 
-Local against the Apothem archive (`ssh archive-host curl ... :21105`, geth-XDC
+Local against the Apothem archive (`ssh $XONE_ARCHIVE_SSH curl ... :21105`, geth-XDC
 `XDC/v1.17.10-xdc.20-08d25caf`, read only), whole JSON, at 2026-11-12T02:34:47Z:
 
 ```

@@ -4,7 +4,7 @@ Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bf
 
 | file | from | what |
 | --- | --- | --- |
-| `gap-apothem.json`, `gap-net2040.json` | archive (`archive-host:21105`, `:10071`, read-only, at most 4 requests per second, 2026-11-11) | 100 and 100 V2 epoch switches (net2040 extended from 20 on 2026-11-14; the first 20 records are unchanged): 0x88 words at the gap block (inputs), switch header `Validators` and `Penalties` (expected), plus one `bootstrap` record each (the first V2 block and the V1 switch block's `extraData`) |
+| `gap-apothem.json`, `gap-net2040.json` | archive (`$XONE_ARCHIVE_SSH:21105`, `:10071`, read-only, at most 4 requests per second, 2026-11-11) | 100 and 100 V2 epoch switches (net2040 extended from 20 on 2026-11-14; the first 20 records are unchanged): 0x88 words at the gap block (inputs), switch header `Validators` and `Penalties` (expected), plus one `bootstrap` record each (the first V2 block and the V1 switch block's `extraData`) |
 | `leader-apothem.json`, `leader-net2040.json` | archive | 50 consecutive blocks across a switch: round, coinbase, the two masternode lists |
 | `sort.json` | oracle `sort` | `state.GetCandidates` + `sortCandidatesByStake` on a real StateDB, 30 cases up to 464 candidates |
 | `calc.json` | oracle `calc` | `calcMasternodes` and `GetStandbynodes` on a seeded gap snapshot, 19 cases |
@@ -19,7 +19,7 @@ Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bf
 ## Regenerating
 
 ```
-ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 archive-host &   # not needed by build/, which calls ssh itself
+ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 $XONE_ARCHIVE_SSH &   # not needed by build/, which calls ssh itself
 cd conformance/vectors/v2/build
 python3 -I gap.py apothem ../gap-apothem.json
 python3 -I gap.py net2040 ../gap-net2040.json

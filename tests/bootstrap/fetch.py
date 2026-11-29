@@ -8,11 +8,12 @@ second, through `ssh <host> curl http://127.0.0.1:<port>` (nothing is exposed). 
 Environment: none. The host and port are fixed below. Never edit an output by hand: run this again.
 """
 import json
+import os
 import subprocess
 import sys
 import time
 
-HOST, PORT = "archive-host", 21105
+HOST, PORT = os.environ.get("XONE_ARCHIVE_SSH", "archive.example"), 21105
 
 
 def call(payload):

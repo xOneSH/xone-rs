@@ -48,7 +48,7 @@ const ID_BASE: u64 = 3 << 40;
 const HEADER_BATCH: u64 = 192;
 /// Bodies asked per request. geth answers up to 1024 bodies within its 2 MiB soft limit and a
 /// shorter reply is kept as a prefix; with one request in flight, 32 per round trip held the
-/// node-host-5 Hoodi backfill to ~18 blocks/s.
+/// Hoodi test backfill to ~18 blocks/s.
 const BODY_BATCH: usize = 128;
 const EXECUTE_BATCH: usize = 64;
 /// #2987: a job with no executed block and no new header this long logs a warning.
@@ -478,7 +478,7 @@ fn resume(core: &Core, journal: &mut Journal) -> Option<Job> {
 }
 
 /// A new event stream after the old one closed, with the connected peers it would have announced.
-/// `Peers::fanout` drops a watcher whose queue is full: on the node-host-5 Hoodi sync a run of slow block
+/// `Peers::fanout` drops a watcher whose queue is full: on a Hoodi test sync a run of slow block
 /// commits filled it, the stream closed, and the backfill task returned, so import stopped for
 /// 50 minutes until a restart. The peers connected meanwhile are taken from the peer table.
 fn resubscribe(peers: &Peers, known: &mut HashMap<PeerId, Peer>) -> mpsc::Receiver<Event> {

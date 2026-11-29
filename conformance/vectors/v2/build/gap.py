@@ -1,7 +1,7 @@
 """Gap-snapshot vectors (XB-11): V2 epoch switches of the Apothem and net2040 archives, with the 0x88 storage words of the
 gap block as inputs and the switch header's Validators and Penalties as expected values.
 
-  python3 -I gap.py apothem   ../gap-apothem.json     (needs ssh archive-host; read-only; at most 4 requests per second, cached)
+  python3 -I gap.py apothem   ../gap-apothem.json     (needs ssh $XONE_ARCHIVE_SSH; read-only; at most 4 requests per second, cached)
   XB11_NET=net2040 python3 -I gap.py net2040 ../gap-net2040.json
 """
 import sys, os, json, random

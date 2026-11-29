@@ -16,7 +16,7 @@ Apothem (chain 51) V1 data from a geth-XDC archive and from the pinned geth-XDC.
 
 | | |
 | --- | --- |
-| host, port | archive-host, 127.0.0.1:21105 (read through an ssh tunnel to local 17105) |
+| host, port | $XONE_ARCHIVE_SSH, 127.0.0.1:21105 (read through an ssh tunnel to local 17105) |
 | `web3_clientVersion` | `XDC/v1.17.10-xdc.20-08d25caf-20261028/linux-amd64/go1.25.0` |
 | `eth_chainId` | `0x33` |
 | head at export | 85,237,228 |
@@ -33,7 +33,7 @@ The plan was 500 epochs of 4 blocks (2,000 blocks). Each block needs five reques
 ## Commands
 
 ```sh
-ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 archive-host &
+ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 $XONE_ARCHIVE_SSH &
 sh conformance/fetch-geth.sh            # conformance/geth-src at the pin
 cd crates/xone-consensus/oracle/v1      # needs GOTOOLCHAIN=local GOFLAGS=-mod=mod
 go run . checkpoints -rpc http://127.0.0.1:17105 -out ../../../../conformance/vectors/consensus/v1/checkpoints.jsonl

@@ -1,4 +1,4 @@
-"""Fetches, from the archive-host archives (read-only JSON-RPC over ssh, at most 5 requests per second), the
+"""Fetches, from the archives on $XONE_ARCHIVE_SSH (read-only JSON-RPC over ssh, at most 5 requests per second), the
 canonical blocks of the three sibling shapes of issue #33: net2040 619,712/619,713, Apothem
 85,209,326/85,209,327 and Apothem 85,214,323/85,214,324. For each shape: the raw header of the parent
 (the anchor), and for the canonical block X and its child Y the raw header, the consensus-encoded
@@ -13,7 +13,7 @@ import os
 import subprocess
 import time
 
-HOST = "archive-host"
+HOST = os.environ.get("XONE_ARCHIVE_SSH", "archive.example")
 SHAPES = [("net2040-619712", "net2040", 10071, 619712),
           ("apothem-85209326", "apothem", 21105, 85209326),
           ("apothem-85214323", "apothem", 21105, 85214323)]

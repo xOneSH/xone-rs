@@ -1,6 +1,6 @@
 """Record the geth-XDC archive's answers to every in-scope RPC method at 50 blocks per network (XB-22).
 
-Read-only: ssh archive-host + curl to 127.0.0.1, 4 HTTP requests per second, at most 5 calls per request.
+Read-only: ssh $XONE_ARCHIVE_SSH + curl to 127.0.0.1, 4 HTTP requests per second, at most 5 calls per request.
 Never edit a vector by hand: run this again (python3 build.py apothem|net2040 [block,block,...]: the second form records only those blocks and merges them in; Apothem 16,17,76,122,917,1756,1772,1787 are the blocks of the replayed window that carry transactions).
 Output: ../<network>/<method>.jsonl, one line per call: {network, block, class, request, response}.
 `xdpos_getSigners` is written as xdpos_getSigners-unknown.jsonl so it does not
@@ -45,7 +45,7 @@ def post(port, body):
     if dt < 0.26:
         time.sleep(0.26 - dt)
     for attempt in range(4):
-        p = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "archive-host", f"curl -s -m 120 -X POST -H 'Content-Type: application/json' --data @- http://127.0.0.1:{port}"],
+        p = subprocess.run(["ssh", "-o", "ConnectTimeout=15", os.environ.get("XONE_ARCHIVE_SSH", "archive.example"), f"curl -s -m 120 -X POST -H 'Content-Type: application/json' --data @- http://127.0.0.1:{port}"],
                            input=body.encode(), capture_output=True)
         _last[0] = time.time()
         if p.returncode == 0 and p.stdout:

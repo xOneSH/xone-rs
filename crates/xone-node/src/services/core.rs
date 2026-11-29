@@ -159,7 +159,7 @@ pub const MIN_RETENTION: u64 = 3_149 + 64;
 pub const GROUP_COMMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// [`GROUP_COMMIT`] on Ethereum chains (`ethereum_rules`). A steady point syncs MDBX's dirty pages;
-/// on the node-host-5 Hoodi sync (shared disk) one took about 1-5 s and with one per second the syncs held
+/// on a Hoodi test sync (shared disk) one took about 1-5 s and with one per second the syncs held
 /// 80 % of the import time. Ten seconds of blocks share one sync, and pages written again inside the
 /// interval are written once. A system crash loses at most this interval, which is fetched again; a
 /// process crash loses nothing. With [`MdbxStore::set_defer_side_writes`] the steady point is taken

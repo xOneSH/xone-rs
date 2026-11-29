@@ -3,16 +3,16 @@
 `xone --network net2040` follows chain 2040 from genesis: it dials the geth-XDC archive peer, imports every
 block through header verification and execution on its own state (roots, receipts, gas, bloom and, from
 Amsterdam, the block access list hash compared with each header), serves JSON-RPC and reports to the SkyNet
-board as `xone-rs-net2040-follow-host`. Nothing is trusted from the peer that the node does not recompute; a block
+board as `xone-rs-net2040-follow`. Nothing is trusted from the peer that the node does not recompute; a block
 that differs is refused and the peer is set aside.
 
 ## Host layout
 
 ```
-/mnt/data/xone-net2040/run.sh     restart-on-exit loop (below); never mines or signs
-/mnt/data/xone-net2040/xone       the binary (`xone --version` is logged at each start)
-/mnt/data/xone-net2040/node.log   stdout and stderr of every run, with start and exit lines
-/mnt/data/xone-net2040/data/      the datadir: xone-chain.json, nodekey, xone/{static,state,head.json}
+$DATA/xone-net2040/run.sh     restart-on-exit loop (below); never mines or signs
+$DATA/xone-net2040/xone       the binary (`xone --version` is logged at each start)
+$DATA/xone-net2040/node.log   stdout and stderr of every run, with start and exit lines
+$DATA/xone-net2040/data/      the datadir: xone-chain.json, nodekey, xone/{static,state,head.json}
 ```
 
 `data/` and not the directory itself is the datadir because the directory already holds the binary as
@@ -24,23 +24,23 @@ The board secret is the `ETHSTATS_SECRET` default of `xOneGo/ops/deploy/run-xone
 environment of the loop at launch and reaches only the command line of the process; it is in no file.
 
 ```
-XONE_ETHSTATS="xone-rs-net2040-follow-host:<secret>@stats.xdcindia.com:443" \
-  setsid nohup /mnt/data/xone-net2040/run.sh >/dev/null 2>&1 </dev/null &
+XONE_ETHSTATS="xone-rs-net2040-follow:<secret>@stats.xdcindia.com:443" \
+  setsid nohup $DATA/xone-net2040/run.sh >/dev/null 2>&1 </dev/null &
 ```
 
 `run.sh` runs, and reruns 5 s after any exit:
 
 ```
-xone --network net2040 --datadir /mnt/data/xone-net2040/data \
+xone --network net2040 --datadir $DATA/xone-net2040/data \
      --bootnodes enode://0337f630...a9@192.0.2.11:35071 --port 30303 \
      --http --http.addr 0.0.0.0 --http.port 8545 --http.api eth,net,web3,XDPoS \
-     --ws --ws.addr 0.0.0.0 --ws.port 8546 --identity xone-rs-net2040-follow-host \
+     --ws --ws.addr 0.0.0.0 --ws.port 8546 --identity xone-rs-net2040-follow \
      --metrics --metrics.addr 127.0.0.1 --metrics.port 6060 \
      --ethstats "$XONE_ETHSTATS"
 ```
 
 To replace the binary: copy the new build to `xone.new`, `mv` it over `xone`, then `pkill -TERM -f
-'^/mnt/data/xone-net2040/xone '`. The stop writes a state checkpoint and syncs the segments; the loop starts
+'^$DATA/xone-net2040/xone '`. The stop writes a state checkpoint and syncs the segments; the loop starts
 the new binary, which opens at the head it stopped at.
 
 ## What had to change to follow net2040
@@ -73,7 +73,7 @@ each resuming at the head it stopped at or at the newest checkpoint). Checked at
 ```
 $ curl -s -d '{"method":"eth_blockNumber",...}' http://127.0.0.1:8545     # local
 {"id":1,"jsonrpc":"2.0","result":"0xb97c2"}
-$ ssh archive-host curl ... http://127.0.0.1:10071                                 # archive
+$ ssh $XONE_ARCHIVE_SSH curl ... http://127.0.0.1:10071                                 # archive
 {"jsonrpc":"2.0","id":1,"result":"0xb97c2"}
 local 759746 archive 759746 lag 0
 
@@ -93,7 +93,7 @@ eth_getBlockByNumber [h, false] and XDPoS_getMasternodesByNumber [h], local vs a
 The SkyNet board (`https://skynet.xdcindia.com/old/stats?net=2040`) a few seconds later:
 
 ```
-name "xone-rs-net2040-follow-host"
+name "xone-rs-net2040-follow"
 clientVersion "xOne/v0.1.0-0054e83e-dirty-11112026/linux-x86_64/rustc1.94.0"
 blockNumber 759751
 blockHash "0x674a0202...07484"      (the archive's block 759,751)
@@ -130,7 +130,7 @@ Run of 2026-11-11/12 on `integration/2026-11-11` (#109 with #110 merged): the no
 Second instance, beside the live node (which was not touched), from an empty datadir:
 
 ```
-/mnt/data/xone-net2040/mdbx-xone --network net2040 --datadir /mnt/data/xone-net2040/mdbx-data \
+$DATA/xone-net2040/mdbx-xone --network net2040 --datadir $DATA/xone-net2040/mdbx-data \
     --bootnodes enode://0337f630...a9@192.0.2.11:35071 --port 30305 \
     --http --http.addr 127.0.0.1 --http.port 18545 --http.api eth,net,web3,XDPoS \
     --ws --ws.addr 127.0.0.1 --ws.port 18547 --identity xone-rs-net2040-mdbx
@@ -140,7 +140,7 @@ Second instance, beside the live node (which was not touched), from an empty dat
 is 15000-65000.) First start 22:23 UTC with `xOne/v0.1.0-27ebd217`, one restart at block 22,045 to
 `xOne/v0.1.0-cc644fb0` (checkpoint retention; it replayed 22,001..=22,045 from the checkpoint of 22,000 and
 followed on in 77 s), head of the archive reached at 23:58 UTC: genesis to 762,846 in about 95 minutes.
-Checked at 2026-11-11T23:58:30Z, local vs archive (`ssh archive-host curl ... :10071`, read only), whole JSON:
+Checked at 2026-11-11T23:58:30Z, local vs archive (`ssh $XONE_ARCHIVE_SSH curl ... :10071`, read only), whole JSON:
 
 ```
 local 762846 archive 762847 lag 1
@@ -176,7 +176,7 @@ once on this build: `cargo test --release --locked -p xone-node --test live_net2
 
 ## Lag
 
-How far the follower is behind the network, measured against the archive-host archive (port 10071, read
+How far the follower is behind the network, measured against the archive on $XONE_ARCHIVE_SSH (port 10071, read
 only). A sample every 2 s for 15 minutes: `eth_blockNumber` of the node and of the archive (lag in
 blocks, archive minus node), `net_peerCount`, and the timestamp of the node's head against the wall
 clock. `node.log` was stamped line by line as it was written, giving each single-block import's time
@@ -193,11 +193,11 @@ The maximum was 23 and the mean 5.5. Head-timestamp lag was p50 12.7 s, p95 42.5
 There were 7 to 10 peers. Of the 82 single-block imports, the time from the header timestamp to the
 import was p50 0.25 s, p90 1.16 s, maximum 22 s. In the same window the follower set peers aside for
 60 s 132 times: 109 "advertises a head it does not serve" and 23 "does not know our head". On the
-board, 03:13-03:28 UTC, `xone-rs-net2040-follow-host` sent 28 reports: 17 at 0-1 blocks, 2 at 2, 6 at 3-5 and
+board, 03:13-03:28 UTC, `xone-rs-net2040-follow` sent 28 reports: 17 at 0-1 blocks, 2 at 2, 6 at 3-5 and
 3 above 5, median 0.7, maximum 13.7. `geth-net2040-00ce` sent 18: 14 at 0-1, 1 at 2, 3 at 3-5, maximum
 3.1.
 
-The same 15 minutes on `xone-rs-net2040-archive-h4` (192.0.2.13, also `46e8769`, 04:16-04:31 UTC,
+The same 15 minutes on `xone-rs-net2040-archive-b` (192.0.2.13, also `46e8769`, 04:16-04:31 UTC,
 right after it reached the tip):
 
 | lag (blocks) | 0 | 1 | 2 | 3-5 | >5 |
@@ -246,18 +246,18 @@ Tests: `crates/xone-node/tests/follow.rs` `new_block_is_imported_while_a_poll_is
 
 ### After
 
-`8a8fa1a` on `xone-rs-net2040-archive-h4`, binary swapped through its loop with the flags unchanged,
+`8a8fa1a` on `xone-rs-net2040-archive-b`, binary swapped through its loop with the flags unchanged,
 04:32:07-04:47:07 UTC. The live node, still on `46e8769`, was sampled in the same window:
 
 | lag (blocks) | 0 | 1 | 2 | 3-5 | >5 | max |
 | --- | --- | --- | --- | --- | --- | --- |
-| h4, `8a8fa1a` (449) | 428 (95.3%) | 16 (3.6%) | 5 (1.1%) | 0 | 0 | 2 |
+| archive node B, `8a8fa1a` (449) | 428 (95.3%) | 16 (3.6%) | 5 (1.1%) | 0 | 0 | 2 |
 | live, `46e8769` (444) | 427 (96.2%) | 7 (1.6%) | 9 (2.0%) | 1 (0.2%) | 0 | 3 |
 
-On h4, 98.9% of samples were at 0-1 blocks and none above 2. Head-timestamp lag was p50 1.7 s and
+On archive node B, 98.9% of samples were at 0-1 blocks and none above 2. Head-timestamp lag was p50 1.7 s and
 p95 4.1 s; the maximum, 18.3 s, was the same on both nodes, a slow round of the chain itself. Of the
 365 single-block imports, the time from the header timestamp to the import was p50 0.27 s, p90 1.27 s,
-maximum 2.28 s. On the board, h4 sent 36 reports: 35 at 0-1 blocks, maximum 1.5. `xone-rs-net2040-follow-host`
+maximum 2.28 s. On the board, archive node B sent 36 reports: 35 at 0-1 blocks, maximum 1.5. `xone-rs-net2040-follow`
 sent 20, all at 0-1. `geth-net2040-00ce` sent 17: 16 at 0-1, maximum 1.5.
 
 The old build followed as well in this window, so the comparison shows the failure is episodic. With
@@ -325,7 +325,7 @@ Throwaway client: `follow.rs` `live_old_bodies` (`--ignored`), a fresh identity 
 node id from the Pong of a discv4 Ping, dials, asks for the headers 897..1024 and then bodies and receipts of the
 128 blocks, each request naming the hashes still missing. 2026-11-12, host load average 30 to 37 on 20 cores.
 
-Before: the live node (`xone-rs-net2040-follow-host`, 127.0.0.1:30303, build `1676b87`, not stopped or touched, read
+Before: the live node (`xone-rs-net2040-follow`, 127.0.0.1:30303, build `1676b87`, not stopped or touched, read
 through p2p only). Headers 62 ms; the first `GetBlockBodies` for the 128 blocks got **no answer in 120 s**
 (run 1) and none in 25 s (run 2).
 

@@ -1239,7 +1239,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         |d, e| {
             eprintln!(
                 "snap: {}",
-                no_server_hint(d.known.len(), began.elapsed(), e)
+                no_server_hint(spec.chain_id, d.known.len(), began.elapsed(), e)
             );
         },
     )?;
@@ -1831,7 +1831,7 @@ fn pivot_window(
         |d, e| {
             eprintln!(
                 "snap: {}",
-                no_server_hint(d.known.len(), began.elapsed(), e)
+                no_server_hint(spec.chain_id, d.known.len(), began.elapsed(), e)
             )
         },
     );
@@ -1953,17 +1953,29 @@ fn until_snap_peer<C, T>(
     }
 }
 
-/// The line a sync without a snap/1 peer logs after each [`PEER_WAIT`] (#2779).
-fn no_server_hint(connected: usize, waited: Duration, e: &SnapSyncError) -> String {
+/// The network a [`no_server_hint`] names: the chain the node runs, not always XDC mainnet.
+fn hint_network(chain_id: u64) -> &'static str {
+    match chain_id {
+        50 => "XDC mainnet",
+        51 => "Apothem",
+        _ => "this network",
+    }
+}
+
+/// The line a sync without a snap/1 peer logs after each [`PEER_WAIT`] (#2779). It names the
+/// node's own network, and says that the HTTP/WS RPC is closed until the state download ends.
+fn no_server_hint(chain_id: u64, connected: usize, waited: Duration, e: &SnapSyncError) -> String {
     let now = match e {
         SnapSyncError::NoPeers(_) => "no peer connected".to_owned(),
         _ => format!("{connected} peer(s) connected, none serves snap/1 with a usable head"),
     };
     format!(
-        "no snap/1 server after {} s ({now}); still waiting. Public discovery on XDC mainnet rarely \
-         finds one (most public peers serve eth only): name a snap server with --bootnodes, \
-         static-nodes.json or a peers.json from a node that synced (`xone p2p check <enode>` tests one)",
-        waited.as_secs()
+        "no snap/1 server after {} s ({now}); still waiting, and the HTTP/WS RPC stays closed until \
+         the state download ends. Public discovery on {} rarely finds one (most public peers serve \
+         eth only): name a snap server with --bootnodes, static-nodes.json or a peers.json from a \
+         node that synced (`xone p2p check <enode>` tests one)",
+        waited.as_secs(),
+        hint_network(chain_id)
     )
 }
 
@@ -3872,6 +3884,7 @@ mod tests {
             assert!(!matches!(e, SnapSyncError::NoSnap(_)), "{name}");
         }
         let h = no_server_hint(
+            50,
             3,
             Duration::from_secs(960),
             &SnapSyncError::NoSnap(PEER_WAIT),
@@ -3884,6 +3897,31 @@ mod tests {
             h.contains("--bootnodes") && h.contains("still waiting"),
             "{h}"
         );
+        assert!(
+            h.contains("RPC stays closed until the state download ends"),
+            "{h}"
+        );
+        // the hint names the network the node runs: Apothem is not "XDC mainnet"
+        for (chain_id, name) in [
+            (50, "XDC mainnet"),
+            (51, "Apothem"),
+            (11155111, "this network"),
+        ] {
+            let h = no_server_hint(
+                chain_id,
+                0,
+                Duration::from_secs(120),
+                &SnapSyncError::NoPeers(PEER_WAIT),
+            );
+            assert!(
+                h.contains(&format!("Public discovery on {name} rarely")),
+                "{h}"
+            );
+            assert!(h.contains("(no peer connected)"), "{h}");
+            if chain_id != 50 {
+                assert!(!h.contains("XDC mainnet"), "{h}");
+            }
+        }
     }
 
     /// GAP-1218: the peer a pivot fault names is the one that cools down; a fault that names no

@@ -215,7 +215,7 @@ mod tests {
     use alloy_primitives::hex;
     use serde_json::Value;
 
-    /// Recorded from archive-host `eth_getTransactionAndReceiptProof` for the second transaction of block
+    /// Recorded from $XONE_ARCHIVE_SSH `eth_getTransactionAndReceiptProof` for the second transaction of block
     /// 838067 (geth-XDC 6fc8e8c2), with the raw transactions and receipts of that block.
     #[test]
     fn equals_the_oracle_proof() {

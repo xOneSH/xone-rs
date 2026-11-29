@@ -7,8 +7,8 @@ This is not a finished follow: at the last sample the canonical head was still g
 ## Setup
 
 - Date: 16 Nov 2026.
-- Execution client: `/workspace/repos/xOneRS-w2/target/release/xone` at `021c3cf` (Engine API from #1468, CL-driven backfill from #1466).
-  Flags: `--chain hoodi --datadir /workspace/hoodi-follow/el --port 30303 --http --http.addr 127.0.0.1 --http.port 8545 --http.api eth,net,web3 --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret <shared file> --authrpc.vhosts localhost --gcmode full --history.state 4096 --verbosity 3`.
+- Execution client: `./target/release/xone` at `021c3cf` (Engine API from #1468, CL-driven backfill from #1466).
+  Flags: `--chain hoodi --datadir $DATA/hoodi-follow/el --port 30303 --http --http.addr 127.0.0.1 --http.port 8545 --http.api eth,net,web3 --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret <shared file> --authrpc.vhosts localhost --gcmode full --history.state 4096 --verbosity 3`.
 - Consensus client: `sigp/lighthouse:v8.3.2` (image digest `sha256:6b83ea5d5b5b183536d7dd45d1db1b6d4c8aa038eb7bbd0f336a2e175e9fe28a`), host networking, shared 32-byte JWT, `--network hoodi --execution-endpoint http://127.0.0.1:8551 --checkpoint-sync-url https://checkpoint-sync.hoodi.ethpandaops.io --http --http-address 127.0.0.1 --http-port 5052 --disable-upnp`.
 - Disk at the start of the follow: 36 GiB free of 128 GiB (72% used).
 

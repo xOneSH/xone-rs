@@ -3165,7 +3165,7 @@ mod prague_tests {
         }
     }
 
-    /// Recorded from the Apothem archive on archive-host (pin 6fc8e8c2), block 84,333,000 (`pragueBlock`):
+    /// Recorded from the Apothem archive on $XONE_ARCHIVE_SSH (pin 6fc8e8c2), block 84,333,000 (`pragueBlock`):
     /// the state of the two addresses before (84,332,999) and after, and the ring slot.
     #[test]
     fn apothem_block_84_333_000_equals_the_archive() {
@@ -3204,7 +3204,7 @@ mod prague_tests {
         );
     }
 
-    /// Recorded from the net2040 archive on archive-host (pin 6fc8e8c2, port 10071), block 18,000
+    /// Recorded from the net2040 archive on $XONE_ARCHIVE_SSH (pin 6fc8e8c2, port 10071), block 18,000
     /// (`pragueBlock`): both addresses are empty before; after, Multicall3 and the history contract
     /// hold their canonical code at nonce 1, and ring slot `17999 % 8191` holds the parent hash.
     #[test]

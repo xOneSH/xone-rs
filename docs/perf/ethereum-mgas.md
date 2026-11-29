@@ -42,7 +42,7 @@ node after each block to clear dirty flags and re-stub clean nodes. It now walks
 changed, and every 256th flush walks the whole trie.
 
 ABBA on the box (A2 = main, B = this change, fresh copy of the same datadir each run, under
-`/workspace/bench.lock`, 40,000 blocks):
+a shared bench lock, 40,000 blocks):
 
 | run | wall | Mgas/s | commit split |
 | --- | --- | --- | --- |

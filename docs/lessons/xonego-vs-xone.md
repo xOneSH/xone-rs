@@ -17,7 +17,7 @@ Sources: the tables of issue #50 (sections 1 to 6: build classification, timelin
 | "XDCIndia/xOneGo#733 open (server stub)" | #733 closed 2026-11-11 ("implement snap state backend") | `gh issue view 733` |
 | `2367e797` (miner tick off cold gap state): "branch only" | now on `master` | `git merge-base --is-ancestor 2367e797 master` is true |
 | `39ea9b05`, `7278ae91`, `c0f707d5`: "not on master" | still not on `master` (branches `fix/62-v1-fee-recipient-recovered-proposer`, `fix/credit-fees-to-ecrecovered-signer`, `fix/xone-seat-cold-state`) | `git branch --contains` |
-| `d2f1d742`, `00a8d70f`, `20710617`: "local clone only" (open item 1) | not found in any xOneGo clone or worktree on this host | `git cat-file -e` over `/mnt/data/workspace/xOneGo*`, `/root/workspace/xOneGo` |
+| `d2f1d742`, `00a8d70f`, `20710617`: "local clone only" (open item 1) | not found in any xOneGo clone or worktree on this host | `git cat-file -e` over `<workdir>/xOneGo*`, `~/xOneGo` |
 | "Every v1.4.x tag is a merge PR from `main`" | `v1.4.8` is the merge of PR #752 **into `main`**; the `Closes #623` in it did not close #623 because `master` is the default branch | `gh pr view 752`; `gh issue view 623` (open) |
 | Rust clients | all four xOne clients mint on net2040 (Rust seat `0xa0ea` since 2026-11-12, TS own seat `0xfC71`, Python `0xc33a`, C++ `0x00ce` per the tracker on issue #140) | the hourly comment of 2026-11-14 04:30Z on issue #140 |
 

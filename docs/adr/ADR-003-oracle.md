@@ -7,7 +7,7 @@
 ## Decision
 
 1. **The oracle is geth-XDC at one pinned commit.** The pin is one line in `conformance/PIN`. A change of the pin is its own pull request and runs every vector again.
-2. **Golden vectors, written by pinned Go programs.** Go programs under `conformance/` (`exporter`, `vectors/evm/oracle`, `negative-gen`) read the archive node `archive-host` and the pinned geth code and write files under `conformance/vectors/`. The Rust tests read those files. A vector is never edited by hand.
+2. **Golden vectors, written by pinned Go programs.** Go programs under `conformance/` (`exporter`, `vectors/evm/oracle`, `negative-gen`) read the archive node `$XONE_ARCHIVE_SSH` and the pinned geth code and write files under `conformance/vectors/`. The Rust tests read those files. A vector is never edited by hand.
 3. **No FFI.** The Rust client does not link geth. A mismatch is a defect of one side, found by diff against the vector, and fixed in `crates/`.
 4. **Replay on own state.** The harness (`conformance/harness`) re-executes blocks on the candidate's own accumulated state and compares independently computed roots. Replay on the oracle's prestate is diagnostic only (Revision 1 wording of G1).
 

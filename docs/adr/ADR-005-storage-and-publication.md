@@ -7,7 +7,7 @@ Code: `crates/xone-db/` (traits, manifest bytes, pure `reconcile`, `mdbx`, `segm
 
 Every claim about MDBX, the filesystem, or reth carries a tag.
 
-- **[M n]** libmdbx `mdbx.h` line n. File: `crates/storage/libmdbx-rs/mdbx-sys/libmdbx/mdbx.h` in the reth checkout `/mnt/data/tmp/reth-apothem-spec` (libmdbx `VERSION.json`: v0.13.12). The vendored crate is not in `~/.cargo/registry`; this checkout is the only local copy.
+- **[M n]** libmdbx `mdbx.h` line n. File: `crates/storage/libmdbx-rs/mdbx-sys/libmdbx/mdbx.h` in the reth checkout `<reth-checkout>` (libmdbx `VERSION.json`: v0.13.12). The vendored crate is not in `~/.cargo/registry`; this checkout is the only local copy.
 - **[R path:n]** reth source, same checkout, path under `crates/`. Commit `0995c2519745622cb76b78217118edde2d78545a` (`v2.9.0-xdc.1-28-g0995c25`, workspace version 2.9.0). This is not the `v2.10.1` Storage V2 pin named in Revision 1 section 8. No claim here describes Storage V2.
 - **[F-man]** `fsync(2)`, https://man7.org/linux/man-pages/man2/fsync.2.html (read 2026-11-11).
 - **[F-pg]** PostgreSQL wiki "Fsync Errors" (fsyncgate 2018), https://wiki.postgresql.org/wiki/Fsync_Errors (read 2026-11-11).

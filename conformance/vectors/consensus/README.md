@@ -33,7 +33,7 @@ The masternode and penalty lists at an epoch switch are the archive's answer for
 
 | | Apothem | net2040 |
 | --- | --- | --- |
-| archive | geth-XDC `XDC/v1.17.10-xdc.20-08d25caf` (host archive-host, port 21105) | geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21` (host archive-host, port 10071) |
+| archive | geth-XDC `XDC/v1.17.10-xdc.20-08d25caf` (host $XONE_ARCHIVE_SSH, port 21105) | geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21` (host $XONE_ARCHIVE_SSH, port 10071) |
 | head at export | 85,230,907 | 733,484 |
 | export date | 2026-11-11 | 2026-11-11 |
 | seed | 1 | 1 |
@@ -41,7 +41,7 @@ The masternode and penalty lists at an epoch switch are the archive's answer for
 Requests are batches of 5, one batch per second.
 
 ```sh
-ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 archive-host &
+ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 $XONE_ARCHIVE_SSH &
 cd conformance/exporter   # needs conformance/geth-src from conformance/fetch-geth.sh
 go run . blocks -network net2040 -rpc http://127.0.0.1:17071 -out ../vectors/consensus/valid/net2040.jsonl \
   -forks-out ../vectors/consensus/net2040.forks.json -total 100 -v1-epochs 9 -v2-epochs 10 -v1 20 -sign 10

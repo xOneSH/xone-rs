@@ -1,6 +1,6 @@
 # Special-transaction vectors (XB-08)
 
-Apothem (chain 51) archive answers, written by `xone-sweep special <name>` (`conformance/sweep/src/special.rs`). Never edit a vector by hand: run the exporter again. Read by `conformance/sweep/tests/special_vectors.rs`, `conformance/sweep/tests/special.rs` and `crates/xone-state/tests/system_contracts.rs`. Oracle: geth-XDC at `conformance/PIN`; the archive is `archive-host:21105` (read-only, at most 4 requests per second), export date 2026-11-11.
+Apothem (chain 51) archive answers, written by `xone-sweep special <name>` (`conformance/sweep/src/special.rs`). Never edit a vector by hand: run the exporter again. Read by `conformance/sweep/tests/special_vectors.rs`, `conformance/sweep/tests/special.rs` and `crates/xone-state/tests/system_contracts.rs`. Oracle: geth-XDC at `conformance/PIN`; the archive is `$XONE_ARCHIVE_SSH:21105` (read-only, at most 4 requests per second), export date 2026-11-11.
 
 | file | what | exporter |
 | --- | --- | --- |

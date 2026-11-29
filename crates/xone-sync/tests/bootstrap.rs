@@ -6,7 +6,7 @@
 )]
 //! The bootstrap anchor, the retention table and the pivot plan (XA-09, issue #14).
 //!
-//! Real data: `tests/bootstrap/` holds headers and answers of the Apothem archive (`archive-host:21105`,
+//! Real data: `tests/bootstrap/` holds headers and answers of the Apothem archive (`$XONE_ARCHIVE_SSH:21105`,
 //! read-only, 2026-11-11, geth-XDC at `conformance/PIN`); nothing in it is typed by hand. Synthetic
 //! data: manifests signed with keys made here, for the cases a real chain cannot produce.
 

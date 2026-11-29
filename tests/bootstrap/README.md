@@ -1,6 +1,6 @@
 # Bootstrap fixtures
 
-Real answers of the Apothem archive (`archive-host`, local JSON-RPC port 21105, geth-XDC `XDC/v1.17.10-xdc.20-08d25caf`, head 85,245,927), fetched read-only on 2026-11-11 by `fetch.py` at most 4 requests a second. Nothing here is edited by hand; run `fetch.py` again. Read by `crates/xone-sync/tests/bootstrap.rs`; every header is checked there against the hash the archive reported.
+Real answers of the Apothem archive (`$XONE_ARCHIVE_SSH`, local JSON-RPC port 21105, geth-XDC `XDC/v1.17.10-xdc.20-08d25caf`, head 85,245,927), fetched read-only on 2026-11-11 by `fetch.py` at most 4 requests a second. Nothing here is edited by hand; run `fetch.py` again. Read by `crates/xone-sync/tests/bootstrap.rs`; every header is checked there against the hash the archive reported.
 
 | file | what | fetched with |
 | --- | --- | --- |

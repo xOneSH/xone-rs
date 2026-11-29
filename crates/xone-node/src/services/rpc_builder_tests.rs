@@ -1125,7 +1125,7 @@ fn an_ethereum_snap_survives_a_kill_and_a_repivot() {
     assert_eq!(st.progress.verified, Some(new.state_root));
 }
 
-/// #2460 (node-host-4, 2026-11-22): an anchored Ethereum disk datadir with no usable state checkpoint
+/// #2460 (test node, 2026-11-22): an anchored Ethereum disk datadir with no usable state checkpoint
 /// (the only file was refused) reopens at its head from the tables and the stored headers. It
 /// refused to open: "an anchored datadir without a state checkpoint at or below its head", after
 /// "block 1 is missing from the store".
@@ -1724,4 +1724,139 @@ fn a_backfill_from_genesis_reaches_a_head_that_moves_while_it_executes() {
     let _ = bf.executed();
     drop(dst);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn as_new_payload(b: &EngineBuilt, hashes: Option<Vec<B256>>) -> EngineNewPayload {
+    EngineNewPayload {
+        header: b.header.clone(),
+        claimed_hash: b.header.hash(),
+        transactions: b.transactions.clone(),
+        withdrawals: b.withdrawals.clone(),
+        versioned_hashes: hashes,
+        execution_requests: Some(b.requests.clone()),
+        block_access_list: b.block_access_list.clone(),
+        inclusion_list: None,
+    }
+}
+
+/// `newPayload` on a Cancun chain: block hash, versioned hashes, unknown parent, a bad state
+/// root, a valid payload that does not move the head, and `forkchoiceUpdated` adopting it.
+/// A missing parent state is ACCEPTED. A Prague requests-hash mismatch is INVALID with the parent.
+#[test]
+fn new_payload_status_paths_cover_hash_blobs_syncing_invalid_and_valid() {
+    use xone_sync::chain::insert::InsertError;
+    use xone_sync::executor::ExecError;
+
+    let st = eth_chain("np-status", &[], 6);
+    let genesis = st.core.head().1;
+    let (_, built) = engine_build_payload(&st, genesis, attrs()).unwrap();
+    let rpc = rpc_of(st, "np-status");
+
+    let mut bad_hash = as_new_payload(&built, Some(vec![]));
+    bad_hash.claimed_hash = B256::repeat_byte(1);
+    match rpc.new_payload_status(bad_hash).unwrap() {
+        EngineStatus::Invalid {
+            latest_valid,
+            error,
+        } => {
+            assert!(latest_valid.is_none(), "{error}");
+            assert_eq!(error, "blockhash mismatch");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let mut bad_blobs = as_new_payload(&built, Some(vec![B256::repeat_byte(9)]));
+    bad_blobs.claimed_hash = bad_blobs.header.hash();
+    match rpc.new_payload_status(bad_blobs).unwrap() {
+        EngineStatus::Invalid {
+            latest_valid,
+            error,
+        } => {
+            assert!(latest_valid.is_none());
+            assert_eq!(error, "invalid versioned hashes");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let mut orphan = built.clone();
+    orphan.header.parent_hash = B256::repeat_byte(7);
+    let orphan = as_new_payload(&orphan, Some(vec![]));
+    assert!(matches!(
+        rpc.new_payload_status(orphan).unwrap(),
+        EngineStatus::Syncing
+    ));
+
+    let mut bad_root = built.clone();
+    bad_root.header.state_root = B256::repeat_byte(9);
+    match rpc
+        .new_payload_status(as_new_payload(&bad_root, Some(vec![])))
+        .unwrap()
+    {
+        EngineStatus::Invalid {
+            latest_valid,
+            error,
+        } => {
+            assert_eq!(latest_valid, Some(genesis), "{error}");
+            assert!(error.contains("state root"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let accepted = super::super::core::CoreError::Insert {
+        number: 1,
+        error: InsertError::Exec(ExecError::Failed("no state view for the parent".into())),
+    };
+    assert!(matches!(
+        engine_insert_status(&rpc.core, genesis, &accepted).unwrap(),
+        EngineStatus::Accepted
+    ));
+
+    assert_eq!(rpc.core.head().1, genesis);
+    let hash = built.header.hash();
+    match rpc
+        .new_payload_status(as_new_payload(&built, Some(vec![])))
+        .unwrap()
+    {
+        EngineStatus::Valid { latest_valid } => assert_eq!(latest_valid, hash),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        rpc.core.head().1,
+        genesis,
+        "newPayload does not move the head"
+    );
+    match rpc
+        .new_payload_status(as_new_payload(&built, Some(vec![])))
+        .unwrap()
+    {
+        EngineStatus::Valid { latest_valid } => assert_eq!(latest_valid, hash),
+        other => panic!("a payload that already ran: {other:?}"),
+    }
+    let (status, id) = rpc
+        .forkchoice_status(hash, B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { latest_valid } if latest_valid == hash));
+    assert!(id.is_none());
+    assert_eq!(rpc.core.head().1, hash);
+
+    // EIP-7685: executed requests that do not match the header are INVALID, and
+    // `latestValidHash` is the parent. A Prague devnet genesis without the system
+    // contracts cannot build that block; this is the status the insert maps.
+    let requests = super::super::core::CoreError::Insert {
+        number: 1,
+        error: InsertError::RequestsHash {
+            header: Some(B256::repeat_byte(4)),
+            executed: Some(B256::repeat_byte(5)),
+        },
+    };
+    match engine_insert_status(&rpc.core, genesis, &requests).unwrap() {
+        EngineStatus::Invalid {
+            latest_valid,
+            error,
+        } => {
+            assert_eq!(latest_valid, Some(genesis));
+            assert!(error.contains("requests hash"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

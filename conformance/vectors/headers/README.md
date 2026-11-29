@@ -41,8 +41,8 @@ Oracle: geth-XDC at `conformance/PIN` (`6fc8e8c2088b7f18264f5663036669d04fa7becf
 Requests are batches of 5 blocks, one batch per second.
 
 ```sh
-# host archive-host; ports are the archives' local JSON-RPC ports
-ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 archive-host &
+# host $XONE_ARCHIVE_SSH; ports are the archives' local JSON-RPC ports
+ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 $XONE_ARCHIVE_SSH &
 cd conformance/exporter   # needs conformance/geth-src from conformance/fetch-geth.sh
 go run . headers -network apothem -rpc http://127.0.0.1:17105 -head 85228022 -total 2000 -out ../vectors/headers/apothem.jsonl
 go run . headers -network net2040 -rpc http://127.0.0.1:17071 -head 730472  -total 500  -out ../vectors/headers/net2040.jsonl

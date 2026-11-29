@@ -1,8 +1,8 @@
 //! `xone-sweep`: replay real Apothem transactions through xone-evm and compare with the archive.
 //!
 //! ```text
-//! xone-sweep fetch <per-era> [seed]   sample contract-call txs per era into cache/ (needs ssh archive-host)
-//! xone-sweep named                    fetch the named regression transactions (needs ssh archive-host)
+//! xone-sweep fetch <per-era> [seed]   sample contract-call txs per era into cache/ (needs ssh $XONE_ARCHIVE_SSH)
+//! xone-sweep named                    fetch the named regression transactions (needs ssh $XONE_ARCHIVE_SSH)
 //! xone-sweep run [filter] [mutant]    replay everything in cache/ offline; exit 1 on a divergence
 //!                                     (`run special` replays vectors/special/cases/: sign, randomize and XDCx txs)
 //! xone-sweep special <sign|cases|...>  export the XB-08 vectors to conformance/vectors/special/

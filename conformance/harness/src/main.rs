@@ -1,6 +1,6 @@
 //! ```text
 //! xone-replay fetch [--network apothem|net2040] [--to N] [--cache PATH] [--rpc URL]
-//!     archive blocks 0..=N into the cache (`debug_getRawBlock`; default: ssh archive-host)
+//!     archive blocks 0..=N into the cache (`debug_getRawBlock`; default: ssh $XONE_ARCHIVE_SSH)
 //! xone-replay run --network apothem|net2040 --to N [--source PATH] ...   sequential replay on own state; exit 1 on the first mismatch
 //! xone-replay public-compare --rpc URL --network apothem --to N [--source PATH]
 //!     own-state replay, then compare headers and eth_getBalance with a public RPC (DIAGNOSTIC)
@@ -47,7 +47,7 @@ enum Cmd {
         /// Default: `cache/<network>.jsonl`.
         #[arg(long)]
         cache: Option<PathBuf>,
-        /// JSON-RPC URL (HTTPS). Default: the K11 archive over `ssh archive-host`.
+        /// JSON-RPC URL (HTTPS). Default: the K11 archive over `ssh $XONE_ARCHIVE_SSH`.
         /// Needs `debug_getRawBlock`.
         #[arg(long)]
         rpc: Option<String>,

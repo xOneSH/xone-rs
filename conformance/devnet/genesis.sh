@@ -4,7 +4,7 @@
 # need RUN_GENESIS_TOOL=yes (the owner's grant). Env: ROOT RUN N START_DELAY GENESIS_TIME FORCE RUN_GENESIS_TOOL.
 set -euo pipefail
 
-ROOT=${ROOT:-/mnt/data/xone-devnet-1494}
+ROOT=${ROOT:-$HOME/xone-devnet-1494}
 RUN=${RUN:-$ROOT/run}
 N=${N:-64}                       # interop validators
 START_DELAY=${START_DELAY:-600}  # seconds from now to genesis; start the nodes inside this window

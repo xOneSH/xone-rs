@@ -500,12 +500,12 @@ def default_binary(name: str, args: argparse.Namespace) -> Path:
     candidates = {
         "xone": [
             Path(os.environ.get("XONE_BIN", "")),
-            Path("/workspace/repos/xOneRS-bench/target/release/xone"),
-            Path("/workspace/repos/xOneRS-bench/target/maxperf/xone"),
+            Path(__file__).resolve().parents[2] / "target/release/xone",
+            Path(__file__).resolve().parents[2] / "target/maxperf/xone",
         ],
-        "geth": [Path("/workspace/bench-clients/geth")],
-        "reth": [Path("/workspace/bench-clients/reth")],
-        "nethermind": [Path("/workspace/bench-clients/nethermind")],
+        "geth": [Path.home() / "bench-clients/geth"],
+        "reth": [Path.home() / "bench-clients/reth"],
+        "nethermind": [Path.home() / "bench-clients/nethermind"],
     }
     for p in candidates[name]:
         if p and p.is_file():

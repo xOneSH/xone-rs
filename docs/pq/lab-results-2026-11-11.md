@@ -39,7 +39,7 @@ Raw record from `bench/collect/env.sh`: `labs/pq/results/2026-11-11/env.json` (c
 | Process placement | `taskset -c 8` (a performance-core thread; SMT sibling CPU 9 not isolated) and `nice -n -5`. One NUMA node |
 | Frequency, SMT, boost | governor `powersave` on all 20 CPUs, SMT on, `no_turbo = 0` (boost allowed). Frequency during the runs was not sampled |
 | Memory and swap | 64 GB RAM, swap on and almost full (about 31 of 33.5 GB in use by other processes). The lab's own RSS is about 3.6 MB |
-| Storage | not used by the lab. Datadir argument for `env.sh`: `/mnt/data/xa13-build` on `/dev/nvme2n1p1`, ext4, `rw,relatime` |
+| Storage | not used by the lab. Datadir argument for `env.sh`: `$DATA/pq-build` on `/dev/nvme2n1p1`, ext4, `rw,relatime` |
 | OS | Linux 6.8.0-101-generic, cgroup v2, `memory.max` and `cpu.max` both "max" (no limit), THP `madvise` |
 | Build | `cargo build --release -p pq-lab`, profile `release` (opt-level 3, no LTO, workspace default), `RUSTFLAGS` empty, no `target-cpu`. Toolchain `rustc 1.94.0 (4a4ef493e 2026-03-02)`. Binary SHA-256 `b8a1cca920a34972e78af08740f00f454823a74542015bf3f1a6d3b79097d7bd`. `pq-lab --version`: `pq-lab 0.1.0` |
 | Source | branch `feat/xa-13-pq-lab`, base commit `3998012a1a0b30d9ac59dbcd4bb797f48fec6054`, working tree uncommitted. `labs/pq/src/main.rs` SHA-256 `5cd6a150aca96d0d8082fa7a512c5e93b2f47ebcfab2707183d9d291f1359325`; `Cargo.lock` SHA-256 `6eb312a5f42496d0de5e7f0d94101e9a6d2b6986e213fd789ae5a3fc2c3e828a` |

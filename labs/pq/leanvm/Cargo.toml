@@ -6,6 +6,7 @@ name = "pq-lab-leanvm"
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "AGPL-3.0-or-later"
 
 [workspace]
 

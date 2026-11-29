@@ -31,6 +31,11 @@ fn build(datadir: &std::path::Path, extra: &[&str]) -> (bool, String, String) {
 #[test]
 fn db_ots_index_build_indexes_a_stopped_dev_datadir() {
     let n = DevNode::start("ots-build", SEED).unwrap();
+    // Automine is on by default. evm_mine only waits until the sealed count
+    // advances, so a block already being built can return it without the
+    // transaction just submitted; both sends then share one later block.
+    assert_eq!(n.rpc("evm_setAutomine", "[false]"), serde_json::json!(true));
+    std::thread::sleep(std::time::Duration::from_secs(3));
     let hexnum = |v: serde_json::Value| {
         u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
     };
@@ -43,6 +48,7 @@ fn db_ots_index_build_indexes_a_stopped_dev_datadir() {
     // nonce 0: a transfer; nonce 1: a creation whose init code returns no code
     let init =
         Bytes::from(alloy_primitives::hex::decode("60016001556002600255600360035500").unwrap());
+    let mut sent_in = Vec::new();
     for (i, (to, gas, data)) in [
         (Some(to), 21_000, Bytes::new()),
         (None, 200_000, init.clone()),
@@ -57,7 +63,17 @@ fn db_ots_index_build_indexes_a_stopped_dev_datadir() {
         );
         assert!(h.is_string(), "tx {i}: {h} {}", n.log_tail());
         n.rpc("evm_mine", "[1]");
+        let rec = n.rpc(
+            "eth_getTransactionReceipt",
+            &format!(r#"["{}"]"#, h.as_str().unwrap()),
+        );
+        sent_in.push(hexnum(rec["blockNumber"].clone()));
     }
+    assert_eq!(sent_in.len(), 2, "expected two receipts, got {sent_in:?}");
+    assert_ne!(
+        sent_in[0], sent_in[1],
+        "sender sends in two blocks: {sent_in:?}"
+    );
     n.rpc("evm_mine", "[2]");
     let head = hexnum(n.rpc("eth_blockNumber", "[]"));
     assert!(head >= 4, "head {head}");

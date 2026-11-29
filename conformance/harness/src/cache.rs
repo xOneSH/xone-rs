@@ -176,7 +176,7 @@ fn last_block(path: &Path) -> Result<Option<u64>, String> {
 /// Append blocks `from..=to` that the cache at `path` does not hold yet. A cache starts at the
 /// block of its first line and must stay contiguous: a new file may start anywhere, an existing
 /// one continues after its last line. Batches of `BATCH` blocks, one request every 260 ms, so at
-/// most 4 requests per second (`xone_sweep::fetch::Rpc`). Uses the K11 archive (`ssh archive-host`).
+/// most 4 requests per second (`xone_sweep::fetch::Rpc`). Uses the K11 archive (`ssh $XONE_ARCHIVE_SSH`).
 pub fn fetch(net: Network, path: &Path, from: u64, to: u64) -> Result<u64, String> {
     fetch_from(Rpc::for_network(net)?, path, from, to)
 }

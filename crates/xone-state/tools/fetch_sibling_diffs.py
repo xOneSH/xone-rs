@@ -1,4 +1,4 @@
-"""Fetches, from the archive-host archives (read-only JSON-RPC over ssh, at most 5 requests per second),
+"""Fetches, from the archives on $XONE_ARCHIVE_SSH (read-only JSON-RPC over ssh, at most 5 requests per second),
 the block-level state diff of each named block, for tests/vectors/sibling_diffs.json.
 
 debug_traceBlockByNumber with prestateTracer diffMode returns one {pre, post} per transaction. This
@@ -16,11 +16,12 @@ number-1 and number; its storage hash must be equal at both, so no storage chang
 Usage: python3 fetch_sibling_diffs.py > ../tests/vectors/sibling_diffs.json
 """
 import json
+import os
 import subprocess
 import sys
 import time
 
-HOST = "archive-host"
+HOST = os.environ.get("XONE_ARCHIVE_SSH", "archive.example")
 BLOCKS = [("net2040", 10071, 619712), ("net2040", 10071, 619713),
           ("apothem", 21105, 85209326), ("apothem", 21105, 85214323)]
 ZERO = "0x" + "00" * 32

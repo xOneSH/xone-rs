@@ -2,7 +2,7 @@
 
 Sequential replay on xOne's own state (`xone-replay run`): genesis built from the chainspec alloc, each block executed on the persisted state of its parent (`StateProvider::commit_block`), compared with the canonical header on hash (every 100th block and the last, from the archive's own `eth_getBlockByNumber`), gasUsed, receiptsRoot, logsBloom, transactionsRoot, stateRoot, and, at V1 checkpoints, the masternode list in extraData derived from the snapshot. The first difference stops the run and writes `conformance/divergences/<network>-<block>.md`.
 
-Oracle: Apothem archive on archive-host (read only, 4 requests per second, 5 calls per request); geth-XDC pin `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Blocks come from `debug_getRawBlock`, cached by `xone-replay fetch`; the replay itself is offline. Host: the build host of the 2026-11-11 session, release build, one thread. Commit: base `bd1b9ca4475cc76f2fbef8fba797abefdd642949` plus the uncommitted XA-05 tree.
+Oracle: Apothem archive on $XONE_ARCHIVE_SSH (read only, 4 requests per second, 5 calls per request); geth-XDC pin `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Blocks come from `debug_getRawBlock`, cached by `xone-replay fetch`; the replay itself is offline. Host: the build host of the 2026-11-11 session, release build, one thread. Commit: base `bd1b9ca4475cc76f2fbef8fba797abefdd642949` plus the uncommitted XA-05 tree.
 
 | date | network | range | mismatches | blocks executed | wall time | note |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ Divergences found and fixed during this work, none a consensus-rule bug of a cra
 
 ## net2040 (chain 2040)
 
-Oracle: the net2040 archive on archive-host (geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21`, port 10071, read only, at most 4 requests per second, answers above its size limit are retried in smaller batches). Pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Genesis hash equal to the archive's block 0: `0x8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714`. Head when the cache was started: 753,105 (0xb81d1). Fetch: `xone-replay fetch --network net2040`, cache `conformance/harness/cache/net2040.jsonl` (gitignored; 5.4 GB at block 114,000, because blocks 900-1,000, 2,000-3,000, 10,000-11,000, 13,000-14,000, 15,000-16,000, 17,000-18,000, 19,000-21,000 and the ranges 42,000-46,000 and 185,000 carry thousands of transfers each). Host: the shared build host, release build, one thread. Base: `812cc0c` plus the net2040 slice.
+Oracle: the net2040 archive on $XONE_ARCHIVE_SSH (geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21`, port 10071, read only, at most 4 requests per second, answers above its size limit are retried in smaller batches). Pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Genesis hash equal to the archive's block 0: `0x8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714`. Head when the cache was started: 753,105 (0xb81d1). Fetch: `xone-replay fetch --network net2040`, cache `conformance/harness/cache/net2040.jsonl` (gitignored; 5.4 GB at block 114,000, because blocks 900-1,000, 2,000-3,000, 10,000-11,000, 13,000-14,000, 15,000-16,000, 17,000-18,000, 19,000-21,000 and the ranges 42,000-46,000 and 185,000 carry thousands of transfers each). Host: the shared build host, release build, one thread. Base: `812cc0c` plus the net2040 slice.
 
 | date | range | mismatches | blocks executed | wall time | note |
 | --- | --- | --- | --- | --- | --- |
@@ -77,13 +77,13 @@ Divergences found and fixed in this slice, none a consensus-rule bug of a block 
 
 Not replays: the node itself (`xone`, MDBX store) following a live network from genesis, every block
 executed on its own state and its roots compared with the header before it is committed. Oracle for the
-spot checks: the archive-host archives (net2040 port 10071, Apothem port 21105; read only, at most 4 requests
+spot checks: the archives on $XONE_ARCHIVE_SSH (net2040 port 10071, Apothem port 21105; read only, at most 4 requests
 per second). Build `xOne/v0.1.0-af707ce7-dirty-12112026`. Transcript: `docs/ops/apothem-follow.md`.
 
 | date | network | range | refused blocks | wall time | note |
 | --- | --- | --- | --- | --- | --- |
 | 2026-11-12 | net2040 | 0..=767,009 (head) | 0 | 108 min to the head | second instance from genesis, history bounded to a window (headers from the store, `TxLookup`, `ConsensusEpoch`, `ConsensusSnapshot`): RssAnon 1.41 GB at 200,794, 502,077 and the head; VmRSS 3.85, 4.19 and 4.21 GB (the file part is the `chain.mdbx` mapping); 8 heights and 9 transactions equal to the archive, 7 of the lookups below the window; restart at the head opens in 1.5 s (120 s before) |
-| 2026-11-12 | apothem | 0..=1,066,000 and following | 0 | 83 min to 1,064,000 (214 blocks per second) | V1 from genesis, sign transactions in the EVM, V1 checkpoint rewards and lists; 7 heights and 2 transactions equal to the archive; SIGTERM restart resumed at the committed head 1,066,000; on SkyNet as `xone-rs-apothem-follow-host` |
+| 2026-11-12 | apothem | 0..=1,066,000 and following | 0 | 83 min to 1,064,000 (214 blocks per second) | V1 from genesis, sign transactions in the EVM, V1 checkpoint rewards and lists; 7 heights and 2 transactions equal to the archive; SIGTERM restart resumed at the committed head 1,066,000; on SkyNet as `xone-rs-apothem-follow` |
 
 ## Official execution-spec fixtures (#10)
 

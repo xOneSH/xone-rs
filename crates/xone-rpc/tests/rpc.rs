@@ -51,6 +51,10 @@ struct Chain {
     fcu_known: Mutex<Option<B256>>,
     fcu_applied: Mutex<Vec<B256>>,
     custody: Mutex<Vec<[u8; 16]>>,
+    /// Scripted `engine_newPayload` answer. `None` is the trait default (not served).
+    engine_answer: Mutex<Option<EngineStatus>>,
+    engine_seen: Mutex<Vec<EngineNewPayload>>,
+    engine_built: Mutex<Option<EngineBuilt>>,
     /// Times a block body was read (#2664).
     block_reads: AtomicU64,
     /// Blocks per address, when the `--ots.index` stand-in is on (#2663).
@@ -81,6 +85,9 @@ impl Chain {
             fcu_known: Mutex::new(None),
             fcu_applied: Mutex::new(Vec::new()),
             custody: Mutex::new(Vec::new()),
+            engine_answer: Mutex::new(None),
+            engine_seen: Mutex::new(Vec::new()),
+            engine_built: Mutex::new(None),
             ots_idx: Mutex::new(None),
             ots_frames: Mutex::new(BTreeMap::new()),
             trace_idx: Mutex::new(None),
@@ -434,6 +441,20 @@ impl ChainApi for Chain {
         } else {
             Ok((EngineStatus::Syncing, None))
         }
+    }
+    fn engine_new_payload(&self, p: EngineNewPayload) -> Result<EngineStatus, RpcError> {
+        let answer = self.engine_answer.lock().unwrap().clone().ok_or_else(|| {
+            RpcError::server("Engine API newPayload is not served by this backend")
+        })?;
+        self.engine_seen.lock().unwrap().push(p);
+        Ok(answer)
+    }
+    fn engine_get_payload(&self, _id: [u8; 8]) -> Result<EngineBuilt, RpcError> {
+        self.engine_built
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| RpcError::server("Engine API getPayload is not served by this backend"))
     }
     fn set_trie_flush_interval(&self, n: u64) -> Result<u64, RpcError> {
         if n == 0 {
@@ -4598,7 +4619,7 @@ fn pending_transactions_and_syncing_subscription_answer_like_geth() {
 }
 
 /// The key set and value forms of the oracle answer (`conformance/vectors/rpc/eth_getAccountInfo_*`,
-/// archive-host at block 0x20000) against this node's answer for the test account.
+/// $XONE_ARCHIVE_SSH at block 0x20000) against this node's answer for the test account.
 #[test]
 fn account_info_has_the_oracle_shape_and_zero_hashes_for_a_missing_account() {
     let want: Value = serde_json::from_str(include_str!(
@@ -4670,7 +4691,7 @@ fn storage_values_and_reward_by_hash_follow_the_oracle() {
     let r = rpc();
     let z = format!("{:#x}", B256::ZERO);
     let a = format!("{ACCT:#x}");
-    // value form recorded from archive-host (`eth_getStorageValues_0x88_block_131072.json`): 32-byte words,
+    // value form recorded from $XONE_ARCHIVE_SSH (`eth_getStorageValues_0x88_block_131072.json`): 32-byte words,
     // addresses lower case, a missing account reads zero
     let want: Value = serde_json::from_str(include_str!(
         "../../../conformance/vectors/rpc/eth_getStorageValues_0x88_block_131072.json"
@@ -9748,6 +9769,298 @@ async fn engine_port_serves_http_and_ws_behind_the_jwt() {
         "{reply:?}"
     );
     h.abort();
+}
+
+fn ethereum_engine_spec(forks: Value) -> ChainSpec {
+    let mut spec = xone_chainspec::apothem().with_ethereum_rules();
+    spec.eip7910 = xone_chainspec::eip7910::from_config(forks.as_object().unwrap());
+    spec
+}
+
+fn engine_rpc(spec: ChainSpec) -> (Arc<Rpc>, Arc<Chain>) {
+    let chain = Arc::new(Chain::new(spec, 0));
+    let mut r = Rpc::new(
+        Backend {
+            chain: chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    Arc::get_mut(&mut r).expect("unshared").reg =
+        xone_rpc::policy::registry(&["engine".to_owned()]).expect("engine");
+    (r, chain)
+}
+
+fn execution_payload(extra: Value) -> Value {
+    let mut o = json!({
+        "parentHash": format!("{:#x}", B256::repeat_byte(1)),
+        "feeRecipient": format!("{:#x}", Address::repeat_byte(2)),
+        "stateRoot": format!("{:#x}", B256::repeat_byte(3)),
+        "receiptsRoot": format!("{:#x}", B256::repeat_byte(4)),
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "prevRandao": format!("{:#x}", B256::repeat_byte(5)),
+        "blockNumber": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0", "timestamp": "0xa",
+        "extraData": "0x", "baseFeePerGas": "0x7", "blockHash": format!("{:#x}", B256::ZERO),
+        "transactions": [],
+    });
+    if let Some(map) = extra.as_object() {
+        for (k, v) in map {
+            o[k] = v.clone();
+        }
+    }
+    o
+}
+
+/// `engine_newPayloadV1`–`V4` and `engine_getPayloadV1`–`V4`: fork windows, the V3/V4 arguments,
+/// and VALID / INVALID / SYNCING / ACCEPTED with `latestValidHash` and `validationError`.
+/// An XDC chain answers method-not-found and never calls the backend.
+#[test]
+fn engine_new_payload_v1_to_v4_status_and_fork_windows() {
+    let xdc = engine_rpc(xone_chainspec::apothem());
+    let refused = ask(&xdc.0, req(1, "engine_newPayloadV1", json!([])));
+    assert_eq!(refused["error"]["code"], -32601, "{refused}");
+    assert!(xdc.1.engine_seen.lock().unwrap().is_empty());
+
+    let paris = ethereum_engine_spec(json!({"shanghaiTime": 1000}));
+    let (r, chain) = engine_rpc(paris);
+    let hash = B256::repeat_byte(0x11);
+    let parent = B256::repeat_byte(0x22);
+    let cases = [
+        (
+            EngineStatus::Valid { latest_valid: hash },
+            "VALID",
+            Some(format!("{hash:#x}")),
+            None,
+        ),
+        (
+            EngineStatus::Invalid {
+                latest_valid: Some(parent),
+                error: "invalid state root".into(),
+            },
+            "INVALID",
+            Some(format!("{parent:#x}")),
+            Some("invalid state root"),
+        ),
+        (
+            EngineStatus::Invalid {
+                latest_valid: None,
+                error: "blockhash mismatch".into(),
+            },
+            "INVALID",
+            None,
+            Some("blockhash mismatch"),
+        ),
+        (EngineStatus::Syncing, "SYNCING", None, None),
+        (EngineStatus::Accepted, "ACCEPTED", None, None),
+    ];
+    for (n, (status, name, latest, err)) in cases.into_iter().enumerate() {
+        *chain.engine_answer.lock().unwrap() = Some(status);
+        let id = u64::try_from(n).unwrap() + 1;
+        let v = ask(
+            &r,
+            req(
+                id,
+                "engine_newPayloadV1",
+                json!([execution_payload(json!({}))]),
+            ),
+        );
+        assert_eq!(v["result"]["status"], name, "{v}");
+        match latest {
+            Some(h) => assert_eq!(v["result"]["latestValidHash"], h, "{v}"),
+            None => assert!(v["result"]["latestValidHash"].is_null(), "{v}"),
+        }
+        match err {
+            Some(e) => assert_eq!(v["result"]["validationError"], e, "{v}"),
+            None => assert!(v["result"]["validationError"].is_null(), "{v}"),
+        }
+    }
+    let wd = ask(
+        &r,
+        req(
+            9,
+            "engine_newPayloadV1",
+            json!([execution_payload(json!({"withdrawals": []}))]),
+        ),
+    );
+    assert_eq!(wd["error"]["code"], -32602, "{wd}");
+
+    let shanghai = ethereum_engine_spec(json!({"shanghaiTime": 0, "cancunTime": 1000}));
+    let (r, chain) = engine_rpc(shanghai);
+    *chain.engine_answer.lock().unwrap() = Some(EngineStatus::Valid { latest_valid: hash });
+    let body = execution_payload(json!({"withdrawals": []}));
+    let v = ask(&r, req(1, "engine_newPayloadV2", json!([body])));
+    assert_eq!(v["result"]["status"], "VALID", "{v}");
+    assert!(chain.engine_seen.lock().unwrap()[0]
+        .header
+        .withdrawals_hash
+        .is_some());
+    let early = ask(
+        &r,
+        req(
+            2,
+            "engine_newPayloadV3",
+            json!([
+                execution_payload(
+                    json!({"withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0"})
+                ),
+                [],
+                format!("{:#x}", B256::repeat_byte(6)),
+            ]),
+        ),
+    );
+    assert_eq!(early["error"]["code"], -38005, "{early}");
+
+    let cancun = ethereum_engine_spec(json!({
+        "shanghaiTime": 0, "cancunTime": 0, "pragueTime": 100,
+    }));
+    let (r, chain) = engine_rpc(cancun.clone());
+    *chain.engine_answer.lock().unwrap() = Some(EngineStatus::Syncing);
+    let beacon = B256::repeat_byte(6);
+    let hashes = vec![format!("{:#x}", B256::repeat_byte(8))];
+    let cancun_body = execution_payload(json!({
+        "withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0",
+    }));
+    let v = ask(
+        &r,
+        req(
+            1,
+            "engine_newPayloadV3",
+            json!([cancun_body.clone(), hashes, format!("{beacon:#x}")]),
+        ),
+    );
+    assert_eq!(v["result"]["status"], "SYNCING", "{v}");
+    assert!(v["result"]["latestValidHash"].is_null(), "{v}");
+    let seen = chain.engine_seen.lock().unwrap();
+    assert_eq!(seen[0].header.parent_beacon_root, Some(beacon));
+    assert_eq!(seen[0].versioned_hashes.as_ref().map(Vec::len), Some(1));
+    drop(seen);
+    let missing = ask(
+        &r,
+        req(2, "engine_newPayloadV3", json!([cancun_body.clone(), []])),
+    );
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+    let prague = ethereum_engine_spec(json!({
+        "shanghaiTime": 0, "cancunTime": 0, "pragueTime": 0, "osakaTime": 1000,
+    }));
+    let (r, chain) = engine_rpc(prague.clone());
+    *chain.engine_answer.lock().unwrap() = Some(EngineStatus::Accepted);
+    let v = ask(
+        &r,
+        req(
+            1,
+            "engine_newPayloadV4",
+            json!([cancun_body.clone(), [], format!("{beacon:#x}"), ["0x0001"],]),
+        ),
+    );
+    assert_eq!(v["result"]["status"], "ACCEPTED", "{v}");
+    assert!(v["result"]["latestValidHash"].is_null() && v["result"]["validationError"].is_null());
+    let seen = &chain.engine_seen.lock().unwrap()[0];
+    assert_eq!(
+        seen.header.requests_hash,
+        Some(xone_executor::requests::requests_hash(&[
+            Bytes::from_static(&[0x00, 0x01])
+        ]))
+    );
+    let wrong_fork = ask(
+        &r,
+        req(
+            2,
+            "engine_newPayloadV3",
+            json!([cancun_body.clone(), [], format!("{beacon:#x}")]),
+        ),
+    );
+    assert_eq!(wrong_fork["error"]["code"], -38005, "{wrong_fork}");
+    let missing = ask(
+        &r,
+        req(
+            3,
+            "engine_newPayloadV4",
+            json!([cancun_body, [], format!("{beacon:#x}")]),
+        ),
+    );
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+    let caps = ask(&r, req(4, "engine_exchangeCapabilities", json!([])));
+    let names: Vec<&str> = caps["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for m in [
+        "engine_newPayloadV1",
+        "engine_newPayloadV2",
+        "engine_newPayloadV3",
+        "engine_newPayloadV4",
+        "engine_getPayloadV1",
+        "engine_getPayloadV2",
+        "engine_getPayloadV3",
+        "engine_getPayloadV4",
+        "engine_forkchoiceUpdatedV1",
+        "engine_forkchoiceUpdatedV2",
+        "engine_forkchoiceUpdatedV3",
+        "engine_exchangeCapabilities",
+        "engine_getClientVersionV1",
+    ] {
+        assert!(names.contains(&m), "{m} missing from {names:?}");
+    }
+    let ver = ask(&r, req(5, "engine_getClientVersionV1", json!([])));
+    assert_eq!(ver["result"][0]["code"], "XR", "{ver}");
+    assert_eq!(ver["result"][0]["name"], "xone");
+    let commit = ver["result"][0]["commit"].as_str().unwrap();
+    assert!(commit.starts_with("0x") && commit.len() == 10, "{ver}");
+
+    let (r, chain) = engine_rpc(cancun);
+    *chain.engine_built.lock().unwrap() = Some(built_payload(10, vec![]));
+    let id = "0x0102030405060708";
+    let v3 = ask(&r, req(1, "engine_getPayloadV3", json!([id])));
+    assert!(
+        v3["result"]["executionPayload"]["blockHash"].is_string(),
+        "{v3}"
+    );
+    assert!(v3["result"]["blobsBundle"]["blobs"].is_array(), "{v3}");
+    assert!(v3["result"].get("executionRequests").is_none(), "{v3}");
+    assert_eq!(v3["result"]["blockValue"], "0x5");
+    let v2 = ask(&r, req(2, "engine_getPayloadV2", json!([id])));
+    assert_eq!(v2["error"]["code"], -38005, "{v2}");
+    let v1 = ask(&r, req(3, "engine_getPayloadV1", json!([id])));
+    assert!(v1["result"]["blockHash"].is_string(), "{v1}");
+    assert!(v1["result"].get("executionPayload").is_none(), "{v1}");
+
+    let (r, chain) = engine_rpc(prague);
+    *chain.engine_built.lock().unwrap() =
+        Some(built_payload(10, vec![Bytes::from_static(&[0x00, 0x01])]));
+    let v4 = ask(&r, req(1, "engine_getPayloadV4", json!([id])));
+    assert_eq!(v4["result"]["executionRequests"], json!(["0x0001"]), "{v4}");
+    let v3 = ask(&r, req(2, "engine_getPayloadV3", json!([id])));
+    assert_eq!(v3["error"]["code"], -38005, "{v3}");
+}
+
+fn built_payload(timestamp: u64, requests: Vec<Bytes>) -> EngineBuilt {
+    EngineBuilt {
+        header: Header {
+            number: 1,
+            timestamp,
+            ethereum_layout: true,
+            gas_limit: 30_000_000,
+            base_fee: Some(U256::from(7u64)),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_root: Some(B256::repeat_byte(3)),
+            requests_hash: Some(xone_executor::requests::requests_hash(&requests)),
+            ..Header::default()
+        },
+        transactions: vec![],
+        withdrawals: Some(vec![]),
+        block_value: U256::from(5u64),
+        requests,
+        blobs_bundle: Default::default(),
+        block_access_list: None,
+    }
 }
 
 /// #2628: FCUv4 hands a 16-byte `custodyColumns` to the backend; null is a no-op, a bad length is

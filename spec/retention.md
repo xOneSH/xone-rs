@@ -88,7 +88,7 @@ The pivot-specific tightening from the anchor's own epoch layout (the plan assum
 
 ## Sources
 
-geth-XDC at `conformance/PIN` (`6fc8e8c2088b7f18264f5663036669d04fa7becf`). The lines above are read from the tree in the session scratchpad, which has no `.git`; the line `engine_v2_hooks.go:621` that the issue cites at the pin matches it. Re-read every line with `conformance/fetch-geth.sh` before moving the pin. Archive: `archive-host:21105`, geth-XDC `v1.17.10-xdc.20`, read-only, head 85,245,927 on 2026-11-11.
+geth-XDC at `conformance/PIN` (`6fc8e8c2088b7f18264f5663036669d04fa7becf`). The lines above are read from the tree in the session scratchpad, which has no `.git`; the line `engine_v2_hooks.go:621` that the issue cites at the pin matches it. Re-read every line with `conformance/fetch-geth.sh` before moving the pin. Archive: `$XONE_ARCHIVE_SSH:21105`, geth-XDC `v1.17.10-xdc.20`, read-only, head 85,245,927 on 2026-11-11.
 
 
 ## Operator history windows (#177)

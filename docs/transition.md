@@ -54,7 +54,7 @@ The issue text named `master` `39d112b3` = v1.4.6. It has moved: `master` is now
 | `7278ae91` | Credit fees to the ecrecovered signer | Not on `master`. On `fix/credit-fees-to-ecrecovered-signer` (PR #717 open) |
 | `2367e797` | Keep the miner tick off the cold gap state | **Now on `master`** (it was not when the issue was written) |
 | `c0f707d5` | Restarted full or archive node no longer replays the cold gap state | Not on `master`. On `fix/xone-seat-cold-state` only; no PR |
-| `d2f1d742`, `00a8d70f`, `20710617` | Local-only commits (GitHub returned 422 on 2026-11-11) | **Not found** in `/mnt/data/workspace/xOneGo`, `xOneGo-616`, `xOneGo-730`, `xOneGo-restart`, `xOneGo-worktrees/*` or `/root/workspace/xOneGo` by `git cat-file`. The local sweep branch `fix/apothem-85220370-v146` is also not in any of them. Unless an operator's `reflog` or another host holds them, treat them as lost |
+| `d2f1d742`, `00a8d70f`, `20710617` | Local-only commits (GitHub returned 422 on 2026-11-11) | **Not found** in `<workdir>/xOneGo`, `xOneGo-616`, `xOneGo-730`, `xOneGo-restart`, `xOneGo-worktrees/*` or `~/xOneGo` by `git cat-file`. The local sweep branch `fix/apothem-85220370-v146` is also not in any of them. Unless an operator's `reflog` or another host holds them, treat them as lost |
 
 The three V1 fee-recipient commits are already a rule in xOne (`spec/evm/fee-recipient.md`); Apothem has been V2 since block 56,828,700 (`crates/xone-chainspec/generated/forks.json`), so the V1 fee rule is not an Apothem seat wedge. That is why section 8 proposes closing those branches.
 
@@ -99,7 +99,7 @@ Procedure, as the procedure of issue #47 and ADR-010. Every step is **[owner]** 
 8. **Verify seals.** By timestamp, child link and the client's own log (not by the board alone). Three consecutive seals is the smoke; the soak minimums of #47 are the gate.
 9. **Hold.** The new seat holder runs the soak by eligible turns. Every miss is recorded with its cause. With n eligible turns and 0 misses the report states the 95 percent upper bound on the miss rate (about 3/n), not 100 percent.
 10. **Rollback is rehearsed, not improvised.** Same stop, confirm, fence rule, in the other direction. The rehearsal is timed once (P4).
-11. **SkyNet identity.** xOne reports to the board as `xone-rs-<network>-<host>` (the form used by `docs/ops/apothem-follow.md`, `xone-rs-apothem-follow-host`). The identity xOneGo uses for `0x68a2` on the board was not read for this document. The owner states the new name and whether the xOneGo entry is removed or left to age out.
+11. **SkyNet identity.** xOne reports to the board as `xone-rs-<network>-<host>` (the form used by `docs/ops/apothem-follow.md`, `xone-rs-apothem-follow`). The identity xOneGo uses for `0x68a2` on the board was not read for this document. The owner states the new name and whether the xOneGo entry is removed or left to age out.
 12. **Record.** The seat move, the times, the SHA of the xOne build and the first verified seals go in the issue.
 
 The seat moves themselves are owner actions. This document does not stage a key, start a node or touch a fleet host.

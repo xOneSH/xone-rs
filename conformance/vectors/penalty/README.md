@@ -6,7 +6,7 @@
 | `net2040-v2.json` | 7 net2040 epoch switches around its own `tipUpgradePenaltyBlock` 16,200 (no node is penalised there) |
 | `apothem-v1.json` | 10 Apothem V1 checkpoints with a penalty, 3,631,500 to 50,609,700 |
 
-V2 epoch switches of the Apothem archive (`archive-host:21105`, read-only, export date 2026-11-11, geth-XDC at `conformance/PIN`). Read by `crates/xone-consensus/tests/penalty_vectors.rs`. Never edit by hand: `build/`.
+V2 epoch switches of the Apothem archive (`$XONE_ARCHIVE_SSH:21105`, read-only, export date 2026-11-11, geth-XDC at `conformance/PIN`). Read by `crates/xone-consensus/tests/penalty_vectors.rs`. Never edit by hand: `build/`.
 
 Record: `number` of the epoch-switch block, `prev` the previous epoch-switch block (the epoch that ends starts there), `round` of the parent header, `addrs` the address table the other fields index into, `parent_masternodes` (the `validators` of `prev`), `candidates` (the 0x88 candidate array at the gap block of the epoch, `eth_getStorageAt`), `history` (the `Penalties` of the epoch-switch headers `prev` and before, newest first, up to five), `miners` (the coinbase of each block `prev + 1 ..= number - 1`), `hash15` (the hash of every block of `prev ..= number - 1` that is a multiple of 15), `signs` (block, signer, signed block) of the sign transactions of the nodes listed in `history`, `header_penalties` (the `Penalties` field of the epoch-switch header, the expected value).
 

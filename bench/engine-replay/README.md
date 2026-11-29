@@ -40,7 +40,7 @@ go build -o gen .
 ## Clients
 
 Official release binaries, fetched by `./fetch-clients.sh` into
-`/workspace/bench-clients` (outside the repo):
+`~/bench-clients` (outside the repo):
 
 - geth 1.17.10 (`1df30b18`)
 - Reth 2.11.0 (`b9abbcc`)
@@ -62,9 +62,9 @@ python3 -I run.py \
   --fixtures fixtures \
   --out results \
   --xone /path/to/xone \
-  --geth /workspace/bench-clients/geth \
-  --reth /workspace/bench-clients/reth \
-  --nethermind /workspace/bench-clients/nethermind
+  --geth ~/bench-clients/geth \
+  --reth ~/bench-clients/reth \
+  --nethermind ~/bench-clients/nethermind
 ```
 
 `--clients xone,geth` runs a subset. `--kinds transfers,compute` runs a
@@ -80,5 +80,4 @@ when those defaults are taken.
 ## Disk
 
 Keep the working set under about 20 GB: fixtures plus one client datadir
-at a time. `run.py` deletes each datadir when the client finishes. Do not
-delete `/workspace/argos-venv` or `/workspace/ai-wt`.
+at a time. `run.py` deletes each datadir when the client finishes.

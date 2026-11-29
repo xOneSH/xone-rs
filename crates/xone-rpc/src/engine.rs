@@ -1680,6 +1680,139 @@ mod tests {
         assert!(CAPABILITIES.contains(&"engine_getPayloadV6"));
     }
 
+    /// PayloadStatusV1: VALID names the payload, INVALID names the latest valid ancestor or null
+    /// (a bad block hash), SYNCING and ACCEPTED leave both fields null.
+    #[test]
+    fn payload_status_reports_latest_valid_hash_and_validation_error() {
+        let payload = B256::repeat_byte(1);
+        let parent = B256::repeat_byte(2);
+        let valid = payload_status(EngineStatus::Valid {
+            latest_valid: payload,
+        });
+        assert_eq!(valid["status"], "VALID");
+        assert_eq!(valid["latestValidHash"], h256(payload));
+        assert!(valid["validationError"].is_null());
+
+        let invalid = payload_status(EngineStatus::Invalid {
+            latest_valid: Some(parent),
+            error: "invalid state root".into(),
+        });
+        assert_eq!(invalid["status"], "INVALID");
+        assert_eq!(invalid["latestValidHash"], h256(parent));
+        assert_eq!(invalid["validationError"], "invalid state root");
+
+        let bad_hash = payload_status(EngineStatus::Invalid {
+            latest_valid: None,
+            error: "blockhash mismatch".into(),
+        });
+        assert_eq!(bad_hash["status"], "INVALID");
+        assert!(bad_hash["latestValidHash"].is_null());
+        assert_eq!(bad_hash["validationError"], "blockhash mismatch");
+
+        for (status, name) in [
+            (EngineStatus::Syncing, "SYNCING"),
+            (EngineStatus::Accepted, "ACCEPTED"),
+        ] {
+            let v = payload_status(status);
+            assert_eq!(v["status"], name);
+            assert!(v["latestValidHash"].is_null() && v["validationError"].is_null());
+        }
+    }
+
+    fn paris_payload(extra: Value) -> Value {
+        let mut o = json!({
+            "parentHash": h256(B256::repeat_byte(1)),
+            "feeRecipient": format!("{:#x}", Address::repeat_byte(2)),
+            "stateRoot": h256(B256::repeat_byte(3)),
+            "receiptsRoot": h256(B256::repeat_byte(4)),
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "prevRandao": h256(B256::repeat_byte(5)),
+            "blockNumber": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0", "timestamp": "0x9",
+            "extraData": "0x", "baseFeePerGas": "0x7", "blockHash": h256(B256::ZERO),
+            "transactions": [],
+        });
+        if let Some(map) = extra.as_object() {
+            for (k, v) in map {
+                o[k] = v.clone();
+            }
+        }
+        o
+    }
+
+    /// V1 is Paris (no withdrawals). V2 carries withdrawals. V3 binds `versionedHashes` and
+    /// `parentBeaconBlockRoot` into the header hash. V4 binds `executionRequests` the same way.
+    #[test]
+    fn new_payload_v1_to_v4_bind_the_fork_fields_into_the_header() {
+        let v1 = vec![paris_payload(json!({}))];
+        let p = parse_payload(&params(&v1), 1).unwrap();
+        assert!(p.withdrawals.is_none() && p.header.withdrawals_hash.is_none());
+        assert!(p.versioned_hashes.is_none() && p.header.parent_beacon_root.is_none());
+        assert!(p.execution_requests.is_none() && p.header.requests_hash.is_none());
+        let with_wd = vec![paris_payload(json!({"withdrawals": []}))];
+        assert_eq!(
+            parse_payload(&params(&with_wd), 1).unwrap_err().code,
+            -32602
+        );
+
+        let v2 = vec![paris_payload(json!({"withdrawals": []}))];
+        let p = parse_payload(&params(&v2), 2).unwrap();
+        assert!(p.withdrawals.is_some() && p.header.withdrawals_hash.is_some());
+        let blobs = vec![paris_payload(
+            json!({"withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0"}),
+        )];
+        assert_eq!(parse_payload(&params(&blobs), 2).unwrap_err().code, -32602);
+
+        let beacon = B256::repeat_byte(6);
+        let cancun = paris_payload(json!({
+            "withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0",
+        }));
+        let v3 = vec![cancun.clone(), json!([]), json!(h256(beacon))];
+        let p = parse_payload(&params(&v3), 3).unwrap();
+        assert_eq!(p.header.parent_beacon_root, Some(beacon));
+        assert_eq!(p.versioned_hashes.as_deref(), Some(&[][..]));
+        assert!(p.execution_requests.is_none() && p.header.requests_hash.is_none());
+        let other = B256::repeat_byte(7);
+        let v3b = vec![cancun.clone(), json!([]), json!(h256(other))];
+        let q = parse_payload(&params(&v3b), 3).unwrap();
+        assert_ne!(p.header.hash(), q.header.hash());
+        assert_eq!(
+            parse_payload(&params(&[cancun.clone(), json!([]), Value::Null]), 3)
+                .unwrap_err()
+                .code,
+            -32602
+        );
+        assert_eq!(
+            parse_payload(
+                &params(&[cancun.clone(), Value::Null, json!(h256(beacon))]),
+                3
+            )
+            .unwrap_err()
+            .code,
+            -32602
+        );
+
+        let req = Bytes::from_static(&[0x00, 0x01]);
+        let v4 = vec![
+            cancun.clone(),
+            json!([]),
+            json!(h256(beacon)),
+            json!(["0x0001"]),
+        ];
+        let p = parse_payload(&params(&v4), 4).unwrap();
+        assert_eq!(p.execution_requests.as_deref(), Some(&[req.clone()][..]));
+        assert_eq!(
+            p.header.requests_hash,
+            Some(xone_executor::requests::requests_hash(&[req]))
+        );
+        let empty = vec![cancun, json!([]), json!(h256(beacon)), json!([])];
+        let q = parse_payload(&params(&empty), 4).unwrap();
+        assert_ne!(p.header.hash(), q.header.hash());
+        assert_eq!(
+            parse_payload(&params(&empty[..3]), 4).unwrap_err().code,
+            -32602
+        );
+    }
+
     #[test]
     fn client_version_code_and_commit_are_four_byte_hex() {
         assert_eq!(CLIENT_CODE, "XR");

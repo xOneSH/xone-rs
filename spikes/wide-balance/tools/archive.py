@@ -1,14 +1,15 @@
-"""Read-only access to the archive-host archives (JSON-RPC over ssh, at most 5 requests per second)
+"""Read-only access to the archives on $XONE_ARCHIVE_SSH (JSON-RPC over ssh, at most 5 requests per second)
 and verified account leaves: eth_getProof nodes are hashed back to the block's stateRoot, so
 the true (unwrapped) balance is read from the canonical trie, not from the RPC balance field.
 
 Used for the "Legal range" and "Legacy adjudication" sections of REPORT.md.
 """
 import json
+import os
 import subprocess
 import time
 
-HOST = "archive-host"
+HOST = os.environ.get("XONE_ARCHIVE_SSH", "archive.example")
 APOTHEM, NET2040 = 21105, 10071
 
 

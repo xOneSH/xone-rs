@@ -1,5 +1,5 @@
 //! Amsterdam activation per network, before/at/after. net2040 activates at block 21,600: the
-//! archive on archive-host (pin 6fc8e8c2, port 10071) has no `blockAccessListHash` in the header of
+//! archive on $XONE_ARCHIVE_SSH (pin 6fc8e8c2, port 10071) has no `blockAccessListHash` in the header of
 //! 21,599 and has one in 21,600 (`0x2be18aa6...5906`) and 21,601 (`0x00dfe04a...ccc8e`). Every other
 //! built-in profile is inactive at every height (a placeholder or no fork), so no BAL rule runs there.
 

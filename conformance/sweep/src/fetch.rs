@@ -1,4 +1,4 @@
-//! Read-only access to the Apothem archive (JSON-RPC over `ssh archive-host curl`, at most 4 requests per
+//! Read-only access to the Apothem archive (JSON-RPC over `ssh $XONE_ARCHIVE_SSH curl`, at most 4 requests per
 //! second) and the conversion of its answers into [`Case`]s.
 
 use crate::{
@@ -17,7 +17,10 @@ use std::{
 use xone_chainspec::{ForkBlock, Network};
 use xone_primitives::{BlockNonce, Header};
 
-pub const HOST: &str = "archive-host";
+/// SSH target of the archive host: `XONE_ARCHIVE_SSH` (placeholder default `archive.example`).
+pub fn host() -> String {
+    std::env::var("XONE_ARCHIVE_SSH").unwrap_or_else(|_| "archive.example".to_string())
+}
 pub const APOTHEM_PORT: u16 = 21105;
 /// The net2040 archive (geth-XDC `net2040-geth-archive-de6c`) on the same host.
 pub const NET2040_PORT: u16 = 10071;
@@ -44,7 +47,7 @@ pub struct Rpc {
     pub requests: u64,
     port: u16,
     /// When set, the request is `curl` to this URL. When not, it is
-    /// `ssh archive-host curl http://127.0.0.1:{port}` (the K11 archive).
+    /// `ssh $XONE_ARCHIVE_SSH curl http://127.0.0.1:{port}` (the K11 archive).
     url: Option<String>,
     gap: Duration,
 }
@@ -129,11 +132,11 @@ fn write_stdin(child: &mut std::process::Child, body: &Value) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
-/// `ssh archive-host curl http://127.0.0.1:{port}`: the K11 archive, read only.
+/// `ssh $XONE_ARCHIVE_SSH curl http://127.0.0.1:{port}`: the K11 archive, read only.
 fn ssh_curl(port: u16, body: &Value, timeout_secs: u64) -> Result<Vec<u8>, String> {
     let mut child = Command::new("ssh")
+        .arg(host())
         .args([
-            HOST,
             "curl",
             "-s",
             "-m",

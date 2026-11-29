@@ -5,6 +5,7 @@ name = "net-spike-probe"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license = "AGPL-3.0-or-later"
 
 [workspace]
 

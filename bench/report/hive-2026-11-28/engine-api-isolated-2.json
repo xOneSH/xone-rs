@@ -17,7 +17,7 @@
       "--client",
       "xone",
       "--results-root",
-      "/workspace/outside/hive-results-engine2"
+      "<results-root>/hive-results-engine2"
     ],
     "hiveVersion": {
       "commit": "9a8517a3a0d97123806bfed57890d81d658145d8",

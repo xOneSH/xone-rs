@@ -54,8 +54,8 @@ Each row is copied from the file named; none was re-measured. The tracker commen
 | Rust | Apothem full node at 766,981 | 20 GB | `chain.mdbx/mdbx.dat` 2.9 GB, 2.8 GB of it resident | 4.21 GB (RssAnon 1.41 GB, RssFile 2.80 GB) | `docs/ops/apothem-follow.md` |
 | Rust | Apothem at 1,066,000 | 1.7 GB | not split | 1.1 to 1.2 GB (RssAnon 0.5 to 0.6 GB) | `docs/ops/apothem-follow.md` |
 | Rust | net2040 minimal (snap) | 72 MB | not split | 78 MB after the install | `docs/ops/net2040-sync-modes.md` |
-| Rust | net2040 archive (`xone-rs-net2040-archive-h4`) | not recorded; state is retained from block 825,238 only (xOneRS#152, "no true state archive" in the tracker) | | | tracker row, issue #140 |
-| C++ | net2040 archive at 820,698 (`xone-c-net2040-archive-follow-host`) | 20.7 GiB | libmdbx 4.4 GiB, segments 16 GiB | about 6.2 GiB | xOneC#80 |
+| Rust | net2040 archive (`xone-rs-net2040-archive-b`) | not recorded; state is retained from block 825,238 only (xOneRS#152, "no true state archive" in the tracker) | | | tracker row, issue #140 |
+| C++ | net2040 archive at 820,698 (`xone-c-net2040-archive-follow`) | 20.7 GiB | libmdbx 4.4 GiB, segments 16 GiB | about 6.2 GiB | xOneC#80 |
 | C++ | same node at block 100,000 | 15.9 GiB | most of it from the 0..46k load-test range | | xOneC#80 |
 | TS | net2040 snap, fast, minimal | 15.5 to 18.4 MB (30.2 MB before a wipe) | not split | peak 560 MB (snap), 335 to 350 MB after | `docs/ops/net2040-ts-sync-modes.md` |
 | TS | net2040 archive at 20,902 (dense load-test range) | 2.26 GB | not split | 2.0 to 2.8 GB | xOneTS#89 |

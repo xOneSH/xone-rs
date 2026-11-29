@@ -5,7 +5,7 @@
     clippy::disallowed_methods
 )] // integration test: a panic is the failure report
 //! Real data. `tests/vectors/sibling_diffs.json` holds, for net2040 619,712 and 619,713 and Apothem
-//! 85,209,326 and 85,214,323, the block-level state diff read from the archive-host archives
+//! 85,209,326 and 85,214,323, the block-level state diff read from the archives on $XONE_ARCHIVE_SSH
 //! (`tools/fetch_sibling_diffs.py`: prestateTracer diffMode merged over the block's transactions,
 //! plus the EIP-2935 write and the fee owner, checked against debug_getModifiedAccountsByNumber).
 //!

@@ -474,7 +474,7 @@ fn checkpoint_of_epoch(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64, bool)
 mod roi_tests {
     use super::staker_roi;
 
-    /// Recorded from archive-host `eth_getStakerROI` (geth-XDC 6fc8e8c2): 4.055555555555555 with 108
+    /// Recorded from $XONE_ARCHIVE_SSH `eth_getStakerROI` (geth-XDC 6fc8e8c2): 4.055555555555555 with 108
     /// masternodes, epoch 900, period 2, reward 5000.
     #[test]
     fn matches_the_oracle_value() {

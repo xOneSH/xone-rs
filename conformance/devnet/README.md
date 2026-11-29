@@ -5,7 +5,7 @@ mainnet preset, N interop validators). Nothing here starts a daemon; `run.sh` on
 
 | file | what |
 |---|---|
-| `genesis.sh` | writes `$RUN` (default `/mnt/data/xone-devnet-1494/run`): `jwt.hex` (0600), `genesis.json` (EL), `cl-config/config.yaml` + `deposit_contract_block.txt`, `mnemonics.yaml`; with the grant also `cl-config/genesis.ssz` and N keystores in `lh-vc/`. No network at run time. |
+| `genesis.sh` | writes `$RUN` (default `~/xone-devnet-1494/run`): `jwt.hex` (0600), `genesis.json` (EL), `cl-config/config.yaml` + `deposit_contract_block.txt`, `mnemonics.yaml`; with the grant also `cl-config/genesis.ssz` and N keystores in `lh-vc/`. No network at run time. |
 | `run.sh` | prints `geth init`, `xone init`, the four `systemd-run` units (geth, xone, lh-bn, lh-vc) and the stop command. |
 
 Env for `genesis.sh`: `GENESIS_TIME` (unix time; default now+`START_DELAY`; the genesis hash depends on it), `N` (64), `START_DELAY` (600 s from now to genesis; start the nodes inside it), `ROOT`, `RUN`, `FORCE=1` (replace an existing `genesis.json`), `RUN_GENESIS_TOOL=yes` (steps 4-5).
@@ -17,12 +17,12 @@ contracts, and 10^6 ETH on the first three accounts of the public `test ... junk
 
 `genesis.ssz`: `lcli new-testnet` is gone in Lighthouse v8.3.3 and no lcli release asset exists, so the pinned tool is
 ethpandaops/eth-beacon-genesis v0.0.8 (`linux_amd64`, sha256 `73b5e33ed309e7bd98bd5f115b032a462b7ed8f1b67b204ac2000016c2f1856b`, the GitHub asset digest),
-downloaded to `/mnt/data/xone-devnet-1494/dl-eth-beacon-genesis/` and not run yet. Keys come from the mnemonic (EIP-2334), so the
+downloaded to `~/xone-devnet-1494/dl-eth-beacon-genesis/` and not run yet. Keys come from the mnemonic (EIP-2334), so the
 Lighthouse VC keystores (`lighthouse account validator recover`) match the genesis validators.
 
 ## Grants (exact strings)
 
-1. `RUN_GENESIS_TOOL=yes /mnt/data/xone-wt-eth-devnet/conformance/devnet/genesis.sh` (FORCE=1 first if `genesis.json` exists; runs eth-beacon-genesis and one `lighthouse account validator recover`)
+1. `RUN_GENESIS_TOOL=yes $DATA/xone-wt-eth-devnet/conformance/devnet/genesis.sh` (FORCE=1 first if `genesis.json` exists; runs eth-beacon-genesis and one `lighthouse account validator recover`)
 2. `geth init` and `xone init` lines from `run.sh` (one-shot, no daemon)
 3. the four `systemd-run --unit devnet-<geth|xone|lh-bn|lh-vc> ...` lines from `run.sh`, and the `systemctl stop devnet-geth devnet-lh-bn devnet-lh-vc devnet-xone` line
 

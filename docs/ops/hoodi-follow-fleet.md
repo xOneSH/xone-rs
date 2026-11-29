@@ -4,20 +4,20 @@ Continuation of [hoodi-follow.md](hoodi-follow.md) on a fleet host with enough d
 
 ## Host choice
 
-| Host | `/mnt/data` free | Load | Verdict |
+| Host | data disk free | Load | Verdict |
 | --- | ---: | --- | --- |
-| node-host-4 192.0.2.13 | 465 GiB (74%) | ~103 on 20 cores | Chosen. The load is the `openscan-apothem` Postgres container (CPU only: `/proc/pressure/io` 0, CPU `some` 76%), 30 GiB RAM available. |
-| node-host-1 | 63 GiB (93%) | 0.6 | Too little disk. |
-| archive-host, node-host-3 | 13 GiB, 25 GiB | — | No. |
-| h213, follow-host | — | — | Seat and build hosts; avoided. |
+| Host A (192.0.2.13) | 465 GiB (74%) | ~103 on 20 cores | Chosen. The load is a database container (CPU only: `/proc/pressure/io` 0, CPU `some` 76%), 30 GiB RAM available. |
+| Host B | 63 GiB (93%) | 0.6 | Too little disk. |
+| Hosts C, D | 13 GiB, 25 GiB | — | No. |
+| Hosts E, F | — | — | Seat and build hosts; avoided. |
 
 Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution state plus 150 GB for the consensus client; no fleet host has 1.35 TB free.
 
-## Setup (node-host-4)
+## Setup (host A)
 
-- Consensus: Lighthouse `v8.3.3-57c2abc`, release tarball sha256 `951eec412c675e71193541270d15e470f4bd55e6b5d0e8f9f23a4d264b906d6b` (verified), transient unit `hoodi-lighthouse`: `bn --network hoodi --datadir /mnt/data/hoodi/cl --checkpoint-sync-url https://checkpoint-sync.hoodi.ethpandaops.io --execution-endpoint http://127.0.0.1:8561 --execution-jwt <0600 file> --http --http-address 127.0.0.1 --http-port 5052 --port 9000 --disable-upnp`. Since 13:45Z: `MemoryMax=8G`, `MemorySwapMax=0`, `oom_score_adj` 1000.
-- Execution: xOneRS, transient unit `hoodi-xone`, `--chain hoodi --datadir /mnt/data/hoodi/el --port 30303 --http.port 8546 --authrpc.port 8561 --authrpc.jwtsecret <same file> --gcmode full --state.disk` (port 8551 is taken on node-host-4).
-- Sampler: `/mnt/data/hoodi/sample.sh` (one table row).
+- Consensus: Lighthouse `v8.3.3-57c2abc`, release tarball sha256 `951eec412c675e71193541270d15e470f4bd55e6b5d0e8f9f23a4d264b906d6b` (verified), transient unit `hoodi-lighthouse`: `bn --network hoodi --datadir $DATA/hoodi/cl --checkpoint-sync-url https://checkpoint-sync.hoodi.ethpandaops.io --execution-endpoint http://127.0.0.1:8561 --execution-jwt <0600 file> --http --http-address 127.0.0.1 --http-port 5052 --port 9000 --disable-upnp`. Since 13:45Z: `MemoryMax=8G`, `MemorySwapMax=0`, `oom_score_adj` 1000.
+- Execution: xOneRS, transient unit `hoodi-xone`, `--chain hoodi --datadir $DATA/hoodi/el --port 30303 --http.port 8546 --authrpc.port 8561 --authrpc.jwtsecret <same file> --gcmode full --state.disk` (port 8551 is taken on host A).
+- Sampler: `$DATA/hoodi/sample.sh` (one table row).
 
 ## Timeline
 
@@ -31,9 +31,9 @@ Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution stat
 | ≈12:25 | Restarted with `--snap.beacon https://checkpoint-sync.hoodi.ethpandaops.io` (same provider Lighthouse trusts). Pivot 4,027,235. Download resumed from the stored cursors, then phase `reconcile`. |
 | 12:30 | **Incident**: the EL reached 27.7 GB RSS in `reconcile` and caused a global OOM (see below). EL stopped. |
 
-## Incident: global OOM on node-host-4, 12:30Z
+## Incident: global OOM on host A, 12:30Z
 
-- Killed: `xone-c41d6a06` (27.7 GB anon RSS) and the nethermind processes of `nm-n2040-3f67` and `nm-n2040-snapval` (hot standbys, `oom_score_adj` 800). systemd restarted both at 12:30:41Z (`NRestarts=1`). The active signer `nm-n2040-b9bc` was not touched.
+- Killed: `xone-c41d6a06` (27.7 GB anon RSS) and the nethermind processes of two net2040 hot standbys (`oom_score_adj` 800). systemd restarted both at 12:30:41Z (`NRestarts=1`). The active signer was not touched.
 - Root cause: after a pivot move, `xone-snap` `Syncer::reconcile` → `heal_loop` → `walk_state` builds the whole account trie in memory. On Hoodi (more than 44.7M accounts) that does not fit. Every Hoodi snap needs pivot moves: the finalized pivot is ~70 blocks behind the head and snap/1 peers serve the last 128 blocks.
 - Containment: every Hoodi process on a seat host runs with `MemoryMax` (EL 16G, Lighthouse 8G), `MemorySwapMax=0`, `OOMScoreAdjust=1000`. The EL stays stopped until the reconcile/heal is disk-backed and bounded (PR linked from #140).
 

@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+## v0.2.10 - 2026-11-29
+
+State-table schema 6 (packed trie branches, below): a v0.2.6, v0.2.7 or v0.2.8 datadir (schema 5) opens as is and
+is upgraded; after that a schema-5 build refuses it.
+
+- **Licence.** xOneRS is AGPL-3.0-or-later, copyright xOneSH, and xOneSH also offers it under a commercial license
+  (see `LICENSE` and `LICENSING.md`). `crates/xone-xdcx-precompiles` stays LGPL-3.0-or-later. This is the first
+  release whose metadata, image labels and notices all carry these terms; the v0.2.9 binaries were built from a tree
+  that still declared GPL-3.0-or-later. This entry lists the changes since v0.2.8.
+
 - **`--syncmode beam` runs full sync, and says so (GAP-1299, #3063).** Beam sync was never wired into the node:
   the value ran a full sync while ethstats showed `beam`. The unused `xone_sync::beam` module and `docs/ops/beam.md`
   are removed. `beam` is still accepted, prints `--syncmode beam is not implemented: syncing in full mode`, and is

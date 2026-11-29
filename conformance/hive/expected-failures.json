@@ -60,7 +60,7 @@
         {
           "match": "35_graphql_pending (xoners)",
           "issue": "#3083",
-          "why": "expects the queued, nonce-gapped transaction of case 34 as pending and estimateGas 0x5208 for an empty create after London (53000); geth fails it too"
+          "why": "expects the queued, nonce-gapped transaction of case 34 as pending and estimateGas 0x5208 for an empty create from Homestead (EIP-2) (53000); geth fails it too"
         },
         {
           "match": "38_eth_sendRawTransaction_transferEther (xoners)",

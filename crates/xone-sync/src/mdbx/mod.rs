@@ -1608,7 +1608,7 @@ impl<D: SegDir> MdbxStore<D> {
     /// segment bytes reach the device first, then the commit, which group commit makes steady.
     /// Group commit only (a no-op without it): let the side writes of a block (contract code,
     /// consensus rows) join the deferred group. Each was a separate steady commit with its own
-    /// fdatasync on the import thread; on the node-host-5 Hoodi sync that was ~80 % of the import time of
+    /// fdatasync on the import thread; on a Hoodi test sync that was ~80 % of the import time of
     /// a block that deploys contracts. The steady point moves from the end of a block commit to the
     /// start of the next one, so a steady commit never covers a block without the rows written for
     /// it after its commit: a system crash rolls both back together, and a process crash loses

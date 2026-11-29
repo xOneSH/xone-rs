@@ -1,4 +1,4 @@
-"""Read-only archive access for XB-10: ssh archive-host + curl to 127.0.0.1, <=4 requests/s, cached on disk."""
+"""Read-only archive access for XB-10: ssh $XONE_ARCHIVE_SSH + curl to 127.0.0.1, <=4 requests/s, cached on disk."""
 import json, os, sqlite3, subprocess, time, hashlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 db = sqlite3.connect(os.path.join(HERE, "cache.db"), timeout=120)
@@ -13,7 +13,7 @@ def _post(port, body):
     if dt < 0.27:
         time.sleep(0.27 - dt)
     for attempt in range(4):
-        p = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "archive-host",
+        p = subprocess.run(["ssh", "-o", "ConnectTimeout=15", os.environ.get("XONE_ARCHIVE_SSH", "archive.example"),
                             f"curl -s -m 180 -X POST -H 'Content-Type: application/json' --data @- http://127.0.0.1:{port}"],
                            input=body.encode(), capture_output=True)
         _last[0] = time.time()

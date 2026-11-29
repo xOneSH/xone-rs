@@ -319,7 +319,7 @@ cargo test -p xone-primitives
 cargo test -p wide-balance-spike --features account-ext  # options A and B (account-ext is off by default)
 cargo test -p wide-balance-spike                         # option B only, on revm without account-ext
 cargo test --release -p wide-balance-spike --test perf -- --ignored --nocapture
-# archive evidence (read-only, 5 requests per second over ssh host archive-host)
+# archive evidence (read-only, 5 requests per second over ssh to $XONE_ARCHIVE_SSH)
 python3 spikes/wide-balance/tools/explore.py
 GETH_SRC=<checkout> python3 spikes/wide-balance/tools/adjudicate.py spikes/wide-balance/tools/adjudicate_cases.json out.json
 ```

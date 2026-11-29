@@ -19,7 +19,7 @@
       "--client.checktimelimit",
       "300s",
       "--results-root",
-      "/workspace/outside/hive-results-engine"
+      "<results-root>/hive-results-engine"
     ],
     "hiveVersion": {
       "commit": "9a8517a3a0d97123806bfed57890d81d658145d8",

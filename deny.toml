@@ -7,7 +7,7 @@ version = 2
 yanked = "deny"
 # Each ignore names the advisory, the path and the reason; review it at the next dependency bump.
 ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "k256 0.13 -> crypto-bigint 0.5.5 (xone-primitives, alloy-eip7702 via revm); the fix is crypto-bigint 0.7.6, which k256 0.13 cannot take. Owner review pending (#70)." },
+    { id = "RUSTSEC-2026-0387", reason = "Timing variability in crypto-bigint 0.5.5, pulled in via k256/p256/elliptic-curve 0.13 (revm-precompile 43 and alloy 1.7 pin that stack; there is no patched 0.5.x). The secret-key path is first-party ECDSA signing (LocalSigner, crates/xone-signer/src/local_keystore.rs); recover/ecrecover use libsecp256k1; XDCx ring verify and P256VERIFY link it on public inputs only. Accepted for v0.2.10 on 2026-11-29. Follow-up: move first-party signing to libsecp256k1 in v0.2.11 (#3205); revisit by 2027-01-31." },
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained and has no fixed version; it is in Cargo.lock through serde_with's optional chrono feature but is not compiled for any target (cargo tree -i chrono --target all is empty). Re-check at the next serde_with bump." },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is an unmaintained proc-macro pulled in by alloy-primitives; build-time only, no runtime code. Re-check at the next alloy bump." },
 ]

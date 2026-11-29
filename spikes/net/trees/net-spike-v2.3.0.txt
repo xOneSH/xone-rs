@@ -1,4 +1,4 @@
-net-spike v0.1.0 (/mnt/data/workspace/xOne/.wt/xa03/spikes/net)
+net-spike v0.1.0 (<checkout>/spikes/net)
 ├── alloy-primitives v1.7.3
 │   ├── alloy-rlp v0.3.17
 │   │   ├── alloy-rlp-derive v0.3.17 (proc-macro)

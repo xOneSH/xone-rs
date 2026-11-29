@@ -103,7 +103,7 @@ is shown only by the launcher rehearsal below plus the unit being a normal unit.
 `xOne/v0.1.0-17a160d3-11112026/linux-x86_64/rustc1.94.0` (the stamp of the tarball) and `id` printed
 `uid=10001(xone)`. `docker run -e NETWORK=apothem -e XONE_BIN=echo` with `/data` as a tmpfs printed the
 launcher line for `--apothem --datadir /data`. Image size 40 MB. A run with the default anonymous volume
-failed with `No space left on device`: Docker's root is `/mnt/data`, which is 100% full on this host. That
+failed with `No space left on device`: Docker's root is the data disk, which is 100% full on this host. That
 is the host, not the image. The release binary needs glibc 2.34 at most, so both Ubuntu 24.04 (used) and
 Debian 12 run it. `apt-get install ca-certificates` in the image is not pinned (the base is, by digest).
 The image build was not repeated for reproducibility.
@@ -172,7 +172,7 @@ Command: `cargo build --release --locked -p xone` (glibc target; the musl/zig pa
 | Builder | Host | gcc | Build time | SHA-256 of `target/release/xone` |
 |---|---|---|---|---|
 | A | build host (Ubuntu 24.04.4) | 13.3.0 | 22 min (load above 100) | `2f3f11ef05c416f4a3a50f248a44c66d5b0eed96203a0a8d4f2751d1639d9f38` |
-| B | h213 (Ubuntu 24.04.4, other machine) | 13.3.0 | 2 min 42 s | `2f3f11ef05c416f4a3a50f248a44c66d5b0eed96203a0a8d4f2751d1639d9f38` |
+| B | host B (Ubuntu 24.04.4, other machine) | 13.3.0 | 2 min 42 s | `2f3f11ef05c416f4a3a50f248a44c66d5b0eed96203a0a8d4f2751d1639d9f38` |
 
 Both print `xOneRS/v0.1.0-d1d6c3f5-14112026/linux-x86_64/rustc1.94.0`. The two hashes are equal.
 Limits: same OS release and gcc version on both hosts, glibc target only, no signing. A different distro or gcc is not tested.
