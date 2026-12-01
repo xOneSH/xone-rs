@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: Report a vulnerability
-    url: https://github.com/xOneSH/xone-rs/blob/main/SECURITY.md
-    about: Do not open a public issue for a vulnerability. Follow SECURITY.md.
+    url: https://github.com/xOneSH/xone-rs/security/advisories/new
+    about: Do not open a public issue for a vulnerability. Use this private form, or the mailbox in SECURITY.md.

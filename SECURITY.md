@@ -4,7 +4,7 @@
 
 Do not file a public issue, discussion or pull request for a vulnerability.
 
-Report it privately through GitHub (Security tab, "Report a vulnerability") or by email to hello@xone.sh with `xOneRS security` in the subject. Include the version (`xone --version`), the affected component, the steps to reproduce, and the impact you expect. Encrypt it if you can; ask for a key in a first short message.
+Report it privately through the GitHub form (Security tab, "Report a vulnerability": https://github.com/xOneSH/xone-rs/security/advisories/new) or by email to hello@xone.sh with `xOneRS security` in the subject. Include the version (`xone --version`), the affected component, the steps to reproduce, and the impact you expect. Encrypt it if you can; ask for a key in a first short message.
 
 ## Scope
 
