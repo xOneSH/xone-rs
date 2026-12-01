@@ -1,4 +1,4 @@
-//! #2586 `xone db shadow-replay`: run stored canonical blocks under a candidate chain spec and
+//! `xone db shadow-replay`: run stored canonical blocks under a candidate chain spec and
 //! report what the candidate rules would change (Tempo `--shadow-replay`).
 //!
 //! Each block runs twice on the same parent state: a **control** arm with the datadir's spec,
@@ -371,7 +371,7 @@ fn step(
 }
 
 /// The candidate changes nothing at block `h`: the EVM rules and the precompile set are the
-/// chain's (#2586: blocks where the candidate fork is already active are skipped).
+/// chain's (blocks where the candidate fork is already active are skipped).
 fn same_rules(chain: &ChainSpec, candidate: &ChainSpec, h: &xone_primitives::Header) -> bool {
     let at = |s: &ChainSpec| {
         xone_evm::spec::rules_at(s, h.number, h.timestamp, h.difficulty)
@@ -437,7 +437,7 @@ pub enum LiveError {
     Skipped(String),
 }
 
-/// Live mode (#2586): block `n`, a new canonical block, on the state of its parent under
+/// Live mode: block `n`, a new canonical block, on the state of its parent under
 /// `candidate`. The findings, marked by `expect`, are returned; nothing is written.
 pub fn live_block(
     core: &Core,
@@ -568,7 +568,7 @@ impl LiveWorker {
     }
 }
 
-/// Live mode (#2586): a hook that queues each new canonical block for one worker thread, which
+/// Live mode: a hook that queues each new canonical block for one worker thread, which
 /// replays it under the candidate and keeps the counters. Import does not wait. A worker that is
 /// behind replays only the newest queued block (the others count as skipped), so it never lags
 /// the head. Nothing is written to the store.
@@ -627,7 +627,7 @@ mod tests {
         }
     }
 
-    /// #2586: a finding is explained by the first rule whose matchers all hold; the others stay
+    /// a finding is explained by the first rule whose matchers all hold; the others stay
     /// unexplained, and the summary counts both.
     #[test]
     fn rules_explain_the_findings_they_match() {
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(sum.findings[0].json()["rule"], "modexp");
     }
 
-    /// #2586: a control failure stops the live replay and sets the stopped gauge; a block that
+    /// a control failure stops the live replay and sets the stopped gauge; a block that
     /// could not be replayed is counted and the replay goes on.
     #[test]
     fn a_control_failure_stops_the_live_replay() {
@@ -698,7 +698,7 @@ mod tests {
         T.stopped.store(0, Relaxed);
     }
 
-    /// #2586: a rule that would explain everything, a repeated id, an unknown kind or key, and a
+    /// a rule that would explain everything, a repeated id, an unknown kind or key, and a
     /// block-level finding under `create` are all refused or left alone.
     #[test]
     fn bad_expectations_are_refused() {

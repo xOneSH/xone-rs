@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Run the adversarial opcode and precompile corpus: check each fixture's correctness oracle, then print cold/warm gas-normalized timings, variance, input shape, and machine/build provenance. No cross-chain speed claim is made (#483).
+Run the adversarial opcode and precompile corpus: check each fixture's correctness oracle, then print cold/warm gas-normalized timings, variance, input shape, and machine/build provenance. No cross-chain speed claim is made.
 
 Usage: xone evm opcode-perf [OPTIONS]
 

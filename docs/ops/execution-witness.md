@@ -4,7 +4,7 @@ A versioned `XEW1` witness is the parent-state and ancestor inputs a block
 touched: accounts (including XDC wide balances), storage slots, contract
 code, `BLOCKHASH` ancestors, and the env values rewards may ask for
 (masternodes, standby pool, burnt fees). The block header, parent header
-and raw transactions travel with them. Issue #467.
+and raw transactions travel with them. Issue: execution witness export.
 
 `xone evm witness export` runs a t8n-style prestate (`--input.alloc`,
 `--input.env`, `--input.txs`) and writes a JSON file (`--output`).
@@ -27,7 +27,7 @@ is not written into the node's store.
 `--witness.precompute <n>` the node makes that witness once, right after a block becomes the head, on a blocking
 worker off the RPC threads, and keeps the last `<n>` in memory. A call for a kept block (matched by number and
 hash) answers from memory; any other call executes as before. A head that moves to a lower number (a reorg)
-drops the witnesses above it. `0` (the default) is off and nothing is made or kept. Issue #2614.
+drops the witnesses above it. `0` (the default) is off and nothing is made or kept. Issue: execution witness precompute.
 
 The kept witness is the same answer, byte for byte, that a node without the flag gives for the same block of
 the same datadir (test `a_precomputed_witness_equals_the_executed_one`).
@@ -52,9 +52,19 @@ it; no unwind or prune touches them, because the restart replay of a memory-stat
 blocks again and each block finds its own row. `0` (the default) is off and writes nothing
 (test `witness_precompute_alone_stores_nothing`). Each kept witness is one more write in the work of a new head; the measurement is below.
 
+## Streaming the EIP-8025 input: `eth_subscribe("executionWitnesses")`
+
+With `--witness.precompute` on, a WebSocket or IPC client can subscribe to `executionWitnesses` (`eth_subscribe`, or `debug_subscribe` with the debug namespace). Each new canonical head
+sends one notification whose result is the `debug_getStatelessInput` hex (schema `0x1501`, Amsterdam blocks only), built from
+the witness the node just made. With the flag off the subscription is refused: `executionWitnesses needs --witness.precompute`.
+
+Each subscriber has a queue of 16 inputs. A consumer that does not keep up loses the oldest queued input, counted in
+`xone_witness_stream_evicted_total`; it can fetch the gap with `debug_getStatelessInput`. After a reorg the new head's input is
+sent and the queued inputs of the orphaned blocks are dropped. A queue the connection leaves full waits for the next head.
+
 ### Measured: `xone bench sync` with and without `--witness.keep` (2026-11-26, box, local)
 
-Release build of `6e9d46a5` plus the witness pass of `bench sync` (thin LTO off, 16 codegen units; 8 cores, one run at a
+Release build of `main` of 2026-11-26 plus the witness pass of `bench sync` (thin LTO off, 16 codegen units; 8 cores, one run at a
 time, scratch datadir deleted after each run, memory state). Data: the replay vectors of `conformance/vectors/replay`
 turned into block files (`apothem-0-1800`, `net2040-0-899`). They are small: early Apothem blocks hold few
 transactions (about 62 Mgas over 1,800 blocks), so these figures show the cost of the mechanism, not the cost on
@@ -108,3 +118,7 @@ Metrics (Prometheus, `--metrics`):
 | `xone_witness_record_seconds` | histogram: time to make the witness of one new head |
 
 A high miss count against hits means `<n>` is too small for the callers' lag.
+
+## EIP-8025 stateless input
+
+`debug_getStatelessInput(block)` returns the EIP-8025 `StatelessInput` of a block as hex, schema-prefixed SSZ (schema id `0x1501`, section "SSZ encoding" of EIP-8025). It uses the same witness as `debug_executionWitness`, plus the block, its execution requests, its block access list and the chain id. Only Ethereum rules and Amsterdam blocks are served; any other block gets a `schema mismatch` error, and a block with no witness gets `witness unavailable`. The `executionWitnesses` subscription is not implemented yet.

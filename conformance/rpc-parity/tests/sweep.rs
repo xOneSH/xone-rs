@@ -25,8 +25,8 @@ fn sweep(net: &str) -> Value {
 fn apothem_replay_window_has_no_difference_and_compares_real_rows() {
     let r = sweep("apothem");
     assert_eq!(r["summary"]["differ"], 0);
-    // calls recorded with their prestate at 9 blocks from the first rows to after Prague (#154,
-    // #158, #161, #169): overrides, access lists, the struct logger and the native tracers
+    // calls recorded with their prestate at 9 blocks from the first rows to after Prague (
+    // state and block overrides): overrides, access lists, the struct logger and the native tracers
     let eq = |name: &str| {
         r["methods"]
             .as_array()

@@ -26,7 +26,7 @@ pub struct Eip7910 {
     /// `mergeNetsplitBlock`, if the genesis declares it.
     pub merge_netsplit_block: Option<u64>,
     /// `(activation_block, genesis key)` of every declared block fork in geth order, zeros kept
-    /// (`debug_config`, #2281).
+    /// (`debug_config`).
     pub block_forks: Vec<(u64, String)>,
     /// `daoForkSupport` (geth `DAOForkSupport`): the chain takes the DAO fork at `daoForkBlock`.
     pub dao_fork_support: bool,
@@ -190,7 +190,7 @@ pub fn fork_hash(genesis: B256, updates: &[u64]) -> [u8; 4] {
 }
 
 /// EIP-2124 fork hash of the fork active at `timestamp`: the block checksums, and the time
-/// checksums not later than `timestamp` (#1506; the scheduled future forks are left out).
+/// checksums not later than `timestamp` (the scheduled future forks are left out).
 pub fn fork_hash_at(genesis: B256, info: &Eip7910, timestamp: u64) -> [u8; 4] {
     let future: Vec<u64> = info
         .time_forks

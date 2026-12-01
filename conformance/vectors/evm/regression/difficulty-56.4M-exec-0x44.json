@@ -1,6 +1,6 @@
 {
  "name": "difficulty-56.4M-exec-0x44",
- "coupling": "opcode 0x44 is DIFFICULTY before londonBlock; the program executes 0x44 and stores the result (issue #120)",
+ "coupling": "opcode 0x44 is DIFFICULTY before londonBlock; the program executes 0x44 and stores the result",
  "network": "apothem",
  "block": {
   "number": 56416952,

@@ -28,7 +28,7 @@ A block is executed on the state of its parent, in this order. The result holds 
 - The reward reads `parentState`, the state before the transactions of the checkpoint block, not the state after them (`state_processor.go:123`). A checkpoint block with transactions pays the same reward either way only by accident.
 - The first checkpoint (`n = RewardCheckpoint`) pays nothing: the hook is gated by `number > rCheckpoint` (`engine_v2_hooks.go:81`). `reward::v1::locate` would underflow there, so the executor applies the gate first.
 - Sign transactions before `TIPSigning` run in the EVM against the 0x89 contract and count in the reward only with a successful receipt (`reward.go:144`); from `TIPSigning` they count by presence (`reward.go:134`). The count reads the runner's own receipts, not the archive's.
-- An account deleted by SELFDESTRUCT or by EIP-161 takes its storage with it; recreating it in the same block writes a wipe marker in the state diff and a new account record (issue #443, ADR-011).
+- An account deleted by SELFDESTRUCT or by EIP-161 takes its storage with it; recreating it in the same block writes a wipe marker in the state diff and a new account record (ADR-011).
 - An error of the reward hook is only logged by geth (`xdpos.go:1595-1599`); the executor treats it as an error of the block, which is stricter.
 
 ## Blacklist

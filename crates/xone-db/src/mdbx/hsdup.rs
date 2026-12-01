@@ -1,15 +1,15 @@
-//! Tables kept as MDBX DUP_SORT tables behind their logical keys: `HashedStorages` (#523) and,
-//! in a database made by this version, `TrieNodes` (GAP-1224).
+//! Tables kept as MDBX DUP_SORT tables behind their logical keys: `HashedStorages` and,
+//! in a database made by this version, `TrieNodes`.
 //!
 //! `HashedStorages`: key = `keccak(address)` (32), duplicate = `keccak(slot)` (32) || stored
 //! bytes. `TrieNodes`: key = the owner prefix (`[0]` for the account trie, `[1] ++
 //! keccak(address)` for a storage trie), duplicate = the packed path (`pathpack::PACK_VER`, then
-//! 2-byte chunks of up to 3 nibbles, the last one not full: 3 to 45 bytes, #2851) || the node. The
+//! 2-byte chunks of up to 3 nibbles, the last one not full: 3 to 45 bytes) || the node. The
 //! path is prefix-free, so where it ends is read from the duplicate itself. The public `Tx` API uses
 //! the logical key (owner || sub-key) and the stored bytes as the value, in the same order, so
 //! reads, ranges, prefix scans and deletes give what the unique-key table gives. A storage row
 //! does not repeat its 33-byte owner: 3.1 GiB of a mainnet datadir. A `TrieNodes` branch of hashed
-//! children is stored as its child mask and hashes ([`pack_node`], #2851) and read back as its RLP.
+//! children is stored as its child mask and hashes ([`pack_node`]) and read back as its RLP.
 use super::{prefix_end, Table, Transaction, TransactionKind, WriteFlags, R};
 use libmdbx::{TableFlags, WriteMap, RW};
 use std::borrow::Cow;
@@ -114,10 +114,10 @@ pub(crate) fn is_dup<K: TransactionKind>(
     Ok(tx.table_flags(tb)?.contains(TableFlags::DUP_SORT))
 }
 
-/// First byte of a packed branch (#2851): never the first byte of a node RLP (a list, 0xc0 and up).
+/// First byte of a packed branch: never the first byte of a node RLP (a list, 0xc0 and up).
 const BRANCH_TAG: u8 = 0x00;
 
-/// The stored form of a `TrieNodes` node (#2851, schema 6). A branch whose 16 children are each a
+/// The stored form of a `TrieNodes` node (schema 6). A branch whose 16 children are each a
 /// 32-byte hash or empty and whose value is empty (every branch of a secure trie but one with an
 /// inline child) is `BRANCH_TAG`, the 16-bit child mask (big-endian, bit `i` = child `i`) and the
 /// hashes in child order: 3 + 32 * children bytes against 32 * children + 19 (or 20) of its RLP. Any
@@ -163,7 +163,7 @@ fn pack_branch(rlp: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The stored rows of `TrieNodes` as written (#2851): rows, rows whose stored value is a packed
+/// The stored rows of `TrieNodes` as written: rows, rows whose stored value is a packed
 /// branch, and the bytes of the stored values (the sub-key not counted). `dup` is the layout of the
 /// table: a unique-key table stores the value as it is.
 pub(crate) fn stored<K: TransactionKind>(

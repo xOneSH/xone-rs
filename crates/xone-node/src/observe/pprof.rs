@@ -1,8 +1,8 @@
-//! `--pprof` (#174): a profiling listener, loopback by default (`--pprof.addr 127.0.0.1`,
+//! `--pprof`: a profiling listener, loopback by default (`--pprof.addr 127.0.0.1`,
 //! `--pprof.port 6060`, as geth). `GET /debug/pprof/profile?seconds=N` samples the CPU of every
 //! thread for N seconds (default 30, 1 to 300) at 100 Hz and answers the `profile.proto` that
 //! `go tool pprof` reads. One profile runs at a time; another request meanwhile gets 429.
-//! `/debug/pprof/heap` (#2592) answers a pprof heap profile (in-use bytes) when the binary installs
+//! `/debug/pprof/heap` answers a pprof heap profile (in-use bytes) when the binary installs
 //! a heap profiler ([`set_heap_profiler`]: jemalloc in a `profiling` build); the first request
 //! turns sampling on and waits `seconds` (default 30) before the dump. Without one it answers 501.
 //! `--pprof.push.url` ([`PprofPusher`]) pushes a CPU profile every interval, and the heap profile
@@ -51,7 +51,7 @@ impl PprofServer {
     }
 }
 
-/// An allocator heap profiler the binary installs (#2592).
+/// An allocator heap profiler the binary installs.
 pub trait HeapProfiler: Send + Sync {
     /// Whether allocation sampling is on.
     fn active(&self) -> bool;
@@ -88,7 +88,7 @@ pub fn heap_profile(secs: u64, stop: &AtomicBool) -> Option<Result<Vec<u8>, Stri
     })())
 }
 
-/// `--pprof.push.*` (#2592): where and how often profiles are pushed.
+/// `--pprof.push.*`: where and how often profiles are pushed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushCfg {
     pub url: String,
@@ -164,7 +164,7 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Pushes a CPU profile of each interval, then the heap profile when sampling is on (#2592).
+/// Pushes a CPU profile of each interval, then the heap profile when sampling is on.
 /// A failed push is logged and the next interval runs.
 pub struct PprofPusher {
     cfg: PushCfg,
@@ -284,7 +284,7 @@ fn write_profile(file: &str, bytes: &[u8]) -> Result<(), xone_rpc::types::RpcErr
 }
 
 /// geth `debug_cpuProfile(file, nsec)`, `debug_startCPUProfile(file)` and `debug_stopCPUProfile()`
-/// (#2235) over the same sampler as `--pprof`: a `profile.proto` file `go tool pprof` reads,
+/// over the same sampler as `--pprof`: a `profile.proto` file `go tool pprof` reads,
 /// written on the node's host. Registered only where the `debug` namespace is served.
 pub fn register_rpc(reg: &mut xone_rpc::server::Registry) {
     use serde_json::Value;
@@ -351,9 +351,9 @@ pub fn register_rpc(reg: &mut xone_rpc::server::Registry) {
     });
 }
 
-/// Connections served at once (GAP-1307).
+/// Connections served at once.
 const MAX_CONNS: usize = 8;
-/// Whole time a client has to send the request head (GAP-1307).
+/// Whole time a client has to send the request head.
 const HEAD_DEADLINE: Duration = Duration::from_secs(2);
 
 fn serve_one(mut s: TcpStream, busy: &AtomicBool, stop: &AtomicBool) {
@@ -361,7 +361,7 @@ fn serve_one(mut s: TcpStream, busy: &AtomicBool, stop: &AtomicBool) {
     let deadline = std::time::Instant::now() + HEAD_DEADLINE;
     let mut buf = [0u8; 2048];
     let mut n = 0;
-    // the whole head: the Host header is checked (#1606)
+    // the whole head: the Host header is checked
     while n < buf.len() && !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
@@ -532,14 +532,14 @@ mod tests {
         assert!(get(a, "/debug/pprof/heap").0.starts_with("HTTP/1.1 501"));
         assert!(get(a, "/debug/pprof/").0.starts_with("HTTP/1.1 200"));
         assert!(get(a, "/other").0.starts_with("HTTP/1.1 404"));
-        // DNS rebinding (#1606)
+        // DNS rebinding
         assert!(get_as(a, "/debug/pprof/", "attacker.example")
             .0
             .starts_with("HTTP/1.1 403"));
         srv.stop();
     }
 
-    /// #2592: a push is a Pyroscope `/ingest` with the labelled name, the window, the
+    /// a push is a Pyroscope `/ingest` with the labelled name, the window, the
     /// `Authorization` value verbatim and the profile in the `profile` part; a non-2xx answer fails.
     #[test]
     fn push_sends_a_pyroscope_ingest() {

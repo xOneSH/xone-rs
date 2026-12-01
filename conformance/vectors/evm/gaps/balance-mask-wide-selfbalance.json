@@ -1,6 +1,6 @@
 {
  "name": "balance-mask-wide-selfbalance",
- "coupling": "SELFBALANCE (and BALANCE) must return the 256-bit mask of a wide balance; the program compares against 5 = (2^256+5) mod 2^256 and stores 1 on a match (issue #120)",
+ "coupling": "SELFBALANCE (and BALANCE) must return the 256-bit mask of a wide balance; the program compares against 5 = (2^256+5) mod 2^256 and stores 1 on a match",
  "network": "apothem",
  "block": {
   "number": 56416952,

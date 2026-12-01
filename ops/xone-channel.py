@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-channel.py (#687): resolve a release channel to one exact, recorded version.
+"""xone-channel.py: resolve a release channel to one exact, recorded version.
 
   ops/xone-channel.py list
   ops/xone-channel.py resolve --channel stable|preview [--platform linux-x86_64] [--plan FILE]

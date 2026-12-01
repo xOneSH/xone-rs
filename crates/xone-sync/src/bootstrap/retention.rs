@@ -61,11 +61,11 @@ pub enum Missing {
         floor: u64,
         pivot: u64,
     },
-    /// The state is held, but a read of the store failed while it was read (#460): the answer
+    /// The state is held, but a read of the store failed while it was read: the answer
     /// is refused rather than reported as an absent account or a zero slot.
     #[error("a read of the state store failed: {0}")]
     StorageFailure(String),
-    /// Receipts below the full floor were kept only for selected contracts (#515). A query that
+    /// Receipts below the full floor were kept only for selected contracts. A query that
     /// is not limited to those contracts, or that starts below the selective coverage, is
     /// refused: it is never answered as an empty log or receipt list.
     #[error(
@@ -332,7 +332,7 @@ impl Retention {
     }
 }
 
-/// Address-selective receipt retention (#515).
+/// Address-selective receipt retention.
 ///
 /// Blocks at or above [`Self::full_from`] still have every receipt. Blocks in
 /// `[selective_from, full_from)` keep only receipts whose logs name one of
@@ -342,16 +342,59 @@ impl Retention {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReceiptKeep {
     pub addresses: BTreeSet<Address>,
+    /// Per-address windows (`--history.retain-logs addr:distance:N|before:B`). An address
+    /// with no entry is kept for the whole pruned range, as before windows existed.
+    pub windows: BTreeMap<Address, AddrWindow>,
     /// First block that still has every receipt (the receipt history floor).
     pub full_from: u64,
     /// First block that has a selectively retained receipt, if any.
     pub selective_from: Option<u64>,
 }
 
+/// How long the receipts that name one address are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Window {
+    /// Every pruned block.
+    Full,
+    /// The latest `N` blocks at prune time.
+    Distance(u64),
+    /// Blocks from `B` on (reth's `before:B` prunes the address's receipts below `B`).
+    Before(u64),
+}
+
+/// A window and the lowest block from which this address's receipts are complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddrWindow {
+    pub window: Window,
+    pub floor: u64,
+}
+
+/// Parses `addr`, `addr:full`, `addr:distance:N` or `addr:before:B`; a list is comma-separated.
+pub fn parse_retain_logs(s: &str) -> Result<Vec<(Address, Window)>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, mode) = part.split_once(':').unwrap_or((part, "full"));
+        let addr: Address = a.parse().map_err(|_| format!("not an address: {a}"))?;
+        let num = |n: &str| {
+            n.parse::<u64>()
+                .map_err(|_| format!("bad block count in {part}"))
+        };
+        let w = match mode.split_once(':') {
+            None if mode == "full" => Window::Full,
+            Some(("distance", n)) => Window::Distance(num(n)?),
+            Some(("before", n)) => Window::Before(num(n)?),
+            _ => return Err(format!("mode must be full, distance:N or before:B: {part}")),
+        };
+        out.push((addr, w));
+    }
+    Ok(out)
+}
+
 impl ReceiptKeep {
     pub fn new(addresses: BTreeSet<Address>, full_from: u64) -> Self {
         Self {
             addresses,
+            windows: BTreeMap::new(),
             full_from,
             selective_from: None,
         }
@@ -380,7 +423,10 @@ impl ReceiptKeep {
         }
         let covered = self.selective_from.unwrap_or(self.full_from);
         let limited = !filter.is_empty() && filter.iter().all(|a| self.addresses.contains(a));
-        if !limited || start < covered {
+        let in_window = filter
+            .iter()
+            .all(|a| self.windows.get(a).is_none_or(|w| start >= w.floor));
+        if !limited || start < covered || !in_window {
             return Err(Missing::IncompleteReceipts {
                 block: start,
                 full_from: self.full_from,
@@ -392,10 +438,26 @@ impl ReceiptKeep {
 
     /// Whether a decoded receipt should be kept when the block falls below the full floor.
     pub fn keep_logs(&self, log_addrs: impl IntoIterator<Item = Address>) -> bool {
-        if self.addresses.is_empty() {
-            return false;
+        self.keep_logs_at(0, log_addrs)
+    }
+
+    /// [`Self::keep_logs`] for block `n`: an address with a window keeps only from its floor.
+    pub fn keep_logs_at(&self, n: u64, log_addrs: impl IntoIterator<Item = Address>) -> bool {
+        log_addrs.into_iter().any(|a| {
+            self.addresses.contains(&a) && self.windows.get(&a).is_none_or(|w| n >= w.floor)
+        })
+    }
+
+    /// Raise the windowed floors for a prune pass at `head`. Floors only rise.
+    pub fn apply_head(&mut self, head: u64) {
+        for w in self.windows.values_mut() {
+            let want = match w.window {
+                Window::Full => 0,
+                Window::Distance(n) => head.saturating_add(1).saturating_sub(n),
+                Window::Before(b) => b,
+            };
+            w.floor = w.floor.max(want);
         }
-        log_addrs.into_iter().any(|a| self.addresses.contains(&a))
     }
 }
 
@@ -440,6 +502,31 @@ mod receipt_keep_tests {
             k.allow_logs(10, 50, &[addr(1)], 0),
             Err(Missing::IncompleteReceipts { block: 10, .. })
         ));
+    }
+
+    #[test]
+    fn windows_parse_and_gate_queries() {
+        let a = "0x0101010101010101010101010101010101010101";
+        let l = parse_retain_logs(&format!("{a},{a}:full, {a}:distance:5,{a}:before:9")).unwrap();
+        assert_eq!(l[0].1, Window::Full);
+        assert_eq!(l[2].1, Window::Distance(5));
+        assert_eq!(l[3].1, Window::Before(9));
+        assert!(parse_retain_logs(&format!("{a}:later:1")).is_err());
+        let mut k = ReceiptKeep::new(BTreeSet::from([addr(1), addr(2)]), 100);
+        k.selective_from = Some(10);
+        k.windows.insert(
+            addr(1),
+            AddrWindow {
+                window: Window::Before(60),
+                floor: 0,
+            },
+        );
+        k.apply_head(500);
+        assert!(k.keep_logs_at(60, [addr(1)]) && !k.keep_logs_at(59, [addr(1)]));
+        assert!(k.keep_logs_at(11, [addr(2)]));
+        k.allow_logs(60, 99, &[addr(1)], 0).unwrap();
+        assert!(k.allow_logs(59, 99, &[addr(1)], 0).is_err());
+        k.allow_logs(11, 99, &[addr(2)], 0).unwrap();
     }
 
     #[test]

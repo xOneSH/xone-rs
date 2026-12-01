@@ -1,6 +1,6 @@
 name: fuzz
 
-# Nightly cargo-fuzz run of every target in fuzz/ (#2082). Runs the same script as a local check:
+# Nightly cargo-fuzz run of every target in fuzz/. Runs the same script as a local check:
 #   ci/fuzz-nightly.sh [seconds-per-target]
 on:
   schedule:

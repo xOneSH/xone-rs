@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Proves every R3 rule check fires on its fixture and that the real rule crates pass.
 # Lint tables: `[lints] workspace = true`, or own tables with every workspace lint at its level (ci/lints-ok.py, failing fixtures in
-# ci/tests/test_lints_ok.py); only unsafe_code may drop from forbid to deny (xone-executor, #863).
+# ci/tests/test_lints_ok.py); only unsafe_code may drop from forbid to deny (xone-executor).
 # Each ci/fixtures/<rule>/lib.rs starts with `// expect: <text>`; the fixture must
 # fail `cargo clippy -D warnings` and the failure output must contain <text>.
 set -euo pipefail
@@ -12,7 +12,7 @@ fail=0
 echo "== clippy.toml copies equal ci/rule2.clippy.toml"
 for c in "${RULE_CRATES[@]}"; do
   cmp -s ci/rule2.clippy.toml "crates/$c/clippy.toml" || { echo "DRIFT: crates/$c/clippy.toml"; fail=1; }
-  # `[lints] workspace = true`, or own tables that carry every workspace lint at its level (ci/lints-ok.py; xone-executor, #863)
+  # `[lints] workspace = true`, or own tables that carry every workspace lint at its level (ci/lints-ok.py; xone-executor)
   if ! why=$(python3 -I ci/lints-ok.py "crates/$c/Cargo.toml" Cargo.toml); then echo "LINTS $c: $why"; fail=1; fi
 done
 

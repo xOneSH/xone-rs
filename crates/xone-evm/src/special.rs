@@ -25,7 +25,7 @@ pub struct Receipt {
     pub logs: Vec<Log>,
     pub bloom: Bloom,
     /// Intermediate state root after this transaction (pre-Byzantium). When
-    /// set, it is the first receipt field instead of the status flag (#1350).
+    /// set, it is the first receipt field instead of the status flag.
     pub post_state: Option<B256>,
     /// EIP-8141 (Bogota): a frame transaction's receipt, `rlp([cumulativeGasUsed, payer,
     /// frameReceipts])` behind type 6, with no status and no bloom. `logs` and `bloom` then hold
@@ -93,7 +93,7 @@ impl Receipt {
     /// The bytes a receipt trie holds (geth `Receipt.MarshalBinary`):
     /// `rlp([status or postState, cumulativeGasUsed, bloom, logs])`, behind the
     /// type byte for a typed receipt. Before Byzantium the first field is the
-    /// intermediate state root (#1350).
+    /// intermediate state root.
     pub fn encode(&self) -> Vec<u8> {
         if let Some(f) = &self.frame {
             let payload_length =

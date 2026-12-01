@@ -1,4 +1,4 @@
-//! The `parity_*` reads Nethermind and Erigon still serve (#2237): `parity_getBlockReceipts`,
+//! The `parity_*` reads Nethermind and Erigon still serve: `parity_getBlockReceipts`,
 //! `parity_listStorageKeys`, `parity_pendingTransactions`, `parity_netPeers` and `parity_enode`.
 //! The engine-signer methods are not served: this node holds no RPC keys. Served only when the API
 //! list names `parity`.

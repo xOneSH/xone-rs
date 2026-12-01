@@ -1,4 +1,4 @@
-//! An operator-selected PID file (#1218): written atomically at start, removed only by the
+//! An operator-selected PID file: written atomically at start, removed only by the
 //! process that created it on a clean stop, and left behind after a crash.
 
 use std::fs::{self, OpenOptions};
@@ -50,7 +50,7 @@ impl PidFile {
         }
         let pid = current_pid();
         let tmp = tmp_path(path);
-        // GAP-1339: remove whatever is at the temp name (a link itself, not its target), then
+        // remove whatever is at the temp name (a link itself, not its target), then
         // create it only if nothing is there, so the open never follows a link placed in between.
         match fs::remove_file(&tmp) {
             Ok(()) => {}
@@ -164,7 +164,7 @@ mod tests {
         assert!(!p.exists(), "clean stop removes the file");
     }
 
-    /// GAP-1339: a link at the temp name is removed, not written through.
+    /// a link at the temp name is removed, not written through.
     #[test]
     fn audit_gap1339_a_link_at_the_temp_name_is_not_followed() {
         let d = dir();

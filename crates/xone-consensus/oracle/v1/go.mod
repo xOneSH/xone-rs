@@ -1,4 +1,4 @@
-module github.com/XDCIndia/xOne/crates/xone-consensus/oracle/v1
+module github.com/xOneSH/xone-rs/crates/xone-consensus/oracle/v1
 
 go 1.25.0
 

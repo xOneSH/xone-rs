@@ -1,4 +1,4 @@
-//! Load a Nethermind `engine.XDPoSSubnet` chainspec (#2389).
+//! Load a Nethermind `engine.XDPoSSubnet` chainspec.
 //!
 //! The public example (chain id 63473) is in Nethermind.Xdc/README.md at
 //! `eeea280167c1`. This module translates that file into the official geth-style

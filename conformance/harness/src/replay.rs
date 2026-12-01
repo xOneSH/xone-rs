@@ -182,7 +182,7 @@ fn save(
     let (number, hash) = p.head();
     let flat = p.flat();
     let accounts: Vec<_> = flat.accounts().collect();
-    // A key written by hash only has no address or slot key to save (#251): such a checkpoint
+    // A key written by hash only has no address or slot key to save: such a checkpoint
     // would load as another state. Refuse it.
     let unnamed_accounts = flat.hashed_accounts().count() - accounts.len();
     let unnamed_slots: usize = flat
@@ -474,7 +474,7 @@ pub fn run_from(
             return Err("the checkpoint is of another chain than the cache".into());
         }
         let f = flat_of(&c);
-        // The loaded state must be the state of the checkpoint block (#251): a dropped or
+        // The loaded state must be the state of the checkpoint block: a dropped or
         // misread field shows here, not as a mismatch at the next block.
         let (root, want) = (flat_root(&f), at(c.number)?.header.state_root);
         if root != want {
@@ -721,7 +721,7 @@ mod ckpt_tests {
     use super::*;
     use alloy_primitives::address;
 
-    /// #251: accounts and slots a block creates are written by hash; the checkpoint still names
+    /// accounts and slots a block creates are written by hash; the checkpoint still names
     /// them, and the loaded state has the root of the saved one.
     #[test]
     fn a_checkpoint_loads_as_the_state_it_saved() {

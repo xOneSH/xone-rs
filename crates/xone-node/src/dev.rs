@@ -1,4 +1,4 @@
-//! `--dev` (GAP-0015): a one-validator private XDPoS chain made at start, for dapp development.
+//! `--dev`: a one-validator private XDPoS chain made at start, for dapp development.
 //!
 //! The chain is the pinned devnet genesis (`genesis/devnet.json`) and its fork table row, with chain id
 //! [`CHAIN_ID`], ONE masternode (a key made in memory at start, never written) in the V1 checkpoint list and
@@ -31,7 +31,7 @@ pub const DEV_MNEMONIC: &str = "test test test test test test test test test tes
 /// The most funded accounts `--dev.accounts` takes.
 pub const MAX_DEV_ACCOUNTS: u32 = 1000;
 
-/// The funded accounts of a dev chain (#544): `count` accounts of `mnemonic` at
+/// The funded accounts of a dev chain: `count` accounts of `mnemonic` at
 /// `m/44'/60'/0'/0/i` (BIP-39 seed, BIP-32 path, as Hardhat and Anvil), each with `balance` wei.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Funding {
@@ -171,7 +171,7 @@ pub fn chain(validator: Address, period: u64) -> Result<(String, String), String
     chain_with(&[validator], period, CHAIN_ID)
 }
 
-/// [`chain`] with `funded` accounts and balances instead of the one developer account (#544).
+/// [`chain`] with `funded` accounts and balances instead of the one developer account.
 pub fn chain_funded(
     validator: Address,
     period: u64,
@@ -187,7 +187,7 @@ pub fn chain_funded(
     )
 }
 
-/// Bounds of a `--dev.alloc` fixture (#732), checked before anything is allocated or written.
+/// Bounds of a `--dev.alloc` fixture, checked before anything is allocated or written.
 pub const FIXTURE_MAX_BYTES: u64 = 4 << 20;
 pub const FIXTURE_MAX_ACCOUNTS: usize = 1000;
 pub const FIXTURE_MAX_CODE: usize = 49_152;
@@ -315,7 +315,7 @@ impl Fixture {
     }
 }
 
-/// [`chain_funded`] plus a `--dev.alloc` fixture (#732).
+/// [`chain_funded`] plus a `--dev.alloc` fixture.
 pub fn chain_fixture(
     validator: Address,
     period: u64,
@@ -333,7 +333,7 @@ pub fn chain_fixture(
     )
 }
 
-/// [`chain`] for a private network (issue #223): `validators` are the masternodes, in order, in the
+/// [`chain`] for a private network: `validators` are the masternodes, in order, in the
 /// V1 checkpoint list (`extraData`) and the candidate list of the 0x88 contract (each its own owner,
 /// 10,000,000 XDC cap), as `ops/devnet/gen.py` lays out one. The same inputs give the same bytes.
 pub fn chain_with(
@@ -351,7 +351,7 @@ pub fn chain_with(
     )
 }
 
-/// [`chain_with`] with the accounts of `state` added to the genesis alloc (#2587 shadow fork). The
+/// [`chain_with`] with the accounts of `state` added to the genesis alloc (shadow fork). The
 /// accounts must not be a protocol contract of the devnet genesis, a validator or the funded dev
 /// account ([`shadow_reserved`] lists them).
 pub fn chain_with_state(
@@ -389,7 +389,7 @@ pub const HARDFORKS: [&str; 7] = [
 ];
 
 /// Rewrites the EVM fork rows of the devnet row `n` so the fork `name` and every older EVM fork
-/// start at block 0 (Prague and Osaka: block 1) and every later one is off (#2599). The XDPoS object and the XDC `tip*` rows
+/// start at block 0 (Prague and Osaka: block 1) and every later one is off. The XDPoS object and the XDC `tip*` rows
 /// are not touched. `t` is the whole fork table (the network names read their row from it).
 fn set_hardfork(n: &mut Value, t: &Value, name: &str) -> Result<(), String> {
     const EVM: [&str; 5] = ["istanbul", "shanghai", "cancun", "prague", "osaka"];
@@ -518,15 +518,15 @@ pub enum DevError {
 pub struct Started {
     pub key: LocalSigner,
     pub banner: String,
-    /// The datadir `prepare` created itself (no `--datadir`, #700): the caller removes it when
+    /// The datadir `prepare` created itself (no `--datadir`): the caller removes it when
     /// the node stops. `None` for an operator's datadir, which is never removed.
     pub owned: Option<std::path::PathBuf>,
-    /// The fixture part of the connection file (#703): chain, validator and funded accounts.
+    /// The fixture part of the connection file: chain, validator and funded accounts.
     pub connection: Value,
 }
 
 /// A fresh, unused temporary datadir: process id plus a clock and counter suffix, so a reused
-/// process id never meets an old session's directory (#700).
+/// process id never meets an old session's directory.
 fn fresh_temp_datadir() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -569,7 +569,7 @@ pub fn prepare(cfg: &mut Config, datadir_given: bool) -> Result<Started, DevErro
         cfg.datadir = fresh_temp_datadir();
     }
     let dd = cfg.datadir.clone();
-    // a datadir with chain data resumes only a seeded dev chain that already has its genesis files (#670):
+    // a datadir with chain data resumes only a seeded dev chain that already has its genesis files:
     // the same seed gives the same validator, so the chain and its safety record continue
     let used = std::fs::read_dir(&dd).is_ok_and(|mut d| d.next().is_some());
     let resume = used && cfg.dev.seed.is_some() && dd.join("dev/genesis.json").is_file();
@@ -623,7 +623,7 @@ fn prepare_in(
     .map_err(|e| other(&e))?;
     let dir = dd.join("dev");
     if resume {
-        // an incompatible fixture is refused before anything is written (#670)
+        // an incompatible fixture is refused before anything is written
         for (name, now) in [("genesis.json", &genesis), ("forks.json", &table)] {
             if std::fs::read_to_string(dir.join(name)).ok().as_ref() != Some(now) {
                 return Err(DevError::OtherFixture(dd.display().to_string(), name));
@@ -745,7 +745,7 @@ fn is_public(f: &Funding) -> bool {
     f.mnemonic.split_whitespace().collect::<Vec<_>>().join(" ") == DEV_MNEMONIC
 }
 
-/// Writes the connection file (#703) at `path`: the fixture from [`Started::connection`] plus the
+/// Writes the connection file at `path`: the fixture from [`Started::connection`] plus the
 /// genesis hash and the endpoints the services bound. Mode 0600 (it may hold test keys), written
 /// to a temp file and renamed, so a reader never sees half a file.
 pub fn write_connection(
@@ -770,7 +770,7 @@ pub fn write_connection(
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
     let tmp = std::path::PathBuf::from(name);
-    // GAP-1339: a file already at the temp name keeps its own mode and owner, and a link there
+    // a file already at the temp name keeps its own mode and owner, and a link there
     // is followed; remove it, then create a new 0600 file only if nothing is there.
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
@@ -824,7 +824,7 @@ fn funded_lines(f: &Funding, accounts: &[(Address, B256)]) -> String {
 mod tests {
     use super::*;
 
-    /// GAP-1339: an existing file or link at the temp name is replaced by a new 0600 file; the
+    /// an existing file or link at the temp name is replaced by a new 0600 file; the
     /// link target is not written.
     #[cfg(unix)]
     #[test]
@@ -848,7 +848,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #703: the file names the real endpoint, carries keys only for the public mnemonic, is
+    /// the file names the real endpoint, carries keys only for the public mnemonic, is
     /// private to the user, and the option is refused without --dev.
     #[test]
     fn connection_file_has_endpoints_and_is_private() {
@@ -910,7 +910,7 @@ mod tests {
         assert!(v["alloc"]["f39fd6e51aad88f6f4ce6ab8827279cfffb92266"]["balance"].is_string());
     }
 
-    /// #2599: the rules of the dev chain follow `--dev.hardfork` from block 0 (default: mainnet).
+    /// the rules of the dev chain follow `--dev.hardfork` from block 0 (default: mainnet).
     #[test]
     fn hardfork_sets_the_evm_rules_from_block_zero() {
         let me = Address::repeat_byte(0x42);
@@ -992,7 +992,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #544: the test mnemonic gives the Hardhat accounts; the same mnemonic and count give the same
+    /// the test mnemonic gives the Hardhat accounts; the same mnemonic and count give the same
     /// genesis; the count sets exactly which accounts are funded.
     #[test]
     fn mnemonic_accounts_are_reproducible_and_counted() {
@@ -1117,7 +1117,7 @@ mod owned_dir_tests {
         let _ = std::fs::remove_dir_all(&given);
     }
 
-    /// #732: a fixture is canonical (same accounts, same genesis), lands in the alloc, and bad,
+    /// a fixture is canonical (same accounts, same genesis), lands in the alloc, and bad,
     /// oversized or protocol-replacing fixtures are refused whole.
     #[test]
     fn fixture_alloc_is_canonical_bounded_and_guarded() {

@@ -308,7 +308,7 @@ fn tier_reward_floats_equal_the_oracle() {
     }
 }
 
-/// #2439: `tier_reward` against Go's own `big.Float` product on 613 values, including subnormals,
+/// `tier_reward` against Go's own `big.Float` product on 613 values, including subnormals,
 /// values below one wei and mantissas at the rounding boundary
 /// (`conformance/vectors/reward/tier_reward_bits.json`, written by `tiergen/main.go`).
 #[test]

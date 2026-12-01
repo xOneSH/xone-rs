@@ -15,6 +15,18 @@ pub fn warmup() {
     let _ = c_kzg::ethereum_kzg_settings(PRECOMPUTE);
 }
 
+/// [`warmup`] on its own thread, for node start under Ethereum rules. Loading the trusted setup
+/// takes about 2.5 s of one core (more on a loaded host); without this the first blob transaction
+/// pays it inside its `eth_sendRawTransaction` call, which can exceed a 5 s client timeout (Hive
+/// rpc-compat `send-blob-tx`). A check that arrives during the load waits for it to finish.
+pub fn warmup_in_background() -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("kzg-setup".into())
+        .spawn(warmup)
+        .map_err(|e| eprintln!("kzg: trusted setup loads on first use: {e}"))
+        .ok()
+}
+
 const VERSIONED_HASH_VERSION_KZG: u8 = 0x01;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -155,7 +167,7 @@ pub fn verify_cells(
 pub enum CellOrder {
     /// All requested cells of blob 0, then of blob 1, ... (geth `GetBlobCells`).
     BlobMajor,
-    /// Cell index 0 of every blob, then index 1, ... (seen from mainnet eth/72 peers, #1505).
+    /// Cell index 0 of every blob, then index 1, ... (seen from mainnet eth/72 peers).
     IndexMajor,
 }
 
@@ -214,6 +226,40 @@ pub fn versioned_hash(commitment: &[u8]) -> B256 {
 mod tests {
     use super::*;
     use c_kzg::{Blob, BYTES_PER_BLOB};
+
+    #[test]
+    fn background_warmup_loads_the_setup_used_by_checks() {
+        let h = warmup_in_background().expect("spawn");
+        h.join().expect("warmup thread");
+        let t = std::time::Instant::now();
+        let _ = c_kzg::ethereum_kzg_settings(PRECOMPUTE);
+        assert!(t.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_check_during_the_background_load_waits_and_gets_the_same_result() {
+        // a blob check that starts while the warm-up thread is still loading must block on the
+        // same OnceLock and then verify normally, not see a half-built setup or fail
+        let h = warmup_in_background().expect("spawn");
+        let checks: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let blob = Blob::new([0u8; BYTES_PER_BLOB]);
+                    let s = c_kzg::ethereum_kzg_settings(PRECOMPUTE);
+                    let c = s.blob_to_kzg_commitment(&blob).expect("commit");
+                    let p = s
+                        .compute_blob_kzg_proof(&blob, &c.to_bytes())
+                        .expect("prove");
+                    s.verify_blob_kzg_proof(&blob, &c.to_bytes(), &p.to_bytes())
+                        .expect("verify")
+                })
+            })
+            .collect();
+        h.join().expect("warmup thread");
+        for c in checks {
+            assert!(c.join().expect("check thread"));
+        }
+    }
 
     #[test]
     fn version_1_sidecar_cell_proofs_verify() {

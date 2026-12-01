@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit (#1199). Plaintext is allowed only on loopback.
+Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit. Plaintext is allowed only on loopback.
 
 Usage: xone snapshot serve [OPTIONS] --in <file> --listen <addr> --token-file <file> --chain-id <id> --anchor <n=0xhash> --state-root <0xhash>
 

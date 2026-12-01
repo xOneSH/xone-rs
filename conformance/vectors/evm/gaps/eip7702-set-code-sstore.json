@@ -1,6 +1,6 @@
 {
  "name": "eip7702-set-code-sstore",
- "coupling": "a type-4 transaction sets the authority's code to the 7702 designator and the call runs the target program (issue 120)",
+ "coupling": "a type-4 transaction sets the authority's code to the 7702 designator and the call runs the target program",
  "network": "net2040",
  "block": {
   "number": 18000,

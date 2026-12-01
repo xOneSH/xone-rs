@@ -1,4 +1,4 @@
-//! #2297: transactions submitted through the node's own RPC are tracked, written to a journal and
+//! transactions submitted through the node's own RPC are tracked, written to a journal and
 //! offered again on each new head until their nonce is spent (geth `core/txpool/locals`). The
 //! senders named by `--txpool.locals` also pass under the price floor and are not evicted for
 //! price ([`xone_builder::txpool::locals`]). `--txpool.nolocals` leaves all of it off.
@@ -45,7 +45,7 @@ impl PoolShared {
         });
     }
 
-    /// #2309 `--txpool.priority-senders`.
+    /// `--txpool.priority-senders`.
     pub fn set_priority(&self, senders: impl IntoIterator<Item = Address>) {
         self.lock().pool.set_priority(senders);
     }

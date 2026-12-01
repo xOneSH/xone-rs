@@ -4,7 +4,7 @@
 //! Only the target and the block number decide. There is no check of the sender, the gas price or
 //! the calldata here: that a sign transaction comes from a masternode, costs nothing and carries
 //! 68 bytes of `sign(uint256,bytes32)` is txpool admission (`core/txpool/legacypool/legacypool.go:
-//! hasKnownSpecialCalldata`, XB-16) and the reward count (`consensus/XDPoS/reward.go:56`, XB-10).
+//! hasKnownSpecialCalldata`) and the reward count (`consensus/XDPoS/reward.go:56`).
 //! A sign transaction in a block is applied whatever its sender and calldata.
 
 use crate::spec::XdcRules;
@@ -33,7 +33,7 @@ pub enum Route {
     /// To 0x90: runs in the EVM like any call, but is a special transaction (no fee floor, no fee
     /// credit, see [`is_special_tx`]).
     RandomizeTx,
-    /// To 0x91 to 0x94 inside the `TIPXDCX` receiver window (ADR-009, issue 23: xOne routes them as
+    /// To 0x91 to 0x94 inside the `TIPXDCX` receiver window (ADR-009: xOne routes them as
     /// geth-XDC does and runs no XDCx engine): no EVM, no gas, no nonce bump
     /// ([`crate::special::apply_empty_tx`]).
     XdcxEmpty,

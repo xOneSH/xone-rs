@@ -1,4 +1,4 @@
-//! Packed TrieNodes path keys (#510, #2851): variable length, in an order that matches
+//! Packed TrieNodes path keys: variable length, in an order that matches
 //! nibble-path traversal order (a path sorts before every path below it, then its siblings by
 //! nibble), and prefix-free, so a path is found at the start of an MDBX duplicate without a
 //! length field.

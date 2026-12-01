@@ -1,4 +1,4 @@
-//! The staged pipeline (XB-14): headers, bodies, senders, execution, finish. One durable
+//! The staged pipeline: headers, bodies, senders, execution, finish. One durable
 //! checkpoint per stage lives in the [`Store`] and is written in one transaction with the rows the
 //! stage produced (ADR-005 S5, S6). Every stage starts at its own checkpoint, so a restart repeats
 //! at most the batch that was in flight. Specification: `spec/sync/stages.md`.
@@ -57,7 +57,7 @@ impl Default for Limits {
     }
 }
 
-/// Run one production stage over whatever `src` still has above its checkpoint (#851).
+/// Run one production stage over whatever `src` still has above its checkpoint.
 pub fn run_one<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck>(
     stage: Stage,
     chain: &Chain<S, E, H>,
@@ -125,7 +125,7 @@ pub enum SyncError {
     /// The source could not serve a block the stage needs (a typed stall, not a wait).
     #[error("no {stage:?} data for block {number} from the source")]
     Stall { stage: Stage, number: u64 },
-    /// The source returned more bodies than headers asked (#1611): refused before anything is stored.
+    /// The source returned more bodies than headers asked: refused before anything is stored.
     #[error("block {number}: asked {asked} bodies, the source returned {got}")]
     TooManyBodies {
         number: u64,

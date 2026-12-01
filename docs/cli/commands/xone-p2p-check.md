@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Probe the given peers once each and say why each is or is not usable: bad enode, unresolved name, port refused or unreachable, handshake failed, incompatible protocol, or ok (#660). Only the listed peers are dialled; nothing is written. Exit 0 when at least one peer is ok.
+Probe the given peers once each and say why each is or is not usable: bad enode, unresolved name, port refused or unreachable, handshake failed, incompatible protocol, or ok. Only the listed peers are dialled; nothing is written. Exit 0 when at least one peer is ok.
 
 Usage: xone p2p check [OPTIONS] [enode]...
 

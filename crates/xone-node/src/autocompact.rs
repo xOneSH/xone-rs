@@ -1,4 +1,4 @@
-//! Opt-in automatic compaction after a safe checkpoint (#1202).
+//! Opt-in automatic compaction after a safe checkpoint.
 //! A live node never replaces an open database; due work runs at the next start,
 //! or in the foreground with `xone db compact`.
 
@@ -56,7 +56,7 @@ pub fn take_work(store: &Path) -> bool {
     true
 }
 
-/// Present from just before the first swap rename until after the second (#1569): the compacted
+/// Present from just before the first swap rename until after the second: the compacted
 /// copy is complete while it exists.
 const SWAP_MARKER: &str = "compact-swap";
 
@@ -66,7 +66,7 @@ fn sync_dir(dir: &Path) {
     }
 }
 
-/// Finishes or undoes a swap that a stop interrupted (#1569). With no `chain.mdbx`: a complete
+/// Finishes or undoes a swap that a stop interrupted. With no `chain.mdbx`: a complete
 /// compacted copy (marker present) is put in place, else the previous database is put back. A
 /// stale marker next to a `chain.mdbx` is removed. Nothing is deleted.
 pub fn repair(store: &Path) -> Result<Option<String>, String> {
@@ -153,7 +153,7 @@ pub fn maybe_at_start(
     enabled: bool,
     interval_secs: u64,
 ) -> Result<Option<String>, String> {
-    // repair runs on every start, autocompact on or off (#1569)
+    // repair runs on every start, autocompact on or off
     let repaired = repair(store)?;
     if !enabled {
         return Ok(repaired);
@@ -187,7 +187,7 @@ mod tests {
         p
     }
 
-    /// #1569: each interrupted swap state is repaired without deleting a database.
+    /// each interrupted swap state is repaired without deleting a database.
     #[test]
     fn an_interrupted_swap_is_repaired() {
         let mk = |d: &Path, name: &str, tag: &str| {

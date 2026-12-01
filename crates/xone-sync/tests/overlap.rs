@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::as_conversions)] // test code
-//! #2051: an import run that executes and roots each block over the head plus the block whose commit is
+//! an import run that executes and roots each block over the head plus the block whose commit is
 //! in flight (`Chain::set_overlap`) ends on the same blocks, roots and head as the sequential import, on
 //! an MDBX store with memory state and the real executor (Apothem 0 to 1,800, the replay vectors), and
 //! none of the overlapped blocks runs again on the sequential path.
@@ -86,7 +86,7 @@ fn an_overlapped_run_ends_on_the_sequential_head_with_no_fallback() {
     overlapped_run(false);
 }
 
-/// The same on the disk state (#2051): the next block reads the committed tables behind the caches plus the
+/// The same on the disk state: the next block reads the committed tables behind the caches plus the
 /// diff of the block in flight, and the trie rows are collected before the rows are built.
 #[test]
 fn an_overlapped_run_on_the_disk_state_ends_on_the_sequential_head() {
@@ -153,7 +153,7 @@ fn overlapped_run(disk: bool) {
     let _ = std::fs::remove_dir_all(d2);
 }
 
-/// #2051: on the disk state the view of the head plus the diff of a block whose commit is in flight reads
+/// on the disk state the view of the head plus the diff of a block whose commit is in flight reads
 /// what the block's own post-state reads, and roots to the block's state root, while the tables still hold
 /// the head.
 #[test]
@@ -205,7 +205,7 @@ fn a_disk_view_over_an_in_flight_diff_reads_and_roots_the_child() {
     let _ = std::fs::remove_dir_all(d2);
 }
 
-/// #2356: a forkchoice reports `safe`/`finalized` only once on disk. Payloads answer VALID from memory,
+/// a forkchoice reports `safe`/`finalized` only once on disk. Payloads answer VALID from memory,
 /// their forkchoice commits them under a deferred group commit; the durable guard syncs before the
 /// report, also when the block's commit is still in flight.
 #[test]
@@ -262,7 +262,7 @@ fn a_forkchoice_reports_safe_and_finalized_only_once_on_disk() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #2852: on the disk state a block that changes a contract's slots leaves its `HashedAccounts`
+/// on the disk state a block that changes a contract's slots leaves its `HashedAccounts`
 /// row (and the flat cache) with the storage root of the account trie leaf, not the root before
 /// the block.
 #[test]
@@ -313,7 +313,7 @@ fn the_disk_state_account_row_holds_the_trie_storage_root() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #2852: an unwind puts back the account rows of a block's slot changes, so the rows below the
+/// an unwind puts back the account rows of a block's slot changes, so the rows below the
 /// head again hold the storage roots of that block's account trie.
 #[test]
 fn an_unwind_restores_the_trie_storage_root_of_the_account_row() {

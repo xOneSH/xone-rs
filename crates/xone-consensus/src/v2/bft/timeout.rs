@@ -99,8 +99,8 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
 }
 
 /// The round timer expired (geth `OnCountdownTimeout`). A validator signs and sends the timeout of the
-/// current round, counts it, and every `TimeoutSyncThreshold` timeouts sends its SyncInfo
-/// (xOneGo #623). The timer restarts whether or not anything was sent (`countdown.go:139-145`).
+/// current round, counts it, and every `TimeoutSyncThreshold` timeouts sends its SyncInfo.
+/// The timer restarts whether or not anything was sent (`countdown.go:139-145`).
 pub(super) fn on_timer<S: Scheme, C: Chain>(
     m: &mut Bft<S>,
     c: &C,

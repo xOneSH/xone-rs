@@ -40,6 +40,6 @@ The count is the number of distinct recovered addresses.
 
 ## Not covered
 
-- The walk back to an earlier epoch when the TC's round is before the epoch of the current head (`getTCEpochInfo`, `timeout.go:334-370`) needs a lookup of epochs by number; the driver (XB-15) supplies the masternodes of that epoch to `TcContext`.
-- `VerifySyncInfoMessage` returns early when the SyncInfo is not newer than the local state (`utils.go:683-693`); that is local state of the voting engine (XB-15).
+- The walk back to an earlier epoch when the TC's round is before the epoch of the current head (`getTCEpochInfo`, `timeout.go:334-370`) needs a lookup of epochs by number; the driver supplies the masternodes of that epoch to `TcContext`.
+- `VerifySyncInfoMessage` returns early when the SyncInfo is not newer than the local state (`utils.go:683-693`); that is local state of the voting engine.
 - The signature-count cap of peer messages (`maxPeerSigCap`, `utils.go:696`) belongs to message intake.

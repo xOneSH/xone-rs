@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-test-alert.sh (#661): send one synthetic alert through Alertmanager and report whether the
+# xone-test-alert.sh: send one synthetic alert through Alertmanager and report whether the
 # configured receiver accepted it. The receiver's URL or credentials are never printed: on a
 # failure, read `docker compose logs alertmanager` yourself.
 #   ops/alertmanager/xone-test-alert.sh [--alertmanager http://127.0.0.1:9093] [--wait 60]

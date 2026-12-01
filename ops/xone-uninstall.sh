@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-uninstall.sh (#635): remove the xone software this repository's helpers installed, and
+# xone-uninstall.sh: remove the xone software this repository's helpers installed, and
 # keep every chain, key and safety file.
 #
 #   ops/xone-uninstall.sh            # plan: what would be removed and what is kept

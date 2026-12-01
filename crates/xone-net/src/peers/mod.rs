@@ -57,8 +57,8 @@ pub struct Config {
     /// Head and TD we put in our Status (TD only ranks us on the other side).
     pub head: B256,
     pub td: U256,
-    /// eth versions we offer, best first. Default: 101, 100, then public 72–66
-    /// (#1349). `[100]` is for talking to (or testing against) a legacy-only peer.
+    /// eth versions we offer, best first. Default: 101, 100, then public 72–66.
+    /// `[100]` is for talking to (or testing against) a legacy-only peer.
     pub versions: Vec<u64>,
     /// Capabilities offered next to eth. Default: all of [`Sub::ALL`] (every node serves snap/1
     /// and xpre/1 from its retained state window).
@@ -66,12 +66,12 @@ pub struct Config {
     /// ADR-007 section 8: 50.
     pub max_peers: usize,
     /// Slots kept for peers we dial: ordinary inbound peers take at most
-    /// `max_peers - max_peers / dial_ratio` (geth `DialRatio`, 3); 0 keeps none (#476).
+    /// `max_peers - max_peers / dial_ratio` (geth `DialRatio`, 3); 0 keeps none.
     pub dial_ratio: usize,
     /// Ordinary inbound sessions one public prefix (IPv4 /24, IPv6 /48) may hold; 0 is no cap
-    /// (#1585, `--p2p.inbound-per-prefix`).
+    /// (`--p2p.inbound-per-prefix`).
     pub max_inbound_per_prefix: usize,
-    /// #2334 `--p2p.outbound-per-group`: ordinary outbound sessions one group (ASN with
+    /// `--p2p.outbound-per-group`: ordinary outbound sessions one group (ASN with
     /// [`Self::asmap`], else IPv4 /24 or IPv6 /48) may hold; 0 is no cap. Static and trusted
     /// peers are exempt.
     pub max_outbound_per_group: usize,
@@ -86,7 +86,7 @@ pub struct Config {
     pub write_timeout: Duration,
     /// Silence after which a peer is dropped. A live peer pings every 15 s (`p2p/peer.go:48`).
     pub idle_timeout: Duration,
-    /// Quiet time after which this side sends a Ping (#453; geth `pingInterval`: 15 s).
+    /// Quiet time after which this side sends a Ping (geth `pingInterval`: 15 s).
     pub ping_interval: Duration,
     /// Time a Ping may wait for its Pong before the peer is dropped.
     pub pong_timeout: Duration,
@@ -106,11 +106,11 @@ pub struct Config {
     pub limits: PeerLimits,
     /// `--netrestrict`: connections to and from other networks are refused.
     pub restrict: Option<crate::netrestrict::NetRestrict>,
-    /// #2312 `--p2p.asmap`: with a map, the inbound cap per prefix counts per ASN.
+    /// `--p2p.asmap`: with a map, the inbound cap per prefix counts per ASN.
     pub asmap: Option<std::sync::Arc<crate::asmap::AsMap>>,
-    /// #2307 `--p2p.proxy`: outbound dials go through this SOCKS5 proxy.
+    /// `--p2p.proxy`: outbound dials go through this SOCKS5 proxy.
     pub proxy: Option<SocketAddr>,
-    /// #2307 `--p2p.onlynet`: the address families this node dials.
+    /// `--p2p.onlynet`: the address families this node dials.
     pub onlynet: crate::socks5::OnlyNet,
     /// Public Ethereum fork schedule for eth/69–72 Status ForkID. Empty on XDC-only nodes.
     pub fork_schedule: xone_chainspec::ForkSchedule,
@@ -122,12 +122,12 @@ pub struct Config {
     /// Official XDC-Subnet header layout on the wire. Off on chain 50/51.
     pub subnet: bool,
     /// Time a peer must trail our head by more than 128 blocks before a full node evicts it for a
-    /// new peer (Ethereum rules only, #1519).
+    /// new peer (Ethereum rules only).
     pub stale_after: Duration,
     /// Answer discv4 pings with a standard type-1 PING when bonding (Hive discv4).
     /// Default false: XDC nodes send type 5 (`UseXDCPing`).
     pub standard_ping: bool,
-    /// Also advertise snap/2 (EIP-8189) for public Ethereum testers (#1361). Off by
+    /// Also advertise snap/2 (EIP-8189) for public Ethereum testers. Off by
     /// default so two xOne nodes keep snap/1 and GetTrieNodes healing.
     pub offer_snap2: bool,
 }
@@ -217,7 +217,7 @@ pub struct ShutdownReport {
 
 struct Entry {
     seq: u64,
-    /// The peer dialled us: it holds an inbound slot (#476).
+    /// The peer dialled us: it holds an inbound slot.
     inbound: bool,
     /// The client name and capabilities from the peer's Hello, and its socket address when known.
     name: String,
@@ -225,12 +225,12 @@ struct Entry {
     eth_version: u64,
     addr: Option<SocketAddr>,
     /// Latest block the peer advertised (Status or `BlockRangeUpdate`, eth/69+ on Ethereum chains);
-    /// 0 when unknown (#1519).
+    /// 0 when unknown.
     latest: u64,
     behind_since: Option<Instant>,
-    /// Requests this peer answered with data (positive reputation, #1519).
+    /// Requests this peer answered with data (positive reputation).
     useful: u64,
-    /// When the session started, and its inclusion score (#2650, [`dropper`]).
+    /// When the session started, and its inclusion score ([`dropper`]).
     started: Instant,
     inclusion: f64,
     tx: mpsc::Sender<Cmd>,
@@ -240,7 +240,7 @@ struct Entry {
     task: JoinHandle<()>,
 }
 
-/// One connected peer as `admin_peers` reports it (#497).
+/// One connected peer as `admin_peers` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSnapshot {
     pub id: PeerId,
@@ -258,7 +258,7 @@ pub struct PeerSnapshot {
     pub trusted: bool,
     /// True when this peer is in the static set (dialled and redialled).
     pub r#static: bool,
-    /// #2312: the ASN of the remote address, when `--p2p.asmap` covers it.
+    /// the ASN of the remote address, when `--p2p.asmap` covers it.
     pub asn: Option<u32>,
 }
 
@@ -277,13 +277,13 @@ struct State {
     gossip: Gossip,
     score: Scoreboard,
     trust: Trust,
-    /// Node permissioning (issue #199): when set, only these node ids connect, in or out.
+    /// Node permissioning: when set, only these node ids connect, in or out.
     allow: Option<std::collections::HashSet<PeerId>>,
-    /// Operator bans (#867, `admin_banPeer`): these node ids never connect, in or out, whatever
+    /// Operator bans (`admin_banPeer`): these node ids never connect, in or out, whatever
     /// their address or a static or trusted mark. Kept apart from the automatic score, which a ban
     /// or an unban does not touch. In memory: a restart starts with none. At most [`MAX_BANS`].
     banned: std::collections::BTreeSet<PeerId>,
-    /// When true, only static and trusted peers may start or keep a session (#1183).
+    /// When true, only static and trusted peers may start or keep a session.
     deny_unreserved: bool,
 }
 
@@ -298,15 +298,16 @@ pub struct Peers {
     hello: Arc<LocalHello>,
     state: Arc<Mutex<State>>,
     events: mpsc::Sender<Event>,
-    /// Extra listeners (history backfill, #196). `try_send` only, so a slow
+    /// Extra listeners (history backfill). `try_send` only, so a slow
     /// watcher cannot stall the live follower.
     watchers: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     handshakes: Arc<Semaphore>,
     start: Instant,
     /// Peers dropped by the required-block check; `xone_peers_required_block_refused_total`.
     refused: Arc<AtomicU64>,
-    /// Traffic, handshake, disconnect and queue counters (#471).
+    /// Traffic, handshake, disconnect and queue counters.
     meter: Arc<meter::Meter>,
+    disc: Arc<crate::disc_meter::DiscMeter>,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -351,7 +352,7 @@ impl Peers {
         };
         let hello = LocalHello {
             name: cfg.name.clone(),
-            // 101, 100, then public 72–66 (#1349), then snap/1, xpre/2 and xpre/1
+            // 101, 100, then public 72–66, then snap/1, xpre/2 and xpre/1
             caps: cfg
                 .versions
                 .iter()
@@ -377,6 +378,7 @@ impl Peers {
             start: Instant::now(),
             refused: Arc::new(AtomicU64::new(0)),
             meter: Arc::new(meter::Meter::default()),
+            disc: Arc::default(),
         };
         (peers, rx)
     }
@@ -399,11 +401,16 @@ impl Peers {
         self.meter.snapshot()
     }
 
+    /// Discovery packet and table-operation counters (shared with discv4 and discv5).
+    pub fn disc_meter(&self) -> Arc<crate::disc_meter::DiscMeter> {
+        self.disc.clone()
+    }
+
     pub fn peer_count(&self) -> usize {
         lock(&self.state).peers.len()
     }
 
-    /// #2335: whether `--p2p.asmap` loaded a map (`xone_peers_by_asn` has series).
+    /// whether `--p2p.asmap` loaded a map (`xone_peers_by_asn` has series).
     pub fn asmap_loaded(&self) -> bool {
         self.cfg.asmap.is_some()
     }
@@ -446,7 +453,7 @@ impl Peers {
             .collect()
     }
 
-    /// #2334: whether a dial of `id` at `ip` would exceed `--p2p.outbound-per-group`, so the
+    /// whether a dial of `id` at `ip` would exceed `--p2p.outbound-per-group`, so the
     /// dialer skips it. Static and trusted peers are never skipped.
     pub fn outbound_group_full(&self, id: &PeerId, ip: std::net::IpAddr) -> bool {
         let cap = self.cfg.max_outbound_per_group;
@@ -483,7 +490,7 @@ impl Peers {
         lock(&self.state).trust.add_static(id);
     }
 
-    /// Sets the node allowlist (issue #199); `None` turns it off. Connected peers that are not
+    /// Sets the node allowlist; `None` turns it off. Connected peers that are not
     /// listed are closed with `UselessPeer` (geth `DiscUselessPeer`) right away.
     pub fn set_allowlist(&self, ids: Option<Vec<PeerId>>) {
         let mut st = lock(&self.state);
@@ -521,7 +528,7 @@ impl Peers {
         !st.banned.contains(id) && st.allow.as_ref().is_none_or(|a| a.contains(id))
     }
 
-    /// Bans node `id` (#867) and closes its session. `Ok(false)` when it was banned already; an
+    /// Bans node `id` and closes its session. `Ok(false)` when it was banned already; an
     /// error at [`MAX_BANS`].
     pub fn ban(&self, id: PeerId) -> Result<bool, String> {
         let mut st = lock(&self.state);
@@ -573,7 +580,7 @@ impl Peers {
         st.trust.is_trusted(id) || st.trust.is_static(id)
     }
 
-    /// #1183: drop non-reserved sessions and refuse new ones. Trusted and static peers stay.
+    /// drop non-reserved sessions and refuse new ones. Trusted and static peers stay.
     /// Bans and reputation scores are not changed.
     pub fn drop_non_reserved(&self) -> usize {
         let mut st = lock(&self.state);
@@ -594,7 +601,7 @@ impl Peers {
         n
     }
 
-    /// #1183: admit non-reserved peers again. Does not change bans or scores.
+    /// admit non-reserved peers again. Does not change bans or scores.
     pub fn accept_non_reserved(&self) {
         lock(&self.state).deny_unreserved = false;
     }
@@ -603,7 +610,7 @@ impl Peers {
         lock(&self.state).deny_unreserved
     }
 
-    /// The configuration this set of sessions was opened with (#2869: a new owner checks it).
+    /// The configuration this set of sessions was opened with (a new owner checks it).
     pub fn config(&self) -> &Config {
         &self.cfg
     }
@@ -618,7 +625,7 @@ impl Peers {
         lock(&self.state).head
     }
 
-    /// Head number and timestamp used for eth/69–72 Status and ForkID (#1360).
+    /// Head number and timestamp used for eth/69–72 Status and ForkID.
     pub fn set_head_view(&self, number: u64, time: u64) {
         let mut st = lock(&self.state);
         st.head_number = number;
@@ -698,7 +705,7 @@ impl Peers {
         lock(&self.state).earliest = earliest;
     }
 
-    /// Count one useful answer from `id` (positive reputation, #1519): when the table is full on an
+    /// Count one useful answer from `id` (positive reputation): when the table is full on an
     /// Ethereum chain, the trailing peer that answered least gives up its slot first.
     pub fn credit(&self, id: &PeerId) {
         if let Some(e) = lock(&self.state).peers.get_mut(id) {
@@ -711,7 +718,7 @@ impl Peers {
         lock(&self.state).peers.get(id).map(|e| e.useful)
     }
 
-    /// #2650: disconnect one random unprotected peer of a full slot category ([`dropper::pick`]);
+    /// disconnect one random unprotected peer of a full slot category ([`dropper::pick`]);
     /// `r` is a random number. Returns the peer and whether it held an inbound slot.
     pub fn drop_one(&self, r: u64) -> Option<(PeerId, bool)> {
         let cands: Vec<dropper::Cand> = {
@@ -734,7 +741,7 @@ impl Peers {
             .then_some((id, inbound))
     }
 
-    /// #2650: a canonical block was imported; `first` counts, per peer, the transactions in it that
+    /// a canonical block was imported; `first` counts, per peer, the transactions in it that
     /// the peer delivered first. Every inclusion score decays, then these are added.
     pub fn credit_inclusion(&self, first: &BTreeMap<PeerId, u32>) {
         let mut st = lock(&self.state);
@@ -773,7 +780,7 @@ impl Peers {
         if !self.is_allowed(&remote) {
             return Err(NetError::Rejected(DisconnectReason::UselessPeer));
         }
-        // #2307: a family outside --p2p.onlynet is refused like --netrestrict
+        // a family outside --p2p.onlynet is refused like --netrestrict
         if !self.cfg.onlynet.allows(&addr) {
             return Err(NetError::NetRestricted(addr.ip()));
         }
@@ -883,7 +890,7 @@ impl Peers {
                     &id,
                     inbound,
                 );
-                // full: a peer that has trailed our head for a long time gives up its slot (#1519)
+                // full: a peer that has trailed our head for a long time gives up its slot
                 if adm == Admission::Reject(DisconnectReason::TooManyPeers)
                     && self.cfg.ethereum_rules
                     && connected.len() >= self.cfg.max_peers
@@ -916,7 +923,7 @@ impl Peers {
                     {
                         Err(DisconnectReason::TooManyPeers)
                     }
-                    // #2334: dials started together can overshoot the cap the dialer checked
+                    // dials started together can overshoot the cap the dialer checked
                     _ if !inbound
                         && !st.trust.is_trusted(&id)
                         && addr.is_some_and(|a| {
@@ -1085,7 +1092,7 @@ impl Peers {
                     }
                 });
             match checked {
-                // eth/69 has no total difficulty: the peer ranks by its latest block (#1519).
+                // eth/69 has no total difficulty: the peer ranks by its latest block.
                 Ok(()) => Ok((conn, theirs.latest, theirs.latest_hash)),
                 Err(e) => {
                     bye(&mut conn, DisconnectReason::SubprotocolError, d).await;
@@ -1115,7 +1122,7 @@ impl Peers {
             match checked {
                 // Status68 has no block number and the TD of a post-Merge chain is constant: on
                 // Ethereum chains an eth/68 peer ranks 0, below every eth/69+ peer that
-                // announced a head, instead of a saturated TD above them all (#1519).
+                // announced a head, instead of a saturated TD above them all.
                 Ok(()) => Ok((conn, 0, theirs.head)),
                 Err(e) => {
                     bye(&mut conn, DisconnectReason::SubprotocolError, d).await;
@@ -1155,7 +1162,7 @@ impl Peers {
     }
 
     /// Queue `msg` for one peer. Never waits: a full queue is [`NetError::Busy`].
-    /// A second event stream (#196). Messages are `try_send`'d so a slow
+    /// A second event stream. Messages are `try_send`'d so a slow
     /// listener cannot stall the live follower's event queue.
     pub fn subscribe(&self) -> mpsc::Receiver<Event> {
         let cap = self.cfg.event_queue.max(1);
@@ -1183,7 +1190,7 @@ impl Peers {
         })
     }
 
-    /// Send a `Transactions` packet to every connected peer (#615). Returns how many accepted it.
+    /// Send a `Transactions` packet to every connected peer. Returns how many accepted it.
     /// A full outbound queue is retried once; remaining Busy counts are in the meter, not silent.
     pub fn broadcast_transactions(&self, txs: Vec<eth::Raw>) -> usize {
         if txs.is_empty() {
@@ -1285,7 +1292,7 @@ impl Peers {
     }
 
     /// Close every live session with `Quitting`, without marking the pool permanently shut down.
-    /// Used by `admin_stopNetwork` (#1188) so a later start can accept and dial again.
+    /// Used by `admin_stopNetwork` so a later start can accept and dial again.
     pub async fn disconnect_all(&self) -> ShutdownReport {
         let entries = {
             let mut st = lock(&self.state);
@@ -1321,7 +1328,7 @@ impl Peers {
         }
     }
 
-    /// Refuse or admit new sessions (`admin_stopNetwork` / `admin_startNetwork`, #1188).
+    /// Refuse or admit new sessions (`admin_stopNetwork` / `admin_startNetwork`).
     pub fn set_closed(&self, closed: bool) {
         lock(&self.state).closed = closed;
     }
@@ -1332,7 +1339,7 @@ struct Session {
     id: PeerId,
     seq: u64,
     version: u64,
-    /// The peer is geth v1.17.5 or older: `GetCells` / `Cells` go out nested (#1505).
+    /// The peer is geth v1.17.5 or older: `GetCells` / `Cells` go out nested.
     nested_cells: bool,
     inbound: bool,
     rank: u64,
@@ -1352,7 +1359,7 @@ enum Class {
     /// Q7: 8 requests we must serve, disconnect.
     Request,
     /// No row in the ADR; 64 unsolicited-or-pending responses, reject and score. ponytail:
-    /// request tracking (XB-14) makes a response without a request an offence.
+    /// request tracking makes a response without a request an offence.
     Response,
     /// Q5: 128, reject, no score.
     Tx,
@@ -1422,7 +1429,7 @@ fn class(m: &Message) -> Option<Class> {
         | Message::Receipts { .. }
         | Message::BlockAccessLists { .. }
         | Message::Cells { .. } => Class::Response,
-        // #1505: pooled-tx answers are shed with tx gossip when the app is slow; as responses
+        // pooled-tx answers are shed with tx gossip when the app is slow; as responses
         // they filled the queue during an app stall and dropped every peer that answered us
         Message::Transactions(_)
         | Message::NewPooledHashes(_)
@@ -1656,13 +1663,13 @@ async fn session<Io>(
     let _ = p.events.send(ev).await;
     let mut q = Queues::new();
     // A Ping goes out every `ping_interval` whatever other traffic flows, as in geth: only a
-    // Pong answers it, so a peer that talks but never answers is still dropped (#453).
+    // Pong answers it, so a peer that talks but never answers is still dropped.
     // `ping` is the unanswered one: (Pong count when it was sent, deadline).
     let mut next_ping = Instant::now() + p.cfg.ping_interval;
     let mut ping: Option<(u64, Instant)> = None;
     // set when the peer sent Disconnect: its reason is what the metrics report
     let mut remote_reason = None;
-    // #1505: the last wire codes each way, for the session-end debug line
+    // the last wire codes each way, for the session-end debug line
     let mut wire = WireTail::default();
     // (reason, true if the connection is already gone and no Disconnect can be sent)
     let (reason, gone) = loop {
@@ -1702,7 +1709,7 @@ async fn session<Io>(
                         } else {
                             body
                         };
-                        // #1505: a code the negotiated version does not have would be read as
+                        // a code the negotiated version does not have would be read as
                         // a later capability's message; it is never sent
                         if code >= eth::codes::message_count(s.version) {
                             tracing::debug!(target: "xone_net::peer", "peer {}: not sent: code {code:#x} is not in eth/{}", short(&s.id), s.version);
@@ -1794,14 +1801,10 @@ async fn session<Io>(
             }
         }
     };
-    // the peer's Hello client name, still in the table until session_end (#1505)
-    let client = if tracing::enabled!(target: "xone_net::peer", tracing::Level::DEBUG) {
-        match lock(&p.state).peers.get(&s.id) {
-            Some(e) => e.name.clone(),
-            None => "?".to_owned(),
-        }
-    } else {
-        String::new()
+    // the peer's Hello client name, still in the table until session_end
+    let client = match lock(&p.state).peers.get(&s.id) {
+        Some(e) => e.name.clone(),
+        None => "?".to_owned(),
     };
     tracing::debug!(
         target: "xone_net::peer",
@@ -1812,14 +1815,14 @@ async fn session<Io>(
         wire.received
     );
     match remote_reason {
-        Some(r) => p.meter.disconnect(r, meter::Side::Remote),
-        None => p.meter.disconnect(reason, meter::Side::Local),
+        Some(r) => p.meter.disconnect(r, meter::Side::Remote, &client),
+        None => p.meter.disconnect(reason, meter::Side::Local, &client),
     }
     session_end(&p, &s, conn, reason, gone).await
 }
 
 /// The last wire message codes (offset included) sent and received in a session, oldest first
-/// (#1505: which message precedes a peer's Disconnect).
+/// (which message precedes a peer's Disconnect).
 #[derive(Default)]
 struct WireTail {
     sent: std::collections::VecDeque<u64>,
@@ -1828,7 +1831,7 @@ struct WireTail {
     sub_pending: std::collections::VecDeque<Instant>,
 }
 
-/// #1505: besu drops a peer whose snap answer arrives after its request timed out
+/// besu drops a peer whose snap answer arrives after its request timed out
 /// (`BREACH_OF_PROTOCOL_UNSOLICITED_MESSAGE_RECEIVED`); a slower answer is logged.
 const SLOW_SUB_ANSWER: Duration = Duration::from_secs(2);
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hostile-request matrix for the HTTP RPC (XOR-AUD-06, #2119). Loopback dev node only.
+"""Hostile-request matrix for the HTTP RPC. Loopback dev node only.
 
     xone --dev --http --http.port 18545 --http.api eth,net,web3,debug,txpool &
     ci/rpc-hostile-matrix.py 18545 PID_OF_XONE

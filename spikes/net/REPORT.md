@@ -1,6 +1,6 @@
-# Spike XA-03 / S2: reth RLPx crates against the XDC wire (eth/100, eth/101, xdpos2)
+# Spike S2: reth RLPx crates against the XDC wire (eth/100, eth/101, xdpos2)
 
-Issue XDCIndia/xOne#8. Plan risk K6 and change C2. Oracle peer: geth-XDC at `6fc8e8c2088b7f18264f5663036669d04fa7becf`
+Part of the integration-option decision (ADR-002). Plan risk K6 and change C2. Oracle peer: geth-XDC at `6fc8e8c2088b7f18264f5663036669d04fa7becf`
 (`oracle/PIN`), built from that tree, run on 127.0.0.1 only. Paths of the form `file:line` are in that tree unless they start
 with `reth` or `crates/` (reth tag named in the text).
 

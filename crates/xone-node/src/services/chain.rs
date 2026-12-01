@@ -1,4 +1,4 @@
-//! The `chain` service: a minimal live-follow driver over `xone-net` that the XB-14 pipeline replaces.
+//! The `chain` service: a minimal live-follow driver over `xone-net` that the staged import pipeline replaces.
 //!
 //! It keeps no schedule of its own. The best peer by TD rank is asked for the headers that follow our
 //! head (`GetBlockHeaders` from our head hash, so that the first answer must be that block: a peer
@@ -12,8 +12,8 @@
 //! block and compares the roots with the header, so a peer's receipts add nothing to verify.
 //!
 //! Header polls stay one at a time; body ranges of a header batch are fetched from several
-//! peers at once (#528) and imported in header order. Request sizes follow measured per-peer
-//! throughput and RTT (#527). No fork handling above what `Core` supports (the parent of a
+//! peers at once and imported in header order. Request sizes follow measured per-peer
+//! throughput and RTT. No fork handling above what `Core` supports (the parent of a
 //! block must be the head).
 
 use std::{
@@ -60,7 +60,7 @@ use crate::observe::slow;
 
 /// Headers asked for at a time (geth `MaxHeaderFetch` is 192).
 const BATCH: u64 = 128;
-/// Concurrent full-sync body ranges in flight at once (#528).
+/// Concurrent full-sync body ranges in flight at once.
 const MAX_BODY_PEERS: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const BAN: Duration = Duration::from_secs(60);
@@ -73,7 +73,7 @@ const NOT_YET: Duration = Duration::from_secs(4);
 /// Body and receipts answers read from the store at once: a 128-block batch of 20,000-tx blocks is a
 /// long read, so a few run side by side and the rest wait their turn.
 const SERVING: usize = 4;
-/// Body and receipts requests admitted beyond the [`SERVING`] in work, waiting for a slot (#454).
+/// Body and receipts requests admitted beyond the [`SERVING`] in work, waiting for a slot.
 /// A request above this is dropped at once, as a full peer queue drops an answer: the peer's own
 /// request times out and it asks again, perhaps of another node.
 const SERVE_QUEUE: usize = 64;
@@ -116,11 +116,11 @@ fn bodies_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Body>) -> 
 /// Known pooled transactions in request order. Unknown hashes are omitted (geth
 /// `ServiceGetPooledTxs`, not bodies: a missing hash does not stop the rest). The answer
 /// stops at [`MAX_SERVE`] hashes considered and [`SOFT_LIMIT`] response bytes; a request
-/// larger than that is truncated, not rejected as a protocol error (#1205).
+/// larger than that is truncated, not rejected as a protocol error.
 ///
 /// Each payload is wrapped with [`to_wire`] so typed transactions (EIP-2718, first byte
 /// `< 0xc0`) go on the wire as RLP strings. Consensus bytes as a raw item decode as a
-/// "typed transaction too short" on the peer (#1422).
+/// "typed transaction too short" on the peer.
 fn pooled_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Bytes>) -> Vec<Raw> {
     let (mut out, mut bytes) = (vec![], 0);
     for h in hashes.iter().take(MAX_SERVE) {
@@ -147,7 +147,7 @@ const MAX_PACKET: usize = 10 * 1024 * 1024;
 /// geth `serviceGetReceiptsQuery70` (`handlers.go:309-347`). `first_index` applies only to the
 /// first hash. The answer stops at a missing block, [`MAX_SERVE`] blocks, or [`SOFT_LIMIT`] at a
 /// block boundary. A single block that would exceed [`MAX_PACKET`] is trimmed and
-/// `last_incomplete` is set so the peer can continue from the next receipt (#1421).
+/// `last_incomplete` is set so the peer can continue from the next receipt.
 fn receipts_answer(
     hashes: &[B256],
     first_index: u64,
@@ -213,7 +213,7 @@ fn receipts_fit(receipts: &[alloy_primitives::Bytes], size_limit: usize) -> Opti
 }
 
 /// One raw RLP value per requested hash, in request order. A missing or unstored BAL is the
-/// RLP empty string (`0x80`), not an empty list (EIP-8159, #1420). Unknown hashes do not stop
+/// RLP empty string (`0x80`), not an empty list (EIP-8159). Unknown hashes do not stop
 /// the rest of the request.
 fn access_lists_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Bytes>) -> Vec<Raw> {
     let empty = Raw(alloy_primitives::Bytes::from_static(&[0x80]));
@@ -246,11 +246,11 @@ const MAX_HEADERS_SERVE: u64 = 192;
 
 /// The `GetBlockHeaders` answer from block `start`: up to `amount` (capped at
 /// [`MAX_HEADERS_SERVE`]) headers `skip + 1` apart, forward or `reverse`, stopping at the first
-/// block `get` does not hold. The answer is also bounded by encoded bytes (#449): a header that
+/// block `get` does not hold. The answer is also bounded by encoded bytes: a header that
 /// would take it past [`SOFT_LIMIT`] is left for the next request, except the first one, so a
 /// single oversized header still makes progress.
 ///
-/// Consecutive headers (`skip == 0`) must also be linked by their parent hashes (#448): if the
+/// Consecutive headers (`skip == 0`) must also be linked by their parent hashes: if the
 /// canonical chain changes under the read, the answer stops at the break rather than mixing two
 /// branches.
 fn headers_answer(
@@ -305,21 +305,21 @@ pub struct Progress {
     pub highest: AtomicU64,
     /// An empty continuation from the best peer was seen at the current head.
     pub confirmed: AtomicBool,
-    /// #2862: Unix seconds of the last block a peer sent (a `NewBlock` or a non-empty bodies
+    /// Unix seconds of the last block a peer sent (a `NewBlock` or a non-empty bodies
     /// answer); 0 before the first.
     pub last_peer_block: AtomicU64,
 }
 
-/// #1557: how far ahead of our head a single peer's uncorroborated announcement may raise
+/// how far ahead of our head a single peer's uncorroborated announcement may raise
 /// [`Progress::highest`]. A larger single-peer claim is cut to this until a linked header proves it
-/// or another independent peer corroborates the higher tip (#2444).
+/// or another independent peer corroborates the higher tip.
 const MAX_AHEAD: u64 = 1_000_000;
 
-/// #2444: anti-overflow / anti-`u64::MAX` cap for corroborated multi-peer claims (>100M mainnet
+/// anti-overflow / anti-`u64::MAX` cap for corroborated multi-peer claims (>100M mainnet
 /// catchup from low/mid heights without letting sybil peers report `u64::MAX`).
 const MAX_CORROBORATED_AHEAD: u64 = 500_000_000;
 
-/// #1557 / #2444: the source of [`Progress::highest`]. Numbers proven by headers we hold or linked
+/// the source of [`Progress::highest`]. Numbers proven by headers we hold or linked
 /// (`verified`) only grow; a number a peer only announced (NewBlockHashes, NewBlock, BlockRangeUpdate,
 /// a vote) is tracked per peer and dropped when the peer leaves or is set aside.
 /// - Any single peer's uncorroborated claim is bounded to `head + MAX_AHEAD`.
@@ -375,11 +375,11 @@ struct Peer {
     rank: u64,
     /// The head the peer last advertised: its Status head, then its announcements.
     head: B256,
-    /// Measured verified throughput and RTT used to size the next request (#527).
+    /// Measured verified throughput and RTT used to size the next request.
     cap: PeerCap,
 }
 
-/// Per-peer download capacity from verified answers only (#527). A stalling peer
+/// Per-peer download capacity from verified answers only. A stalling peer
 /// shrinks; advertised or unauthenticated latency is never used, and sizes stay
 /// inside the protocol caps ([`MAX_HEADERS_SERVE`], [`MAX_SERVE`]).
 #[derive(Clone, Copy)]
@@ -411,7 +411,7 @@ impl PeerCap {
         let inst = (bytes as f64 / s).min(Self::MAX_BPS);
         let blended = 0.2 * inst + 0.8 * self.bps;
         // An answer inside the target window never lowers the capacity: bytes over round-trip time of a small
-        // answer measures latency, not the peer, and shrank every request to one block (#1260).
+        // answer measures latency, not the peer, and shrank every request to one block.
         self.bps = if s > Self::TARGET_S {
             blended
         } else {
@@ -473,7 +473,7 @@ fn branch_start(
     head: u64,
 ) -> Result<usize, &'static str> {
     let first = headers.first().ok_or("no headers")?;
-    // #480: hash each header once, not up to three times.
+    // hash each header once, not up to three times.
     let hashes: Vec<B256> = headers.iter().map(Header::hash).collect();
     if ours(first.number) != Some(hashes[0]) {
         return Err("the headers do not start on our chain");
@@ -504,13 +504,13 @@ struct Inflight {
     sent: Instant,
 }
 
-/// One header batch whose bodies are being fetched from one or more peers (#528).
+/// One header batch whose bodies are being fetched from one or more peers.
 /// Import only advances `next` when every earlier slot is filled, so a late
 /// answer cannot reorder execution.
 struct BodyBatch {
     headers: Vec<Header>,
     got: Vec<Option<BlockBody>>,
-    /// The peer whose answer filled each slot (#1591).
+    /// The peer whose answer filled each slot.
     from: Vec<Option<PeerId>>,
     next: usize,
     /// Non-overlapping ranges currently asked of a peer: `[start, end)`.
@@ -566,7 +566,7 @@ impl BodyBatch {
         self.reserved.get(peer).copied()
     }
 
-    /// Fill `[start, end)`, the range asked of `peer`, from its answer (#1591). Bodies beyond the
+    /// Fill `[start, end)`, the range asked of `peer`, from its answer. Bodies beyond the
     /// range are ignored, and each is checked against its header (transaction root, uncle hash)
     /// before it is taken. `Err(i)`: the body for slot `i` does not match; nothing from it on is
     /// taken. Each filled slot records `peer`.
@@ -592,7 +592,7 @@ impl BodyBatch {
     }
 }
 
-/// Whether a body belongs to its header: the transaction root and the uncle hash (#1591). The
+/// Whether a body belongs to its header: the transaction root and the uncle hash. The
 /// full body rules run at import; this only attributes a wrong body to the peer that sent it.
 fn body_matches(h: &Header, b: &BlockBody) -> bool {
     let txs: Vec<_> = b.transactions.iter().map(from_wire).collect();
@@ -609,9 +609,9 @@ struct Server {
     pool: Arc<PoolShared>,
     /// Body, receipts and pooled-transaction answers in work at once ([`SERVING`]).
     serving: Arc<Semaphore>,
-    /// Admitted body, receipts and pooled-transaction jobs, in work or waiting for `serving` (#454).
+    /// Admitted body, receipts and pooled-transaction jobs, in work or waiting for `serving`.
     jobs: ServeJobs,
-    /// #2308 `--p2p.maxupload`: bodies and receipts count against it.
+    /// `--p2p.maxupload`: bodies and receipts count against it.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
 }
 
@@ -654,12 +654,12 @@ impl Server {
     /// Bodies and receipts of old blocks are read from the segment files, which for 20,000-tx blocks is
     /// long: that read runs on a blocking thread of its own, and nothing of the follower is awaited, so
     /// a request waits neither for an import in progress nor for the import lock ([`Core::records`],
-    /// XB-36).
+    /// the old-body serving fix).
     fn serve(&mut self, peer: &PeerId, msg: &Message) {
         let reply = match msg {
             Message::GetBlockHeaders { id, query } => {
                 let h = self.core.hist.read();
-                // A hash origin answers that exact header (#448): a hash this node does not hold
+                // A hash origin answers that exact header: a hash this node does not hold
                 // on its canonical chain (a side branch, or an index entry left by a reorg) gets
                 // an empty answer instead of the canonical block at the same height.
                 let start = match query.origin {
@@ -677,7 +677,7 @@ impl Server {
             Message::GetBlockBodies { id, .. } | Message::GetReceipts { id, .. }
                 if !super::upload_budget::allows(self.budget.as_deref()) =>
             {
-                // #2308: the budget is spent; the empty answer sends the peer elsewhere
+                // the budget is spent; the empty answer sends the peer elsewhere
                 if matches!(msg, Message::GetReceipts { .. }) {
                     Message::Receipts {
                         id: *id,
@@ -772,7 +772,7 @@ impl Server {
     }
 }
 
-/// Hashes one peer may have announced and not yet delivered (#1589; geth `maxTxAnnounces`).
+/// Hashes one peer may have announced and not yet delivered (geth `maxTxAnnounces`).
 const MAX_ANNOUNCED_PER_PEER: usize = 4096;
 /// Hashes asked for in one `GetPooledTransactions` (geth `maxTxRetrievals`).
 const MAX_ANNOUNCE_REQUEST: usize = 256;
@@ -780,9 +780,9 @@ const MAX_ANNOUNCE_REQUEST: usize = 256;
 /// generous, so a slow peer is not dropped for an answer that is merely late).
 const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// eth/68+ announcement state (#1424): the metadata (type, size) of each hash a peer announced and
+/// eth/68+ announcement state: the metadata (type, size) of each hash a peer announced and
 /// we asked for, used to drop a peer whose `PooledTransactions` reply does not match, and the
-/// announcement order, used when the delivered hash lookup misses. Bounded (#1589): at most
+/// announcement order, used when the delivered hash lookup misses. Bounded: at most
 /// [`MAX_ANNOUNCED_PER_PEER`] entries per peer, oldest out first; an entry leaves on delivery,
 /// after [`ANNOUNCE_TIMEOUT`] and when the peer goes.
 #[derive(Debug, Default)]
@@ -880,14 +880,14 @@ impl Announced {
     }
 }
 
-/// Unanswered pool requests kept per peer; the oldest is forgotten beyond it (#1590).
+/// Unanswered pool requests kept per peer; the oldest is forgotten beyond it.
 const MAX_TX_REQUESTS_PER_PEER: usize = 32;
 /// A pool request not answered in this time is closed; a later reply is unsolicited.
 const TX_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Blob sidecars kept for `Cells` verification, oldest out first (#1590). Each entry holds at most
+/// Blob sidecars kept for `Cells` verification, oldest out first. Each entry holds at most
 /// one transaction's commitments and cell proofs.
 const MAX_BLOB_SIDECARS: usize = 1024;
-/// `Cells` replies waiting for their sidecar, and how long one waits (#1590).
+/// `Cells` replies waiting for their sidecar, and how long one waits.
 const MAX_PENDING_CELL_REPLIES: usize = 256;
 const PENDING_CELLS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -897,7 +897,7 @@ enum TxAsk {
     Cells,
 }
 
-/// Open `GetPooledTransactions` / `GetCells` requests per peer (#1590). A `PooledTransactions` or
+/// Open `GetPooledTransactions` / `GetCells` requests per peer. A `PooledTransactions` or
 /// `Cells` message that answers none is unsolicited and dropped. A bare (eth/100) request has no
 /// id; its reply closes the oldest bare request of that kind.
 #[derive(Debug, Default)]
@@ -929,7 +929,7 @@ impl TxRequests {
     }
 }
 
-/// [`CellProofs`] by transaction hash, at most [`MAX_BLOB_SIDECARS`], oldest out first (#1590).
+/// [`CellProofs`] by transaction hash, at most [`MAX_BLOB_SIDECARS`], oldest out first.
 #[derive(Debug, Default)]
 struct BlobSidecars {
     map: HashMap<B256, CellProofs>,
@@ -973,7 +973,7 @@ struct PendingCell {
 }
 
 /// [`PendingCell`]s, at most [`MAX_PENDING_CELL_REPLIES`] (oldest out first), each for at most
-/// [`PENDING_CELLS_TIMEOUT`], and none of a peer that went (#1590).
+/// [`PENDING_CELLS_TIMEOUT`], and none of a peer that went.
 #[derive(Debug, Default)]
 struct PendingCellReplies {
     q: VecDeque<PendingCell>,
@@ -1012,24 +1012,25 @@ struct Follower {
     progress: Arc<Progress>,
     known: HashMap<PeerId, Peer>,
     banned: HashMap<PeerId, Instant>,
-    /// Monotonic zero of the receive log lines (#1015).
+    /// Monotonic zero of the receive log lines.
     started: Instant,
-    /// #809: transactions each peer sent that were refused for a state-independent reason.
+    /// transactions each peer sent that were refused for a state-independent reason.
     bad_txs: HashMap<PeerId, u32>,
     next_id: u64,
-    /// Announced type-3 hashes waiting for a `GetCells` fetch (#1398).
+    /// Announced type-3 hashes waiting for a `GetCells` fetch.
     pending_cells: HashSet<B256>,
-    /// eth/68+ announcements per peer, bounded (#1424, #1589).
+    /// EIP-8070 availability check: a partial `GetCells` needs two full-availability announcers.
+    avail: super::custody::Availability<PeerId>,
+    /// eth/68+ announcements per peer, bounded.
     ann: Announced,
-    /// Commitments and cell proofs of type-3 txs, used to verify `Cells` replies (#1424), bounded
-    /// (#1590).
+    /// Commitments and cell proofs of type-3 txs, used to verify `Cells` replies, bounded.
     blob_sidecars: BlobSidecars,
-    /// Cells delivered before the matching sidecar was stored, bounded (#1590).
+    /// Cells delivered before the matching sidecar was stored, bounded.
     pending_cell_replies: PendingCellReplies,
-    /// Open `GetPooledTransactions` and `GetCells` requests: a reply must answer one (#1590).
+    /// Open `GetPooledTransactions` and `GetCells` requests: a reply must answer one.
     tx_reqs: TxRequests,
     inflights: HashMap<PeerId, Inflight>,
-    /// Full-sync bodies of the current header batch, filled by concurrent peers (#528).
+    /// Full-sync bodies of the current header batch, filled by concurrent peers.
     batch: Option<BodyBatch>,
     /// Requests of snap/1 and xpre/1, to the [`SnapServer`] task.
     snap: mpsc::Sender<Request>,
@@ -1039,20 +1040,20 @@ struct Follower {
     gate: crate::diskguard::ImportGate,
     /// `--synctarget`: nothing above this block is imported; once it is held, no more headers are asked.
     stop_at: Option<B256>,
-    /// #2299: `--halt.block` / `--halt.time`.
+    /// `--halt.block` / `--halt.time`.
     halt: Arc<crate::syncstop::Halt>,
-    /// #814: remote `Transactions` are taken only once the initial sync is done (the first empty
+    /// remote `Transactions` are taken only once the initial sync is done (the first empty
     /// continuation from the best peer at our head), as geth `acceptTxs`; it never closes again.
     /// Before, they are dropped unread: a far-behind head would judge them on stale state and
     /// their validation would compete with the import.
     txs: TxIntake,
-    /// #813: whose ordinary transactions are taken (`--txpool.ingress`).
+    /// whose ordinary transactions are taken (`--txpool.ingress`).
     ingress: crate::config::TxIngress,
-    /// Votes for a block this node does not hold (#1304).
+    /// Votes for a block this node does not hold.
     wants: BlockWants,
-    /// #1557: verified and claimed block numbers behind [`Progress::highest`].
+    /// verified and claimed block numbers behind [`Progress::highest`].
     mark: Mark,
-    /// #1588: BFT messages dropped because the producer's channel was full.
+    /// BFT messages dropped because the producer's channel was full.
     bft_dropped: u64,
     /// Sibling wants of votes that came while their peer had a request open, asked by `kick`.
     deferred: Vec<Want>,
@@ -1061,7 +1062,7 @@ struct Follower {
 /// The bound of [`Follower::deferred`].
 const DEFERRED_WANTS: usize = 16;
 
-/// #813: the transactions of a peer's `Transactions` message that `ingress` takes. A limited
+/// the transactions of a peer's `Transactions` message that `ingress` takes. A limited
 /// ingress keeps only the sign transactions (to 0x89 or 0x90) of an untrusted peer, read from the
 /// RLP before any sender recovery, so the validators' liveness never depends on the policy.
 fn ingress_filter(ingress: crate::config::TxIngress, trusted: bool, raws: Vec<Raw>) -> Vec<Raw> {
@@ -1073,7 +1074,7 @@ fn ingress_filter(ingress: crate::config::TxIngress, trusted: bool, raws: Vec<Ra
         .collect()
 }
 
-/// #814: whether remote transactions are taken, see [`Follower::txs`].
+/// whether remote transactions are taken, see [`Follower::txs`].
 #[derive(Debug, Default)]
 struct TxIntake {
     open: bool,
@@ -1095,11 +1096,11 @@ impl TxIntake {
     }
 }
 
-/// #2451: the bound of [`BlockWants`] between two follower drains.
+/// the bound of [`BlockWants`] between two follower drains.
 const MAX_BLOCK_WANTS: usize = 256;
 
 /// A vote named a block this node does not hold. The producer queues the sending peer
-/// and hash so the follower can request that block from that peer (#1304).
+/// and hash so the follower can request that block from that peer.
 #[derive(Clone, Default)]
 pub struct BlockWants {
     inner: Arc<Mutex<Vec<Want>>>,
@@ -1129,7 +1130,7 @@ impl BlockWants {
         true
     }
 
-    /// #2451: a `(peer, hash)` already queued is not queued again, and a full queue drops the want
+    /// a `(peer, hash)` already queued is not queued again, and a full queue drops the want
     /// (the next vote or SyncInfo for that block asks again).
     pub fn push(&self, peer: PeerId, hash: B256, number: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1145,14 +1146,14 @@ impl BlockWants {
 }
 
 /// Where the follower hands the BFT messages of its peers: the producer verifies them, then relays them.
-/// Bounded (#1588): a producer stalled in a seal wait or a retrying signer no longer lets it grow.
+/// Bounded: a producer stalled in a seal wait or a retrying signer no longer lets it grow.
 pub type Bft = std::sync::mpsc::SyncSender<(PeerId, BftMessage)>;
 
-/// #1588: the bound of the [`Bft`] channel. 4096 messages is about 16 rounds of votes and timeouts of
+/// the bound of the [`Bft`] channel. 4096 messages is about 16 rounds of votes and timeouts of
 /// 108 masternodes and 100 peers' SyncInfos; per peer the net layer already keeps at most 256.
 pub const BFT_QUEUE: usize = 4096;
 
-/// #1588: hand one BFT message to the producer. A full channel drops the new message, as xOneGo's
+/// hand one BFT message to the producer. A full channel drops the new message, as xOneGo's
 /// per-peer BFT queues do (`eth/xdpos2_bft.go` `enqueueMessage`: "queue full ..., dropped"); the
 /// sender relays it again or a SyncInfo carries its certificate. Returns false when it was dropped.
 fn forward_bft(tx: &Bft, peer: PeerId, m: BftMessage, dropped: &mut u64) -> bool {
@@ -1200,7 +1201,7 @@ pub(crate) fn to_body(b: BlockBody) -> (Body, usize) {
     )
 }
 
-/// #809: permanently invalid transactions (bad signature, undecodable, under intrinsic gas, ...)
+/// permanently invalid transactions (bad signature, undecodable, under intrinsic gas, ...)
 /// a peer may send before it is set aside for [`BAN`]. A refusal that depends on the state
 /// (balance, nonce, price, a full pool) is never counted.
 const BAD_TXS_LIMIT: u32 = 32;
@@ -1221,13 +1222,13 @@ impl Follower {
         }
     }
 
-    /// #1557: a number proven by a header we hold or a linked batch.
+    /// a number proven by a header we hold or a linked batch.
     fn mark_verified(&mut self, n: u64) {
         self.mark.verified(n);
         self.publish_mark();
     }
 
-    /// #1557: a number a peer only announced.
+    /// a number a peer only announced.
     fn mark_claim(&mut self, peer: PeerId, n: u64) {
         let head = self.core.head().0;
         self.mark.claim(peer, n, head);
@@ -1305,6 +1306,7 @@ impl Follower {
         for h in self.ann.forget(peer) {
             self.pending_cells.remove(&h);
         }
+        self.avail.forget_peer(peer);
         self.tx_reqs.forget(peer);
         self.pending_cell_replies.forget(peer);
     }
@@ -1314,6 +1316,7 @@ impl Follower {
             return;
         }
         self.pool.gossip_known(&peer, &ann.hashes);
+        self.note_availability(peer, ann);
         let pool = self.pool.clone();
         let (take, gone) = self
             .ann
@@ -1339,7 +1342,49 @@ impl Follower {
             },
         );
         // GetCells is sent after the envelope is received (on_txs) so the
-        // sidecar is already stored for cell verification (#1424).
+        // sidecar is already stored for cell verification.
+    }
+
+    /// eth/72: count `peer` as a full-availability announcer of the type-3 hashes it announced
+    /// with every column, and ask the cells of delivered transactions that were waiting for it.
+    fn note_availability(&mut self, peer: PeerId, ann: &xone_net::eth::NewPooledHashes) {
+        let Some(mask) = ann.mask else { return };
+        if self.known.get(&peer).map_or(0, |p| p.version) < 72 {
+            return;
+        }
+        let blob: Vec<B256> = ann
+            .hashes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ann.types.get(*i) == Some(&0x03))
+            .map(|(_, h)| *h)
+            .collect();
+        if blob.is_empty() {
+            return;
+        }
+        let ready = self
+            .avail
+            .announced(peer, &blob, &mask, Instant::now().into_std());
+        self.send_cell_fetches(ready);
+    }
+
+    /// Send `GetCells` for each `(peer, mask)` group.
+    fn send_cell_fetches(&mut self, fetches: Vec<super::custody::Delta<PeerId>>) {
+        for d in fetches {
+            if self.known.get(&d.peer).map_or(0, |p| p.version) < 72 {
+                continue;
+            }
+            let (_, id) = self.rid(&d.peer);
+            self.tx_reqs.sent(d.peer, TxAsk::Cells, id, Instant::now());
+            let _ = self.peers.send(
+                &d.peer,
+                Message::GetCells {
+                    id,
+                    hashes: d.hashes,
+                    mask: d.mask,
+                },
+            );
+        }
     }
 
     fn announced_mismatch(announced: Option<&(u8, u64)>, typ: u8, sizes: &[u64]) -> bool {
@@ -1469,7 +1514,7 @@ impl Follower {
                 self.remember_blob_sidecar(&cons, &r.0);
             }
         }
-        // delivered: no longer outstanding (#1589)
+        // delivered: no longer outstanding
         let done: HashSet<B256> = raws
             .iter()
             .flat_map(|r| Self::tx_hash_candidates(&from_wire(r), &r.0))
@@ -1526,7 +1571,7 @@ impl Follower {
             return false;
         }
         let cells: Vec<Vec<u8>> = delivered.iter().map(|c| c.to_vec()).collect();
-        // #1505: mainnet eth/72 peers answer multi-blob requests in index-major order
+        // mainnet eth/72 peers answer multi-blob requests in index-major order
         let blobs = commitments.len();
         match xone_evm::kzg::verify_cells_any_order(&cells, commitments, proofs, &indices) {
             Ok(order) => {
@@ -1534,7 +1579,7 @@ impl Follower {
                 if index_major {
                     tracing::debug!(target: "xone_net::peer", "peer {peer}: cells of {hash} in index-major order");
                 }
-                // #2628: the verified cells are held per column
+                // the verified cells are held per column
                 super::custody::held().record(*hash, peer, &mask, blobs, delivered, index_major);
                 true
             }
@@ -1558,7 +1603,7 @@ impl Follower {
         }
     }
 
-    /// #2628: a grown custody set fetches the new columns of the held transactions (the delta)
+    /// a grown custody set fetches the new columns of the held transactions (the delta)
     /// from a peer that served them; columns a contraction dropped are pruned two slots later.
     fn custody_tick(&mut self, now: Instant) {
         let deltas = {
@@ -1605,7 +1650,7 @@ impl Follower {
             }
         }
         // Fetch cells even before the intake gate opens: Hive testers announce
-        // blob txs and wait for GetCells with no timeout (#1398).
+        // blob txs and wait for GetCells with no timeout.
         let mut cell_hashes = Vec::new();
         for r in raws {
             if is_blob_tx(&r.0) {
@@ -1619,20 +1664,21 @@ impl Follower {
             }
         }
         // GetCells exists only from eth/72; an older peer delivers the whole sidecar and reads
-        // code 0x14 as another message (or a snap one) and disconnects (#1505).
+        // code 0x14 as another message (or a snap one) and disconnects.
         if !cell_hashes.is_empty() && version >= 72 {
-            let (_, id) = self.rid(&peer);
-            let (roll, extra) = super::custody::rolls();
-            let mask = super::custody::fetch_mask(&super::custody::current(), roll, extra);
-            self.tx_reqs.sent(peer, TxAsk::Cells, id, Instant::now());
-            let _ = self.peers.send(
-                &peer,
-                Message::GetCells {
-                    id,
-                    hashes: cell_hashes,
-                    mask,
-                },
-            );
+            // EIP-8070: provider or sampler is picked per transaction. A sampler's partial fetch
+            // waits for two full-availability announcers (Hive `BlobTxAvailabilityFailure`).
+            let custody = super::custody::current();
+            let now = Instant::now().into_std();
+            let mut ready = Vec::new();
+            for h in cell_hashes {
+                let (roll, extra) = super::custody::rolls();
+                let mask = super::custody::fetch_mask(&custody, roll, extra);
+                if let Some(d) = self.avail.delivered(peer, h, mask, now) {
+                    ready.push(d);
+                }
+            }
+            self.send_cell_fetches(super::custody::merge_fetches(ready));
         }
         if self.txs.admit() {
             let taken = ingress_filter(self.ingress, self.peers.is_trusted(&peer), raws.to_vec());
@@ -1673,7 +1719,7 @@ impl Follower {
         if let Some(p) = self.known.get_mut(&peer) {
             p.cap.record(bytes, sent.elapsed());
         }
-        // positive reputation (#1519): a non-empty answer to our request keeps the peer's slot
+        // positive reputation: a non-empty answer to our request keeps the peer's slot
         if bytes > 0 {
             self.peers.credit(&peer);
         }
@@ -1693,14 +1739,14 @@ impl Follower {
         bodies.iter().map(alloy_rlp::Encodable::length).sum()
     }
 
-    /// #2299: the halt is reached; no more headers are asked.
+    /// the halt is reached; no more headers are asked.
     fn halted(&self) -> bool {
         let g = self.core.hist.read();
         self.halt.done(g.tip_number(), g.tip().header.timestamp)
     }
 
     /// Whether the canonical head is already under PoS (Engine API / `EngineSyncService`),
-    /// where autonomous devp2p branch pulling and `adopt()` must never override the CL (#1463).
+    /// where autonomous devp2p branch pulling and `adopt()` must never override the CL.
     fn is_pos_head(&self) -> bool {
         let spec = &self.core.spec;
         if !spec.ethereum_rules {
@@ -1750,7 +1796,7 @@ impl Follower {
         // geth only fetches when the peer is ahead. A disconnect of an earlier
         // Hive peer used to kick() a caught-up peer and send GetBlockHeaders
         // from our head, which panics the tester's GetHeaders at the chain tip
-        // (InvalidTxs, #1422).
+        // (InvalidTxs).
         if self.core.spec.ethereum_rules && self.known.get(&peer).is_some_and(|p| p.head == head) {
             return;
         }
@@ -1783,7 +1829,7 @@ impl Follower {
             .map_or(head.saturating_sub(BATCH), |c| c.number)
     }
 
-    /// Headers from `origin`, sized from this peer's measured capacity (#527).
+    /// Headers from `origin`, sized from this peer's measured capacity.
     fn ask(&mut self, peer: PeerId, origin: Origin, stage: Stage) {
         let (id, wire) = self.rid(&peer);
         let amount = self.cap(&peer).header_amount();
@@ -1890,7 +1936,7 @@ impl Follower {
             return;
         }
         headers.truncate(bodies.len());
-        // #2299: nothing past the halt
+        // nothing past the halt
         if let Some(i) = headers
             .iter()
             .position(|h| !self.halt.allows(h.number, h.timestamp))
@@ -1950,7 +1996,7 @@ impl Follower {
             .is_some_and(|i| reply_matches(self.known.get(peer).map(|p| p.version), i.id, id))
     }
 
-    /// Idle, not-banned peers, highest TD rank then measured throughput first (#528).
+    /// Idle, not-banned peers, highest TD rank then measured throughput first.
     fn idle_peers(&self) -> Vec<PeerId> {
         let t = Instant::now();
         let mut v: Vec<_> = self
@@ -2015,7 +2061,7 @@ impl Follower {
         }
     }
 
-    /// Import every contiguous filled prefix; a late range cannot jump ahead of a hole (#528).
+    /// Import every contiguous filled prefix; a late range cannot jump ahead of a hole.
     async fn import_ready(&mut self, peer: PeerId) {
         let Some(batch) = self.batch.as_mut() else {
             return;
@@ -2042,7 +2088,7 @@ impl Follower {
         }
         if !blocks.is_empty() {
             if let Err(e) = self.import(blocks).await {
-                // the sender of the first block above the head is the one whose body failed (#1591)
+                // the sender of the first block above the head is the one whose body failed
                 let (head, _) = self.core.head();
                 let culprit = senders
                     .iter()
@@ -2257,8 +2303,8 @@ impl Follower {
         }
     }
 
-    /// One receive line for every announcement or delivery, with the peer and both clocks (#1304).
-    /// The `--debug.logslowblock` line (#1015) is still written when that flag is set.
+    /// One receive line for every announcement or delivery, with the peer and both clocks.
+    /// The `--debug.logslowblock` line is still written when that flag is set.
     fn log_receive(
         &self,
         how: &'static str,
@@ -2266,6 +2312,13 @@ impl Follower {
         hash: alloy_primitives::B256,
         peer: &PeerId,
     ) {
+        // the first arrival of a block above the head, for `xone_head_block_received_timestamp_seconds`;
+        // blocks at or below the head are not remembered, so old announcements take no room
+        if number > self.core.head().0 {
+            self.core
+                .import_tallies
+                .seen(hash, crate::observe::metrics::unix_ms());
+        }
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| format!("{}.{:03}", d.as_secs(), d.subsec_millis()))
@@ -2288,7 +2341,7 @@ impl Follower {
         }
     }
 
-    /// #1304: a vote named a block we do not hold. Treat the sending peer as having
+    /// a vote named a block we do not hold. Treat the sending peer as having
     /// announced that head and poll for the headers that follow ours, so the block is
     /// fetched from that peer instead of waiting for a later NewBlock.
     fn on_vote_block(&mut self, w: Want) {
@@ -2432,7 +2485,7 @@ impl Follower {
                 // geth starts a header fetch only when the peer is ahead. Under Ethereum
                 // rules a peer that advertised our exact head (eth/69 Status.latestHash)
                 // must not get an immediate GetBlockHeaders: that request is wire code 19
-                // and races Hive BlockRangeUpdateInvalid / NewPooledTxs (#1419, #1423).
+                // and races Hive BlockRangeUpdateInvalid / NewPooledTxs.
                 // Mark tx intake open the same way an empty continuation would (geth
                 // acceptTxs when not syncing). XDC still polls for the caught-up proof.
                 let (ours_n, ours) = self.core.head();
@@ -2494,7 +2547,7 @@ impl Follower {
                     self.on_new_block(peer, nb).await
                 }
                 // eth/69 BlockRangeUpdate (validated by the session): the peer's latest block
-                // raises its rank, as a NewBlock's TD does before eth/69 (#1519).
+                // raises its rank, as a NewBlock's TD does before eth/69.
                 Message::Opaque {
                     code: xone_net::eth::codes::BLOCK_RANGE_UPDATE,
                     item,
@@ -2531,7 +2584,7 @@ impl Follower {
                 Message::Transactions(raws) => {
                     self.on_txs(peer, &raws);
                 }
-                // only an answer to an open request is taken (#1590)
+                // only an answer to an open request is taken
                 Message::PooledTransactions { id, txs } => {
                     if self
                         .tx_reqs
@@ -2599,6 +2652,8 @@ impl Follower {
                         self.ban(p, "request timed out");
                     }
                     self.custody_tick(now);
+                    let fallback = self.avail.expire(now.into_std());
+                    self.send_cell_fetches(fallback);
                     // a quiet follower polls once a second: that is how it learns of blocks that no
                     // peer announced, and the empty answer is the caught-up proof
                     self.kick();
@@ -2622,11 +2677,11 @@ pub struct ChainService {
     stop_at: Option<B256>,
     halt: Arc<crate::syncstop::Halt>,
     ingress: crate::config::TxIngress,
-    /// #2308 `--p2p.maxupload`.
+    /// `--p2p.maxupload`.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
-    /// Shared with the producer: votes for a missing block (#1304).
+    /// Shared with the producer: votes for a missing block.
     wants: BlockWants,
-    /// The follower, the event pump and the data server are critical workers (#445).
+    /// The follower, the event pump and the data server are critical workers.
     supervisor: crate::lifecycle::Supervisor,
 }
 
@@ -2641,13 +2696,13 @@ impl ChainService {
         self
     }
 
-    /// `--p2p.maxupload` (#2308): the daily budget for bodies, receipts and snap answers.
+    /// `--p2p.maxupload`: the daily budget for bodies, receipts and snap answers.
     pub fn with_upload_budget(mut self, b: Option<super::upload_budget::UploadBudget>) -> Self {
         self.budget = b.map(Arc::new);
         self
     }
 
-    /// `--txpool.ingress` (#813).
+    /// `--txpool.ingress`.
     pub fn with_ingress(mut self, ingress: crate::config::TxIngress) -> Self {
         self.ingress = ingress;
         self
@@ -2659,13 +2714,13 @@ impl ChainService {
         self
     }
 
-    /// #2299: `--halt.block` / `--halt.time`: import nothing past it.
+    /// `--halt.block` / `--halt.time`: import nothing past it.
     pub fn with_halt(mut self, halt: Arc<crate::syncstop::Halt>) -> Self {
         self.halt = halt;
         self
     }
 
-    /// Shared with the producer so a vote for an unknown hash can fetch that block (#1304).
+    /// Shared with the producer so a vote for an unknown hash can fetch that block.
     pub fn with_wants(mut self, wants: BlockWants) -> Self {
         self.wants = wants;
         self
@@ -2735,6 +2790,7 @@ impl Service for ChainService {
             bad_txs: HashMap::new(),
             next_id: 0,
             pending_cells: HashSet::new(),
+            avail: super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
             pending_cell_replies: PendingCellReplies::default(),
@@ -2848,7 +2904,7 @@ fn is_early(e: &super::core::CoreError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// #2480 (geth #1567): a block a few seconds ahead of our clock is dropped, its sender is not banned;
+    /// geth #1567 parity: a block a few seconds ahead of our clock is dropped, its sender is not banned;
     /// any other import error still is.
     #[test]
     fn a_future_block_does_not_ban_its_sender() {
@@ -2907,7 +2963,7 @@ mod tests {
 
     #[test]
     fn the_bft_channel_is_bounded_and_counts_drops() {
-        // #1588: the producer is not reading; ten times the bound is sent
+        // the producer is not reading; ten times the bound is sent
         let (tx, rx) = std::sync::mpsc::sync_channel(BFT_QUEUE);
         let mut dropped = 0;
         let msg = BftMessage::Timeout(xone_primitives::Timeout {
@@ -2926,7 +2982,7 @@ mod tests {
 
     #[test]
     fn a_forged_announcement_is_bounded_and_dropped_with_its_peer() {
-        // #1557: a NewBlockHashes entry with number u64::MAX
+        // a NewBlockHashes entry with number u64::MAX
         let mut m = Mark::default();
         m.verified(100);
         m.claim(pid(1), u64::MAX, 100);
@@ -2938,7 +2994,7 @@ mod tests {
 
     #[test]
     fn corroborated_peer_claims_lift_the_one_million_cap_while_single_forge_stays_bounded() {
-        // #2444: mainnet catchup from ~65.1M to ~109.6M with multiple peers vs one rogue peer.
+        // mainnet catchup from ~65.1M to ~109.6M with multiple peers vs one rogue peer.
         let mut m = Mark::default();
         let head = 65_122_522;
         m.verified(head);
@@ -2964,7 +3020,7 @@ mod tests {
 
     #[test]
     fn a_vote_for_an_unknown_far_block_does_not_latch_the_mark() {
-        // #1557, the vote path (on_vote_block) uses the same per-peer claim
+        // the vote path (on_vote_block) uses the same per-peer claim
         let mut m = Mark::default();
         m.verified(500);
         m.claim(pid(2), 501, 500); // an honest peer one block ahead
@@ -2978,7 +3034,7 @@ mod tests {
         assert_eq!(m.value(), 501);
     }
 
-    /// #1591: a body that does not match its header is refused at fill and attributed to its
+    /// a body that does not match its header is refused at fill and attributed to its
     /// sender; bodies past the asked range are ignored; each slot records who filled it.
     #[test]
     fn batch_bodies_are_checked_and_attributed_per_slot() {
@@ -3024,7 +3080,7 @@ mod tests {
         assert_eq!(batch.reserved_of(&a), Some((4, 8)));
     }
 
-    /// #1590: unsolicited replies answer no request; the blob sidecars and the waiting cells stay
+    /// unsolicited replies answer no request; the blob sidecars and the waiting cells stay
     /// within their bounds, time out and leave with their peer.
     #[test]
     fn blob_state_is_bounded_and_replies_must_be_solicited() {
@@ -3084,7 +3140,7 @@ mod tests {
         assert_eq!(p.len(), 0);
     }
 
-    /// #1589: three times the per-peer cap, announced in several messages, keeps the state and
+    /// three times the per-peer cap, announced in several messages, keeps the state and
     /// every request at or below the caps; held and repeated hashes are not asked again; delivery,
     /// timeout and disconnect remove entries.
     #[test]
@@ -3138,7 +3194,7 @@ mod tests {
         assert_eq!(c.len(&peer), 0);
     }
 
-    /// #2451: a repeated `(peer, hash)` is queued once, and the queue stops at `MAX_BLOCK_WANTS`.
+    /// a repeated `(peer, hash)` is queued once, and the queue stops at `MAX_BLOCK_WANTS`.
     #[test]
     fn block_wants_are_deduplicated_and_bounded() {
         let wants = BlockWants::default();
@@ -3521,7 +3577,7 @@ mod pooled_answer_tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0], to_wire(&big));
 
-        // Typed (EIP-2718) transactions must be RLP strings on the wire (#1422).
+        // Typed (EIP-2718) transactions must be RLP strings on the wire.
         let typed = raw(0x02, 8);
         let got = pooled_answer(&[h(1)], |_| Some(typed.clone()));
         assert_eq!(got, vec![to_wire(&typed)]);

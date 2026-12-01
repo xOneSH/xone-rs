@@ -1,4 +1,4 @@
-# Troubleshooting a new node, by symptom (#682)
+# Troubleshooting a new node, by symptom
 
 Each entry: the symptom, one command that detects it, the result that confirms it, and the
 recovery. Recovery never deletes or replaces key material (`keystore/`, the node key, the
@@ -27,7 +27,7 @@ Collecting help: attach `xone --version`, `xone doctor`, `xone checkconfig`, `xo
 `ops/xone-logs.sh <instance> --since 1h` (secrets are redacted by the script). Never attach
 `keystore/`, the node key, password files or the safety record.
 
-## Compare two datadirs (#843)
+## Compare two datadirs
 
 `xone db diff --left A --right B [--table NAME ...] [--from HEX] [--to HEX] [--max-diffs 100]`
 compares the `chain.mdbx` rows of two datadirs, read-only. Output is JSON lines: first `sides`

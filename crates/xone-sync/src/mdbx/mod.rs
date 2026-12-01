@@ -30,7 +30,7 @@ pub mod snapstate;
 pub mod tables;
 pub mod trierows;
 
-/// EIP-7928 `HISTORY_PRUNE_EPOCHS` (14,299) in blocks: block access lists are kept this long (#2624).
+/// EIP-7928 `HISTORY_PRUNE_EPOCHS` (14,299) in blocks: block access lists are kept this long.
 const BAL_RETENTION_BLOCKS: u64 = 14_299 * 32;
 
 use std::{
@@ -40,7 +40,7 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
-use crate::bootstrap::retention::ReceiptKeep;
+use crate::bootstrap::retention::{AddrWindow, ReceiptKeep, Window};
 use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use codec::{
     block_rlp, body_rlp, dec_account, dec_block, dec_body, dec_diff, dec_header, dec_link,
@@ -71,11 +71,12 @@ use xone_state::{
 };
 
 use crate::store::{
-    Block, Install, KillPoint, Record, Scan, Stage, StateRows, Store, StoreError, Unwound,
+    Block, Install, KillPoint, Record, Scan, SelectiveReceipt, Stage, StateRows, Store, StoreError,
+    Unwound,
 };
 
 const COMMITTED_KEY: &[u8] = b"committed";
-/// `Meta` rows (32-byte hash): the consensus client's safe and finalized blocks (#2713).
+/// `Meta` rows (32-byte hash): the consensus client's safe and finalized blocks.
 const SAFE_KEY: &[u8] = b"engine-safe";
 const FINALIZED_KEY: &[u8] = b"engine-finalized";
 const ANCHOR_KEY: &[u8] = b"anchor";
@@ -85,7 +86,7 @@ const RECEIPT_KEEP_KEY: &[u8] = b"receipt-keep";
 const HISTORY_KEY: &[u8] = b"history";
 const FROZEN_KEY: &[u8] = b"frozen_xseg";
 /// `Meta` row (u64 BE): the first block whose `TxLookup` and log index rows an archive catch-up left out to
-/// build in bulk later ([`MdbxStore::build_deferred_index`], #2054); every block from it up is without rows.
+/// build in bulk later ([`MdbxStore::build_deferred_index`]); every block from it up is without rows.
 const IDX_DEFER_KEY: &[u8] = b"idx_deferred";
 /// A block this much older than the clock is part of a catch-up: its index rows are deferred.
 const IDX_DEFER_AGE_SECS: u64 = 3600;
@@ -95,11 +96,11 @@ const NO_DEFER: u64 = u64::MAX;
 const TXL_REPAIR_KEY: &[u8] = b"txlookup_repair";
 const TX_PRUNED_TO_KEY: &[u8] = b"tx_pruned_to";
 /// `Meta` rows: the next block whose `TxLookup` / log index rows a bounded history prune
-/// (#2622) still has to delete. A restart goes on there; the manifest floors move only at the end.
+/// still has to delete. A restart goes on there; the manifest floors move only at the end.
 const PRUNE_LOOKUP_CURSOR_KEY: &[u8] = b"prune_lookup_cursor";
 const PRUNE_LOG_CURSOR_KEY: &[u8] = b"prune_log_cursor";
 
-/// What one bounded prune step may still delete (#2622): rows (transactions or receipts) and time.
+/// What one bounded prune step may still delete: rows (transactions or receipts) and time.
 /// A step always finishes one block, so it always moves.
 struct Lim {
     rows: usize,
@@ -125,23 +126,23 @@ impl Lim {
 const SCHEMA_KEY: &[u8] = b"schema";
 /// Version 2: state and changesets keyed by hash ([`migrate_v1`]).
 const SCHEMA_V2: u64 = 2;
-/// Version 3 (#2080): adds the `BlockAccessLists` table. Opening a version 2 datadir creates the
+/// Version 3: adds the `BlockAccessLists` table. Opening a version 2 datadir creates the
 /// empty table and writes the marker ([`MdbxStore::open`]); nothing else changes, so the datadir
 /// keeps all its rows. An older build refuses a version 3 datadir ([`OpenError::Schema`]).
 #[cfg(test)]
 const SCHEMA_V3: u64 = 3;
-/// Version 4 (GAP-1224): `TrieNodes` is DUP_SORT by owner in a datadir created by that version
+/// Version 4: `TrieNodes` is DUP_SORT by owner in a datadir created by that version
 /// (`xone_db::mdbx::Env::trie_nodes_dup`); a version 3 datadir kept its unique-key table.
 #[cfg(test)]
 const SCHEMA_V4: u64 = 4;
-/// Version 5 (#2851): `TrieNodes` paths are variable-length (`xone_state::pathpack`: 3 to 45
+/// Version 5: `TrieNodes` paths are variable-length (`xone_state::pathpack`: 3 to 45
 /// bytes) instead of a fixed 34 bytes, in either table layout. The rows of an older datadir are not
 /// rewritten: a datadir of schema 1 to 4 that holds trie rows is refused
 /// ([`OpenError::TrieLayout`]) before anything is written, so it stays usable by the build that
 /// wrote it; one without trie rows takes the marker. A build that reads up to 4 refuses a version 5
 /// datadir ([`OpenError::Schema`]).
 const SCHEMA_V5: u64 = 5;
-/// Version 6 (#2851): a `TrieNodes` branch of hashed children is stored as its child mask and hashes
+/// Version 6: a `TrieNodes` branch of hashed children is stored as its child mask and hashes
 /// (`xone_db::mdbx` `hsdup::pack_node`) and read back as its RLP; any other node is stored as
 /// before. A version 5 datadir opens as it is (its rows read the same) and takes the marker, and
 /// branches written from then on are packed. A build that reads up to 5 refuses a version 6 datadir
@@ -150,11 +151,11 @@ const SCHEMA: u64 = 6;
 /// `Meta` row of a datadir made with `--gcmode archive` (value `archive`): every block commit writes
 /// its changeset into `AccountHistory` and `StorageHistory` too. Written on an empty datadir only.
 const GCMODE_KEY: &[u8] = b"gcmode";
-/// Persisted `--history.state` (big-endian u64): the effective state window of this datadir (#521).
+/// Persisted `--history.state` (big-endian u64): the effective state window of this datadir.
 const STATE_HISTORY_KEY: &[u8] = b"state_history";
 const FSYNC_FAILED: &str = "FSYNC_FAILED";
 
-/// Which keccak preimages the store keeps (#331). Address preimages (20 bytes) are always kept:
+/// Which keccak preimages the store keeps. Address preimages (20 bytes) are always kept:
 /// XDC wide balances need them. Slot preimages may be dropped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Preimages {
@@ -172,13 +173,13 @@ struct CommitStage {
     new_base: u64,
     defer: bool,
     trie: Option<(B256, Flush)>,
-    /// #2852: the true storage root of each account whose slots the block changes.
+    /// the true storage root of each account whose slots the block changes.
     roots: BTreeMap<B256, B256>,
-    /// Hashed keys shared by the incremental trie and `write_diff` (refs #2401).
+    /// Hashed keys shared by the incremental trie and `write_diff`.
     keys: KeyHashes,
 }
 
-/// Holds a pinned MDBX read transaction for the life of a state view (#487).
+/// Holds a pinned MDBX read transaction for the life of a state view.
 struct PinnedState<V> {
     inner: V,
     _pin: Option<diskflat::PinGuard>,
@@ -206,7 +207,7 @@ impl<V: StateRead> StateRead for PinnedState<V> {
 }
 
 /// Owned snapshot of the published head: a fresh [`DiskFlat`] pinned to the last committed
-/// tables, so the import thread can execute N+1 while N's write transaction is in flight (#247).
+/// tables, so the import thread can execute N+1 while N's write transaction is in flight.
 struct PinnedHead {
     flat: diskflat::DiskFlat,
     _pin: Option<diskflat::PinGuard>,
@@ -238,9 +239,9 @@ pub struct Config {
     pub retention: u64,
     /// Blocks per segment chunk file.
     pub per_file: u64,
-    /// Byte ceiling for a segment chunk file; 0 means the block grid only (#514).
+    /// Byte ceiling for a segment chunk file; 0 means the block grid only.
     pub max_chunk_bytes: u64,
-    /// `--history.preimages` (#331).
+    /// `--history.preimages`.
     pub preimages: Preimages,
     /// `None`: ADR-005 as written, every block commit is on the device when it returns. `Some(t)`:
     /// group commit, for a node that does not sign. A block commit skips the journal, segment and
@@ -260,7 +261,7 @@ pub struct Config {
     pub cache_mb: u32,
     /// `--db.max-size` and `--db.growth-step`: the MDBX map geometry.
     pub geometry: xone_db::mdbx::Geometry,
-    /// `--db.readahead` (#479).
+    /// `--db.readahead`.
     pub readahead: xone_db::ReadAhead,
 }
 
@@ -276,9 +277,9 @@ pub enum OpenError {
     Io(#[from] io::Error),
     #[error("this datadir has state-table schema {0}; this build reads up to {SCHEMA}. Use the build that wrote it")]
     Schema(u64),
-    /// #2851: a datadir of an older schema holds `TrieNodes` rows under the fixed-width path keys,
+    /// a datadir of an older schema holds `TrieNodes` rows under the fixed-width path keys,
     /// which this build does not read. Nothing was written.
-    #[error("this datadir has state-table schema {0}: its TrieNodes rows use the fixed 34-byte path keys, and this build (schema {SCHEMA}) reads only the variable-length keys (#2851). Nothing was changed. Keep running the build that wrote it, or snap-sync a new datadir with this build")]
+    #[error("this datadir has state-table schema {0}: its TrieNodes rows use the fixed 34-byte path keys, and this build (schema {SCHEMA}) reads only the variable-length keys. Nothing was changed. Keep running the build that wrote it, or snap-sync a new datadir with this build")]
     TrieLayout(u64),
     /// The `schema` row is present but is not an 8-byte little-endian version. Absence means a
     /// version-1 datadir and starts the migration; a malformed row is corruption, never absence.
@@ -348,7 +349,7 @@ fn check_v1(tx: &Wr) -> Result<(), OpenError> {
 
 /// `Meta` row of an in-flight version-1 to 2 migration: `stage u8 || last committed key`.
 /// The schema marker is written only when every stage has finished, so a crash mid-migration
-/// leaves the datadir openable and the next open resumes from this cursor (#512).
+/// leaves the datadir openable and the next open resumes from this cursor.
 const MIGRATE_KEY: &[u8] = b"migrate_v1";
 /// Rows copied or re-keyed per committed transaction.
 const MIGRATE_BATCH: usize = 4096;
@@ -539,7 +540,7 @@ enum Dead {
     Failed(Cause),
 }
 
-/// Version tag of a [`T::Witnesses`] row (#2614).
+/// Version tag of a [`T::Witnesses`] row.
 const WITNESS_TAG: &[u8] = b"WIT1";
 
 /// Key of [`T::BlockAccessLists`] and [`T::Witnesses`]: `block u64 BE || block hash`.
@@ -591,7 +592,7 @@ fn hist_skey(ha: &B256, hs: &B256, n: u64) -> Vec<u8> {
 /// The `TxLookup` rows of block `n`'s transactions: `keccak(tx) -> n u64 BE || index u32 BE`.
 /// Rows are sorted by key before they are written, so the puts walk the table in key order
 /// (`put_ordered`, `MDBX_APPEND` when every key lies above the last row) instead of one
-/// random put per transaction (refs #2368). A repeated hash in the same block keeps the
+/// random put per transaction. A repeated hash in the same block keeps the
 /// later index, as the old one-by-one upserts did.
 fn put_tx_lookup(tx: &Wr, n: u64, body: &Body) -> R<()> {
     if body.transactions.is_empty() {
@@ -733,7 +734,7 @@ fn del_slot(tx: &Wr, ha: &B256, hs: &B256) -> R<()> {
 
 /// Keeps what execution knows: the address and the slot behind a hash. Never read back for
 /// consensus; only to show an address (export, dump) and to serve xpre/1.
-/// A total-difficulty row (#274): big-endian without leading zeros.
+/// A total-difficulty row: big-endian without leading zeros.
 fn put_td(tx: &Wr, n: u64, td: U256) -> R<()> {
     let b = td.to_be_bytes::<32>();
     let z = b.iter().take_while(|x| **x == 0).count().min(31);
@@ -754,7 +755,7 @@ const SCAN_PAGE: usize = 1024;
 /// Collects code hashes still referenced by the head state and by every retained
 /// account-history row, then deletes `Bytecodes` rows whose hash is not in that
 /// set. Runs inside the caller's write transaction so an interrupted prune cannot
-/// drop a still-referenced code (#505).
+/// drop a still-referenced code.
 fn reclaim_bytecodes(tx: &Wr) -> R<usize> {
     let mut live = std::collections::HashSet::new();
     let mut take = |rlp: &[u8]| {
@@ -801,8 +802,34 @@ fn reclaim_bytecodes(tx: &Wr) -> R<usize> {
 // the changeset tables: the same semantics as `StateDiff::apply`, over the tables. `archive`: the
 // same prior records go into the history tables, keyed by state key first.
 
+/// A `SelectiveReceipts` row in format 1: `0xff || block hash || tx hash || log offset u64 BE ||
+/// receipt`. The old format is the bare receipt, which never starts with `0xff` (a list prefix
+/// of that size is 2^64 bytes).
+const SELECTIVE_V1: u8 = 0xff;
+
+fn enc_selective(block: B256, tx: B256, log_offset: u64, receipt: &[u8]) -> Vec<u8> {
+    let mut v = vec![SELECTIVE_V1];
+    v.extend_from_slice(block.as_slice());
+    v.extend_from_slice(tx.as_slice());
+    v.extend_from_slice(&log_offset.to_be_bytes());
+    v.extend_from_slice(receipt);
+    v
+}
+
+fn dec_selective(tx_index: u64, v: &[u8]) -> Option<SelectiveReceipt> {
+    let v = v.strip_prefix(&[SELECTIVE_V1])?;
+    Some(SelectiveReceipt {
+        block: B256::from_slice(v.get(..32)?),
+        tx_index,
+        tx_hash: B256::from_slice(v.get(32..64)?),
+        log_offset: u64::from_be_bytes(v.get(64..72)?.try_into().ok()?),
+        receipt: Bytes::copy_from_slice(v.get(72..)?),
+    })
+}
+
 fn encode_receipt_keep(k: &ReceiptKeep) -> Vec<u8> {
-    let mut v = vec![1u8];
+    // v1 has no windows; v2 appends them after the address list
+    let mut v = vec![if k.windows.is_empty() { 1u8 } else { 2u8 }];
     v.extend_from_slice(&k.full_from.to_be_bytes());
     v.extend_from_slice(&k.selective_from.unwrap_or(u64::MAX).to_be_bytes());
     let n = u16::try_from(k.addresses.len()).unwrap_or(u16::MAX);
@@ -810,17 +837,36 @@ fn encode_receipt_keep(k: &ReceiptKeep) -> Vec<u8> {
     for a in k.addresses.iter().take(usize::from(n)) {
         v.extend_from_slice(a.as_slice());
     }
+    if !k.windows.is_empty() {
+        v.extend_from_slice(
+            &u16::try_from(k.windows.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
+        for (a, w) in k.windows.iter().take(usize::from(u16::MAX)) {
+            let (tag, arg) = match w.window {
+                Window::Full => (0u8, 0),
+                Window::Distance(n) => (1, n),
+                Window::Before(n) => (2, n),
+            };
+            v.extend_from_slice(a.as_slice());
+            v.push(tag);
+            v.extend_from_slice(&arg.to_be_bytes());
+            v.extend_from_slice(&w.floor.to_be_bytes());
+        }
+    }
     v
 }
 
 fn decode_receipt_keep(b: &[u8]) -> Option<ReceiptKeep> {
-    if b.len() < 19 || b[0] != 1 {
+    if b.len() < 19 || !matches!(b[0], 1 | 2) {
         return None;
     }
     let full_from = u64::from_be_bytes(b[1..9].try_into().ok()?);
     let sel = u64::from_be_bytes(b[9..17].try_into().ok()?);
     let n = usize::from(u16::from_be_bytes(b[17..19].try_into().ok()?));
-    if b.len() != 19 + n * 20 {
+    let end = 19 + n * 20;
+    if b.len() < end || (b[0] == 1 && b.len() != end) {
         return None;
     }
     let mut addresses = std::collections::BTreeSet::new();
@@ -828,8 +874,33 @@ fn decode_receipt_keep(b: &[u8]) -> Option<ReceiptKeep> {
         let o = 19 + i * 20;
         addresses.insert(alloy_primitives::Address::from_slice(&b[o..o + 20]));
     }
+    let mut windows = std::collections::BTreeMap::new();
+    if b[0] == 2 {
+        let m = usize::from(u16::from_be_bytes(b.get(end..end + 2)?.try_into().ok()?));
+        if b.len() != end + 2 + m * 37 {
+            return None;
+        }
+        for i in 0..m {
+            let o = end + 2 + i * 37;
+            let arg = u64::from_be_bytes(b[o + 21..o + 29].try_into().ok()?);
+            let window = match b[o + 20] {
+                0 => Window::Full,
+                1 => Window::Distance(arg),
+                2 => Window::Before(arg),
+                _ => return None,
+            };
+            windows.insert(
+                alloy_primitives::Address::from_slice(&b[o..o + 20]),
+                AddrWindow {
+                    window,
+                    floor: u64::from_be_bytes(b[o + 29..o + 37].try_into().ok()?),
+                },
+            );
+        }
+    }
     Some(ReceiptKeep {
         addresses,
+        windows,
         full_from,
         selective_from: (sel != u64::MAX).then_some(sel),
     })
@@ -839,7 +910,7 @@ fn decode_receipt_keep(b: &[u8]) -> Option<ReceiptKeep> {
 // records) into the changeset tables: the same semantics as `StateDiff::apply`, over
 // the tables. `archive`: the same prior records go into the history tables, keyed by
 // state key first. Rows of each table are collected and written in key order with
-// `put_ordered` (refs #2400), the same pattern as `put_tx_lookup` (#2368).
+// `put_ordered`, the same pattern as `put_tx_lookup`.
 
 #[allow(
     clippy::too_many_arguments,
@@ -979,7 +1050,7 @@ fn write_diff_keys(
         let ha = ha_of(a);
         match new {
             Some(x) => {
-                // #2852: the row keeps the trie's storage root, not the one the executor read
+                // the row keeps the trie's storage root, not the one the executor read
                 let rlp = match roots.get(&ha) {
                     Some(r) if *r != x.storage_root => xone_state::Account {
                         storage_root: *r,
@@ -993,7 +1064,7 @@ fn write_diff_keys(
             None => hashed_accounts_del.push(ha.to_vec()),
         }
     }
-    // #2852: an account whose slots changed but that the diff does not list (an XDC system write)
+    // an account whose slots changed but that the diff does not list (an XDC system write)
     // gets its row rewritten with the new root, and a changeset row so an unwind restores it
     let listed: std::collections::BTreeSet<B256> = d.accounts.keys().map(ha_of).collect();
     for (ha, r) in roots {
@@ -1208,7 +1279,7 @@ pub struct MdbxStore<D: SegDir> {
     stateless: HashMap<B256, Block>,
     degraded: Option<Cause>,
     reconciling: bool,
-    /// Rows and time one [`Store::prune_parts`] call may spend on index rows (#2622); `None`: all.
+    /// Rows and time one [`Store::prune_parts`] call may spend on index rows; `None`: all.
     prune_budget: Option<(usize, std::time::Duration)>,
     dead: Option<Dead>,
     /// A fired `Probe::IoCommitted`: the commit in flight is applied before the error is returned.
@@ -1221,11 +1292,11 @@ pub struct MdbxStore<D: SegDir> {
     /// and the steady point moves to the start of the next block commit, so it covers a block and
     /// the rows written after it together ([`Self::set_defer_side_writes`]).
     defer_side: bool,
-    /// Runtime promotion from group commit to per-block sync (#2300).
+    /// Runtime promotion from group commit to per-block sync.
     sync_each_fallback: bool,
-    /// Per-transaction diffs to write with the next matching [`Self::commit_block`] (#547).
+    /// Per-transaction diffs to write with the next matching [`Self::commit_block`].
     pending_tx_state: std::sync::Mutex<Option<(u64, Vec<StateDiff>)>>,
-    /// The block access list to write with the next matching [`Self::commit_block`] (#2080).
+    /// The block access list to write with the next matching [`Self::commit_block`].
     pending_bal: std::sync::Mutex<Option<(u64, B256, Bytes)>>,
     /// [`Self::set_defer_index`].
     defer_idx: bool,
@@ -1287,7 +1358,7 @@ impl<D: SegDir> MdbxStore<D> {
             let row = rd.get(T::Meta, SCHEMA_KEY)?;
             parse_schema(row.as_deref())?
         };
-        // #2851: trie rows of an older schema are under fixed-width path keys; refuse them before
+        // trie rows of an older schema are under fixed-width path keys; refuse them before
         // anything (the version 1 migration too) is written
         let readable = matches!(schema, SchemaMarker::Version(v) if v == SCHEMA || v == SCHEMA_V5);
         if !readable && !s.env.read()?.is_empty(T::TrieNodes)? {
@@ -1348,7 +1419,7 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// Count of frozen header records: the exclusive end of the highest frozen headers chunk,
-    /// or 0 when no chunk has been sealed (#1208 `debug_dbAncients`).
+    /// or 0 when no chunk has been sealed (`debug_dbAncients`).
     pub fn ancients(&self) -> u64 {
         let mut end = 0u64;
         for (s, chunk) in self.segs.frozen_rows() {
@@ -1360,7 +1431,7 @@ impl<D: SegDir> MdbxStore<D> {
         end
     }
 
-    /// One raw table lookup (#1209 `debug_dbGet`). Read-only, no decode.
+    /// One raw table lookup (`debug_dbGet`). Read-only, no decode.
     pub fn raw_get(&self, t: T, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.rd()?
             .get(t, key)
@@ -1392,7 +1463,7 @@ impl<D: SegDir> MdbxStore<D> {
             .map_err(|e| StoreError::Damaged(e.to_string()))
     }
 
-    /// Freeze one closed chunk and commit new SegIdx rows plus the frozen set (#194).
+    /// Freeze one closed chunk and commit new SegIdx rows plus the frozen set.
     fn freeze_one(&mut self, s: Segment, chunk: u64) -> Result<(), StoreError> {
         self.alive()?;
         if let Some(xone_db::segments::Probe::Crash) = self.segs.dir.probe("K-freeze-3") {
@@ -1810,7 +1881,7 @@ impl<D: SegDir> MdbxStore<D> {
     /// The snap download at `root` over this store's state tables (`--state.disk`): resumes the
     /// cursors of an earlier run. See [`snapstate::SnapState`].
     pub fn snap_state(&self, root: B256) -> Result<snapstate::SnapState, StoreError> {
-        // the storage tries are built while the slots download (GAP-1225)
+        // the storage tries are built while the slots download
         snapstate::SnapState::open_with_prebuild(self.env.clone(), root)
             .map_err(|e| StoreError::Damaged(e.0))
     }
@@ -1843,7 +1914,7 @@ impl<D: SegDir> MdbxStore<D> {
         .map(Some)
     }
 
-    /// [`Self::disk_proof`] for canonical block `number` (#2729): the head's rows, with the retained
+    /// [`Self::disk_proof`] for canonical block `number`: the head's rows, with the retained
     /// changesets of the blocks above `number` undone in memory (`StateTrie::apply` over the prior
     /// values, then `collect`: the nodes that differ at `number`), read through as an overlay. The
     /// root of the undone trie must be `state_root`, the header's. `None` when `number` is above the
@@ -1863,8 +1934,8 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// [`Self::disk_proof_at`] for many accounts and their slots over one view of the rows (the
-    /// undo of the window is built once), as `debug_executionWitness` needs on `--state.disk`
-    /// (#2612). The proofs come in the order of `targets`.
+    /// undo of the window is built once), as `debug_executionWitness` needs on `--state.disk`.
+    /// The proofs come in the order of `targets`.
     pub fn disk_proofs_at(
         &self,
         number: u64,
@@ -1936,7 +2007,7 @@ impl<D: SegDir> MdbxStore<D> {
         })
     }
 
-    /// The store's MDBX environment, for snapshot import into the state tables (#518).
+    /// The store's MDBX environment, for snapshot import into the state tables.
     pub fn env(&self) -> std::sync::Arc<Env> {
         self.env.clone()
     }
@@ -2023,7 +2094,7 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// Contract code by hash (`Bytecodes`). Accepts both bare legacy rows and
-    /// compressed records (#865).
+    /// compressed records.
     pub fn code(&self, hash: B256) -> Option<Bytes> {
         let b = self.rd().ok()?.get(T::Bytecodes, hash.as_slice()).ok()??;
         Some(Bytes::from(coderec::decode(&hash, &b).ok()?))
@@ -2032,6 +2103,36 @@ impl<D: SegDir> MdbxStore<D> {
     /// A consensus row (`ConsensusEpoch` or `ConsensusSnapshot`) of block `number`.
     pub fn consensus(&self, table: T, number: u64) -> Option<Vec<u8>> {
         self.rd().ok()?.get(table, &be(number)).ok()?
+    }
+
+    /// The rows of a consensus table with `from <= number <= to`, ascending, then the first row above
+    /// `to` (geth `getRewardFileNamesInRange` keeps it), as `(number, row)`.
+    pub fn consensus_range(
+        &self,
+        table: T,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        let rd = self.rd()?;
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = rd
+            .range(
+                table,
+                &be(from),
+                to.checked_add(1).map(be).as_ref().map(|k| &k[..]),
+            )
+            .map_err(|e| StoreError::Damaged(e.to_string()))?;
+        if let Some(next) = to.checked_add(1) {
+            rows.extend(
+                rd.range_limit(table, &be(next), None, 1)
+                    .map_err(|e| StoreError::Damaged(e.to_string()))?,
+            );
+        }
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v): (Vec<u8>, Vec<u8>)| {
+                Some((u64::from_be_bytes(k.try_into().ok()?), v))
+            })
+            .collect())
     }
 
     /// True when the datadir was made by a build that writes `TxLookup` with every block (`Meta`
@@ -2052,7 +2153,7 @@ impl<D: SegDir> MdbxStore<D> {
     /// Marks a datadir that holds no chain yet as an archive (or not): from its first block on, every
     /// commit writes the history rows. [`StoreError::NotEmpty`] once it holds a chain, whose blocks
     /// below the head would have no history.
-    /// Persisted `--history.state`, if this datadir has written the policy (#521).
+    /// Persisted `--history.state`, if this datadir has written the policy.
     pub fn state_history(&self) -> Result<Option<u64>, StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Damaged(e.to_string());
         let rd = self.env.read().map_err(|e| err(&e))?;
@@ -2113,7 +2214,7 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// Stores contract code. Not a head move: no generation. Large immutable
-    /// code is written as a bounded compressed record (#865); short or
+    /// code is written as a bounded compressed record; short or
     /// incompressible code stays a raw record, and legacy bare rows still read.
     pub fn put_code(&mut self, hash: B256, code: &[u8]) -> Result<(), StoreError> {
         let row = coderec::encode(code);
@@ -2127,7 +2228,7 @@ impl<D: SegDir> MdbxStore<D> {
         )
     }
 
-    /// #2614: keeps the execution witness (`WIT1 ||` its RPC JSON) of canonical block (`number`,
+    /// keeps the execution witness (`WIT1 ||` its RPC JSON) of canonical block (`number`,
     /// `hash`) and drops the rows of any block at or above `number` first (a reorg that made the
     /// head lower or put another block at this height) and those more than `keep` blocks below it.
     /// Not a head move, and no unwind or prune touches the rows: the table is a cache keyed by the
@@ -2157,7 +2258,7 @@ impl<D: SegDir> MdbxStore<D> {
         )
     }
 
-    /// #2614: the stored witness JSON of block (`number`, `hash`), if there is one that carries the
+    /// the stored witness JSON of block (`number`, `hash`), if there is one that carries the
     /// version tag.
     pub fn witness(&self, number: u64, hash: B256) -> Result<Option<Vec<u8>>, StoreError> {
         let rd = self.rd()?;
@@ -2167,7 +2268,7 @@ impl<D: SegDir> MdbxStore<D> {
         Ok(row.and_then(|r| r.strip_prefix(WITNESS_TAG).map(<[u8]>::to_vec)))
     }
 
-    /// Stores many code rows in one transaction (#865).
+    /// Stores many code rows in one transaction.
     pub fn put_codes(
         &mut self,
         codes: impl IntoIterator<Item = (B256, Bytes)>,
@@ -2196,7 +2297,7 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// Rewrites bare `Bytecodes` rows that shrink as compressed records.
-    /// Resumable in `batch`-sized steps; damaged rows are left untouched (#865).
+    /// Resumable in `batch`-sized steps; damaged rows are left untouched.
     pub fn compact_bytecodes(
         &mut self,
         batch: usize,
@@ -2240,7 +2341,7 @@ impl<D: SegDir> MdbxStore<D> {
 
     /// Drop `Bytecodes` rows that no account in the head state or in retained
     /// history still names. Safe to interrupt: the live set is collected before
-    /// any delete, in one write transaction (#505).
+    /// any delete, in one write transaction.
     pub fn reclaim_code(&mut self) -> Result<usize, StoreError> {
         self.alive()?;
         let env = self.env.clone();
@@ -2263,18 +2364,21 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// Copy receipts of `[from, to)` that name a kept contract into `SelectiveReceipts`
-    /// and record coverage in `Meta` (#515). Called before those receipt segments are removed.
+    /// and record coverage in `Meta`. Called before those receipt segments are removed.
     fn stash_selective_receipts(
         &self,
         tx: &Wr,
         from: u64,
         to: u64,
         keep: &mut ReceiptKeep,
+        head: u64,
     ) -> Result<(), StoreError> {
         if keep.addresses.is_empty() || from >= to {
             return Ok(());
         }
-        let mut lowest = keep.selective_from;
+        keep.apply_head(head);
+        // coverage starts at `from` even when no block of the range holds a kept log
+        let mut lowest = Some(keep.selective_from.map_or(from, |x| x.min(from)));
         for n in from..to {
             let hb = tx
                 .get(T::CanonicalHeaders, &be(n))
@@ -2299,16 +2403,33 @@ impl<D: SegDir> MdbxStore<D> {
             let Some(recs) = dec_receipts(&frame) else {
                 continue;
             };
+            // The body is read once for the transaction hashes; without it the row stays in the
+            // old format (bare receipt) and a log query for the block is refused as incomplete.
+            let txs = tx
+                .get(T::SegIdx, &seg_key(Segment::Bodies, n))
+                .map_err(|e| StoreError::Damaged(e.to_string()))?
+                .and_then(|b| le_u64(&b))
+                .and_then(|s| self.segs.read(Segment::Bodies, n, s).ok())
+                .and_then(|f| dec_body(&f))
+                .map(|b| b.transactions)
+                .filter(|t| t.len() == recs.len());
+            let mut offset = 0u64;
             for (i, raw) in recs.iter().enumerate() {
                 let Ok(r) = Receipt::decode(raw) else {
                     continue;
                 };
-                if !keep.keep_logs(r.logs.iter().map(|l| l.address)) {
+                let first = offset;
+                offset += u64::try_from(r.logs.len()).unwrap_or(u64::MAX);
+                if !keep.keep_logs_at(n, r.logs.iter().map(|l| l.address)) {
                     continue;
                 }
                 let mut key = be(n).to_vec();
                 key.extend_from_slice(&u32::try_from(i).unwrap_or(u32::MAX).to_be_bytes());
-                tx.put(T::SelectiveReceipts, &key, raw)
+                let row = match &txs {
+                    Some(t) => enc_selective(B256::from_slice(&hb), keccak256(&t[i]), first, raw),
+                    None => raw.to_vec(),
+                };
+                tx.put(T::SelectiveReceipts, &key, &row)
                     .map_err(|e| StoreError::Damaged(e.to_string()))?;
                 lowest = Some(lowest.map_or(n, |x| x.min(n)));
             }
@@ -2379,7 +2500,7 @@ impl<D: SegDir> MdbxStore<D> {
 
     /// An archive catch-up leaves the `TxLookup` and log index rows of its blocks out and builds them in bulk
     /// ([`Self::build_deferred_index`]): the rows of a block are written one at a time into random pages, which
-    /// was about a third of the time of a catch-up (#2054). A block more than [`IDX_DEFER_AGE_SECS`] behind the
+    /// was about a third of the time of a catch-up. A block more than [`IDX_DEFER_AGE_SECS`] behind the
     /// clock starts the deferral; once started it covers every block up to the build, so no block is left out
     /// between indexed ones.
     pub fn set_defer_index(&mut self, on: bool) {
@@ -2504,7 +2625,7 @@ impl<D: SegDir> MdbxStore<D> {
         }
         tx.put(T::CanonicalHeaders, &be(n), b.hash().as_slice())?;
         tx.put(T::HeaderNumbers, b.hash().as_slice(), &be(n))?;
-        // #274: the total difficulty follows the parent's row; genesis starts it. Without a parent
+        // the total difficulty follows the parent's row; genesis starts it. Without a parent
         // row (an anchored datadir before its seed) none is written: never a guessed value.
         let parent_td = match n.checked_sub(1) {
             None => Some(U256::ZERO),
@@ -3120,7 +3241,6 @@ impl<D: SegDir> MdbxStore<D> {
                 T::StorageChangeSets,
                 T::TxStateHist,
                 T::BlockAccessLists,
-                T::ConsensusEpoch,
                 T::ConsensusSnapshot,
             ] {
                 tx.del_range(t, &[], Some(&upto))?;
@@ -3288,7 +3408,7 @@ impl<D: SegDir> StoreReader<D> {
             .and_then(|b| coderec::decode(&hash, &b).ok().map(Bytes::from)))
     }
 
-    /// Persisted jumpdest analysis for `hash`, if a V2 (or earlier) record is present (#863).
+    /// Persisted jumpdest analysis for `hash`, if a V2 (or earlier) record is present.
     pub fn analysis(&self, hash: B256) -> Result<Option<Bytes>, StoreError> {
         Ok(self.get(T::CodeAnalysis, hash.as_slice())?.map(Bytes::from))
     }
@@ -3356,7 +3476,7 @@ impl<D: SegDir> StoreReader<D> {
     }
 
     /// A frame of a segment chunk. A chunk frozen since this reader was made lives in a `.seg.v2` file and
-    /// its `.seg` is gone (#2067): the committed frozen set is read again when it has changed.
+    /// its `.seg` is gone: the committed frozen set is read again when it has changed.
     fn seg_read(
         &self,
         rd: &xone_db::mdbx::Rd<'_>,
@@ -3393,7 +3513,7 @@ impl<D: SegDir> StoreReader<D> {
             .map_err(|e| StoreError::Damaged(e.to_string()))
     }
 
-    /// The total difficulty after canonical block `hash` (number `n`), #274: `Ok(None)` when `n`
+    /// The total difficulty after canonical block `hash` (number `n`): `Ok(None)` when `n`
     /// is not canonical with that hash or the node does not know the exact value (an anchored
     /// datadir below the block its total difficulty was first known at, a datadir made before the
     /// index; an environment without the table reads as unknown).
@@ -3478,7 +3598,7 @@ impl<D: SegDir> MdbxStore<D> {
         if number >= head_n || number < old.entries[0].first_block {
             return Err(StoreError::Unwind(number));
         }
-        // Store-level backstop behind Chain::set_head, Core::unwind_to and reorg::check_floor (#2454).
+        // Store-level backstop behind Chain::set_head, Core::unwind_to and reorg::check_floor.
         if blocks == Unwound::Keep && self.committed.is_some_and(|c| number < c.number) {
             return Err(StoreError::Unwind(number));
         }
@@ -3546,6 +3666,7 @@ impl<D: SegDir> MdbxStore<D> {
                 T::BlockAccessLists,
                 T::ConsensusEpoch,
                 T::ConsensusSnapshot,
+                T::Rewards,
                 T::StagedHeaders,
                 T::StagedBodies,
             ] {
@@ -3616,7 +3737,7 @@ impl<D: SegDir> MdbxStore<D> {
 }
 
 /// The committed head number of the `chain.mdbx` at `path`, read-only: `None` when the file
-/// does not exist or holds no committed block yet. Nothing is written (#444).
+/// does not exist or holds no committed block yet. Nothing is written.
 pub fn stored_head(path: &Path) -> Result<Option<u64>, StoreError> {
     if !path.exists() {
         return Ok(None);
@@ -3631,7 +3752,7 @@ pub fn stored_head(path: &Path) -> Result<Option<u64>, StoreError> {
         .map(|m| m.head_number))
 }
 
-/// The committed head header of the `chain.mdbx` at `path`, its rows read from `segs` (#1580).
+/// The committed head header of the `chain.mdbx` at `path`, its rows read from `segs`.
 /// Read-only: `None` before the first block.
 pub fn stored_head_header<D: SegDir>(
     path: &Path,
@@ -3667,7 +3788,7 @@ pub fn stored_head_header<D: SegDir>(
 }
 
 impl<D: SegDir> MdbxStore<D> {
-    /// Verified history below the current floors (#196).
+    /// Verified history below the current floors.
     pub fn backfill_history(
         &mut self,
         headers: &[Header],
@@ -3985,7 +4106,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
         }))
     }
 
-    /// #2051: the rows of S5 are built under a read lock, so the next block reads the head state and its
+    /// the rows of S5 are built under a read lock, so the next block reads the head state and its
     /// trie meanwhile (on disk state the head is the committed snapshot of the tables behind the caches, and
     /// the trie rows of the block are collected in S3, under the write lock); S1 to S4 and S6, S7 hold the
     /// write lock. The caller lets no writer in
@@ -4663,7 +4784,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
         if !receipt_keep.addresses.is_empty() && logs_from < r_from {
             let env = self.env.clone();
             let stx = env.write().map_err(|e| self.db_failed(&e))?;
-            self.stash_selective_receipts(&stx, logs_from, r_from, &mut receipt_keep)?;
+            self.stash_selective_receipts(&stx, logs_from, r_from, &mut receipt_keep, head)?;
             self.commit_steady(stx)?;
         }
         let mut m = old;
@@ -4678,7 +4799,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
             deadline: Some(std::time::Instant::now() + t),
         });
         let r = (|| -> R<bool> {
-            // #2622: resume where an earlier bounded call stopped; the floors move only at the end
+            // resume where an earlier bounded call stopped; the floors move only at the end
             let cur = |k: &[u8]| -> R<u64> {
                 Ok(tx.get(T::Meta, k)?.and_then(|b| be_u64(&b)).unwrap_or(0))
             };
@@ -4725,9 +4846,8 @@ impl<D: SegDir> Store for MdbxStore<D> {
                 tx.del_range(t, &[], Some(&upto))?;
             }
             let upto = be(h_from);
-            for t in [T::ConsensusEpoch, T::ConsensusSnapshot] {
-                tx.del_range(t, &[], Some(&upto))?;
-            }
+            // `ConsensusEpoch` stays: 48 bytes an epoch, and `XDPoS_getBlockInfoByEpochNum` reads it
+            tx.del_range(T::ConsensusSnapshot, &[], Some(&upto))?;
             Self::meta_rows(&tx, &m)?;
             Ok(true)
         })();
@@ -4750,9 +4870,39 @@ impl<D: SegDir> Store for MdbxStore<D> {
         self.read_receipt_keep()
     }
 
-    fn set_retain_logs(&mut self, addrs: std::collections::BTreeSet<alloy_primitives::Address>) {
+    fn selective_receipts(&self, n: u64) -> Option<Vec<SelectiveReceipt>> {
+        let rows = self.rd().ok()?.prefix(T::SelectiveReceipts, &be(n)).ok()?;
+        rows.iter()
+            .map(|(k, v)| {
+                let i = u32::from_be_bytes(k.get(8..12)?.try_into().ok()?);
+                dec_selective(u64::from(i), v)
+            })
+            .collect()
+    }
+
+    fn set_retain_logs(&mut self, rules: Vec<(alloy_primitives::Address, Window)>) {
         let mut k = self.read_receipt_keep();
-        k.addresses = addrs;
+        let first = self
+            .manifest
+            .as_ref()
+            .map_or(0, |m| m.entries[2].first_block);
+        k.addresses = rules.iter().map(|(a, _)| *a).collect();
+        for (a, window) in rules {
+            // a new windowed address is complete only from the receipts that still exist
+            match k.windows.get_mut(&a) {
+                Some(w) => w.window = window,
+                None if window != Window::Full => {
+                    k.windows.insert(
+                        a,
+                        AddrWindow {
+                            window,
+                            floor: first,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
         let bytes = encode_receipt_keep(&k);
         let _ = self.small_txn(|tx| tx.put(T::Meta, RECEIPT_KEEP_KEY, &bytes), |_| ());
     }
@@ -5031,7 +5181,7 @@ mod frozen_reader_tests {
         );
         assert!(path(&r, Segment::Headers).ends_with(".seg.v2"));
         assert!(path(&r, Segment::Bodies).ends_with(".seg"));
-        // #2067: a chunk frozen after the reader was made is known at its next read
+        // a chunk frozen after the reader was made is known at its next read
         let env = store.env.clone();
         let tx = env.write().unwrap();
         tx.put(
@@ -5378,7 +5528,7 @@ mod schema_marker_tests {
         ));
     }
 
-    /// #2851: a new datadir is version 5 in either TrieNodes layout (DUP_SORT, or the unique-key
+    /// a new datadir is version 5 in either TrieNodes layout (DUP_SORT, or the unique-key
     /// table of an older datadir); a version 3 or 4 datadir that holds trie rows (fixed-width path
     /// keys) is refused with nothing written, and one without trie rows opens and takes the marker.
     #[test]
@@ -5456,7 +5606,7 @@ mod schema_marker_tests {
             (true, Some(SCHEMA))
         );
         assert_eq!(SCHEMA, 6);
-        // #2851: a version 5 datadir with trie rows opens as it is and takes the marker; its rows
+        // a version 5 datadir with trie rows opens as it is and takes the marker; its rows
         // read the same
         let d = older("v5-rows", false, SCHEMA_V5, true);
         let s5 = open_at(&d).unwrap();
@@ -5713,5 +5863,51 @@ mod reclaim_bytecode_tests {
         assert!(rd.get(T::Bytecodes, h.as_slice()).unwrap().is_some());
         assert!(rd.get(T::Bytecodes, dead.as_slice()).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod receipt_keep_codec_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_blob_decodes_and_a_windowed_one_round_trips() {
+        let a = alloy_primitives::Address::repeat_byte(7);
+        // the layout written before windows: tag 1, full_from, selective_from, count, addresses
+        let mut old = vec![1u8];
+        old.extend_from_slice(&90u64.to_be_bytes());
+        old.extend_from_slice(&u64::MAX.to_be_bytes());
+        old.extend_from_slice(&1u16.to_be_bytes());
+        old.extend_from_slice(a.as_slice());
+        let k = decode_receipt_keep(&old).unwrap();
+        assert_eq!((k.full_from, k.selective_from), (90, None));
+        assert!(k.addresses.contains(&a) && k.windows.is_empty());
+        assert_eq!(encode_receipt_keep(&k), old, "no windows: bytes unchanged");
+        let mut w = k.clone();
+        w.windows.insert(
+            a,
+            AddrWindow {
+                window: Window::Distance(5),
+                floor: 12,
+            },
+        );
+        assert_eq!(decode_receipt_keep(&encode_receipt_keep(&w)), Some(w));
+    }
+}
+
+#[cfg(test)]
+mod selective_row_tests {
+    use super::*;
+
+    #[test]
+    fn format_1_round_trips_and_an_old_bare_receipt_is_refused() {
+        let (b, t) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let row = enc_selective(b, t, 7, &[0xc0, 0x01]);
+        let r = dec_selective(3, &row).unwrap();
+        assert_eq!((r.block, r.tx_hash, r.log_offset, r.tx_index), (b, t, 7, 3));
+        assert_eq!(r.receipt.as_ref(), &[0xc0, 0x01]);
+        // old format: the bare consensus receipt (list or typed), never `0xff`-prefixed
+        assert!(dec_selective(0, &[0xf9, 0x01, 0x02]).is_none());
+        assert!(dec_selective(0, &[0x02, 0xf8, 0x01]).is_none());
     }
 }

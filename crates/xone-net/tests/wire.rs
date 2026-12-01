@@ -527,7 +527,7 @@ fn discv4_packets_equal_oracle_bytes() {
     }
 }
 
-/// #119: geth-XDC announces `BlockRangeUpdate` (0x11, `[earliest, latest, latestHash]`, no request
+/// geth-XDC announces `BlockRangeUpdate` (0x11, `[earliest, latest, latestHash]`, no request
 /// id) on eth/101 (`xdpos2rid`, `eth/protocols/eth/handler.go:306`). It decodes and re-encodes as is.
 #[test]
 fn block_range_update_is_accepted_on_eth101() {
@@ -576,7 +576,7 @@ fn block_range_update_is_invalid_when_earliest_is_above_latest() {
     assert!(!block_range_valid(&list(10, 8, h(3))));
     assert!(!block_range_valid(&list(8, 8, B256::ZERO)));
     assert!(!block_range_valid(&[0xc0]));
-    // #1519: the decoded range raises the peer's rank by its latest block
+    // the decoded range raises the peer's rank by its latest block
     assert_eq!(
         xone_net::eth::block_range(&list(0, 8, h(3))),
         Some((0, 8, h(3)))
@@ -584,7 +584,7 @@ fn block_range_update_is_invalid_when_earliest_is_above_latest() {
     assert_eq!(xone_net::eth::block_range(&list(10, 8, h(3))), None);
 }
 
-/// #1420: eth/71 GetBlockAccessLists (0x12) / BlockAccessLists (0x13). An unavailable BAL is
+/// eth/71 GetBlockAccessLists (0x12) / BlockAccessLists (0x13). An unavailable BAL is
 /// the RLP empty string, not an empty list.
 #[test]
 fn block_access_lists_round_trip_on_eth71() {
@@ -622,7 +622,7 @@ fn block_access_lists_round_trip_on_eth71() {
     }
 }
 
-/// #1563: a list message of tiny items is refused by count before the items are copied.
+/// a list message of tiny items is refused by count before the items are copied.
 #[test]
 fn list_messages_are_capped_by_item_count() {
     use alloy_rlp::Encodable;
@@ -667,7 +667,7 @@ fn list_messages_are_capped_by_item_count() {
     assert!(eth::exact_capped(&over, eth::MAX_BLOCK_ITEMS).is_err());
 }
 
-/// #1582: eth/66-69 receipt messages carry no eth/70 fields; eth/70+ and XDC eth/101 do.
+/// eth/66-69 receipt messages carry no eth/70 fields; eth/70+ and XDC eth/101 do.
 #[test]
 fn receipt_messages_take_the_shape_of_the_session_version() {
     let get = Message::GetReceipts {
@@ -718,7 +718,7 @@ fn receipt_messages_take_the_shape_of_the_session_version() {
     assert_eq!(b101.len(), b69.len() + 1);
 }
 
-/// Found by the `net_chain` fuzz target (#2082): an empty string in the withdrawals position of a
+/// Found by the `net_chain` fuzz target: an empty string in the withdrawals position of a
 /// block body was read as "absent" and re-encoded as a shorter list. It is rejected, as geth's
 /// `rlp:"optional"` list field does.
 #[test]
@@ -733,7 +733,7 @@ fn an_empty_string_is_not_absent_withdrawals() {
     }
 }
 
-/// #1505: geth v1.17.5 and older nest the `GetCells` / `Cells` fields after the request id
+/// geth v1.17.5 and older nest the `GetCells` / `Cells` fields after the request id
 /// (`[id, [hashes, (cells,) mask]]`, before go-ethereum #35428); both layouts decode to the same
 /// message, and `nest_after_id` turns our EIP-8070 layout into the old one.
 #[test]

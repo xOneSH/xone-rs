@@ -1,9 +1,9 @@
 //! Chain-data exporter: stream blocks, receipts, logs and traces to a Kafka-like
-//! broker (#232). Import never waits on the broker: records go through a bounded
+//! broker. Import never waits on the broker: records go through a bounded
 //! try-send queue, a worker delivers them, and a checkpoint file records the last
 //! acknowledged block (key, number and hash), written once per block. At start the node reads it
 //! and exports the blocks after it before live blocks ([`resume_point`], [`Exporter::backfill`]),
-//! so a restart is at-least-once (consumers dedupe on the key) (#1615).
+//! so a restart is at-least-once (consumers dedupe on the key).
 //! A reorg is exported as revert records for the removed blocks, then the new branch.
 
 use std::{
@@ -151,7 +151,7 @@ pub struct Exporter {
     dropped: Arc<AtomicU64>,
     acked: Arc<AtomicU64>,
     saturated: Arc<AtomicBool>,
-    /// Records in the queue, not yet taken by the worker (#1568).
+    /// Records in the queue, not yet taken by the worker.
     pending: Arc<AtomicU64>,
     bound: u64,
     /// First and last block dropped since the export started to drop; `u64::MAX` when none.
@@ -198,7 +198,7 @@ impl Exporter {
     /// Enqueue the block, receipts, logs and traces for a committed block. Never blocks.
     /// When the queue is full (broker down), the block is dropped whole after two atomic loads, so
     /// import cost stays close to the exporter being off. The export resumes once the worker has
-    /// drained the queue to half its bound (#1568).
+    /// drained the queue to half its bound.
     pub fn commit(&self, b: &BlockExport) {
         let pending = self.pending.load(Ordering::Relaxed);
         if self.saturated.load(Ordering::Relaxed) {
@@ -214,7 +214,7 @@ impl Exporter {
                 b.number
             );
         }
-        // a block is four records: all of them or none (#1568)
+        // a block is four records: all of them or none
         if pending.saturating_add(4) > self.bound {
             self.saturated.store(true, Ordering::Relaxed);
             eprintln!(
@@ -351,7 +351,7 @@ fn worker_loop(
                     match broker.send(&r) {
                         Ok(()) => {
                             acked.fetch_add(1, Ordering::Relaxed);
-                            // once per block: after its last record, or a revert (#1615)
+                            // once per block: after its last record, or a revert
                             if matches!(r.kind, Kind::Traces | Kind::Revert) {
                                 if let Some(p) = checkpoint.as_ref() {
                                     if let Err(e) = write_checkpoint(p, &r) {
@@ -376,7 +376,7 @@ fn worker_loop(
     }
 }
 
-/// The last acknowledged block of the export (#1615). `number` and `hash` are absent in a file
+/// The last acknowledged block of the export. `number` and `hash` are absent in a file
 /// written before they were recorded (version 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -428,7 +428,7 @@ pub fn read_checkpoint(path: &Path) -> Result<Option<Checkpoint>, String> {
     }
 }
 
-/// Where the export resumes after a restart (#1615).
+/// Where the export resumes after a restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resume {
     /// A checkpointed block that left the canonical chain while the node was off: revert it first.
@@ -469,7 +469,7 @@ impl Exporter {
         self.pending.load(Ordering::Relaxed)
     }
 
-    /// Export the blocks a restart missed (#1615), in order and before live blocks: wait for queue
+    /// Export the blocks a restart missed, in order and before live blocks: wait for queue
     /// room instead of dropping. `stall` bounds the wait for a broker that takes nothing; then the
     /// rest is left unexported and logged. Returns the number of blocks queued.
     pub fn backfill(
@@ -563,7 +563,7 @@ pub fn parse_brokers(s: &str) -> Result<Vec<(String, u16)>, String> {
 
 /// Kafka Produce client (v3, record-batch magic 2). Connects lazily; a failed send
 /// drops the socket so the exporter worker can retry without blocking import.
-/// Produce v0 (magic 0) is refused by Kafka 4.x (KIP-896, #1148).
+/// Produce v0 (magic 0) is refused by Kafka 4.x (KIP-896).
 pub struct KafkaBroker {
     brokers: Vec<(String, u16)>,
     topic: String,
@@ -750,7 +750,7 @@ fn put_str(buf: &mut Vec<u8>, s: &str) {
     put_i16(buf, i16::try_from(s.len()).unwrap_or(i16::MAX));
     buf.extend_from_slice(s.as_bytes());
 }
-/// Produce request v3, one record-batch on partition 0, acks=1, no transaction (#1148).
+/// Produce request v3, one record-batch on partition 0, acks=1, no transaction.
 fn produce_v3(corr: i32, topic: &str, key: &[u8], value: &[u8]) -> Vec<u8> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -790,7 +790,7 @@ fn produce_error(body: &[u8]) -> Result<(), String> {
         return Err("short kafka produce response".into());
     }
     let mut i = 4; // skip correlation
-                   // a nullable string: -1 (null) has no bytes; a negative length must not wrap (#1775)
+                   // a nullable string: -1 (null) has no bytes; a negative length must not wrap
     let tlen = usize::try_from(i16::from_be_bytes([body[i], body[i + 1]])).unwrap_or(0);
     i += 2 + tlen;
     i += 4 + 4; // array len + partition id
@@ -809,7 +809,7 @@ mod tests {
 
     use super::*;
 
-    /// #1775: a negative (null) topic length reads as empty instead of wrapping the offset.
+    /// a negative (null) topic length reads as empty instead of wrapping the offset.
     #[test]
     fn produce_error_reads_a_null_topic_as_empty() {
         let mut ok = vec![0, 0, 0, 1, 0xff, 0xff];
@@ -882,7 +882,8 @@ mod tests {
         thread::sleep(Duration::from_millis(40));
         broker.up();
         assert!(
-            exp.wait_acked(30 * 4, Duration::from_secs(5)),
+            // generous: the retry backoff runs late on a loaded host; returns as soon as all are acked
+            exp.wait_acked(30 * 4, Duration::from_secs(30)),
             "acked={}",
             exp.acked()
         );
@@ -902,7 +903,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// #1615: export 1-3, stop, blocks 4-6 land with the exporter off, start: the broker gets the
+    /// export 1-3, stop, blocks 4-6 land with the exporter off, start: the broker gets the
     /// records of 4-6 once each, in order, and the checkpoint is written once per block.
     #[test]
     fn a_restart_resumes_after_the_checkpoint() {

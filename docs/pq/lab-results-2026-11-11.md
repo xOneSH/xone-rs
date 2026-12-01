@@ -1,6 +1,6 @@
 # PQ cost lab results, 2026-11-11
 
-Work item: [#18](https://github.com/XDCIndia/xOne/issues/18) (XA-13), post-quantum track A. Research only. No activation, no security claim implied.
+Work item: the PQ standards register and cost lab issue, post-quantum track A. Research only. No activation, no security claim implied.
 
 **This is a single-host measurement taken under the contract in [`docs/perf.md`](../perf.md). It is not a target and not a requirement.** It was taken on a shared host that was busy with other work (section 2), so it does not meet the contract's "no other load" rule. The numbers are valid for this binary, this host and this day only. Use them to compare schemes on one loop, not to size a node.
 
@@ -42,7 +42,7 @@ Raw record from `bench/collect/env.sh`: `labs/pq/results/2026-11-11/env.json` (c
 | Storage | not used by the lab. Datadir argument for `env.sh`: `$DATA/pq-build` on `/dev/nvme2n1p1`, ext4, `rw,relatime` |
 | OS | Linux 6.8.0-101-generic, cgroup v2, `memory.max` and `cpu.max` both "max" (no limit), THP `madvise` |
 | Build | `cargo build --release -p pq-lab`, profile `release` (opt-level 3, no LTO, workspace default), `RUSTFLAGS` empty, no `target-cpu`. Toolchain `rustc 1.94.0 (4a4ef493e 2026-03-02)`. Binary SHA-256 `b8a1cca920a34972e78af08740f00f454823a74542015bf3f1a6d3b79097d7bd`. `pq-lab --version`: `pq-lab 0.1.0` |
-| Source | branch `feat/xa-13-pq-lab`, base commit `3998012a1a0b30d9ac59dbcd4bb797f48fec6054`, working tree uncommitted. `labs/pq/src/main.rs` SHA-256 `5cd6a150aca96d0d8082fa7a512c5e93b2f47ebcfab2707183d9d291f1359325`; `Cargo.lock` SHA-256 `6eb312a5f42496d0de5e7f0d94101e9a6d2b6986e213fd789ae5a3fc2c3e828a` |
+| Source | branch `feat/xa-13-pq-lab`, base `main` of 2026-11-11, working tree uncommitted. `labs/pq/src/main.rs` SHA-256 `5cd6a150aca96d0d8082fa7a512c5e93b2f47ebcfab2707183d9d291f1359325`; `Cargo.lock` SHA-256 `6eb312a5f42496d0de5e7f0d94101e9a6d2b6986e213fd789ae5a3fc2c3e828a` |
 | Chain, node mode, durability | not applicable: there is no chain, no node and no database in this lab |
 | Topology | no network, no validator key, no mining, no signing key of any real account. Keys are fixed test seeds |
 | Workload | id `pq-lab-sign-verify`; spec: the table in section 1; input: 32-byte messages `0x11` repeated and `0x22` repeated; seeds `0x07` repeated (ECDSA and ML-DSA) and `1`, `2`, `3` repeated (SLH-DSA) |

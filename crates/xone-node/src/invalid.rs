@@ -1,5 +1,5 @@
-//! Evidence of a block that failed a check (#588): `<dir>/invalid/<number>-<hash>/` (the full
-//! 64-digit hash, #1636; older entries named by 8 digits are still read) with
+//! Evidence of a block that failed a check: `<dir>/invalid/<number>-<hash>/` (the full
+//! 64-digit hash; older entries named by 8 digits are still read) with
 //! `block.rlp`, `error.txt`, and when execution can be repeated, `prestate.json`, `diff.json`
 //! and `receipts.json`. The directory is bounded: at most [`MAX_ENTRIES`] entries and
 //! [`MAX_BYTES`] bytes, the oldest entry dropped first, each drop counted. A write failure is logged
@@ -65,7 +65,7 @@ pub fn record(
 }
 
 /// [`record`], also writing `extras` (name, bytes) such as `prestate.json`, `diff.json` and
-/// `receipts.json` (#588) before the directory bounds are applied.
+/// `receipts.json` before the directory bounds are applied.
 pub fn record_files(
     dir: &Path,
     number: u64,
@@ -96,7 +96,7 @@ pub fn record_files(
     }
     let all = entries(&root);
     let mut bytes: u64 = all.iter().map(|e| e.3).sum();
-    // never drop the entry just written: skip it and go on with the next oldest (#1636)
+    // never drop the entry just written: skip it and go on with the next oldest
     let mut count = all.len();
     for (_, n, p, b) in all {
         if count <= MAX_ENTRIES && (bytes <= MAX_BYTES || count <= 1) {
@@ -116,7 +116,7 @@ pub fn record_files(
 
 /// The RLP of a rejected block previously written by [`record`], keyed by its header hash.
 /// An entry named by the full hash matches exactly; an older entry named by the first 4 bytes is
-/// returned only when its RLP hashes to `hash` (#1636).
+/// returned only when its RLP hashes to `hash`.
 pub fn load_rlp(dir: &Path, hash: &[u8; 32]) -> Option<Vec<u8>> {
     let full = hex(hash);
     let prefix = &full[..8];

@@ -1,4 +1,4 @@
-"""#630: answer files render deterministic plans, refuse missing input and inline secrets."""
+"""Answer files render deterministic plans, refuse missing input and inline secrets."""
 import json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 

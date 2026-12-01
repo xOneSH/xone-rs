@@ -25,4 +25,4 @@ Lines are `XDCIndia/go-ethereum` at `6fc8e8c2`. Rust: `xone_builder::txpool::spe
 - Oracle scenarios `special-*` (signer fast path, non-signer, syncing, nonce gap, duplicate, expired and its boundary, bad calldata, 0x90, regular versus special, full pool) and the seeded ones, which mix special transactions in: equal to the pinned pool after every step.
 - `crates/xone-builder/tests/rules.rs`: `a_sign_tx_from_a_candidate_is_promoted_and_one_from_anyone_else_is_refused`, `a_special_tx_skips_the_base_fee_floor_and_a_regular_one_below_it_is_refused`, `a_candidate_pool_with_penalised_members_authorises_all_of_them`.
 
-**Not covered.** The mixed-client testnet check that canonical masternodes include a xOne-produced sign transaction (XB-23 and the mint gate). The V1 authority set is a parameter; no V1 vector was built.
+**Not covered.** The mixed-client testnet check that canonical masternodes include a xOne-produced sign transaction (the block producer and the mint gate). The V1 authority set is a parameter; no V1 vector was built.

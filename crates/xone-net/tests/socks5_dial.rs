@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2307 `--p2p.proxy` and `--p2p.onlynet` through `Peers::dial`.
+//! `--p2p.proxy` and `--p2p.onlynet` through `Peers::dial`.
 
 use std::{
     net::SocketAddr,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-storage-grow.sh (#746): plan growing the LVM volume under a datadir. Read-only: it prints
+# xone-storage-grow.sh: plan growing the LVM volume under a datadir. Read-only: it prints
 # the checks and the commands for you to run; it never runs them, never formats and never shrinks.
 #
 #   ops/xone-storage-grow.sh DIR --add 100G

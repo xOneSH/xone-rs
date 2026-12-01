@@ -295,7 +295,7 @@ const SECP256K1N_HALF: U256 = U256::from_limbs([
     0x7fff_ffff_ffff_ffff,
 ]);
 
-/// #2591: every address a transaction names: the sender, the recipient, each EIP-7702 delegate
+/// every address a transaction names: the sender, the recipient, each EIP-7702 delegate
 /// and recovered authority, and each access-list entry (Tempo `address_filter.rs` behaviour).
 pub fn named_addresses(tx: &xone_executor::tx::Tx) -> Vec<Address> {
     let mut v = vec![tx.from];

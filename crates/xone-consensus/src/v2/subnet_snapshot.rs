@@ -1,4 +1,4 @@
-//! Official XDC-Subnet snapshots (#2386, GAP-0485).
+//! Official XDC-Subnet snapshots.
 //!
 //! Official `SnapshotV2` (XinFinOrg/XDC-Subnet `engines/engine_v2/snapshot.go` at
 //! `5f9d76693293`) is a gap-block record of the next epoch's masternodes and

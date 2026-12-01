@@ -1,4 +1,4 @@
-# Slot timing (XB-23)
+# Slot timing
 
 ## Rule
 

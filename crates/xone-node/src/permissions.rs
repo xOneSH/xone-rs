@@ -1,4 +1,4 @@
-//! Besu's local account allowlist (#2240; `--permissions-accounts-config-file`): a TOML file with
+//! Besu's local account allowlist (`--permissions-accounts-config-file`): a TOML file with
 //! `accounts-allowlist = ["0x…", …]`. With `--permissions.accounts <file>` the pool admits a
 //! transaction only when its sender is listed. XDPoS signing (0x89) and randomize (0x90)
 //! transactions are exempt so a validator keeps sealing. Block import does not look at the list:

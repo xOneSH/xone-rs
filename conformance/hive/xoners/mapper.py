@@ -101,7 +101,7 @@ ENV_FORK = {
 
 FAR = 999_999_999
 
-# Ethereum timestamp forks -> xOneRS *Block, resolved from /chain.rlp when present (#1350).
+# Ethereum timestamp forks -> xOneRS *Block, resolved from /chain.rlp when present.
 TIME_FORKS = {
     "shanghaiBlock": ("shanghaiTime", "HIVE_SHANGHAI_TIMESTAMP"),
     "cancunBlock": ("cancunTime", "HIVE_CANCUN_TIMESTAMP"),
@@ -173,7 +173,7 @@ def apply_time_forks(cfg: dict, genesis_ts: int) -> None:
         if hit is not None:
             cfg[block_key] = hit
 
-# EIP-7892 blob parameter only forks and the blob schedule (#2982). Hive passes each fork's
+# EIP-7892 blob parameter only forks and the blob schedule. Hive passes each fork's
 # schedule as HIVE_<FORK>_BLOB_{TARGET,MAX,BASE_FEE_UPDATE_FRACTION} and the BPO forks as
 # HIVE_BPO<n>_TIMESTAMP; xOneRS reads them as geth does, from `bpo<n>Time` and `blobSchedule`.
 # Without them a BPO chain ran on the Osaka schedule (target 6, max 9).
@@ -256,7 +256,7 @@ def address(value, default=ZERO_ADDR) -> str:
 
 def extra(value) -> str:
     # Do not pad. Short Hive extraData (e.g. "hivechain") is an Ethereum
-    # genesis; padding it changes the genesis hash (#1350).
+    # genesis; padding it changes the genesis hash.
     if value in (None, ""):
         return "0x"
     s = str(value)

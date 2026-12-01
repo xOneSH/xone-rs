@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, list and switch verified xone releases on one host (issues #617, #655).
+# Install, list and switch verified xone releases on one host.
 #
 #   xone-install.sh install --from DIR --version V [--no-activate]
 #   xone-install.sh list

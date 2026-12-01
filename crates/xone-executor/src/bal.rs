@@ -416,13 +416,13 @@ impl Bal {
     }
 }
 
-/// Most keys one block access list may ask the parent view to warm (#2088). A list is bounded by the
+/// Most keys one block access list may ask the parent view to warm. A list is bounded by the
 /// block's gas, and a hint is only a read-ahead, so a list above this is cut, not refused.
 pub const HINT_KEYS_MAX: usize = 16_384;
 /// Verified hints held at once: the payloads of the blocks the engine has accepted and not yet run.
 const HINTS_HELD: usize = 4;
 
-/// What a verified block access list tells the executor before it runs a block (#2088, EIP-7928):
+/// What a verified block access list tells the executor before it runs a block (EIP-7928):
 /// the exact read set for the parent view and the exact write set for the state root worker.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hint {
@@ -490,7 +490,7 @@ fn verified(header: &xone_primitives::Header, raw: &[u8]) -> Result<Bal, HintRef
     Ok(bal)
 }
 
-/// The block hash, its hint, and the list itself for the BAL-scheduled parallel path (#2088).
+/// The block hash, its hint, and the list itself for the BAL-scheduled parallel path.
 type Held = std::collections::VecDeque<(B256, Hint, Bal)>;
 
 static HINTS: std::sync::Mutex<Held> = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -530,7 +530,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{address, b256};
 
-    /// The same bytes are the vector of `xone_snap::access` (#2081): both decoders read what this
+    /// The same bytes are the vector of `xone_snap::access`: both decoders read what this
     /// encoder writes.
     #[test]
     fn snap_access_vector() {
@@ -548,7 +548,7 @@ mod tests {
         b.code(1, a(3), Bytes::from_static(&[0x60, 0x00]));
         b.storage_read(a(4), B256::from(U256::from(5).to_be_bytes::<32>()));
         assert_eq!(alloy_primitives::hex::encode(b.encode()), "f881e3940101010101010101010101010101010101010101c0c0c6c20132c20328c3c20207c0e0940202020202020202020202020202020202020202c6c501c3c20109c0c0c0c0df940303030303030303030303030303030303030303c0c0c0c0c5c401826000db940404040404040404040404040404040404040404c0c105c0c0c0");
-        // #2088: the JSON form reads back to the same list
+        // the JSON form reads back to the same list
         let back = Bal::from_json(&b.json()).expect("the JSON form");
         assert_eq!(back.encode(), b.encode());
     }
@@ -591,7 +591,7 @@ mod tests {
         };
         assert_eq!(again.hash(), want);
     }
-    /// #2080: the Engine API check for `blockAccessList`: exact RLP of a list only.
+    /// the Engine API check for `blockAccessList`: exact RLP of a list only.
     #[test]
     fn engine_check_accepts_exact_rlp_and_refuses_the_rest() {
         let mut b = Bal::default();

@@ -1,6 +1,6 @@
 //! Verified light-follow: headers and QCs from an explicit anchor, plus proof-checked
 //! state and receipt responses. Light mode does not store full execution state, does not
-//! produce blocks, and is not full validation (#1193).
+//! produce blocks, and is not full validation.
 
 use std::{fs, path::Path, path::PathBuf};
 
@@ -26,7 +26,7 @@ pub struct Checkpoint {
     pub receipt_root: B256,
     /// The masternodes of this block's epoch: the next QC is checked against them.
     pub masternodes: Vec<Address>,
-    /// V2 round of this block (0 for the V2 switch block and for a record written before #1609).
+    /// V2 round of this block (0 for the V2 switch block and for a record written before the QC parent binding).
     #[serde(default)]
     pub round: u64,
     /// Number of the epoch switch block of this block's epoch (the QC gap number derives from it).
@@ -50,7 +50,7 @@ impl Checkpoint {
     }
 }
 
-/// The XDPoS V2 rules a light client checks headers with (#1609, #1610).
+/// The XDPoS V2 rules a light client checks headers with.
 #[derive(Debug, Clone)]
 struct Rules {
     v2: V2,
@@ -134,7 +134,7 @@ impl Light {
     }
 
     /// A session that writes nothing and keeps only the tip, for a verifier that follows a long
-    /// range once (`xone verify stateless`, #2613). The anchor is the first header given to
+    /// range once (`xone verify stateless`). The anchor is the first header given to
     /// [`Light::install_anchor`] or [`Light::install_at`].
     pub fn in_memory(anchor: B256) -> Self {
         Self {
@@ -269,9 +269,9 @@ impl Light {
     /// The checks are those of the V2 header verifier that a header and its parent allow:
     /// - the QC certifies the tip (hash, number and round), a round-0 QC only when the tip is
     ///   the V2 switch block, the round of the header is above the QC round, the gap number is
-    ///   the one of the tip's epoch, and a quorum of the tip's masternodes signed it (#1609);
+    ///   the one of the tip's epoch, and a quorum of the tip's masternodes signed it;
     /// - an epoch switch header carries the masternodes of its epoch, and the next QC is checked
-    ///   against them; any other header carries none and keeps the tip's list (#1610);
+    ///   against them; any other header carries none and keeps the tip's list;
     /// - the header is signed by the leader of its round among those masternodes, as coinbase.
     ///
     /// The list of a switch header is taken from the header: a light client has no state to
@@ -583,7 +583,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- V2 rules (#1609, #1610)
+    // ---- V2 rules
 
     use k256::ecdsa::SigningKey;
     use xone_consensus::v2::cert::qc_digest;
@@ -746,7 +746,7 @@ mod tests {
     fn round_zero_qc_without_signatures_after_the_switch_is_refused() {
         let dir = tmp();
         let (mut light, a, _, second) = opened(&dir);
-        // before #1609 a round-0 QC with no signature passed for any parent
+        // before the QC parent binding a round-0 QC with no signature passed for any parent
         let forged = v2_header(&second, 0, 3, 0, &[], &a, None);
         assert!(matches!(
             light.apply_header(forged),

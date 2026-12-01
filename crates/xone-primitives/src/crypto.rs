@@ -1,4 +1,4 @@
-//! Algorithm- and domain-separated signature interfaces (issue #17, track A).
+//! Algorithm- and domain-separated signature interfaces (track A).
 //!
 //! Nothing here changes a consensus or wire byte. `Secp256k1Keccak` is the only
 //! active algorithm and its verifier is a thin wrapper over [`ecrecover`]: the
@@ -14,7 +14,7 @@
 //!
 //! A recoverable signature is an ECDSA property. A PQ scheme such as ML-DSA does
 //! not recover a public key, so [`Verifier::recover`] fits only schemes that do.
-//! [`Verifier::verify`] is the registry path for those (#1956): it checks a signature
+//! [`Verifier::verify`] is the registry path for those: it checks a signature
 //! against a key that is already registered. Reserved PQ ids
 //! ([`AlgorithmId::RESERVED_PQ`]) are named but refused until a hard fork activates
 //! them; no PQ algorithm ships in this crate.
@@ -44,9 +44,9 @@ impl AlgorithmId {
     /// Reserved for test-only lab implementations.
     pub const EXPERIMENTAL: std::ops::RangeInclusive<u16> = 0xF000..=0xFFFF;
 
-    /// Ids reserved for the post-quantum schemes of the roadmap (#1955, #1956), so that no other
+    /// Ids reserved for the post-quantum schemes of the roadmap, so that no other
     /// use takes them. Reserved is not active: [`Self::from_id`] refuses every one of them with
-    /// [`CryptoError::Reserved`] until a hard fork activates it (#1961). Sources: FIPS 203
+    /// [`CryptoError::Reserved`] until a hard fork activates it. Sources: FIPS 203
     /// (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), NIST IR 8547 Tables 3 and 5; see
     /// `docs/pq/algorithm-ids.md`.
     pub const RESERVED_PQ: [(u16, &'static str); 4] = [
@@ -193,7 +193,7 @@ pub trait Verifier {
         digest: &B256,
         sig: &Signature,
     ) -> Result<Address, CryptoError>;
-    /// The registry path (#1956): check `sig` over `digest` in `domain` against a key that is
+    /// The registry path: check `sig` over `digest` in `domain` against a key that is
     /// already known (registered), as non-recoverable schemes (ML-DSA, SLH-DSA) require. The
     /// algorithm comes from the tags, never from a length.
     fn verify(
@@ -265,7 +265,7 @@ mod tests {
     use alloy_primitives::keccak256;
     use k256::ecdsa::SigningKey;
 
-    /// Test-only signer: no key handling ships in this crate (custody is #40).
+    /// Test-only signer: no key handling ships in this crate (custody is in xone-signer).
     struct TestSigner(SigningKey);
 
     impl Signer for TestSigner {
@@ -348,7 +348,7 @@ mod tests {
         }
     }
 
-    /// #1956: the reserved PQ ids are named but not active; nothing between them and the
+    /// the reserved PQ ids are named but not active; nothing between them and the
     /// experimental range is accepted either.
     #[test]
     fn reserved_pq_ids_are_refused_until_activation() {
@@ -371,7 +371,7 @@ mod tests {
         }
     }
 
-    /// #1956: `verify` against a registered secp256k1 key is `ecrecover` plus an address check,
+    /// `verify` against a registered secp256k1 key is `ecrecover` plus an address check,
     /// for every domain; a wrong key, a wrong tag or a key of the wrong length is refused.
     #[test]
     #[cfg_attr(miri, ignore = "libsecp256k1 is C, which miri cannot run")]

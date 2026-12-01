@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prepare-datadir.sh (#701): make a host directory usable as the /data bind mount of the xone
+# prepare-datadir.sh: make a host directory usable as the /data bind mount of the xone
 # image, which runs as the fixed non-root user 10001:10001. Preview by default; --apply changes
 # ownership of that one directory tree only.
 #

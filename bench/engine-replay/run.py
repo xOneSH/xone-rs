@@ -8,7 +8,7 @@ Method (reth-bench style):
   - first --warmup blocks are untimed
   - Mgas/s and TPS are total measured gas (or txs) / sum of newPayload wall time
 
-Every printed table is labelled "box-local, not comparable to the #2353 tracker".
+Every printed table is labelled "box-local, not comparable to the parity tracker".
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
-LABEL = "box-local, not comparable to the #2353 tracker"
+LABEL = "box-local, not comparable to the parity tracker"
 KINDS = ("transfers", "erc20", "swap", "compute", "storage")
 IST = timezone(timedelta(hours=5, minutes=30), name="Asia/Calcutta")
 
@@ -595,7 +595,7 @@ def main() -> int:
         f"- Fixtures: {fixtures} (genesis `{manifest.get('genesisHash')}`), "
         f"warmup {warmup}, measured {manifest.get('measured')} blocks, 60M-gas Prague, "
         f"VALID newPayloadV4 only, Mgas/s over newPayload wall time.\n"
-        f"- This table is not comparable to the published #2353 tracker.\n\n"
+        f"- This table is not comparable to the published parity tracker.\n\n"
     )
     md_path.write_text(header + table)
     print("\n" + header + table)

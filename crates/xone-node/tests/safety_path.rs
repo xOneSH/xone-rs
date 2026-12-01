@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! The documented path of the signer safety record is the path the node opens (issue #820). A restore
+//! The documented path of the signer safety record is the path the node opens. A restore
 //! step that names another directory would keep the current record where nothing reads it and bring an
 //! older one back where the node does.
 

@@ -1,6 +1,6 @@
 # First follow: xone on a private geth-XDC chain (loopback)
 
-> Source-review note: the transcript below records the earlier development run at `c51c602` plus working-tree changes. It is preserved as historical author-reported evidence, not a test rerun on current main. The review of `876bb8e9679d3df67aabccea32cfe7047a3284c3` found remaining import/datadir, discovery, RPC and sync regressions; the open issues track them. The staged-sync and snap components being merged does not establish their full node wiring, durable progress or public qualification.
+> Source-review note: the transcript below records the earlier development run at the 11 Nov 2026 RPC branch commit plus working-tree changes. It is preserved as historical author-reported evidence, not a test rerun on current main. The review of the first integration merge (11 Nov 2026) found remaining import/datadir, discovery, RPC and sync regressions; the open issues track them. The staged-sync and snap components being merged does not establish their full node wiring, durable progress or public qualification.
 
 `xone --xdcdevnet` (or `--apothem`) is now a runnable follower: it dials its peers, imports every block
 it is sent through header verification and execution on its own state, serves JSON-RPC, and resumes at the
@@ -26,7 +26,7 @@ node's own history (V1 context from the snapshot, V2 context from the gap pools 
 the chain, as the replay harness does for V1). Nothing a peer says is stored before it is verified and
 executed, and a block whose roots differ from its header is refused.
 
-### The live-follow driver (replaced by the XB-14 pipeline)
+### The live-follow driver (replaced by the staged import pipeline)
 
 * The best peer by TD rank is asked for `GetBlockHeaders` from our head hash. The first header it returns
   must be our head (a peer that does not know it is put aside for 60 s); the rest are checked to link, their
@@ -48,7 +48,7 @@ A restart reads `head.json`, cuts torn bytes beyond the committed lengths, loads
 belongs to the stored chain, opens the chain on it (`Chain::open` / `resume`) and replays the blocks above
 it through `Chain::insert`. A damaged frame, a short segment, a checkpoint that does not give its state
 root, or a chain that does not start at this genesis is refused; there is no path that opens at block 0 on
-a datadir that holds blocks. The XB-19 marker (`xone-chain.json`) refuses a datadir of another chain first.
+a datadir that holds blocks. The chain marker (`xone-chain.json`) refuses a datadir of another chain first.
 
 ## Commands
 
@@ -80,7 +80,7 @@ either.
 
 ## Transcript
 
-Run of `crates/xone-node/tests/live/run.sh` on 2026-11-11, xone built from `feat/node-wiring` at `c51c602` plus
+Run of `crates/xone-node/tests/live/run.sh` on 2026-11-11, xone built from `feat/node-wiring` at the 11 Nov 2026 RPC branch commit plus
 this change (hence `-dirty` in the stamp), geth-XDC `XDC/v1.17.10-xdc.21` from the pin, both on 127.0.0.1.
 `PREPARE=12 FOLLOW=50`, ports picked free by the script.
 
@@ -104,7 +104,7 @@ prepared: head 12
 [live]   eth_getBlockByNumber ["0x3e", false]: equal
 [live]   eth_getBlockByNumber ["0x0", true]: equal
 [live]   XDPoS_getMasternodesByNumber ["0x3e"]: equal
-[live]   web3_clientVersion = xOne/v0.1.0-c51c6022-dirty-11112026/linux-x86_64/rustc1.94.0 (equals xone --version)
+[live]   web3_clientVersion = `xOne/v0.1.0` (built 11 Nov 2026, linux-x86_64, rustc1.94.0, dirty tree) (equals xone --version)
 [live] phase 3: geth stops mining, SIGTERM, restart
 [live] SIGTERM: stopped in 0.11s, exit code 0, head 64
 [xone] chain: imported 1 blocks, head 64
@@ -154,12 +154,12 @@ Read from it:
 
 ## What is not covered
 
-* MDBX store (the datadir is a memory model with files; start-up replays), the XB-14 pipeline in place of the
+* MDBX store (the datadir is a memory model with files; start-up replays), the staged import pipeline in place of the
   driver, snap sync, and a follow of the public Apothem (needs an approved host).
 * One canonical chain: a block whose parent is not the head is refused by the executor, so no reorg reaches
   the store.
 * V1 only is exercised. The V2 header context and the V2 RPC reads are written from the consensus crate's
-  rules but no V2 chain was available to run them. The executor pays V2 checkpoint rewards (XA-05), but this
+  rules but no V2 chain was available to run them. The executor pays V2 checkpoint rewards, but this
   node's context holds no gap snapshots or burn records yet, so it refuses a V2 checkpoint block.
 * `eth_call` and `eth_estimateGas` run on the retained state of the selected block (below the retention window they answer the typed missing-history error); tracing re-executes on the retained parent state, and `XDPoS_getMissedRoundsInEpochByBlockNum` walks the block's epoch back to its switch block;
   `newPendingTransactions` publishes what the pool makes executable (hashes, or objects with `true`); CORS and virtual hosts are not enforced; the pool is not announced to peers.

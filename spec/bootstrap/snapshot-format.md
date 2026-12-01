@@ -49,7 +49,7 @@ A cut or damaged file is a typed error that says where to continue: `Truncated {
 
 Kinds 2 and 3 carry the preimage (address, slot) and are sorted by the hashed key: the order a trie
 builder wants, and the plain keys the store's flat tables take. When a preimage is missing, the
-exporter writes kinds 9 and 10 instead and does not refuse the export (#517). The
+exporter writes kinds 9 and 10 instead and does not refuse the export. The
 balance is the true integer: a wide balance (above 2^256, up to 2^264 - 1) goes through in full.
 The storage root is not carried: it is the root of the slots that follow, and the state root check
 covers it.

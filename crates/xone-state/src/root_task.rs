@@ -1,4 +1,4 @@
-//! Bounded state-root worker (#845).
+//! Bounded state-root worker.
 //!
 //! A background thread warms persisted trie paths on an immutable parent
 //! [`NodeRows`] while the block executes. Hints are speculative: a full

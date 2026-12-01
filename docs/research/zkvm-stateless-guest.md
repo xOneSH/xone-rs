@@ -1,4 +1,4 @@
-# Research: an XDC stateless guest for zkVMs (#2615, deferred)
+# Research: an XDC stateless guest for zkVMs (deferred)
 
 Status: deferred. No code. This note records what blocks a zkVM build today and the smallest
 path to one, so the work can start from here.
@@ -43,7 +43,7 @@ checks) does not need a store or a signer.
 - The witness the guest would read already exists: `debug_executionWitness` serves it from
   memory and disk state, and `xone verify stateless` runs `stateless` on it natively.
 
-Reopen #2615 when a consumer of XDC block proofs is named; start at step 1.
+Reopen the zkVM stateless guest issue when a consumer of XDC block proofs is named; start at step 1.
 
 ## References
 

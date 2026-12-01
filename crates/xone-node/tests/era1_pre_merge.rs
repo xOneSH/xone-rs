@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #1509: era1 blocks import through `Core::import`, and `--history.pre-merge=drop` deletes the
+//! era1 blocks import through `Core::import`, and `--history.pre-merge=drop` deletes the
 //! bodies and receipts below the merge block on an Ethereum network and nothing on XDC.
 
 mod common;

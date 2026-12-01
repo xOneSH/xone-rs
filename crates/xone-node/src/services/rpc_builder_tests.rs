@@ -1,4 +1,4 @@
-//! #1494: the Engine API payload builder on a Cancun devnet genesis.
+//! the Engine API payload builder on a Cancun devnet genesis.
 #![allow(clippy::unwrap_used)]
 
 use super::*;
@@ -191,7 +191,7 @@ fn one_bad_pool_tx_is_skipped_and_the_payload_is_valid() {
     st.pool.add_raws(&[&ok])[0].as_ref().unwrap();
     let bad = legacy(&good, 0, false);
     st.pool.add_impersonated(c, &bad).unwrap();
-    // since #2270 an impersonated transaction executes as its sender; point this one at an
+    // an impersonated transaction executes as its sender; point this one at an
     // unfunded account, so the execution refuses it as a bad pool transaction
     xone_executor::dev_patch::impersonate(
         xone_executor::tx::legacy_sighash(&bad).unwrap(),
@@ -224,7 +224,7 @@ fn one_bad_pool_tx_is_skipped_and_the_payload_is_valid() {
     assert!(b.blobs_bundle.blobs.is_empty());
 }
 
-/// #2086 phase 2 (EIP-7805): a listed transaction that is valid after the body is in the payload;
+/// Inclusion lists phase 2 (EIP-7805): a listed transaction that is valid after the body is in the payload;
 /// one that is not (wrong nonce, unfunded sender, more gas than the block has, junk bytes, a
 /// transaction the body has already) is not, and the payload stays valid.
 #[test]
@@ -348,7 +348,7 @@ fn the_payload_is_rebuilt_until_get_payload() {
     assert_eq!(st.get(id).unwrap().transactions.len(), 1);
 }
 
-/// #2080: `targetGasLimit` of `PayloadAttributesV4` replaces the ceiling of the gas limit step.
+/// `targetGasLimit` of `PayloadAttributesV4` replaces the ceiling of the gas limit step.
 #[test]
 fn target_gas_limit_moves_the_built_gas_limit() {
     let st = eth_chain("target-gas", &[], 6);
@@ -390,7 +390,7 @@ fn store(st: &EngineBuilder, b: &EngineBuilt) -> B256 {
     b.header.hash()
 }
 
-/// #1595: a forkchoice switch away from a block gives its transactions back to the pool (the
+/// a forkchoice switch away from a block gives its transactions back to the pool (the
 /// same `BranchDelta` as `Core::adopt`); before, they were in neither the pool nor the chain.
 #[test]
 fn a_forkchoice_reorg_offers_the_dropped_transactions_again() {
@@ -423,7 +423,7 @@ fn a_forkchoice_reorg_offers_the_dropped_transactions_again() {
     assert_eq!(delta.depth, 0);
 }
 
-/// #1518: the pool at a clean stop and the pool of the node started again on the same datadir.
+/// the pool at a clean stop and the pool of the node started again on the same datadir.
 fn restart(tag: &str, funded: &[Address]) -> impl Fn() -> (Arc<Core>, PoolShared) {
     let dir = std::env::temp_dir().join(format!("xone-restart-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -468,7 +468,7 @@ fn locals_cfg(dir: &std::path::Path) -> crate::services::pool::LocalCfg {
     }
 }
 
-/// #2297: a local RPC submission is offered again when the pool loses it, and comes back from the
+/// a local RPC submission is offered again when the pool loses it, and comes back from the
 /// journal after a restart.
 #[test]
 fn a_local_submission_comes_back_after_a_drop_and_from_the_journal() {
@@ -496,7 +496,7 @@ fn a_local_submission_comes_back_after_a_drop_and_from_the_journal() {
     assert_eq!(pool.locals_tracked(), 1);
 }
 
-/// #2297: `--txpool.nolocals` (no `set_locals`) keeps the behaviour before it.
+/// `--txpool.nolocals` (no `set_locals`) keeps the behaviour before it.
 #[test]
 fn without_locals_nothing_is_tracked_or_journaled() {
     let (k, a) = key(1);
@@ -546,7 +546,7 @@ fn a_size_capped_backup_keeps_the_highest_tip() {
     assert_eq!(raws, vec![Bytes::from(hi)]);
 }
 
-/// #1512: `xone_txpool_dropped_total`: an admission refusal counts as `rejected` ("already known"
+/// `xone_txpool_dropped_total`: an admission refusal counts as `rejected` ("already known"
 /// does not), and a replacement by a higher price counts as `replaced`.
 #[test]
 fn pool_drops_are_counted_per_reason() {
@@ -568,7 +568,7 @@ fn pool_drops_are_counted_per_reason() {
     assert_eq!(st.pool.drops.get()[1], 1, "replaced");
 }
 
-/// #1520: an extension attached to the node gets the import of a block as a range, and a
+/// an extension attached to the node gets the import of a block as a range, and a
 /// forkchoice switch as the undo and redo of that height; its finished height persists.
 #[test]
 fn an_extension_follows_imports_and_forkchoice_switches() {
@@ -612,7 +612,7 @@ fn an_extension_follows_imports_and_forkchoice_switches() {
     assert!(ledger.starts_with("idx 0 "), "{ledger}");
 }
 
-/// #1463 (Hive "Inconsistent Head/Safe/Finalized in ForkchoiceState"): a payload on a side parent
+/// (Hive "Inconsistent Head/Safe/Finalized in ForkchoiceState"): a payload on a side parent
 /// is kept (VALID or ACCEPTED), so its own child finds it and is not answered SYNCING.
 #[test]
 fn a_payload_on_a_side_parent_is_kept_for_its_child() {
@@ -644,7 +644,7 @@ fn a_payload_on_a_side_parent_is_kept_for_its_child() {
     assert_eq!(st.core.head().1, ours);
 }
 
-/// #1463 (Hive `Fork ID ... BlocksBeforePeering=1`): after `forkchoiceUpdated` moves the head,
+/// (Hive `Fork ID ... BlocksBeforePeering=1`): after `forkchoiceUpdated` moves the head,
 /// the Status a new peer receives names that head, not genesis.
 #[test]
 fn forkchoice_moves_the_head_the_status_names() {
@@ -675,7 +675,7 @@ fn forkchoice_moves_the_head_the_status_names() {
     assert_eq!(rpc.peers.local_head().0, block1);
 }
 
-/// #1463 (Hive `In-Order Consecutive Payload Execution`, `NewPayload with Missing
+/// (Hive `In-Order Consecutive Payload Execution`, `NewPayload with Missing
 /// ForkchoiceUpdated`): payloads 1 and 2 sent with no `forkchoiceUpdated` between them are both
 /// executed; 2's parent is the side block 1, and its root comes through 1's diff, not ACCEPTED.
 #[test]
@@ -745,7 +745,7 @@ fn consecutive_payloads_without_forkchoice_are_all_executed() {
     assert_eq!(follower.core.head().1, b3.header.hash());
 }
 
-/// #1463 (Hive `Invalid NewPayload, Number, Syncing=False`): a payload whose parent is known but
+/// (Hive `Invalid NewPayload, Number, Syncing=False`): a payload whose parent is known but
 /// whose number does not follow it is INVALID with the parent as latest valid, not SYNCING.
 #[test]
 fn a_wrong_number_on_a_known_parent_is_invalid() {
@@ -784,7 +784,7 @@ fn a_wrong_number_on_a_known_parent_is_invalid() {
     ));
 }
 
-/// #1509 (an era1 import of mainnet 0..=40959, then `export-era`): a disk-state datadir of an
+/// era1 (an era1 import of mainnet 0..=40959, then `export-era`): a disk-state datadir of an
 /// Ethereum chain reopens its head from the tables. It asked for an XDPoS V1 signer snapshot
 /// first ("V1 snapshot of block N: the epoch is zero") and replayed the blocks instead.
 #[test]
@@ -833,7 +833,7 @@ fn genesis_with_storage(funded: &[Address]) -> String {
     format!("{}{contract}{sep}{}", &json[..at], &json[at..])
 }
 
-/// #1496/#1509, the shared fixture: an Ethereum chain of `n` blocks built through the Engine API
+/// the shared fixture: an Ethereum chain of `n` blocks built through the Engine API
 /// (a transfer in the first). Memory state: a disk-state store copies no rows out.
 fn eth_disk_chain(tag: &str, n: u64) -> (Arc<Core>, String, Vec<EngineBuilt>) {
     let (k, a) = key(1);
@@ -868,7 +868,7 @@ fn eth_disk_chain(tag: &str, n: u64) -> (Arc<Core>, String, Vec<EngineBuilt>) {
     (core, json, built)
 }
 
-/// #1496/#1509, the shared step: a fresh Ethereum datadir anchored at `pivot` of `src`, from the
+/// the shared step: a fresh Ethereum datadir anchored at `pivot` of `src`, from the
 /// state rows, codes, block and receipts `src` holds there (what snap/1 or a state dump gives).
 /// It opens as a minimal datadir, as after `--syncmode snap`: nothing below the pivot.
 fn anchored_copy(src: &Core, json: &str, pivot: B256, tag: &str) -> (Core, std::path::PathBuf) {
@@ -912,7 +912,7 @@ fn body_of(b: &EngineBuilt) -> xone_consensus::verify::Body {
     }
 }
 
-/// #1496 (4a): the hand-off from an anchored Ethereum datadir to the Engine API. The datadir
+/// Ethereum snap sync (4a): the hand-off from an anchored Ethereum datadir to the Engine API. The datadir
 /// opens at the pivot with no replay, and the next payloads execute on the installed state and
 /// become canonical with the same hashes (so the same state roots) as on the source chain.
 #[test]
@@ -943,7 +943,7 @@ fn an_anchored_ethereum_datadir_executes_the_next_payloads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1509: `xone init-state` reads a JSONL dump (by address with storage, or by hashed key), checks
+/// `xone init-state` reads a JSONL dump (by address with storage, or by hashed key), checks
 /// its root against the block, and installs it; a dump whose root differs is refused.
 #[test]
 fn init_state_installs_a_jsonl_dump_at_its_block() {
@@ -1018,7 +1018,7 @@ fn a_state_dump_line_that_repeats_an_account_is_refused() {
     assert!(crate::eth_install::read_state_dump(&b"{\"x\": 1}\n"[..]).is_err());
 }
 
-/// #1496 (3), the Ethereum-rules snap testkit case: the state of an Ethereum pivot is served by
+/// Ethereum snap sync (3), the Ethereum-rules snap testkit case: the state of an Ethereum pivot is served by
 /// the real snap/1 server and downloaded by the real client (in process, `Loopback`), its rows go
 /// through the install that `--syncmode snap --snap.beacon` uses, and the anchored datadir then
 /// executes the next Engine API payloads to the source head.
@@ -1086,7 +1086,7 @@ fn an_ethereum_state_synced_over_snap_installs_and_follows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1496 (3): the Ethereum-rules snap case under the faults of a long download. The peer drops
+/// Ethereum snap sync (3): the Ethereum-rules snap case under the faults of a long download. The peer drops
 /// mid-way (kill), the store resumes, the pivot moves to the next block (re-pivot, `set_root`),
 /// the heal pass repairs what changed, and the state of the NEW pivot verifies to its root.
 #[test]
@@ -1125,7 +1125,7 @@ fn an_ethereum_snap_survives_a_kill_and_a_repivot() {
     assert_eq!(st.progress.verified, Some(new.state_root));
 }
 
-/// #2460 (test node, 2026-11-22): an anchored Ethereum disk datadir with no usable state checkpoint
+/// Test node, 2026-11-22: an anchored Ethereum disk datadir with no usable state checkpoint
 /// (the only file was refused) reopens at its head from the tables and the stored headers. It
 /// refused to open: "an anchored datadir without a state checkpoint at or below its head", after
 /// "block 1 is missing from the store".
@@ -1166,7 +1166,7 @@ fn an_anchored_disk_datadir_reopens_without_a_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2448 (Hive `Invalid Missing Ancestor Syncing ReOrg`): the backfill refuses block 3 of a run
+/// (Hive `Invalid Missing Ancestor Syncing ReOrg`): the backfill refuses block 3 of a run
 /// (wrong state root). `forkchoiceUpdated` to it, and `newPayload` of it, then answer INVALID with
 /// block 2 as latest valid; before, the refused block was never stored nor remembered, so the
 /// answer was SYNCING for ever.
@@ -1229,7 +1229,7 @@ fn a_block_the_backfill_refuses_is_invalid_for_forkchoice_and_new_payload() {
     }
 }
 
-/// #2709: a store fault during newPayload is an error object, never INVALID; a refused block still
+/// a store fault during newPayload is an error object, never INVALID; a refused block still
 /// is INVALID.
 #[test]
 fn a_store_fault_is_an_error_not_invalid() {
@@ -1251,7 +1251,7 @@ fn a_store_fault_is_an_error_not_invalid() {
     ));
 }
 
-/// #2709: a cached INVALID answer is dropped on the 128th hit, with its descendants, and the
+/// a cached INVALID answer is dropped on the 128th hit, with its descendants, and the
 /// payload runs again (geth `invalidBlockHitEviction`).
 #[test]
 fn an_invalid_tip_is_evicted_after_128_hits() {
@@ -1266,7 +1266,7 @@ fn an_invalid_tip_is_evicted_after_128_hits() {
     assert!(tips.status_of(child, B256::ZERO).is_none());
 }
 
-/// #2710: a header without an execution record is held, not executed: newPayload must not answer
+/// a header without an execution record is held, not executed: newPayload must not answer
 /// VALID for it.
 #[test]
 fn a_header_without_a_record_is_not_executed() {
@@ -1314,7 +1314,7 @@ fn extend(st: &EngineBuilder, n: u64) -> Vec<B256> {
     out
 }
 
-/// #2705: a canonical head below the finalized block changes nothing and starts no build; the
+/// a canonical head below the finalized block changes nothing and starts no build; the
 /// finalized number never moves backward.
 #[test]
 fn forkchoice_below_finalized_is_a_no_op() {
@@ -1336,7 +1336,7 @@ fn forkchoice_below_finalized_is_a_no_op() {
     assert_eq!(rpc.finalized(), Some(2));
 }
 
-/// #2706: a head known by its header only (its payload still runs) is SYNCING, never INVALID.
+/// a head known by its header only (its payload still runs) is SYNCING, never INVALID.
 #[test]
 fn forkchoice_to_a_head_without_a_record_is_syncing() {
     let st = eth_chain("fcu-inflight", &[], 6);
@@ -1351,7 +1351,7 @@ fn forkchoice_to_a_head_without_a_record_is_syncing() {
     assert_eq!(rpc.core.head().1, genesis);
 }
 
-/// #2706: a reorg deeper than the history window is -38006 and the head stays.
+/// a reorg deeper than the history window is -38006 and the head stays.
 #[test]
 fn a_reorg_beyond_the_window_is_too_deep() {
     let st = eth_chain("fcu-too-deep", &[], 6);
@@ -1367,7 +1367,7 @@ fn a_reorg_beyond_the_window_is_too_deep() {
     assert_eq!(rpc.core.head().1, hs[199]);
 }
 
-/// #2711: forkchoiceUpdated waits for the engine lock that newPayload holds.
+/// forkchoiceUpdated waits for the engine lock that newPayload holds.
 #[test]
 fn forkchoice_waits_for_the_engine_lock() {
     let st = eth_chain("fcu-lock", &[], 6);
@@ -1388,7 +1388,7 @@ fn forkchoice_waits_for_the_engine_lock() {
     });
 }
 
-/// GAP-1325 (Hive `Invalid NewPayload, PrevRandao, Syncing=True`): the backfill of an older,
+/// (Hive `Invalid NewPayload, PrevRandao, Syncing=True`): the backfill of an older,
 /// refused head makes the parent of that head canonical, which unwinds the head a
 /// `forkchoiceUpdated` chose. Run between that call's head switch and its payload build, it left
 /// the build reading a head that was no longer canonical: "header not found". The backfill takes
@@ -1438,7 +1438,7 @@ fn a_backfill_waits_for_the_engine_lock_before_it_moves_the_head() {
     assert_eq!(core.head().1, hs[1]);
 }
 
-/// #2708: the first version has no pool transaction; a full build past its deadline on a refused
+/// the first version has no pool transaction; a full build past its deadline on a refused
 /// transaction fails (the empty one stays); a finished full build replaces the empty one.
 #[test]
 fn empty_first_then_full_replaces() {
@@ -1465,7 +1465,7 @@ fn empty_first_then_full_replaces() {
     assert!(st.get(id).unwrap().block_value > U256::ZERO);
 }
 
-/// #2708: a refused pool transaction past the fill deadline fails the full build; the empty
+/// a refused pool transaction past the fill deadline fails the full build; the empty
 /// build of the same attributes still succeeds, so `getPayload` always has a valid payload.
 #[test]
 fn full_build_fails_late_but_empty_stays_valid() {
@@ -1488,7 +1488,7 @@ fn full_build_fails_late_but_empty_stays_valid() {
     assert!(empty.transactions.is_empty());
 }
 
-/// #2713: the tags a forkchoice sets are read back from the store as a restart reads them.
+/// the tags a forkchoice sets are read back from the store as a restart reads them.
 #[test]
 fn the_finalized_and_safe_tags_survive_a_restart() {
     let st = eth_chain("fcu-tags", &[], 6);
@@ -1505,7 +1505,7 @@ fn the_finalized_and_safe_tags_survive_a_restart() {
     assert_eq!(saved_choice(&rpc.core), (Some(2), Some(2)));
 }
 
-/// #2712: side payloads at or below the finalized block are dropped from memory and the store.
+/// side payloads at or below the finalized block are dropped from memory and the store.
 #[test]
 fn side_payloads_below_finalized_are_pruned() {
     let st = eth_chain("fcu-prune", &[], 6);
@@ -1526,9 +1526,9 @@ fn side_payloads_below_finalized_are_pruned() {
     assert!(orphans.iter().all(|h| !rpc.core.engine_has_block(*h)));
 }
 
-/// #2714: a forkchoice reorg keeps the dropped blocks as side records and runs none of them again
+/// a forkchoice reorg keeps the dropped blocks as side records and runs none of them again
 /// (a run puts the record in the held set); a forkchoice back adopts them from the store, and the
-/// side pruning of #2712 still removes them.
+/// side-payload pruning still removes them.
 #[test]
 fn a_reorg_keeps_the_dropped_blocks_without_running_them_again() {
     let st = eth_chain("fcu-keep", &[], 6);
@@ -1554,7 +1554,7 @@ fn a_reorg_keeps_the_dropped_blocks_without_running_them_again() {
     assert!(hs.iter().all(|h| st.core.chain.record_any(*h).is_none()));
 }
 
-/// #2716: the unlinked stash keeps the 64 newest payloads.
+/// the unlinked stash keeps the 64 newest payloads.
 #[test]
 fn the_unlinked_stash_keeps_the_newest_64() {
     let st = eth_chain("stash-fifo", &[], 6);
@@ -1578,7 +1578,7 @@ fn the_unlinked_stash_keeps_the_newest_64() {
         .all(|h| st.core.engine_unlinked(*h).is_some()));
 }
 
-/// #2646: a chain where our block includes a blob transaction and a sibling block does not.
+/// a chain where our block includes a blob transaction and a sibling block does not.
 /// Returns the chain, the transaction wrapper, our block and the sibling, with `ours` canonical
 /// and the pool reset on it.
 fn blob_reorg_chain(tag: &str) -> (EngineBuilder, Vec<u8>, B256, B256) {
@@ -1635,7 +1635,7 @@ fn finality_empties_the_blob_limbo() {
     assert_eq!(st.pool.status(), (0, 0));
 }
 
-/// #2987: an empty pruned datadir backfills a chain whose head moves while the run executes.
+/// an empty pruned datadir backfills a chain whose head moves while the run executes.
 /// Live pq-devnet-0 run: execution stopped at block 5056 when new heads came, and the step loop
 /// spun with no progress until a restart.
 #[test]

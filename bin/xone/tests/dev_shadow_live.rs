@@ -1,4 +1,4 @@
-//! #2586: the live `--shadow-replay` on a `--dev` chain. Each new block also runs under a
+//! the live `--shadow-replay` on a `--dev` chain. Each new block also runs under a
 //! candidate fork table; the counters show what the candidate would change. Also the offline
 //! `db shadow-replay` for a repriced MODEXP (gas-only differences, no findings).
 mod fixture;

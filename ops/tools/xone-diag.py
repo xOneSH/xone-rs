@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only diagnostics: why a unit stopped (#699) and a redacted support bundle (#713).
+"""Read-only diagnostics: why a unit stopped and a redacted support bundle.
 
   xone-diag.py incident UNIT            reads `systemctl show` and `journalctl -u UNIT -n 300`
   xone-diag.py bundle UNIT OUT.tar.gz [--max-bytes N] [--config FILE]...   writes a local archive; upload is up to you

@@ -18,7 +18,7 @@ disk:  samples datadir size and head block, reports bytes per 100k blocks.
 import argparse, http.client, json, os, platform, shutil, signal, socket
 import statistics, subprocess, sys, tempfile, time, urllib.parse
 
-# Dev-chain start command per client (#3028). Fields: {bin} {dd} {http} {p2p} {auth}. Each entry
+# Dev-chain start command per client. Fields: {bin} {dd} {http} {p2p} {auth}. Each entry
 # is one argv element, so a path with a space stays one argument.
 TEMPLATES = {
     "xone": ["{bin}", "--dev", "--datadir", "{dd}", "--http", "--http.addr", "127.0.0.1",
@@ -212,7 +212,7 @@ def bench_local(name, binpath, idle_s, n, trials):
                          "call_p50_ms": round(statistics.median(r["rpc"][1]["p50_ms"] for r in ok), 3),
                          "call_p99_ms": round(statistics.median(r["rpc"][1]["p99_ms"] for r in ok), 3)}
     else:
-        # never a null median without the reason (#3028)
+        # never a null median without the reason
         out["error"] = runs[-1]["error"] if runs else "no trials run"
     return out
 

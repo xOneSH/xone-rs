@@ -1,4 +1,4 @@
-//! `testing_buildBlockV1` and `testing_commitBlockV1` (Hive rpc-compat, #1383).
+//! `testing_buildBlockV1` and `testing_commitBlockV1` (Hive rpc-compat).
 //! Served only under `ethereum_rules`. These are testing-namespace methods, not the Engine API.
 
 use crate::{

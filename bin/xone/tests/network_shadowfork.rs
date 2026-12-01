@@ -1,4 +1,4 @@
-//! #2587: `xone network shadowfork` makes a private network whose genesis holds the head state of
+//! `xone network shadowfork` makes a private network whose genesis holds the head state of
 //! a stopped source datadir, with the local masternodes in the 0x88 candidate list.
 mod fixture;
 

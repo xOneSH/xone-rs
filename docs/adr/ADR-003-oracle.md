@@ -1,6 +1,6 @@
 # ADR-003: Oracle
 
-* Status: **Proposed.** Recorded after the fact from plan #1 (B4); issue #587. The code already follows it.
+* Status: **Proposed.** Recorded after the fact from the rebuild plan (B4); the ADR record and acceptance issue. The code already follows it.
 * Date: 2026-11-14
 * Follows: `conformance/PIN` (geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`), `conformance/exporter/`, `conformance/vectors/`, `conformance/harness/RUNS.md`.
 

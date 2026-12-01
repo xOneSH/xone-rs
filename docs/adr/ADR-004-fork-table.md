@@ -1,6 +1,6 @@
 # ADR-004: Fork table
 
-* Status: **Proposed.** Recorded after the fact from plan #1 (B4); issue #587 (rule register: #6). The code already follows it.
+* Status: **Proposed.** Recorded after the fact from the rebuild plan (B4); the ADR record and acceptance issue (rule register: the pinned XDC rule register issue). The code already follows it.
 * Date: 2026-11-14
 * Follows: `crates/xone-chainspec/generated/forks.json`, `crates/xone-chainspec/src/lib.rs:3`, `spec/chainspec/fork-table.md`, `FORK-CHECKLIST.md`.
 
@@ -18,7 +18,7 @@ A fork that is a default, a timestamp or a typed-by-hand constant is the most co
 ## Consequences
 
 - A new fork is one new row, one new rule flag and one new vector set, in the places of `FORK-CHECKLIST.md`.
-- "Hand edits fail CI" holds today through the snapshot test and the vectors; a CI job that regenerates the file and fails on a diff is not written (issue #589).
+- "Hand edits fail CI" holds today through the snapshot test and the vectors; a CI job that regenerates the file and fails on a diff is not written.
 
 ## Owner acceptance record
 

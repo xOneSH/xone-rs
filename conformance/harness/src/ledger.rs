@@ -1,6 +1,6 @@
 //! Per-range replay ledger (CSV). A 0-mismatch row is a gate only when the run started from
 //! xOne's own genesis (or a checkpoint of one). Oracle-prestate and archive-pivot runs are
-//! diagnostic and cannot mark the gate green (XA-05).
+//! diagnostic and cannot mark the gate green.
 
 use std::{
     fs::{self, OpenOptions},

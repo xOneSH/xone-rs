@@ -124,7 +124,7 @@ pub struct HistInner {
     /// Accounts above 2^256 in the state of the tip, kept in step with every committed diff.
     pub wide: BTreeMap<Address, WideBalance>,
     /// Per block, the accounts above 2^256 it changed with their value before it (`None`: not wide
-    /// before), for [`HistInner::pop_to`] to restore (#577). Blocks without such a change have no entry.
+    /// before), for [`HistInner::pop_to`] to restore. Blocks without such a change have no entry.
     pub wide_undo: BTreeMap<u64, Vec<(Address, Option<WideBalance>)>>,
     /// The first block pushed by this history: from it on every block has its undo recorded. The
     /// blocks below came from the store with the wide accounts of the tip only.
@@ -139,9 +139,9 @@ pub struct HistInner {
     pub td: U256,
     /// Analysed bytecode across blocks (and `eth_call`s).
     pub code_cache: CodeCache,
-    /// `--dev.fork` source, for code hashes fetched while serving a pinned remote state (#735).
+    /// `--dev.fork` source, for code hashes fetched while serving a pinned remote state.
     pub fork: Option<std::sync::Arc<crate::fork::Fork>>,
-    /// Official XDC-Subnet gap snapshots, keyed by gap-block hash (#2386). Empty on
+    /// Official XDC-Subnet gap snapshots, keyed by gap-block hash. Empty on
     /// mainnet and Apothem: nothing is written when `spec.xdpos.subnet` is false,
     /// and the packed `ConsensusSnapshot` rows are unchanged.
     pub subnet_snaps: SnapshotStore,
@@ -263,7 +263,7 @@ pub fn reseed(
     state: &impl StateRead,
     n: u64,
 ) -> Result<(), String> {
-    // Public Ethereum chains have no 0x88 validator contract (#1363).
+    // Public Ethereum chains have no 0x88 validator contract.
     if spec.ethereum_rules {
         return Ok(());
     }
@@ -343,7 +343,7 @@ impl HistInner {
     /// The canonical header `hash`.
     pub fn header_by_hash(&self, hash: B256) -> Option<Cow<'_, Header>> {
         let n = self.number_of(hash)?;
-        // a window slot keeps its hash: no keccak of the header per call (#3026)
+        // a window slot keeps its hash: no keccak of the header per call
         if let Some(s) = self.at(n) {
             return (s.hash == hash).then_some(Cow::Borrowed(&s.header));
         }
@@ -527,7 +527,7 @@ impl HistInner {
             self.header_at(cp).ok_or(format!("no checkpoint {cp}"))?
         };
         if h.ethereum_layout {
-            // Ethereum headers have no XDPoS vanity+seal (#1350).
+            // Ethereum headers have no XDPoS vanity+seal.
             return Ok(Vec::new());
         }
         masternodes_of(&h.extra_data).map_err(|e| e.to_string())
@@ -631,6 +631,24 @@ impl HistInner {
         self.header_at(number)
             .map(|h| addresses(&h.penalties))
             .unwrap_or_default()
+    }
+
+    /// Every epoch switch known: the `ConsensusEpoch` rows below the memory window, then the window's.
+    /// The pruner keeps these rows (48 bytes an epoch), so the RPC answers an old epoch.
+    // ponytail: reads the whole table (about 6 MB on mainnet) per call; index by epoch if it gets hot.
+    pub fn all_switches(&self) -> Vec<Switch> {
+        let first = self.switches.first().map_or(u64::MAX, |w| w.number);
+        let mut v: Vec<Switch> = self
+            .src
+            .as_ref()
+            .and_then(|s| s.rows(T::ConsensusEpoch).ok())
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(n, _)| *n < first)
+            .filter_map(|(n, r)| switch_of_row(*n, r))
+            .collect();
+        v.extend(self.switches.iter().cloned());
+        v
     }
 
     /// The epoch switch of the epoch that holds block `number` of the tip's chain.
@@ -821,7 +839,7 @@ impl HistInner {
     /// Takes the blocks above `number` off the tip, with what they added (epoch switches, snapshots, gap
     /// pools, difficulty), for a branch switch (`Core::adopt`). Returns them, lowest first.
     ///
-    /// The accounts above 2^256 go back to their values at `number` through the per-block undo (#577).
+    /// The accounts above 2^256 go back to their values at `number` through the per-block undo.
     pub fn pop_to(&mut self, number: u64) -> Result<Vec<Stored>, String> {
         self.can_pop_to(number)?;
         let mut out = Vec::new();
@@ -868,7 +886,7 @@ impl HistInner {
                 self.undo_from.map_or_else(|| "none".into(), |f| f.to_string())
             ));
         }
-        // #1463: Ethereum rules have no XDPoS V1 signer snapshots to restore
+        // Ethereum rules have no XDPoS V1 signer snapshots to restore
         let v1_child =
             !self.spec.ethereum_rules && self.v2_cfg().is_none_or(|v| number < v.switch_block);
         if v1_child && !self.snaps.contains_key(&number) {
@@ -1164,7 +1182,7 @@ mod tests {
         WideBalance::from_be_bytes(&[b; 33])
     }
 
-    /// #577: a branch switch across blocks that changed balances above 2^256 restores them from the
+    /// a branch switch across blocks that changed balances above 2^256 restores them from the
     /// per-block undo, then the node takes the other branch; without the undo it is refused.
     #[test]
     fn a_reorg_across_wide_balances_restores_them() {

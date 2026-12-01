@@ -1,6 +1,6 @@
-# Fault-injection plan for ADR-005 (XA-06)
+# Fault-injection plan for ADR-005
 
-Status: implemented for gates G1 to G4 (Gate B, XA-06): `tests/fault/tests/{kill,rows,store,import,process_kill}.rs`; G5 to G8 (loop device, device-mapper, two file systems) remain. Protocol, kill point IDs and decision rows come from `docs/adr/ADR-005-storage-and-publication.md` (called "the ADR" below). Fault IDs F1-F8 are the ADR section 3 model.
+Status: implemented for gates G1 to G4 (Gate B): `tests/fault/tests/{kill,rows,store,import,process_kill}.rs`; G5 to G8 (loop device, device-mapper, two file systems) remain. Protocol, kill point IDs and decision rows come from `docs/adr/ADR-005-storage-and-publication.md` (called "the ADR" below). Fault IDs F1-F8 are the ADR section 3 model.
 
 Rules: run only on test datadirs, never on a producer host, keys or live validators. Fault code is a test-build feature (`fault-injection`) and must be absent from release artifacts; the release-tree check from `xone-rs-release` proves it. No expected result is edited by hand to make a run pass.
 
@@ -121,7 +121,7 @@ Generator and forced classes. Each generated `k`-block range must contain, over 
 
 - `0x89` special transactions (sign tx to the BlockSigners contract; checklist row B2 in `xone-rs-consensus-parity`) as the sender's first, middle and last transaction of a block, and from a sender whose nonce is touched by nothing else;
 - `0x90` special transactions (the second special transaction class named in `xone-rs-restart-unwind-gate`) in the same positions;
-- a reward checkpoint block, an epoch switch, and a block with a wide-balance credit (boundary matrix of issue #1 P0-1, once it exists);
+- a reward checkpoint block, an epoch switch, and a block with a wide-balance credit (the wide-balance boundary matrix, once it exists);
 - an empty block, a block whose receipts list is empty, a block that crosses a `BLOCKS_PER_FILE` chunk boundary (set `BLOCKS_PER_FILE` small in the test build so this is common), and a sibling-head reorg (unwind then a different `k`-block branch).
 
 Checks run on both a clean unwind and on a crash at each of U1a-U5b.
@@ -130,12 +130,12 @@ Pass: 0 failures in at least 10,000 cases, plus every forced class covered at le
 
 Note on timing: the property test needs the executor and consensus tables. Until then Gate A proves it only on a synthetic state model with the same tables; Gate B reruns it on the real executor. Replace the synthetic model with real blocks without changing the statement.
 
-## 8. Report format (what the gate attaches to issue #11)
+## 8. Report format (what the gate attaches to the storage crash-safety work)
 
 Boundary list with one result row per ID in section 1 and per fault; filesystem model and mounts; kernel version; seeds and minimized traces for every failure; commit SHA; the fault-matrix table (boundary by fault to outcome) that the issue's "Images" section asks for; counts for the property test.
 
 
-## Frozen chunks (#194)
+## Frozen chunks
 
 - `K-freeze-1`: crash after the v2 tmp is fsynced, before rename to `.seg.v2`. v1 stays authoritative.
 - `K-freeze-2`: crash after `.seg.v2` is renamed, before the MDBX commit. v1 stays authoritative; the sidecar is an orphan.

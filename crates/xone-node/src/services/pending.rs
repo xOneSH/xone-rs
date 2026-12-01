@@ -1,4 +1,4 @@
-//! Read-only pending execution view (#1174): the canonical head plus executable pool
+//! Read-only pending execution view: the canonical head plus executable pool
 //! transactions, with no seal and no write to the store.
 
 use std::{

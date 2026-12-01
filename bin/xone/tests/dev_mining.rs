@@ -1,4 +1,4 @@
-//! #672: a `--dev` node pauses block production with `evm_setAutomine(false)` and mints exactly the
+//! a `--dev` node pauses block production with `evm_setAutomine(false)` and mints exactly the
 //! blocks `evm_mine` asks for.
 
 mod fixture;
@@ -73,7 +73,7 @@ fn wait_for_idle(n: &fixture::DevNode) {
     panic!("dev chain did not become idle");
 }
 
-/// #738: `evm_setNextBlockTimestamp` gives the next block exactly that time, later blocks go on
+/// `evm_setNextBlockTimestamp` gives the next block exactly that time, later blocks go on
 /// from it, `evm_increaseTime` moves the clock forward, and a time before head + period is refused.
 #[test]
 fn next_block_time_and_increase() {
@@ -112,7 +112,7 @@ fn hash_at(n: &fixture::DevNode, k: u64) -> String {
         .to_owned()
 }
 
-/// #669, #745: `evm_revert` takes the chain back to an `evm_snapshot` head and the node mines new
+/// `evm_revert` takes the chain back to an `evm_snapshot` head and the node mines new
 /// blocks at the same heights; a used snapshot is gone; `anvil_reset` goes back to genesis.
 #[test]
 fn snapshot_revert_and_reset() {

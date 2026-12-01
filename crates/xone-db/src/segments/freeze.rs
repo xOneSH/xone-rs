@@ -1,4 +1,4 @@
-//! Frozen (zstd) XSEG v2 chunks (#194 / ADR-005 section 6.5).
+//! Frozen (zstd) XSEG v2 chunks (ADR-005 section 6.5).
 use std::io;
 
 use alloy_primitives::{keccak256, B256};

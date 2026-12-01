@@ -1,4 +1,4 @@
-//! `xone db` maintenance: `stats`, `inspect`, `get`, `compact` (#176), plus inspect-trie, unwind,
+//! `xone db` maintenance: `stats`, `inspect`, `get`, `compact`, plus inspect-trie, unwind,
 //! and the later commands. `inspect`/`get`/`stats` open the environment read-only and run beside
 //! a node; `compact` takes the datadir lock and must run while the node is stopped.
 //! `<datadir>/xone/chain.mdbx` and the file sizes of `static/{headers,bodies,receipts}`,
@@ -131,7 +131,7 @@ pub fn stats_report(store: &Path) -> Result<String, String> {
     Ok(o)
 }
 
-/// Disk use under one path (#651): files, apparent bytes (file lengths) and allocated bytes
+/// Disk use under one path: files, apparent bytes (file lengths) and allocated bytes
 /// (blocks on disk, so a sparse MDBX map counts what it really holds), and the first entry that
 /// could not be read.
 #[derive(Debug, Default, PartialEq)]
@@ -236,7 +236,7 @@ pub fn usage_report(paths: &[(String, PathBuf)]) -> String {
     o
 }
 
-/// `xone db diff` (#843): compares the rows of two chain databases, table by table, and streams
+/// `xone db diff`: compares the rows of two chain databases, table by table, and streams
 /// each difference as one JSON line. Both environments are opened read-only and each is read in
 /// one MDBX read transaction, so each side is one coherent snapshot even while a node writes it.
 /// Rows are read in pages of `DIFF_PAGE` from each side and merged by key, so memory does not
@@ -481,7 +481,7 @@ pub mod diff {
     }
 }
 
-/// `xone db changes` (#524): JSON lines of the changes, then `{"summary": ...}`.
+/// `xone db changes`: JSON lines of the changes, then `{"summary": ...}`.
 pub fn changes_report(store: &Path, q: &ChangesQuery) -> Result<String, String> {
     use xone_sync::mdbx::history::{account_changes, storage_changes};
     let path = store.join("chain.mdbx");
@@ -587,7 +587,7 @@ fn changes_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// What `xone db inspect-trie` found (#525).
+/// What `xone db inspect-trie` found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TrieShape {
     /// Account-trie `(nodes, bytes)` by depth in nibbles (the root is depth 0).
@@ -600,11 +600,11 @@ pub struct TrieShape {
     pub storage_max_depth: usize,
     /// `(keccak(address), nodes, bytes, max depth)`, largest bytes first.
     pub top: Vec<(alloy_primitives::B256, u64, u64, usize)>,
-    /// Both tries by node kind (#2851): what the values hold.
+    /// Both tries by node kind: what the values hold.
     pub kinds: NodeKinds,
 }
 
-/// `TrieNodes` values by node kind (#2851). Bytes are value bytes (the node RLP), keys apart.
+/// `TrieNodes` values by node kind. Bytes are value bytes (the node RLP), keys apart.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NodeKinds {
     pub leaf: (u64, u64),
@@ -812,7 +812,7 @@ fn inspect_trie_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// Header of a preimage file (#511): then records `len u8 || preimage`, `len` 20 or 32.
+/// Header of a preimage file: then records `len u8 || preimage`, `len` 20 or 32.
 pub const PREIMAGE_MAGIC: &[u8; 8] = b"XPREIMG1";
 
 /// What [`export_preimages`] or [`import_preimages`] did.
@@ -1055,7 +1055,7 @@ fn checksum_table(
                 break;
             }
             if table == T::HashedStorages && v.len() < 32 {
-                // the same slot value in either form folds the same (GAP-1211)
+                // the same slot value in either form folds the same
                 let mut w = vec![0u8; 32 - v.len()];
                 w.extend_from_slice(v);
                 fold_row(&mut acc, k, &w);
@@ -1182,7 +1182,7 @@ fn get_run(s: &ArgMatches) -> Result<(), String> {
     }
 }
 
-/// `xone db compact-history --datadir <dir>`: freeze closed XSEG chunks (#194).
+/// `xone db compact-history --datadir <dir>`: freeze closed XSEG chunks.
 fn compact_history_cmd(s: &ArgMatches) -> ExitCode {
     match compact_history_run(s) {
         Ok(msg) => {
@@ -1206,7 +1206,7 @@ fn compact_history_run(s: &ArgMatches) -> Result<String, String> {
     Ok(format!("froze {n} closed segment chunk(s)"))
 }
 
-/// `xone db compact-code --datadir <dir>`: compress large Bytecodes rows (#865).
+/// `xone db compact-code --datadir <dir>`: compress large Bytecodes rows.
 fn compact_code_cmd(s: &ArgMatches) -> ExitCode {
     match compact_code_run(s) {
         Ok(msg) => {
@@ -1446,7 +1446,7 @@ fn copy_run(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-/// #2691 `db copy --online`: a hot copy beside a running node. One read transaction of
+/// `db copy --online`: a hot copy beside a running node. One read transaction of
 /// chain.mdbx (read-only, no lock) fixes the copy point: the database is compacted from it, and
 /// its manifest bounds the segment files, so only closed files and the active file cut to the
 /// manifest length are copied; files the node starts after that point and the commit journal are
@@ -1554,7 +1554,7 @@ fn verify_copy_run(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-/// #2301 `db backup --from <copy> --to <adapter.toml> [--part-mb n]`.
+/// `db backup --from <copy> --to <adapter.toml> [--part-mb n]`.
 fn backup_cmd(s: &ArgMatches) -> ExitCode {
     let run = || -> Result<String, String> {
         let get = |k: &str| s.get_one::<String>(k).map_or("", String::as_str);
@@ -1565,7 +1565,7 @@ fn backup_cmd(s: &ArgMatches) -> ExitCode {
         if mb == 0 || mb > 4096 {
             return Err("--part-mb: 1 to 4096".into());
         }
-        // GAP-1334: a new private directory; an existing one (left by someone else) is refused
+        // a new private directory; an existing one (left by someone else) is refused
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
@@ -1591,7 +1591,7 @@ fn backup_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// #2301 `db restore --from <adapter.toml> --to <dir>`.
+/// `db restore --from <adapter.toml> --to <dir>`.
 fn restore_cmd(s: &ArgMatches) -> ExitCode {
     let run = || -> Result<String, String> {
         let get = |k: &str| s.get_one::<String>(k).map_or("", String::as_str);
@@ -1694,7 +1694,7 @@ fn analyze_code_run(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-/// #2692 `xone db metadata`: what a datadir holds, read-only (works while the node runs).
+/// `xone db metadata`: what a datadir holds, read-only (works while the node runs).
 /// Every value the datadir does not record is `null` in JSON and `unknown` in text.
 pub fn metadata(datadir: &Path) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -1805,7 +1805,7 @@ pub fn metadata_text(v: &serde_json::Value) -> String {
     o
 }
 
-/// #2686 `xone db segments ls|verify`: every frozen history file with its first and last block,
+/// `xone db segments ls|verify`: every frozen history file with its first and last block,
 /// size and format version; `verify` reads each frame, checks its CRC-32C and that each header
 /// hashes to the canonical hash in chain.mdbx. Read-only and lock-free (works while the node
 /// runs). Returns the report and whether every file is whole.
@@ -1945,7 +1945,7 @@ fn segments_cmd(s: &ArgMatches) -> ExitCode {
 }
 
 /// The header of block `n` read straight from the frozen header files (no store lock), for the
-/// offline commands (#2688).
+/// offline commands.
 fn segment_header(store: &Path, n: u64) -> Result<Option<xone_db::Header>, String> {
     use xone_db::{segments as sg, Segment};
     let dir = sg::static_root_of(store)
@@ -1983,7 +1983,7 @@ pub struct Dumped {
     pub next: Option<alloy_primitives::B256>,
 }
 
-/// #2688 `xone db dump`: the head state as geth `dump --iterative` JSONL (the `init-state` input):
+/// `xone db dump`: the head state as geth `dump --iterative` JSONL (the `init-state` input):
 /// `{"root": …}`, then one account per line in hashed-key order with balance, nonce, root,
 /// codeHash, code and storage, keyed by address and slot where the preimage is stored, else by
 /// the hashed `key` (as geth does). One read transaction of chain.mdbx, read-only.
@@ -2107,7 +2107,7 @@ pub fn dump(
     }
 }
 
-/// `xone db bloat` (#2589): a synthetic state for `xone bench cold-sload`.
+/// `xone db bloat`: a synthetic state for `xone bench cold-sload`.
 fn bloat_cmd(s: &ArgMatches) -> ExitCode {
     let num = |k: &str| -> Result<u64, String> {
         let v = s.get_one::<String>(k).map_or("0", String::as_str);
@@ -2206,7 +2206,7 @@ fn dump_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// `db trie-stored` (#2851): how `TrieNodes` is stored, not only what it reads back as.
+/// `db trie-stored`: how `TrieNodes` is stored, not only what it reads back as.
 fn trie_stored_cmd(s: &ArgMatches) -> ExitCode {
     let datadir = s
         .get_one::<String>("datadir")
@@ -2360,6 +2360,9 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     }
     if let Some(("re-execute", s)) = m.subcommand() {
         return re_execute_cmd(s);
+    }
+    if let Some(("reward-backfill", s)) = m.subcommand() {
+        return reward_backfill_cmd(s);
     }
     if let Some(("verify-state", s)) = m.subcommand() {
         return verify_state_cmd(s);
@@ -2515,7 +2518,7 @@ fn stage_run(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-/// #2586: stored blocks under a candidate spec; findings as JSON lines, then a summary.
+/// stored blocks under a candidate spec; findings as JSON lines, then a summary.
 fn shadow_replay_cmd(s: &ArgMatches) -> ExitCode {
     let r = (|| -> Result<xone_node::shadow::Summary, String> {
         let num = |k: &str| -> Result<u64, String> {
@@ -2573,7 +2576,7 @@ fn shadow_replay_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// `db ots-index build` (#2663): the `--ots.index` database brought to cover block 1 to the head.
+/// `db ots-index build`: the `--ots.index` database brought to cover block 1 to the head.
 fn ots_index_cmd(s: &ArgMatches) -> ExitCode {
     let Some(("build", s)) = s.subcommand() else {
         return fail("db ots-index: a subcommand is required");
@@ -2681,6 +2684,50 @@ fn re_execute(s: &ArgMatches) -> Result<Vec<xone_node::re_execute::Bad>, String>
     ))
 }
 
+fn reward_backfill_cmd(s: &ArgMatches) -> ExitCode {
+    let run = || -> Result<xone_node::reward_backfill::Report, String> {
+        let num = |k: &str| {
+            s.get_one::<String>(k)
+                .map(|v| v.parse::<u64>().map_err(|_| format!("--{k}: not a number")))
+                .transpose()
+        };
+        let datadir = s
+            .get_one::<String>("datadir")
+            .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
+        // the datadir's own gcmode, so a pruned datadir reaches the refusal and not a mode clash
+        let gcmode = metadata(&datadir)?["gcmode"]
+            .as_str()
+            .unwrap_or("full")
+            .to_string();
+        let mut cfg = xone_node::Config {
+            datadir,
+            override_genesis: s.get_one::<String>("genesis").map(PathBuf::from),
+            chainspec: s.get_one::<String>("chainspec").map(PathBuf::from),
+            ..xone_node::Config::default()
+        };
+        cfg.sync.gcmode = gcmode;
+        let core = super::datadir(&cfg)?;
+        let head = core.head().0;
+        let (from, to) = (num("from")?.unwrap_or(1), num("to")?.unwrap_or(head));
+        if from > to || to > head {
+            return Err(format!(
+                "--from must not be above --to, and --to not above the head {head}"
+            ));
+        }
+        xone_node::reward_backfill::run(&core, from, to, s.get_flag("overwrite"))
+    };
+    match run() {
+        Ok(r) => {
+            println!(
+                "reward-backfill: {} rows written, {} existing rows kept",
+                r.written, r.skipped
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("db reward-backfill: {e}")),
+    }
+}
+
 fn verify_state_cmd(s: &ArgMatches) -> ExitCode {
     let datadir = s
         .get_one::<String>("datadir")
@@ -2770,7 +2817,7 @@ fn scrub_datadir(s: &ArgMatches) -> Result<(String, bool), String> {
             if k.len() != 64 {
                 errors.push(format!("HashedStorages key length {} (want 64)", k.len()));
             } else if v.is_empty() || v.len() > 32 {
-                // 32 bytes, or leading zeros stripped (a snap download writes them so, GAP-1211)
+                // 32 bytes, or leading zeros stripped (a snap download writes them so)
                 errors.push(format!(
                     "HashedStorages {} value length {} (want 1 to 32)",
                     k.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -2800,7 +2847,7 @@ fn scrub_datadir(s: &ArgMatches) -> Result<(String, bool), String> {
 mod tests {
     use super::*;
 
-    /// GAP-1311: `db scrub --limit` refuses a non-number, as every other `--limit` does; it used
+    /// `db scrub --limit` refuses a non-number, as every other `--limit` does; it used
     /// to scan with 20.
     #[test]
     fn scrub_limit_must_be_a_number() {
@@ -2880,7 +2927,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// #2851: the depth of a packed key is its nibbles, not its byte length.
+    /// the depth of a packed key is its nibbles, not its byte length.
     #[test]
     fn node_kind_reads_leaf_extension_and_branch() {
         // [0x20 (even leaf path), 0x0102]
@@ -3269,7 +3316,7 @@ mod diff_tests {
     }
 }
 
-/// `xone db prune --datadir <dir> [--history.bodies n] [--history.receipts n]` (#177).
+/// `xone db prune --datadir <dir> [--history.bodies n] [--history.receipts n]`.
 fn prune_cmd(s: &ArgMatches) -> ExitCode {
     match prune_datadir(s) {
         Ok(msg) => {
@@ -3317,7 +3364,7 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-// `xone db unwind --datadir <dir> --to <n>` (#1019): roll the stopped node's head back
+// `xone db unwind --datadir <dir> --to <n>`: roll the stopped node's head back
 // to block `n` using [`xone_node::services::core::Core::unwind_to`]. Refuses to go below
 // the committed block; requires the datadir lock (the node must be stopped).
 
@@ -3409,7 +3456,7 @@ fn unwind_datadir(s: &ArgMatches) -> Result<String, String> {
         .ok_or("--to is required")?
         .parse::<u64>()
         .map_err(|_| "--to: not a number")?;
-    // an Ethereum datadir (--chain at init) is opened as that network, not as XDC mainnet (#2671)
+    // an Ethereum datadir (--chain at init) is opened as that network, not as XDC mainnet
     let ethereum_chain = ethereum_network_of(&datadir);
     let cfg = xone_node::Config {
         datadir,

@@ -1,6 +1,6 @@
-# Apothem datadir size comparison (#149)
+# Apothem datadir size comparison
 
-Issue #149 already recorded a size table on 2026-11-14. This change does not restated or invent a new measurement.
+The Apothem datadir size issue already recorded a size table on 2026-11-14. This change does not restated or invent a new measurement.
 
 `ops/bench/datadir-breakdown.sh <datadir>` prints a per-directory and large-file breakdown so an operator can reproduce that comparison on a follower datadir (xOneRS, geth-XDC, and other forks on the same host and the same head).
 

@@ -1,5 +1,5 @@
 //! Resource-isolation primitives of ADR-007 (operations limits), plus the node config,
-//! datadir marker and bounded lifecycle of XB-19.
+//! datadir marker and bounded lifecycle of the CLI config and lifecycle work.
 //!
 //! The primitives are pure, single-owner values: no threads, no I/O, no clock reads,
 //! no global state; callers pass time in milliseconds. `config`, `datadir`, `enode`
@@ -59,6 +59,7 @@ pub mod progress;
 pub mod publish;
 pub mod re_execute;
 pub mod reconstruct;
+pub mod reward_backfill;
 pub mod rpc_follow;
 pub mod services;
 pub mod setup;
@@ -69,9 +70,11 @@ pub mod snapshot_serve;
 pub mod snapshot_verify;
 pub mod supply;
 pub mod syncstop;
+pub mod torrent;
 pub mod trace_store;
 pub mod txfilter;
-/// #2695: unclean-shutdown record in the datadir.
+pub mod ui;
+/// unclean-shutdown record in the datadir.
 pub mod unclean;
 
 pub use config::{Config, ConfigError, Profile};

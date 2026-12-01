@@ -1,4 +1,4 @@
-# RLP prefixes (GAP-1261, #2970): string and list headers at each length class
+# RLP prefixes: string and list headers at each length class
 "\x80"
 "\x81"
 "\xb7"

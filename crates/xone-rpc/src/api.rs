@@ -59,26 +59,26 @@ pub struct BlockView {
     /// The block RLP. `debug_getRawBlock` returns it and `size` is its length (geth `Block.Size`).
     pub raw: Bytes,
     /// The total difficulty after the block; `None` when the node does not know the exact value.
-    /// Only GraphQL serves it: geth-XDC leaves the key out of block objects (#2728).
+    /// Only GraphQL serves it: geth-XDC leaves the key out of block objects.
     pub td: Option<U256>,
     /// Consensus-encoded withdrawals (Shanghai+). `None` when the header has no withdrawals root.
     pub withdrawals: Option<Vec<alloy_primitives::Bytes>>,
 }
 
-/// A request-scoped snapshot of the canonical chain (#797). Every hash in `hashes` was
+/// A request-scoped snapshot of the canonical chain. Every hash in `hashes` was
 /// read together with `head` and `generation`; a later generation or a number whose
 /// canonical hash no longer matches is a different branch.
 #[derive(Clone, Debug)]
 pub struct ChainView {
     pub head: (u64, B256),
     pub finalized: Option<u64>,
-    /// Engine-API `safe` tag after `forkchoiceUpdated` (#1367). `None` until then.
+    /// Engine-API `safe` tag after `forkchoiceUpdated`. `None` until then.
     pub safe: Option<u64>,
     pub generation: u64,
     pub hashes: Vec<(u64, B256)>,
 }
 
-/// `admin_chainStatus` (#1180): retained history, the head, and missing ranges.
+/// `admin_chainStatus`: retained history, the head, and missing ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainStatus {
     pub first_retained: u64,
@@ -91,20 +91,20 @@ pub struct ChainStatus {
 
 pub trait ChainApi: Send + Sync {
     /// The accounts whose record block `hash` wrote (its state diff), for
-    /// `xdc_getBalanceChanges` (#791). Empty outside the retained window: the caller checks the
+    /// `xdc_getBalanceChanges`. Empty outside the retained window: the caller checks the
     /// parent state first. `None`: not served by this backend.
     fn touched_accounts(&self, _hash: B256) -> Option<Vec<Address>> {
         None
     }
     /// The state diff block `hash` committed (accounts after it, `None` deleted, and the storage
-    /// slots it wrote), for `xdc_getBlockExecutionOutcomes` (#792). `None`: not served here or
+    /// slots it wrote), for `xdc_getBlockExecutionOutcomes`. `None`: not served here or
     /// outside the retained window.
     fn block_diff(&self, _hash: B256) -> Option<xone_state::StateDiff> {
         None
     }
     fn spec(&self) -> &ChainSpec;
     fn head(&self) -> (u64, B256);
-    /// #1180 `admin_chainStatus`.
+    /// `admin_chainStatus`.
     fn chain_status(&self) -> ChainStatus {
         let (latest, _) = self.head();
         ChainStatus {
@@ -116,7 +116,7 @@ pub trait ChainApi: Send + Sync {
     }
     fn hash_by_number(&self, number: u64) -> Option<B256>;
     fn block(&self, hash: B256) -> Option<BlockView>;
-    /// Unsealed next block: canonical head plus executable pool transactions, no seal or commit (#1174).
+    /// Unsealed next block: canonical head plus executable pool transactions, no seal or commit.
     /// `None` when this backend does not serve a pending view.
     fn pending_block(&self) -> Result<Option<BlockView>, RpcError> {
         Ok(None)
@@ -127,7 +127,7 @@ pub trait ChainApi: Send + Sync {
     /// The canonical block and index of a transaction.
     fn tx_location(&self, tx: B256) -> Option<(B256, u64)>;
     /// Stored Parity flat traces of `block` (every transaction when `index` is `None`), if the
-    /// optional trace store has them (#2378). Default: none (live tracing).
+    /// optional trace store has them. Default: none (live tracing).
     fn stored_flat_traces(
         &self,
         _block: B256,
@@ -135,7 +135,7 @@ pub trait ChainApi: Send + Sync {
     ) -> Option<Vec<serde_json::Value>> {
         None
     }
-    /// Blocks that touch `who`, from the optional `--ots.index` (#2663): below `start`
+    /// Blocks that touch `who`, from the optional `--ots.index`: below `start`
     /// descending when `before`, else above `start` ascending; at most `max`. `None` when the
     /// index is off or does not cover every block up to `head`; the caller then scans.
     fn ots_index_blocks(
@@ -149,7 +149,7 @@ pub trait ChainApi: Send + Sync {
         None
     }
     /// The blocks in `[from, to]` that can hold a trace from or to any of `who`, from
-    /// `--ots.index.frames` (#2663), so `trace_filter` traces only those. `None` when the index
+    /// `--ots.index.frames`, so `trace_filter` traces only those. `None` when the index
     /// is off, holds no call frames or does not cover every block up to `head`.
     fn trace_index_blocks(
         &self,
@@ -161,14 +161,14 @@ pub trait ChainApi: Send + Sync {
         None
     }
     /// Positions of the transactions of `block` in which `who` is a call-frame `from` or `to`,
-    /// from `--ots.index.frames` (#2663). Default: none.
+    /// from `--ots.index.frames`. Default: none.
     fn ots_index_frame_txs(&self, _who: Address, _block: u64) -> Result<Vec<usize>, RpcError> {
         Ok(Vec::new())
     }
-    /// `Ok` when `class` of `block` is held (XB-14 `Retention::is_within`).
+    /// `Ok` when `class` of `block` is held (`Retention::is_within`).
     fn history(&self, class: Class, block: u64) -> Result<(), Missing>;
     /// First block in `[from, to]` (or `[from, to]` descending when `from > to`) whose
-    /// header is present and whose state is retained (#1212 `debug_getAccessibleState`).
+    /// header is present and whose state is retained (`debug_getAccessibleState`).
     fn accessible_state(&self, from: u64, to: u64) -> Result<u64, RpcError> {
         let (head, _) = self.head();
         if from > head && to > head {
@@ -206,7 +206,7 @@ pub trait ChainApi: Send + Sync {
         }
         Err(RpcError::server("no accessible state in given range"))
     }
-    /// The `earliest` tag (#2723): the first block whose body and receipts are kept, 0 with full
+    /// The `earliest` tag: the first block whose body and receipts are kept, 0 with full
     /// history. geth `HistoryPruningCutoff`.
     fn earliest(&self) -> u64 {
         let floor = |class| match self.history(class, 0) {
@@ -215,11 +215,11 @@ pub trait ChainApi: Send + Sync {
         };
         floor(Class::Body).max(floor(Class::Receipt))
     }
-    /// Log-query floor (#177). Defaults to the receipt history window.
+    /// Log-query floor. Defaults to the receipt history window.
     fn history_logs(&self, block: u64) -> Result<(), Missing> {
         self.history(Class::Receipt, block)
     }
-    /// Log query over `from..=to` with an address filter (#515). Defaults to
+    /// Log query over `from..=to` with an address filter. Defaults to
     /// [`Self::history_logs`] at `from` (no selective retention).
     fn history_logs_filtered(
         &self,
@@ -229,14 +229,20 @@ pub trait ChainApi: Send + Sync {
     ) -> Result<(), Missing> {
         self.history_logs(from)
     }
+    /// Receipts that `--history.retain-logs` kept for pruned block `hash`; `None` when the
+    /// block was kept in the old format or nothing is kept.
+    fn selective_receipts(&self, hash: B256) -> Option<Vec<xone_sync::store::SelectiveReceipt>> {
+        let _ = hash;
+        None
+    }
     /// `(start, current, highest)` while syncing, `None` when in sync.
     fn syncing(&self) -> Option<(u64, u64, u64)>;
     /// The validator key of this node, when it mines (`eth_coinbase`, `eth_mining`; xOneGo 8733eb54).
     fn mining_as(&self) -> Option<Address>;
     /// The number of the highest QC-committed V2 block (the `finalized` tag), `None` before V2.
-    /// After `engine_forkchoiceUpdated`, the Engine-API finalized hash if one was set (#1367).
+    /// After `engine_forkchoiceUpdated`, the Engine-API finalized hash if one was set.
     fn finalized(&self) -> Option<u64>;
-    /// The Engine-API `safe` block after `forkchoiceUpdated` (#1367). `None` until then.
+    /// The Engine-API `safe` block after `forkchoiceUpdated`. `None` until then.
     fn safe(&self) -> Option<u64> {
         None
     }
@@ -244,7 +250,7 @@ pub trait ChainApi: Send + Sync {
     /// A `None` argument leaves that tag unchanged. XDPoS nodes that never see Engine API
     /// calls keep the existing tags.
     fn set_engine_forkchoice(&self, _safe: Option<u64>, _finalized: Option<u64>) {}
-    /// Execute and store an Engine API payload without setting the head (refs #1463).
+    /// Execute and store an Engine API payload without setting the head.
     fn engine_new_payload(&self, _p: EngineNewPayload) -> Result<EngineStatus, RpcError> {
         Err(RpcError::server(
             "Engine API newPayload is not served by this backend",
@@ -281,12 +287,12 @@ pub trait ChainApi: Send + Sync {
         self.header(hash)
             .is_some_and(|h| self.hash_by_number(h.number) == Some(hash))
     }
-    /// Store generation at the last published commit, prune, or unwind (#797). A range
+    /// Store generation at the last published commit, prune, or unwind. A range
     /// response that observes a different generation mid-read is not one branch.
     fn generation(&self) -> u64 {
         0
     }
-    /// Candidate blocks and the index coverage for a log query (#333). `None` means
+    /// Candidate blocks and the index coverage for a log query. `None` means
     /// there is no usable coverage: the caller must scan and must not treat this as
     /// "no matches".
     fn log_index_hint(
@@ -317,11 +323,11 @@ pub trait ChainApi: Send + Sync {
             hashes,
         }
     }
-    /// Memory-only invalid-block record, newest first (`debug_getBadBlocks`, #160).
+    /// Memory-only invalid-block record, newest first (`debug_getBadBlocks`).
     fn bad_blocks(&self) -> Vec<(B256, u64, String)> {
         Vec::new()
     }
-    /// The blocks held at height `number` (Nethermind `debug_getChainLevel`, #2281): the canonical
+    /// The blocks held at height `number` (Nethermind `debug_getChainLevel`): the canonical
     /// one first, then the side blocks. `None` when none is held.
     fn chain_level(&self, number: u64) -> Result<Option<Vec<LevelBlock>>, RpcError> {
         let _ = number;
@@ -342,11 +348,11 @@ pub trait ChainApi: Send + Sync {
             "debug_chaindbProperty is not served by this backend",
         ))
     }
-    /// Number of frozen header records (#1208 `debug_dbAncients`).
+    /// Number of frozen header records (`debug_dbAncients`).
     fn ancients(&self) -> Result<u64, RpcError> {
         Ok(0)
     }
-    /// Raw frozen segment bytes for `kind` at `number` (#1208 `debug_dbAncient`).
+    /// Raw frozen segment bytes for `kind` at `number` (`debug_dbAncient`).
     /// `None` if the record is missing; backends error on an unsealed generation.
     fn ancient(
         &self,
@@ -357,7 +363,7 @@ pub trait ChainApi: Send + Sync {
             "debug_dbAncient is not served by this backend",
         ))
     }
-    /// Raw MDBX value for a composite `table/hex` key (#1209 `debug_dbGet`).
+    /// Raw MDBX value for a composite `table/hex` key (`debug_dbGet`).
     fn db_get(
         &self,
         _table: &str,
@@ -367,7 +373,7 @@ pub trait ChainApi: Send + Sync {
             "debug_dbGet is not served by this backend",
         ))
     }
-    /// Current durable state-checkpoint spacing, in blocks (#1211).
+    /// Current durable state-checkpoint spacing, in blocks.
     fn trie_flush_interval(&self) -> u64 {
         0
     }
@@ -378,7 +384,7 @@ pub trait ChainApi: Send + Sync {
         ))
     }
     /// One page of the flat state after `block`, hashed-key order (`debug_accountRange`,
-    /// `debug_dumpBlock`, #162). `max` is capped by the caller.
+    /// `debug_dumpBlock`). `max` is capped by the caller.
     fn account_page(
         &self,
         _block: B256,
@@ -393,7 +399,7 @@ pub trait ChainApi: Send + Sync {
         ))
     }
     /// Storage of `address` after `block` (post-block state; mid-tx is a later slice), hashed
-    /// slot order (`debug_storageRangeAt`, #162).
+    /// slot order (`debug_storageRangeAt`).
     fn storage_page(
         &self,
         _block: B256,
@@ -414,7 +420,7 @@ pub trait ChainApi: Send + Sync {
     }
 }
 
-/// One account in a debug state page, keyed by `keccak(address)` (#162).
+/// One account in a debug state page, keyed by `keccak(address)`.
 #[derive(Debug, Clone)]
 pub struct DebugAccount {
     pub hashed: B256,
@@ -506,11 +512,11 @@ pub enum Tracer {
         enable_return_data: bool,
         limit: usize,
     },
-    /// `opcodeSummaryTracer` (#796): per-opcode step counts and gas.
+    /// `opcodeSummaryTracer`: per-opcode step counts and gas.
     Opcodes,
-    /// `consoleTracer` (#734): decoded Solidity console messages.
+    /// `consoleTracer`: decoded Solidity console messages.
     Console,
-    /// geth `keccak256PreimageTracer` (#2653): hash to KECCAK256 input.
+    /// geth `keccak256PreimageTracer`: hash to KECCAK256 input.
     Keccak,
     /// geth `erc7562Tracer`: the ERC-4337 validation tracer.
     Erc7562(xone_executor::erc7562::Erc7562Config),
@@ -573,7 +579,7 @@ pub enum TraceOut {
 }
 
 /// State at a block, and what needs the executor.
-/// Payload attributes of `testing_buildBlockV1` / `testing_commitBlockV1` (#1383).
+/// Payload attributes of `testing_buildBlockV1` / `testing_commitBlockV1`.
 #[derive(Debug, Clone)]
 pub struct TestingAttrs {
     pub parent_beacon_root: B256,
@@ -593,7 +599,7 @@ pub struct TestingBuilt {
     pub block_value: U256,
 }
 
-/// Status of an Engine API `newPayload` / `forkchoiceUpdated` (refs #1463).
+/// Status of an Engine API `newPayload` / `forkchoiceUpdated`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineStatus {
     Valid {
@@ -638,7 +644,7 @@ pub struct EngineAttrs {
     pub inclusion_list: Option<Vec<Bytes>>,
 }
 
-/// What [`StateApi::validate_block`] checks besides the block itself (#2287).
+/// What [`StateApi::validate_block`] checks besides the block itself.
 #[derive(Debug, Clone)]
 pub struct BlockCheckArgs {
     /// `registered_gas_limit`: the gas limit must move toward it from the parent's.
@@ -649,7 +655,7 @@ pub struct BlockCheckArgs {
     pub fee_recipient: Address,
 }
 
-/// The outcome of a read-only block run (#2287).
+/// The outcome of a read-only block run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockChecked {
     /// Balance of the fee recipient on the parent state and after the block.
@@ -657,6 +663,8 @@ pub struct BlockChecked {
     pub recipient_after: U256,
     /// Receipt status of each transaction, in block order.
     pub statuses: Vec<bool>,
+    /// Accounts in the block's post-state changes (reads are not exposed).
+    pub changed: Vec<Address>,
 }
 
 /// A block built for `getPayload`.
@@ -672,7 +680,7 @@ pub struct EngineBuilt {
     pub block_access_list: Option<Bytes>,
 }
 
-/// `blobsBundle` of `getPayloadV3`+: the sidecars of the payload's blob transactions in order (#1494).
+/// `blobsBundle` of `getPayloadV3`+: the sidecars of the payload's blob transactions in order.
 #[derive(Debug, Clone, Default)]
 pub struct BlobsBundle {
     pub commitments: Vec<Bytes>,
@@ -680,7 +688,7 @@ pub struct BlobsBundle {
     pub blobs: Vec<Bytes>,
 }
 
-/// One block of a chain level (`debug_getChainLevel`, #2281).
+/// One block of a chain level (`debug_getChainLevel`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LevelBlock {
     pub hash: B256,
@@ -695,7 +703,7 @@ pub trait StateApi: Send + Sync {
     /// Runs `f` on the post-state of `block`, pinned for the whole call; `Missing` below the
     /// retained window. A caller reads through `f` so a retention move cannot turn into a default.
     fn state(&self, block: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing>;
-    /// Head state after applying executable pool transactions; read-only, no seal or commit (#1174).
+    /// Head state after applying executable pool transactions; read-only, no seal or commit.
     fn pending_state(&self, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
         let _ = f;
         Err(Missing::UnsupportedHistory {
@@ -756,7 +764,7 @@ pub trait StateApi: Send + Sync {
     ) -> Result<u64, RpcError> {
         self.estimate_gas(block, req, cancel)
     }
-    /// `eth_call` on the post-state of `block` with every read recorded (`proof_call`, #2240).
+    /// `eth_call` on the post-state of `block` with every read recorded (`proof_call`).
     fn call_witness(
         &self,
         _block: B256,
@@ -780,7 +788,7 @@ pub trait StateApi: Send + Sync {
         tracer: &Tracer,
         cancel: &AtomicBool,
     ) -> Result<Vec<TraceOut>, RpcError>;
-    /// `overlay_getLogs` (#2577): re-executes `block` on the state of its parent with `overrides`
+    /// `overlay_getLogs`: re-executes `block` on the state of its parent with `overrides`
     /// applied first, and returns the logs of each transaction. Writes nothing.
     fn overlay_logs(
         &self,
@@ -793,7 +801,7 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// Like [`Self::trace`], reconstructing missing parent state from a retained ancestor
-    /// at most `reexec` blocks back (#1176). The default ignores `reexec` and calls [`Self::trace`].
+    /// at most `reexec` blocks back. The default ignores `reexec` and calls [`Self::trace`].
     fn trace_reexec(
         &self,
         block: B256,
@@ -805,7 +813,7 @@ pub trait StateApi: Send + Sync {
         let _ = reexec;
         self.trace(block, index, tracer, cancel)
     }
-    /// Like [`Self::trace`], but each transaction's trace is handed to `sink` and dropped (#501).
+    /// Like [`Self::trace`], but each transaction's trace is handed to `sink` and dropped.
     /// The default collects [`Self::trace`] and then feeds the sink.
     fn trace_each(
         &self,
@@ -849,7 +857,7 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// The raw RLP of [`Self::block_access_list`]. A backend that keeps recent lists answers from
-    /// them; the default re-executes (#2096).
+    /// them; the default re-executes.
     fn raw_block_access_list(
         &self,
         block: B256,
@@ -859,7 +867,7 @@ pub trait StateApi: Send + Sync {
             .block_access_list(block, cancel)?
             .map(|(_, raw, _)| raw))
     }
-    /// `eth_call` / `eth_estimateGas` at the pending view (#1174).
+    /// `eth_call` / `eth_estimateGas` at the pending view.
     fn call_pending(&self, req: &CallRequest, cancel: &AtomicBool) -> Result<CallOutput, RpcError> {
         let _ = (req, cancel);
         Err(RpcError::server(
@@ -909,7 +917,7 @@ pub trait StateApi: Send + Sync {
             "eth_simulateV1 is not served by this backend",
         ))
     }
-    /// `eth_simulateV1`: assemble full Ethereum-shaped simulated blocks (#1365).
+    /// `eth_simulateV1`: assemble full Ethereum-shaped simulated blocks.
     fn simulate_full(
         &self,
         _block: B256,
@@ -942,7 +950,7 @@ pub trait StateApi: Send + Sync {
             "debug_traceBlock is not served by this backend",
         ))
     }
-    /// Like [`Self::trace_raw`], streaming each transaction's trace to `sink` (#501).
+    /// Like [`Self::trace_raw`], streaming each transaction's trace to `sink`.
     fn trace_raw_each(
         &self,
         raw: &[u8],
@@ -965,7 +973,7 @@ pub trait StateApi: Send + Sync {
             "debug_standardTraceBlockToFile is not served by this backend",
         ))
     }
-    /// geth `debug_executionWitness` (#1507): `block` re-executes on its parent state; the answer
+    /// geth `debug_executionWitness`: `block` re-executes on its parent state; the answer
     /// holds the parent-state trie nodes, codes, key preimages and ancestor headers it read.
     fn execution_witness(
         &self,
@@ -976,7 +984,7 @@ pub trait StateApi: Send + Sync {
             "debug_executionWitness is not served by this backend",
         ))
     }
-    /// Relay block validation (`flashbots_validateBuilderSubmissionV*`, #2287): execute `header`
+    /// Relay block validation (`flashbots_validateBuilderSubmissionV*`): execute `header`
     /// and `body` on the parent's state without storing anything, after Reth's parent, window and
     /// gas-limit checks. `Err` carries Reth's text: -32602 for an invalid block, -32603 for a missing
     /// parent or a parent more than `window` blocks below the head.
@@ -993,7 +1001,7 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// The witness of a block built for `getPayload` and not stored (geth
-    /// `forkchoiceUpdatedWithWitness*`, #2283): the block runs on its parent state as
+    /// `forkchoiceUpdatedWithWitness*`): the block runs on its parent state as
     /// [`Self::execution_witness`] does.
     fn payload_witness(
         &self,
@@ -1040,7 +1048,7 @@ pub trait StateApi: Send + Sync {
             "debug_traceCall is not served by this backend",
         ))
     }
-    /// Live step hooks (JavaScript tracers, #170) on transaction `index` of `block`, or every
+    /// Live step hooks (JavaScript tracers) on transaction `index` of `block`, or every
     /// transaction when `index` is `None`.
     #[allow(
         clippy::too_many_arguments,
@@ -1105,7 +1113,7 @@ pub trait StateApi: Send + Sync {
             "JavaScript tracers are not served by this backend",
         ))
     }
-    /// Live step hooks on sequential calls and signed transactions (#1112).
+    /// Live step hooks on sequential calls and signed transactions.
     fn trace_sequence_live(
         &self,
         block: B256,
@@ -1120,7 +1128,7 @@ pub trait StateApi: Send + Sync {
             "JavaScript tracers are not served by this backend",
         ))
     }
-    /// Sequential calls and signed transactions on a throw-away overlay (#1112).
+    /// Sequential calls and signed transactions on a throw-away overlay.
     /// Must not write the stored or canonical state.
     fn trace_sequence(
         &self,
@@ -1134,7 +1142,7 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// Signed `raws` in order on the state after `block`, under `header` (the next block), with the
-    /// fee recipient's balance before and after each (`mev_simBundle`, #2240). Writes nothing.
+    /// fee recipient's balance before and after each (`mev_simBundle`). Writes nothing.
     fn balances_after_each(
         &self,
         _block: B256,
@@ -1148,7 +1156,7 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// Simulated blocks on the state after `block`, every call traced by `tracer`, flattened in
-    /// block then call order (`debug_simulateV1`, `trace_simulateV1`, #2235). Writes nothing.
+    /// block then call order (`debug_simulateV1`, `trace_simulateV1`). Writes nothing.
     fn simulate_traced(
         &self,
         _block: B256,
@@ -1160,7 +1168,7 @@ pub trait StateApi: Send + Sync {
             "traced simulation is not served by this backend",
         ))
     }
-    /// Account as it stands after transaction `tx_index` of `block` (#1113).
+    /// Account as it stands after transaction `tx_index` of `block`.
     /// Index is 0-based and inclusive. Does not write the canonical chain.
     fn account_after_tx(
         &self,
@@ -1172,7 +1180,7 @@ pub trait StateApi: Send + Sync {
             "debug_accountAt is not served by this backend",
         ))
     }
-    /// `testing_buildBlockV1` under ethereum_rules: assemble but do not import (#1383).
+    /// `testing_buildBlockV1` under ethereum_rules: assemble but do not import.
     fn testing_build_block(
         &self,
         _parent: B256,
@@ -1219,12 +1227,12 @@ pub trait PoolApi: Send + Sync {
     }
     /// Admits a transaction; the message of a refusal is geth's.
     fn add_raw(&self, raw: &[u8]) -> Result<B256, String>;
-    /// #2333: the admission checks of [`Self::add_raw`] without adding the transaction, for
+    /// the admission checks of [`Self::add_raw`] without adding the transaction, for
     /// `--rpc.txforward.local=false`. A backend that cannot check refuses.
     fn check_raw(&self, _raw: &[u8]) -> Result<B256, String> {
         Err("this node cannot check a transaction without adding it to its pool".into())
     }
-    /// #1501 `engine_getBlobs`: per versioned hash, the blob and its proofs (one blob proof in a
+    /// `engine_getBlobs`: per versioned hash, the blob and its proofs (one blob proof in a
     /// version-0 sidecar, the cell proofs in a version-1 one) from a pooled transaction's sidecar.
     fn blobs(&self, hashes: &[B256]) -> Vec<Option<(Bytes, Vec<Bytes>)>> {
         vec![None; hashes.len()]
@@ -1232,63 +1240,63 @@ pub trait PoolApi: Send + Sync {
     /// Next nonce with the executable pool transactions applied (`eth_getTransactionCount` `pending`).
     fn pending_nonce(&self, who: Address) -> Option<u64>;
     fn gas_price(&self) -> U256;
-    /// Why transaction `hash` is where it is in the pool (#812): `{"status": "pending" |
+    /// Why transaction `hash` is where it is in the pool: `{"status": "pending" |
     /// "queued" | "replaced" | "unknown", ...}`, a queued one with `reason` and its fields. `None`:
     /// not served by this backend.
     fn diagnose(&self, _hash: B256) -> Option<serde_json::Value> {
         None
     }
-    /// #1182 `txpool_getLifecycle`: last retained local status for `hash` (`None` if forgotten).
+    /// `txpool_getLifecycle`: last retained local status for `hash` (`None` if forgotten).
     fn lifecycle(&self, _hash: B256) -> Option<serde_json::Value> {
         None
     }
-    /// #866: transactions admitted since the start; `None` when not served.
+    /// transactions admitted since the start; `None` when not served.
     fn generation(&self) -> Option<u64> {
         None
     }
-    /// #866: removes the transactions admitted up to generation `upto` (everything held when
+    /// removes the transactions admitted up to generation `upto` (everything held when
     /// `None`); `(generation at the call, removed)`.
     fn clear(&self, _upto: Option<u64>) -> Result<(u64, usize), String> {
         Err("clearing the pool is not served by this node".into())
     }
-    /// #1185: drop one pending or queued transaction by hash. `Ok(false)` when the pool does not hold it.
+    /// drop one pending or queued transaction by hash. `Ok(false)` when the pool does not hold it.
     fn remove_pending(&self, _hash: B256) -> Result<bool, String> {
         Err("removing a pending transaction is not served by this node".into())
     }
-    /// #1217 `admin_setMinTip`: the effective minimum tip after the change.
+    /// `admin_setMinTip`: the effective minimum tip after the change.
     /// `revalidate` drops already held transactions below the new tip.
-    /// The pool minimum tip, when the pool serves one (#2238).
+    /// The pool minimum tip, when the pool serves one.
     fn min_tip(&self) -> Option<u128> {
         None
     }
-    /// The pool capacity in transactions, when the pool serves one (#2238).
+    /// The pool capacity in transactions, when the pool serves one.
     fn capacity(&self) -> Option<u64> {
         None
     }
-    /// #2240 Besu `perm_getAccountsAllowlist`; the error text is Besu's (-32000).
+    /// Besu `perm_getAccountsAllowlist`; the error text is Besu's (-32000).
     fn perm_accounts(&self) -> Result<Vec<String>, String> {
         Err(PERM_NOT_ENABLED.into())
     }
-    /// #2240 Besu `perm_addAccountsToAllowlist`.
+    /// Besu `perm_addAccountsToAllowlist`.
     fn perm_add(&self, _accounts: &[String]) -> Result<(), String> {
         Err(PERM_NOT_ENABLED.into())
     }
-    /// #2240 Besu `perm_removeAccountsFromAllowlist`.
+    /// Besu `perm_removeAccountsFromAllowlist`.
     fn perm_remove(&self, _accounts: &[String]) -> Result<(), String> {
         Err(PERM_NOT_ENABLED.into())
     }
-    /// #2240 Besu `perm_reloadPermissionsFromFile` for the account list; None when it is off.
+    /// Besu `perm_reloadPermissionsFromFile` for the account list; None when it is off.
     fn perm_reload(&self) -> Option<Result<(), String>> {
         None
     }
     fn set_min_tip(&self, _tip: u64, _revalidate: bool) -> Result<u64, String> {
         Err("updating the pool minimum tip is not served by this node".into())
     }
-    /// #1181 `txpool_propagationStats`: currently held transactions, first-seen and propagation counts.
+    /// `txpool_propagationStats`: currently held transactions, first-seen and propagation counts.
     fn propagation_stats(&self) -> serde_json::Value {
         serde_json::json!({})
     }
-    /// #1181 `txpool_newPropagationStats`: recently admitted or evicted transactions.
+    /// `txpool_newPropagationStats`: recently admitted or evicted transactions.
     fn new_propagation_stats(&self) -> serde_json::Value {
         serde_json::json!({})
     }
@@ -1309,7 +1317,7 @@ pub struct PeerInfo {
     pub snap_version: u64,
     /// The peer is in the static set (dialled and redialled).
     pub r#static: bool,
-    /// #2312: the ASN of the remote address, when `--p2p.asmap` covers it.
+    /// the ASN of the remote address, when `--p2p.asmap` covers it.
     pub asn: Option<u32>,
 }
 
@@ -1318,7 +1326,7 @@ pub struct NodeInfo {
     pub id: String,
     pub name: String,
     pub enode: String,
-    /// Signed local ENR (`enr:…`); empty while discovery is off (#2635).
+    /// Signed local ENR (`enr:…`); empty while discovery is off.
     pub enr: String,
     pub ip: String,
     pub listen_addr: String,
@@ -1329,11 +1337,11 @@ pub struct NodeInfo {
     pub listener_port: u16,
     /// Bound UDP discovery port, 0 when discovery is off or networking is stopped.
     pub discovery_port: u16,
-    /// The best eth protocol version this node offers (`eth_protocolVersion`, #2037).
+    /// The best eth protocol version this node offers (`eth_protocolVersion`).
     pub eth_version: u64,
 }
 
-/// #2300 `xone_setSigner` / `xone_clearSigner`: runtime signing identity transition.
+/// `xone_setSigner` / `xone_clearSigner`: runtime signing identity transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerSwapInfo {
     pub active: bool,
@@ -1342,7 +1350,7 @@ pub struct SignerSwapInfo {
     pub quiet_window: u32,
 }
 
-/// #2304 `xone_restartWindow`: next own turn, next epoch switch and idle seconds.
+/// `xone_restartWindow`: next own turn, next epoch switch and idle seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartWindowInfo {
     pub pid: u32,
@@ -1357,7 +1365,7 @@ pub struct RestartWindowInfo {
     pub idle_seconds: u64,
 }
 
-/// Public metadata of a managed validator key (#1189). No secret material.
+/// Public metadata of a managed validator key. No secret material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatorKeyInfo {
     pub address: Address,
@@ -1384,7 +1392,7 @@ pub trait NetApi: Send + Sync {
     fn datadir(&self) -> Result<String, RpcError> {
         Err(RpcError::server("this node does not report a datadir"))
     }
-    /// `admin_banPeer` (#867): ban a node id (enode URL or hex id); `false` when already banned.
+    /// `admin_banPeer`: ban a node id (enode URL or hex id); `false` when already banned.
     fn ban_peer(&self, _who: &str) -> Result<bool, RpcError> {
         Err(RpcError::server("peer bans are not served by this node"))
     }
@@ -1394,12 +1402,12 @@ pub trait NetApi: Send + Sync {
     }
     /// `admin_bannedPeers`: the banned node ids.
     /// Why the node is not ready, as `/readyz` names it (`syncing`, `stale_head`, ...); empty when
-    /// ready, `None` when the node has no readiness source (#2240).
+    /// ready, `None` when the node has no readiness source.
     fn not_ready_reasons(&self) -> Option<Vec<String>> {
         None
     }
     /// Close (`true`) or reopen the import gate for block processing (Nethermind
-    /// `admin_pauseBlockProcessing`, #2278); whether it is paused after the call.
+    /// `admin_pauseBlockProcessing`); whether it is paused after the call.
     fn pause_block_processing(&self, on: bool) -> Result<bool, RpcError> {
         let _ = on;
         Err(RpcError::server(
@@ -1412,8 +1420,8 @@ pub trait NetApi: Send + Sync {
         ))
     }
     /// Start a background check of the state root of block `number` (`hash`) against `root`
-    /// (Nethermind `admin_verifyTrie`, #2278).
-    /// `admin_exportHistory` (#2278): era1 files of `from..=to` (`to` 0: the head) written to `dir`
+    /// (Nethermind `admin_verifyTrie`).
+    /// `admin_exportHistory`: era1 files of `from..=to` (`to` 0: the head) written to `dir`
     /// by a background task.
     fn export_history(&self, dir: &str, from: u64, to: u64) -> Result<String, RpcError> {
         let _ = (dir, from, to);
@@ -1421,7 +1429,7 @@ pub trait NetApi: Send + Sync {
             "admin_exportHistory is not served by this backend",
         ))
     }
-    /// `admin_importHistory` (#2278): the era1 files of `dir`, blocks `from..=to` (0: no bound),
+    /// `admin_importHistory`: the era1 files of `dir`, blocks `from..=to` (0: no bound),
     /// verified and imported by a background task; `accumulators` is a trusted root list.
     fn import_history(
         &self,
@@ -1435,7 +1443,7 @@ pub trait NetApi: Send + Sync {
             "admin_importHistory is not served by this backend",
         ))
     }
-    /// `admin_exportEraHistory` (#2377): EraE `noproofs` files of `from..=to` (`to` 0: the head)
+    /// `admin_exportEraHistory`: EraE `noproofs` files of `from..=to` (`to` 0: the head)
     /// written to `dir` by a background task.
     fn export_era_history(&self, dir: &str, from: u64, to: u64) -> Result<String, RpcError> {
         let _ = (dir, from, to);
@@ -1443,7 +1451,7 @@ pub trait NetApi: Send + Sync {
             "admin_exportEraHistory is not served by this backend",
         ))
     }
-    /// `admin_importEraHistory` (#2377): the EraE files of `dir`, blocks `from..=to` (0: no bound),
+    /// `admin_importEraHistory`: the EraE files of `dir`, blocks `from..=to` (0: no bound),
     /// verified and imported by a background task; `checksums` is a sha256 list, or the directory's
     /// `checksums_sha256.txt` when omitted.
     fn import_era_history(
@@ -1469,25 +1477,25 @@ pub trait NetApi: Send + Sync {
     fn initial_sync_done(&self) -> Option<bool> {
         None
     }
-    /// The Prometheus text of the node's `/metrics` endpoint, for `debug_metrics` (#2235).
+    /// The Prometheus text of the node's `/metrics` endpoint, for `debug_metrics`.
     fn metrics_text(&self) -> Option<String> {
         None
     }
-    /// geth `debug_discoveryV4Table` (#2235): the discv4 buckets, nearest first.
+    /// geth `debug_discoveryV4Table`: the discv4 buckets, nearest first.
     fn discovery_v4_table(&self) -> Result<serde_json::Value, RpcError> {
         Err(RpcError::server("discovery is not running"))
     }
     fn banned_peers(&self) -> Vec<String> {
         Vec::new()
     }
-    /// `perm_getNodesAllowlist` (#199). Off until the node was started with `--permissions.nodes`.
+    /// `perm_getNodesAllowlist`. Off until the node was started with `--permissions.nodes`.
     fn nodes_allowlist(&self) -> Result<Vec<String>, RpcError> {
         Err(RpcError::server(
             "node permissioning is not enabled; start with --permissions.nodes",
         ))
     }
     /// One effective config value by its dotted `dumpconfig` key, secrets redacted
-    /// (`debug_getConfigValue`, #2235); `None` when the key is not set.
+    /// (`debug_getConfigValue`); `None` when the key is not set.
     fn config_value(&self, _key: &str) -> Result<Option<serde_json::Value>, RpcError> {
         Err(RpcError::server(
             "debug_getConfigValue is not served by this backend",
@@ -1521,37 +1529,37 @@ pub trait NetApi: Send + Sync {
             "runtime log levels are not served by this node",
         ))
     }
-    /// #1215 `admin_logging`: the active default level and per-module filters.
+    /// `admin_logging`: the active default level and per-module filters.
     fn log_levels(&self) -> Result<(u8, Vec<(String, u8)>), RpcError> {
         Err(RpcError::server(
             "runtime log levels are not served by this node",
         ))
     }
-    /// #1186 `admin_setGasFloor`: the effective gas-floor target after the change.
+    /// `admin_setGasFloor`: the effective gas-floor target after the change.
     fn set_gas_floor(&self, _floor: u64) -> Result<u64, RpcError> {
         Err(RpcError::server(
             "producer gas targets are not served by this node",
         ))
     }
-    /// #1216 `admin_setGasCeil`: the effective gas ceiling after the change.
+    /// `admin_setGasCeil`: the effective gas ceiling after the change.
     fn set_gas_ceil(&self, _ceil: u64) -> Result<u64, RpcError> {
         Err(RpcError::server(
             "producer gas targets are not served by this node",
         ))
     }
-    /// #1187 `miner_start`: resume block production after the quiet window and safeguards pass.
+    /// `miner_start`: resume block production after the quiet window and safeguards pass.
     fn miner_start(&self) -> Result<bool, RpcError> {
         Err(RpcError::server(
             "mining control is not served by this node",
         ))
     }
-    /// #1187 `miner_stop`: pause new proposals and votes without deleting the safety record.
+    /// `miner_stop`: pause new proposals and votes without deleting the safety record.
     fn miner_stop(&self) -> Result<bool, RpcError> {
         Err(RpcError::server(
             "mining control is not served by this node",
         ))
     }
-    /// #1189 key-manager: public metadata only.
+    /// Key manager: public metadata only.
     fn list_validator_keys(&self) -> Result<Vec<ValidatorKeyInfo>, RpcError> {
         Err(RpcError::server(
             "the key manager is not served by this node",
@@ -1585,19 +1593,19 @@ pub trait NetApi: Send + Sync {
             "the key manager is not served by this node",
         ))
     }
-    /// #1188 `admin_startNetwork`: recreate p2p listeners and discovery.
+    /// `admin_startNetwork`: recreate p2p listeners and discovery.
     fn start_network(&self) -> Result<bool, RpcError> {
         Err(RpcError::server(
             "network control is not served by this node",
         ))
     }
-    /// #1188 `admin_stopNetwork`: drop peers and listeners, keep RPC and the peer file.
+    /// `admin_stopNetwork`: drop peers and listeners, keep RPC and the peer file.
     fn stop_network(&self) -> Result<bool, RpcError> {
         Err(RpcError::server(
             "network control is not served by this node",
         ))
     }
-    /// #2300 `xone_setSigner`: hot-swap the active signing identity after fence and quiet-window checks.
+    /// `xone_setSigner`: hot-swap the active signing identity after fence and quiet-window checks.
     fn set_signer(
         &self,
         _source: &str,
@@ -1608,31 +1616,31 @@ pub trait NetApi: Send + Sync {
             "runtime signer switching is not served by this node",
         ))
     }
-    /// #2300 `xone_clearSigner`: drop the active signing identity and fall back to follower mode.
+    /// `xone_clearSigner`: drop the active signing identity and fall back to follower mode.
     fn clear_signer(&self) -> Result<SignerSwapInfo, RpcError> {
         Err(RpcError::server(
             "runtime signer switching is not served by this node",
         ))
     }
-    /// #2304 `xone_restartWindow`: safe restart window from the producer schedule.
+    /// `xone_restartWindow`: safe restart window from the producer schedule.
     fn restart_window(&self) -> Result<RestartWindowInfo, RpcError> {
         Err(RpcError::server(
             "restart window inspection is not served by this node",
         ))
     }
-    /// #1183 `admin_dropNonReservedPeers`: refuse and disconnect ordinary peers.
+    /// `admin_dropNonReservedPeers`: refuse and disconnect ordinary peers.
     fn drop_non_reserved(&self) -> Result<u64, RpcError> {
         Err(RpcError::server(
             "peer admission control is not served by this node",
         ))
     }
-    /// #1183 `admin_acceptNonReservedPeers`: admit ordinary peers again.
+    /// `admin_acceptNonReservedPeers`: admit ordinary peers again.
     fn accept_non_reserved(&self) -> Result<bool, RpcError> {
         Err(RpcError::server(
             "peer admission control is not served by this node",
         ))
     }
-    /// `admin_startHTTP` (#163). `true` when the listener is started.
+    /// `admin_startHTTP`. `true` when the listener is started.
     fn start_http(
         &self,
         _host: Option<String>,
@@ -1715,7 +1723,7 @@ pub struct EpochInfo {
 }
 
 /// The XDPoS engine reads. Every method is keyed by a header the chain holds.
-/// A best-effort last-seen signing observation (#1191). `best_effort` is always true.
+/// A best-effort last-seen signing observation. `best_effort` is always true.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessSight {
     pub address: Address,
@@ -1741,25 +1749,30 @@ pub trait ConsensusApi: Send + Sync {
     fn epoch_switches_between(&self, begin: B256, end: B256) -> Result<Vec<u64>, RpcError>;
     /// `EngineV2.CalculateMissingRounds`.
     fn missed_rounds(&self, hash: B256) -> Result<MissedRounds, RpcError>;
-    /// #1179 `XDPoS_getLatestPoolStatus`: vote-pool size, timeout-pool size, current round.
+    /// `XDPoS_getLatestPoolStatus`: vote-pool size, timeout-pool size, current round.
     fn latest_pool_status(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }
-    /// #1191 best-effort last-seen signing observations. Not canonical proof.
+    /// Best-effort last-seen signing observations. Not canonical proof.
     fn validator_liveness(&self) -> Vec<LivenessSight> {
         Vec::new()
     }
-    /// #2606: kept vote and proposal equivocation evidence of round `from_round` and later.
+    /// kept vote and proposal equivocation evidence of round `from_round` and later.
     fn evidence(&self, _from_round: u64) -> Vec<serde_json::Value> {
         Vec::new()
     }
-    /// `getRewardByAccount` reads reward files of `--store-reward`; xOne does not write them.
-    fn reward_by_account(
+    /// `--store-reward` record of the block `hash` (amounts as decimal strings); `None` when none is stored.
+    fn reward_by_hash(&self, _hash: B256) -> Option<serde_json::Value> {
+        None
+    }
+    /// The `--store-reward` records of the paying blocks from `begin` to `end` (geth
+    /// `getRewardFileNamesInRange`, which also keeps the first one past `end`), as `(number, record)`.
+    /// Rows of a block the node does not know are left out. The error is geth's with the flag off.
+    fn reward_rows(
         &self,
-        _who: Address,
         _begin: u64,
         _end: u64,
-    ) -> Result<serde_json::Value, RpcError> {
+    ) -> Result<Vec<(u64, serde_json::Value)>, RpcError> {
         Err(RpcError::server(
             "reward folder not configured; start node with --store-reward to enable reward history",
         ))

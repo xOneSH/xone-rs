@@ -1,4 +1,4 @@
-//! `xone verify stateless` (#2613): check a range of blocks from RPC endpoints without holding
+//! `xone verify stateless`: check a range of blocks from RPC endpoints without holding
 //! the state. Each block comes with its `debug_executionWitness`; it is executed on the witness
 //! only (`xone_executor::stateless::execute`), and the state root, receipts root, gas used and
 //! bloom are compared with the header. The headers must link by parent hash from a trusted anchor

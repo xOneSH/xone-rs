@@ -1,4 +1,4 @@
-# Pinned Nix build (#545)
+# Pinned Nix build
 
 `flake.nix` is the entry point. It reads `rust-toolchain.toml` (currently 1.94.0) and supplies pkg-config, OpenSSL, clang, cmake, git and Python.
 

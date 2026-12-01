@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native aarch64-apple-darwin follower tarball and installer binary (#309).
+# Native aarch64-apple-darwin follower tarball and installer binary.
 # Must run on macOS arm64.
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -1,4 +1,4 @@
-//! History backfill after snap sync (#196): download headers, bodies and receipts
+//! History backfill after snap sync: download headers, bodies and receipts
 //! below the current manifest `first_block`, down to a configurable barrier.
 //! The live follower does not share this path's request inflight.
 

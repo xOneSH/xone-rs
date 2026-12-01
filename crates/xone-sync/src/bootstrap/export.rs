@@ -39,7 +39,7 @@ pub enum ExportError {
     State { at: u64, source: Missing },
     #[error("the state of block {at} gives root {got}, its header says {want}")]
     StateRoot { at: u64, want: B256, got: B256 },
-    /// Kept so older callers still match; missing preimages now write hashed rows instead (#517).
+    /// Kept so older callers still match; missing preimages now write hashed rows instead.
     #[error(
         "no address is known for the key {0}: this datadir cannot write an address-keyed snapshot"
     )]
@@ -97,7 +97,7 @@ fn rows<T: Encodable, W: Write>(
     Ok(n)
 }
 
-/// What [`export`] reads (#2298). Every [`Store`] is one; a detached view of the store
+/// What [`export`] reads. Every [`Store`] is one; a detached view of the store
 /// (`StoreReader::detached_export`) is another, so a running node can export without holding the
 /// chain lock.
 pub trait Source {
@@ -179,7 +179,7 @@ pub fn export<S: Source + ?Sized, W: Write>(
     let pivot = header(at).ok_or(ExportError::NotCanonical(at))?;
     let held = |class, block| ExportError::NotRetained { class, block };
 
-    // state, checked against the pivot header before anything is written; no MemFlat (#517)
+    // state, checked against the pivot header before anything is written; no MemFlat
     let got = store
         .state_root_of_block(anchor.hash)
         .map_err(|source| ExportError::State { at, source })?;

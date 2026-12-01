@@ -55,7 +55,7 @@ spread: {p50_pct: 0, p99_pct: 0, within_tolerance: false}
 notes: ""
 ```
 
-## Offline comparison report (#709)
+## Offline comparison report
 
 Store each run record as JSON with a `samples` entry naming its raw CSV, total column and stage
 columns, then run `python3 -I bench/report/report.py run1.json run2.json --out report/`
@@ -66,17 +66,17 @@ as incompatible and are not pooled or averaged. Missing stage columns show as mi
 links to its record and raw CSV with the binary SHA-256. `bench/report/fixtures` holds synthetic
 records, labelled SYNTHETIC; they are not measurements.
 
-## Replaying a recorded request stream (#197)
+## Replaying a recorded request stream
 
 `bench/replay/replay.py RECORD.jsonl URL RATE_PER_S` replays a `--rpc.record` file open loop (request i goes out at i / RATE whether or not earlier ones were answered; latency counts from the scheduled time) and prints per-method n, errors, p50, p95, p99 and max in ms as JSON. State-changing methods are skipped and counted. It is a tool, not a result: no numbers are claimed. Check: `python3 -I bench/replay/test_replay.py`. Point it at a read-only follower on the host the owner assigned, never at a validator or producer.
 
-## RPC comparison on a pinned request set (#2968)
+## RPC comparison on a pinned request set
 
 `bench/rpc/gen.py` makes a fixed request set from a block window and `bench/rpc/compare.py` runs it against two endpoints: result check, p50/p95/p99 per method at each rate, the highest sustainable rate, and a p95 regression rule against an earlier run. See `bench/rpc/README.md`. Check: `python3 -I bench/rpc/test_compare.py`.
 
-## Engine API replay (box-local, #2353)
+## Engine API replay (box-local)
 
 `bench/engine-replay/` generates five Prague 60M-gas fixtures and replays them
 with `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` (VALID blocks only).
 Every table from that tool is **box-local and not comparable to the published
-#2353 tracker**. See `bench/engine-replay/README.md`.
+throughput and latency parity tracker**. See `bench/engine-replay/README.md`.

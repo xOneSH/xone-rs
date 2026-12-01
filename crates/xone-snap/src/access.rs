@@ -1,4 +1,4 @@
-//! snap/2 catch-up (EIP-8189, #2081): block access lists carry a downloaded state from its pivot
+//! snap/2 catch-up (EIP-8189): block access lists carry a downloaded state from its pivot
 //! to a later head, in place of `GetTrieNodes` healing.
 //!
 //! Sans-IO, like the rest of the crate. A list is trusted only after two checks: its keccak256

@@ -1,4 +1,4 @@
-//! Nethermind `proof_*` (#2240), served only when the API list names `proof`:
+//! Nethermind `proof_*`, served only when the API list names `proof`:
 //! `proof_getTransactionByHash(hash, includeHeader)` is `eth_getTransactionByHash` plus `txProof`,
 //! the Merkle-Patricia proof of the transaction in the block's `transactionsRoot`;
 //! `proof_getTransactionReceipt(hash, includeHeader)` is `eth_getTransactionReceipt` plus `txProof`

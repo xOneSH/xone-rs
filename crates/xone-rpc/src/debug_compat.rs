@@ -1,5 +1,5 @@
-//! `debug_` methods of geth, Nethermind, Reth and Besu that the core `debug` module does not serve
-//! (#2235): the trace entry points by file, block and index, the Go-runtime methods (answered for a
+//! `debug_` methods of geth, Nethermind, Reth and Besu that the core `debug` module does not serve:
+//! the trace entry points by file, block and index, the Go-runtime methods (answered for a
 //! Rust process: there is no garbage collector, so they report zero work and change nothing),
 //! `debug_stacks` from the process's threads, the ethash seed hash, and Besu's batched submission.
 
@@ -17,7 +17,7 @@ const EPOCH_LENGTH: u64 = 30_000;
 pub const MAX_BATCH_TXS: usize = 1_000;
 
 pub fn register(r: &mut Registry) {
-    // geth (#2235): the discv4 buckets; a node is an enode URL (this node keeps no peer ENRs),
+    // geth: the discv4 buckets; a node is an enode URL (this node keeps no peer ENRs),
     // `lastPong` the Unix ms of the pong that proved it and `failedChecks` the revalidation pings
     // unanswered since, where geth gives table times and successful checks
     r.add("debug_discoveryV4Table", Cost::C1, |c, _| {

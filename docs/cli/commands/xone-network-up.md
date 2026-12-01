@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Start every node of a generated private network as one workspace (#665). A failed process is reported in an aggregate result; the others stay running.
+Start every node of a generated private network as one workspace. A failed process is reported in an aggregate result; the others stay running.
 
 Usage: xone network up [OPTIONS] --out <dir>
 

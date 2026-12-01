@@ -2,7 +2,7 @@
 """Lint tables of a rule crate (ci/check-fixtures.sh). A crate passes when it has `[lints] workspace = true`, or when
 its own `[lints.clippy]` table has every clippy lint of `[workspace.lints.clippy]` at the same level and its own
 `[lints.rust]` table has every rust lint of the workspace at the same level, except that `unsafe_code = "forbid"`
-may be `"deny"` (a crate that needs one reasoned `#[allow(unsafe_code)]`, for example xone-executor, #863).
+may be `"deny"` (a crate that needs one reasoned `#[allow(unsafe_code)]`, for example xone-executor).
 Usage: lints-ok.py <crate Cargo.toml> <root Cargo.toml>. Prints the reason and exits 1 on failure."""
 import sys
 import tomllib

@@ -218,7 +218,7 @@ pub fn verify_penalties_cover(
 mod tests {
     use super::*;
 
-    /// #997: mainnet epoch 5556 gap stays at 18; epoch 5557 gap (5,000,850) uses 108.
+    /// mainnet epoch 5556 gap stays at 18; epoch 5557 gap (5,000,850) uses 108.
     #[test]
     fn mainnet_raises_the_cap_at_tip_increase() {
         let tip = Some(5_000_000);

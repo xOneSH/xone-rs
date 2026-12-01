@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional local read-only onboarding page (#731). Standard library only.
+"""Optional local read-only onboarding page. Standard library only.
 
   xone-dashboard.py --instance NAME [--rpc http://127.0.0.1:8545] [--datadir DIR] [--port 8780]
 

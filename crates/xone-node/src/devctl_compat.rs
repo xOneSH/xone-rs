@@ -1,4 +1,4 @@
-//! Anvil and Hardhat names for the `--dev` controls (#2240). Only the dev registry has them.
+//! Anvil and Hardhat names for the `--dev` controls. Only the dev registry has them.
 //!
 //! - Aliases of existing controls: `anvil_setAutomine`, `anvil_increaseTime`,
 //!   `anvil_setNextBlockTimestamp`, `anvil_snapshot`, `anvil_revert`, `hardhat_reset`,

@@ -1,4 +1,4 @@
-//! #2089: our `erigon_*` shapes against replies recorded from a public node (see
+//! our `erigon_*` shapes against replies recorded from a public node (see
 //! `tests/fixtures/erigon/README.md`). A header recorded from the network is read into our
 //! [`Header`], its hash must be the recorded one, and our JSON of it must be the recorded JSON.
 #![allow(clippy::unwrap_used)]

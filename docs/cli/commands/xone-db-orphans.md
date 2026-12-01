@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Count storage rows whose account is not in the account table (issue #516); with --code also the bytecode rows no account of the head state names. Read-only, bounded, removes nothing; works while the node runs.
+Count storage rows whose account is not in the account table; with --code also the bytecode rows no account of the head state names. Read-only, bounded, removes nothing; works while the node runs.
 
 Usage: xone db orphans [OPTIONS]
 

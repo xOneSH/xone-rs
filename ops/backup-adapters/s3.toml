@@ -1,4 +1,4 @@
-# xone db backup/restore adapter (#2301): Amazon S3 or any S3-compatible store, with the aws CLI.
+# xone db backup/restore adapter: Amazon S3 or any S3-compatible store, with the aws CLI.
 # Credentials come from the usual aws CLI sources (profile, environment, instance role).
 put  = 'aws s3 cp --only-show-errors "$FILE" "s3://BUCKET/xone/$NAME"'
 get  = 'aws s3 cp --only-show-errors "s3://BUCKET/xone/$NAME" "$FILE"'

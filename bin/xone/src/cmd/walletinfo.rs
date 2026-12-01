@@ -1,4 +1,4 @@
-//! `xone wallet-info` (#720): the public connection descriptor a wallet needs for this node, in
+//! `xone wallet-info`: the public connection descriptor a wallet needs for this node, in
 //! the EIP-3085 `wallet_addEthereumChain` shape, after the node's RPC has confirmed it serves the
 //! intended chain. A chain id mismatch exports nothing. Credentials (user:password@, query
 //! strings, fragments) never enter the descriptor.

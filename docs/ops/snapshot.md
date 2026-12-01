@@ -83,10 +83,10 @@ anchor 776,785 and followed to the tip in 13 s, then sealed 3 of 3 turns on a bo
 | synthetic pivot 85,000,101 (Apothem rules: 4,500 headers, 1,799 bodies, 4 gap pools), 60 accounts, 180 slots | 428,097 bytes, 276 chunks (8 KiB chunks) | export 0.30 s, import 0.87 s | debug build, `crates/xone-sync/tests/snapshot.rs` |
 | follow 101..=1800 from one fake peer, minimal node | | 184.6 s (two tests running at once, debug-optimised dependencies; the net service, not the snapshot, sets this) | `tests/minimal.rs` |
 
-Not measured: the Apothem import in 15 minutes and the datadir size after 7 days (issue #38 targets);
+Not measured: the Apothem import in 15 minutes and the datadir size after 7 days (the snapshot bootstrap tooling issue targets);
 both need a public host and a published snapshot.
 
-## Choosing a snapshot from a catalog (#650)
+## Choosing a snapshot from a catalog
 
 `ops/xone-snapshot-catalog.py list --catalog catalog.json --network apothem` shows each catalog
 entry with its block, age, size, digest and source, and marks entries of another network or of an
@@ -124,7 +124,7 @@ lines from a node you trust, not from the seed, for example
 No import-p99 or bandwidth figure is claimed; see `spec/bootstrap/seeding.md`.
 
 
-## Export a selected state as genesis JSON (#1203)
+## Export a selected state as genesis JSON
 
 `xone snapshot export-genesis --datadir DIR --out genesis.json --chain-id ID --validators 0x..,0x.. [--at BLOCK]`
 streams the state at `--at` (default: the head) into a geth-style genesis document and a fork
@@ -143,7 +143,7 @@ table (`--forks-out`, or `<out>.forks.json`). The command:
 Start the new network with `--override.genesis genesis.json --chainspec genesis.json.forks.json`.
 This is not a snapshot restore of the same chain: it seeds a new private chain from that state.
 
-## Serve a snapshot to other nodes (#1199)
+## Serve a snapshot to other nodes
 
 ```text
 xone snapshot serve \
@@ -166,11 +166,11 @@ Import still uses `xone snapshot import --in <file-or-url> --pins …` (and `--c
 
 ## Scheduled snapshots (`--snapshot.interval`)
 
-A running node can write its own snapshots (#2298). Use `--snapshot.interval <blocks>` (0 means off), `--snapshot.dir <dir>` (default `<datadir>/xone/snapshots`) and `--snapshot.keep <n>` (default 2).
+A running node can write its own snapshots. Use `--snapshot.interval <blocks>` (0 means off), `--snapshot.dir <dir>` (default `<datadir>/xone/snapshots`) and `--snapshot.keep <n>` (default 2).
 
 - Every 30 s the node finds the latest block with a proof: the committed epoch switch on V2, or the highest sealed block on V1. When that block is at least `interval` blocks past the newest snapshot in the directory, the node writes `xone-<chain>-<block>.snap` through a `.part` file and renames it when the file is complete. Next to it, it writes `xone-<chain>-<block>.snap.json` with `block`, `hash`, `stateRoot`, `bytes`, `sha256`, `chainId` and `createdAt`. Then it deletes the oldest snapshots of this chain beyond `keep`. No other file in the directory is touched.
 - The export does not hold the chain lock, so block import goes on while it runs:
-  - Disk state: the export reads one MDBX read transaction for its whole run. A long export keeps old pages alive, so the database can grow until it ends. An export that runs longer than 30 minutes logs a WARN. The anchor can be below the head (a V2 committed epoch switch always is): its state is the head tables with the changesets of the newer blocks undone, so it must be inside the retained changeset window (#2342).
+  - Disk state: the export reads one MDBX read transaction for its whole run. A long export keeps old pages alive, so the database can grow until it ends. An export that runs longer than 30 minutes logs a WARN. The anchor can be below the head (a V2 committed epoch switch always is): its state is the head tables with the changesets of the newer blocks undone, so it must be inside the retained changeset window.
   - Memory state (the XDC default): the anchor's state rows are copied under the lock first. This is a short hold, but it needs memory for one copy of the state. The export then runs on the copy.
 - Only one export runs at a time. A failed export leaves no file, is logged and counted, and runs again at the next check.
 - Metrics: `xone_snapshot_last_block`, `xone_snapshot_duration_seconds` and `xone_snapshot_failed_total`.
@@ -180,7 +180,7 @@ A running node can write its own snapshots (#2298). Use `--snapshot.interval <bl
 
 Before: a node bootstrapped from a snapshot trusts the anchor. The anchor's state is checked against the pinned hash and its header's state root, but nothing re-executes the history that led to it.
 
-After the pass finishes with `xone_snapshot_verified 1`, the node has re-executed every block from genesis to the anchor on its own and reached the anchor's hash and state root. The node then trusts it the same way as a node that synced from genesis (#2305).
+After the pass finishes with `xone_snapshot_verified 1`, the node has re-executed every block from genesis to the anchor on its own and reached the anchor's hash and state root. The node then trusts it the same way as a node that synced from genesis.
 
 - The pass runs on a separate store under `<datadir>/xone/verify`. It uses disk state, so it does not keep a second copy of the state in memory, but on disk it grows to the size of the state at the anchor. It never writes to the live chain.
 - Blocks come only from this node's own committed history, read with no chain lock. A snapshot carries only a window of blocks below its anchor. If a block is missing, the pass stops with `xone_snapshot_verified -2`, and the log names the first missing block. Fill the history, for example with `xone download-era --import` on Ethereum networks, then restart.

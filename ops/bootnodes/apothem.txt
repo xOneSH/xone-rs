@@ -1,5 +1,5 @@
 # apothem bootnodes, one enode URL per line. Source: XDCIndia/go-ethereum params/bootnodes.go (XDCApothemBootnodes) at 6fc8e8c2.
-# seed.xdc.dev (#2961): full nodes (the first serves snap/1, also reachable as snap-apothem.xdc.dev), the default seed of every XDC network; it lists first,
+# seed.xdc.dev: full nodes (the first serves snap/1, also reachable as snap-apothem.xdc.dev), the default seed of every XDC network; it lists first,
 # the upstream list below stays as the fallback.
 enode://10f3cfe53b64b93aab58250295173f4192dbb15b66ea1be974e5aa12b56a7abe3049e8328856f3867884d2942ba0ecc35c29cd4bbd9a01ace193fb892e8cce33@seed.xdc.dev:30950
 enode://493430448fe489e3de752ac8d9f7bce3f35ddbb0e1ead9698fadea97cafbd53be4bb5fb4fca59156eb4441835f1e0c0c3a33f64cb6565f05c597229e701fcfb3@seed.xdc.dev:30410

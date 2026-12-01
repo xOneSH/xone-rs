@@ -1,5 +1,5 @@
 //! Bounded node lifecycle: services start in order and stop in reverse, each with a
-//! deadline, so a service that blocks cannot make shutdown hang (xOneGo#703).
+//! deadline, so a service that blocks cannot make shutdown hang.
 
 use std::{
     sync::{
@@ -18,7 +18,7 @@ pub trait Service: Send {
     fn name(&self) -> &str;
     fn start(&mut self) -> Result<(), ServiceError>;
     /// May block; the node gives up on it at its deadline. Also called after `start` failed part
-    /// way (#446), so it must release whatever `start` acquired before the failure and must not
+    /// way, so it must release whatever `start` acquired before the failure and must not
     /// assume the service ever ran.
     fn stop(&mut self);
 }
@@ -78,7 +78,7 @@ impl Shutdown {
     }
 }
 
-/// Watches the critical workers (#445): a worker that returns or panics while the node is not
+/// Watches the critical workers: a worker that returns or panics while the node is not
 /// draining is a fault. The first fault is the node's one terminal event: it is logged once, readiness
 /// fails at once, and [`Node::run`] stops the services in order and returns
 /// [`NodeError::WorkerFailed`]. Later faults (the knock-on ends of other workers) are ignored.
@@ -223,7 +223,7 @@ impl Node {
 
     /// Start in order. On a failure the failing service is stopped first, releasing what it
     /// acquired before it failed (a bound port, spawned tasks), then the services already started,
-    /// in reverse (#446).
+    /// in reverse.
     pub fn start(&mut self) -> Result<(), NodeError> {
         for i in 0..self.services.len() {
             if let Err(e) = self.services[i].start() {
@@ -283,7 +283,7 @@ impl Node {
         self.run_with(shutdown, || {})
     }
 
-    /// [`Self::run`], calling `started` once every service has started (#710); a failed start
+    /// [`Self::run`], calling `started` once every service has started; a failed start
     /// never calls it.
     pub fn run_with(
         &mut self,
@@ -305,7 +305,7 @@ impl Node {
             None => None,
         };
         let stopped = self.stop();
-        // The stop cause sets the exit code; a late service must not hide it (#3060).
+        // The stop cause sets the exit code; a late service must not hide it.
         match (cause, stopped) {
             (Some(cause), Err(NodeError::StopTimeout(late))) => {
                 eprintln!("node: services did not stop within their deadline: {late:?}");
@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    /// #445: a critical worker's panic is one terminal event; readiness (the fault) is set at once,
+    /// a critical worker's panic is one terminal event; readiness (the fault) is set at once,
     /// the services stop in order, and the knock-on end of the other worker during the stop is not
     /// a second event.
     #[test]
@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(node.run(&Shutdown::default()), Ok(()));
     }
 
-    /// #3060: a worker fault while a service blocks in stop still exits with the fault (5), not 3.
+    /// a worker fault while a service blocks in stop still exits with the fault (5), not 3.
     #[test]
     fn a_stop_timeout_does_not_hide_a_worker_fault() {
         let log = Arc::new(Mutex::new(vec![]));

@@ -26,7 +26,7 @@ use crate::{
 pub mod freeze;
 
 pub const BLOCKS_PER_FILE: u64 = 100_000;
-/// Default byte ceiling for a segment chunk file (#514). `0` on a `Segs` means no ceiling:
+/// Default byte ceiling for a segment chunk file. `0` on a `Segs` means no ceiling:
 /// rotation stays on the block grid only. A single frame larger than the ceiling still gets its
 /// own file (the file may exceed the ceiling by that frame).
 pub const DEFAULT_CHUNK_BYTES: u64 = 2 << 30;
@@ -38,7 +38,7 @@ const MAX_PAYLOAD: usize = 256 << 20;
 /// The largest frame `stage` can write.
 const MAX_FRAME: u64 = (FRAME_HEAD + MAX_PAYLOAD + FRAME_TAIL) as u64;
 /// Recovery and quarantine read files through one buffer of this size, whatever the length of
-/// the tail they examine (#328).
+/// the tail they examine.
 pub const RECOVERY_BUF: usize = 64 << 10;
 const ENOSPC: i32 = 28;
 
@@ -93,7 +93,7 @@ pub trait SegFile {
     fn size(&self) -> io::Result<u64>;
     fn set_len(&mut self, len: u64) -> io::Result<()>;
     fn sync_all(&mut self) -> io::Result<()>;
-    /// An immutable mapping of a closed file, when the backend can provide one (#823).
+    /// An immutable mapping of a closed file, when the backend can provide one.
     fn map(&self) -> io::Result<Option<Mapped>> {
         Ok(None)
     }
@@ -224,7 +224,7 @@ pub fn chunk_of(block: u64, per_file: u64) -> u64 {
 }
 
 /// First block of the file that holds `block`: the block-grid start, or a later byte-ceiling
-/// cut at or below `block` (#514).
+/// cut at or below `block`.
 pub fn chunk_start(block: u64, per_file: u64, cuts: &[u64]) -> u64 {
     let aligned = chunk_of(block, per_file);
     cuts.iter()
@@ -253,7 +253,7 @@ pub fn frame(block: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 /// One complete CRC-valid frame at the start of `b`, if any: `(block, payload, bytes consumed)`.
-/// A short, oversize, or CRC-mismatched prefix is `None` and never panics (#850).
+/// A short, oversize, or CRC-mismatched prefix is `None` and never panics.
 pub fn next_frame(b: &[u8]) -> Option<(u64, &[u8], usize)> {
     if b.len() < FRAME_HEAD {
         return None;
@@ -266,7 +266,7 @@ pub fn next_frame(b: &[u8]) -> Option<(u64, &[u8], usize)> {
     Some((le_u64(&b[4..12]), &b[FRAME_HEAD..FRAME_HEAD + len], end))
 }
 
-/// #2686: one segment file read end to end (`xone db segments ls` and `verify`).
+/// one segment file read end to end (`xone db segments ls` and `verify`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileCheck {
     pub size: u64,
@@ -500,7 +500,7 @@ pub struct Scanned {
     pub header_version: Option<u16>,
 }
 
-/// Open read handles of closed chunks, most recently used first (issue #513). A closed chunk
+/// Open read handles of closed chunks, most recently used first. A closed chunk
 /// below the published one never changes, so a handle stays valid until the chunk is cut,
 /// rewritten or removed: those calls drop it (`&mut self`, so never during a read).
 struct Readers<F> {
@@ -514,7 +514,7 @@ pub const DEFAULT_READERS: usize = 16;
 pub struct Segs<D: SegDir> {
     pub dir: D,
     per_file: u64,
-    /// Byte ceiling for a chunk file; 0 means the block grid only (#514).
+    /// Byte ceiling for a chunk file; 0 means the block grid only.
     max_bytes: u64,
     /// Extra chunk starts created when a file hit the byte ceiling, per segment.
     cuts: [Vec<u64>; 3],
@@ -522,9 +522,9 @@ pub struct Segs<D: SegDir> {
     readers: Mutex<Readers<D::File>>,
     /// Published end of the active chunk of each segment: (chunk first block, length).
     visible: [Option<(u64, u64)>; 3],
-    /// Closed chunks whose authoritative file is the v2 (zstd) sidecar (#194).
+    /// Closed chunks whose authoritative file is the v2 (zstd) sidecar.
     frozen: HashSet<(usize, u64)>,
-    /// Generation of each chunk: bumped when the file is truncated or unlinked (#823).
+    /// Generation of each chunk: bumped when the file is truncated or unlinked.
     gens: HashMap<(usize, u64), u64>,
     /// Mapped closed chunks, keyed by `(segment, chunk, generation)`.
     maps: Mutex<HashMap<(usize, u64, u64), Mapped>>,
@@ -776,7 +776,7 @@ impl<D: SegDir> Segs<D> {
 
     /// The payload of `block`, whose frame starts at `start`. Never reads beyond the published length.
     ///
-    /// Every boundary is checked before the payload buffer is allocated (#464): the frame must lie
+    /// Every boundary is checked before the payload buffer is allocated: the frame must lie
     /// after the file header, within the published length of an active chunk and within the actual
     /// file length, without arithmetic overflow. A frame that runs past the end of the file is
     /// damage (`Corrupt`), not a large allocation followed by a failed read. The CRC is computed
@@ -1160,7 +1160,7 @@ impl SegFile for OsFile {
         }
         #[allow(unsafe_code)]
         // SAFETY: the file is a sealed closed chunk; we bump the generation and drop the
-        // mapping before truncating or replacing it (#823).
+        // mapping before truncating or replacing it.
         let m = unsafe { memmap2::Mmap::map(&self.0)? };
         Ok(Some(Mapped {
             inner: Arc::new(MmapBytes(m)),
@@ -1264,7 +1264,7 @@ fn has_segment_files(tree: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Checks that `tree` is the segment tree of datadir `root` (ADR-005 identity, issue #225). A new
+/// Checks that `tree` is the segment tree of datadir `root` (ADR-005 identity). A new
 /// pair (neither id written) is stamped; any other disagreement fails without writing anything.
 fn check_identity(root: &Path, tree: &Path) -> io::Result<()> {
     match (
@@ -1272,7 +1272,7 @@ fn check_identity(root: &Path, tree: &Path) -> io::Result<()> {
         read_id(&tree.join(TREE_ID_FILE))?,
     ) {
         (Some(a), Some(b)) if a == b => Ok(()),
-        // #772: a stop between the two writes of a new pair below leaves the tree stamped and
+        // a stop between the two writes of a new pair below leaves the tree stamped and
         // the datadir not. A tree with no segment file holds nothing to protect: finish the pair.
         (None, Some(b)) if !has_segment_files(tree)? => write_synced(&root.join(ID_FILE), &b),
         (Some(_), Some(_)) | (None, Some(_)) => {
@@ -1288,7 +1288,7 @@ fn check_identity(root: &Path, tree: &Path) -> io::Result<()> {
     }
 }
 
-/// Points datadir `root` at the segment tree `path` (`--datadir.ancient`, issue #225), before
+/// Points datadir `root` at the segment tree `path` (`--datadir.ancient`), before
 /// [`OsDir::open`]. The tree must carry this datadir's identity; an empty or missing `path` is
 /// accepted only while the datadir holds no segment files yet (a new node). A wrong path fails
 /// with an [`io::ErrorKind::InvalidData`] error and changes nothing.
@@ -1337,7 +1337,7 @@ pub fn set_static_root(root: &Path, path: &Path) -> io::Result<()> {
 impl OsDir {
     /// Creates the directory layout and takes the lock. Fails if another process holds it. The
     /// `static/` names live in the tree [`static_root_of`] names, which must carry this datadir's
-    /// identity (issue #225).
+    /// identity.
     pub fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let lock = take_lock(&root.join("LOCK"), "datadir")?;
@@ -1550,7 +1550,7 @@ mod tests {
         p
     }
 
-    /// #513: reads of closed chunks reuse their handles, never hold more than the budget, and a
+    /// reads of closed chunks reuse their handles, never hold more than the budget, and a
     /// removed chunk is never answered from an old handle.
     #[test]
     fn closed_chunk_readers_are_reused_bounded_and_dropped_on_prune() {
@@ -1623,7 +1623,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// #225: the operator moves the tree to a new place and passes the new path: it is accepted
+    /// the operator moves the tree to a new place and passes the new path: it is accepted
     /// (the identity matches), the files are found there, and the old path is not used again.
     #[test]
     fn a_moved_tree_is_accepted_with_its_new_path() {
@@ -1845,7 +1845,7 @@ mod tests {
 mod interrupted_creation {
     use super::*;
 
-    /// #772: a stop after the tree was stamped but before the datadir was leaves a pair the next
+    /// a stop after the tree was stamped but before the datadir was leaves a pair the next
     /// start completes; a tree that holds data and another identity is still refused.
     #[test]
     fn a_stamped_empty_tree_is_adopted_and_a_used_one_refused() {
@@ -1952,7 +1952,7 @@ mod chunk_bytes_tests {
         let _ = fs::remove_dir_all(&p);
     }
 
-    /// #2686: a whole file reads clean; a flipped payload byte is a CRC mismatch at that frame;
+    /// a whole file reads clean; a flipped payload byte is a CRC mismatch at that frame;
     /// a torn last frame is a tail, not a bad frame; the hook can reject a frame.
     #[test]
     fn check_file_finds_bit_rot_and_torn_tails() {

@@ -1,4 +1,4 @@
-"""File-content checks of the multi-arch image build (#1514); docker cannot run in CI here."""
+"""File-content checks of the multi-arch image build; docker cannot run in CI here."""
 import re
 import unittest
 from pathlib import Path

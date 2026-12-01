@@ -35,7 +35,7 @@ pub fn import_datadir(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     let run = || -> Result<String, String> {
         let core = super::datadir_bulk(cfg)?;
         let path = m.get_one::<String>("file").map_or("", String::as_str);
-        // plain or gzip, as the verify-only path reads it (#397)
+        // plain or gzip, as the verify-only path reads it
         let f = xone_sync::archive::open_block_file(std::path::Path::new(path))
             .map_err(|e| format!("{path}: {e}"))?;
         let mut src = xone_sync::import::FileSource::new(f);

@@ -1,4 +1,4 @@
-//! #1959 groundwork: the reserved PQ transaction type and its size and gas arithmetic. Nothing here
+//! PQ accounts groundwork: the reserved PQ transaction type and its size and gas arithmetic. Nothing here
 //! is decoded, admitted or executed: the transaction decoder refuses this type byte exactly as it
 //! refuses every unassigned type, and no envelope that exists today changes
 //! (`docs/pq/pq-tx-type.md`).
@@ -7,7 +7,7 @@ use crate::crypto_hybrid::{hybrid_signature_len, pq_sizes};
 
 /// The EIP-2718 type byte reserved for a PQ-authenticated transaction. Not `0x00..=0x04` (legacy
 /// to EIP-7702) and not `0x05` (the EIP-7702 authorization magic). Provisional: the number is
-/// assigned by the activation fork (#1961), and until then the decoder refuses it.
+/// assigned by the activation fork, and until then the decoder refuses it.
 pub const PQ_TX_TYPE: u8 = 0x50;
 
 /// RLP overhead of the public key field when it is carried (first use): a string longer than 55
@@ -32,7 +32,7 @@ pub fn auth_bytes(id: u16, first_use: bool) -> Option<usize> {
 }
 
 /// Upper bound of the calldata-style gas for [`auth_bytes`]: every byte priced as non-zero. The
-/// verification gas is separate and comes from the cost lab (#1962); it is not chosen here.
+/// verification gas is separate and comes from the cost lab; it is not chosen here.
 pub fn auth_byte_gas(id: u16, first_use: bool) -> Option<u64> {
     auth_bytes(id, first_use)
         .and_then(|b| u64::try_from(b).ok())

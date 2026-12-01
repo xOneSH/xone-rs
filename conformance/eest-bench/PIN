@@ -1,4 +1,4 @@
-# EEST benchmark fixtures (#2670): worst-case blocks for opcodes, precompiles and scenarios,
+# EEST benchmark fixtures: worst-case blocks for opcodes, precompiles and scenarios,
 # filled at set gas limits (for_<fork>_at_<gas>M). From v0.0.11 they check receipts and post-state.
 repository: https://github.com/ethereum/execution-specs
 tag: tests-benchmark@v0.0.11

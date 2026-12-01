@@ -1,4 +1,4 @@
-//! `eth_` methods other clients serve that the core `eth` module does not (#2234): Reth
+//! `eth_` methods other clients serve that the core `eth` module does not: Reth
 //! `eth_getAccount`, the signing methods of geth `TransactionAPI` (this node holds no RPC accounts,
 //! so they answer geth's `unknown account` after geth's own argument checks), and the
 //! proof-of-work submission stubs of Erigon and Reth.

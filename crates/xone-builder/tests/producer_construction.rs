@@ -5,7 +5,7 @@
     clippy::disallowed_methods,
     reason = "test code: a panic is the failure signal"
 )]
-//! Deterministic construction (XB-23): 200 V1 and 200 V2 blocks of the Apothem replay vectors are rebuilt
+//! Deterministic construction: 200 V1 and 200 V2 blocks of the Apothem replay vectors are rebuilt
 //! from their own transactions, timestamp, round and QC, and must give the canonical header hash. A valid
 //! producer need not choose the order of the transactions; given the order it must give the same bytes.
 //! The state-dependent roots come from the recorded header (execution has no state here; the replay

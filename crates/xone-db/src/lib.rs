@@ -3,7 +3,7 @@
 //! This crate holds the traits, the manifest byte format, the pure restart reconciliation decision
 //! and its two implementations: the MDBX environment ([`mdbx`]) and the static-file segments
 //! ([`segments`]). `libmdbx` holds the FFI `unsafe`; this crate reconstructs a cached table
-//! handle from its DBI only (#478).
+//! handle from its DBI only.
 #![deny(unsafe_code)]
 
 pub mod copymanifest;
@@ -41,7 +41,7 @@ pub enum Cause {
     GroupCommit,
 }
 
-/// Status read by the signer interface (XA-07): no signing while degraded.
+/// Status read by the signer interface: no signing while degraded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durability {
     Durable,

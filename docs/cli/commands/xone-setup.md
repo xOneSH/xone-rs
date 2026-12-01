@@ -3,13 +3,13 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Guided first-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables --mine, so mainnet Gate D stays in force. --plain and NO_COLOR emit no cursor controls (#616).
+Guided first-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables --mine, so mainnet Gate D stays in force. --plain and NO_COLOR emit no cursor controls.
 
 Usage: xone setup [OPTIONS]
 
 Options:
       --network <network>
-          Built-in network (default: apothem). Mainnet is not qualified and needs --accept-unqualified (#1164).
+          Built-in network (default: apothem). Mainnet is not qualified and needs --accept-unqualified.
 
           [possible values: mainnet, apothem, devnet, devnet551, net2040]
 
@@ -46,13 +46,13 @@ Options:
           Plain terminal output with no cursor controls (also implied by NO_COLOR).
 
       --events <path>
-          Write versioned JSON-lines progress events to this file (`-` is stderr). Human output stays separate. Secrets never appear in events (#706).
+          Write versioned JSON-lines progress events to this file (`-` is stderr). Human output stays separate. Secrets never appear in events.
 
       --lang <en|hi|mr>
-          Language for human setup guidance (issue #733). Missing translations fall back to English. Command names, error text, JSON keys and --events output stay the same in every locale. The choice is kept in the operator workspace.
+          Language for human setup guidance. Missing translations fall back to English. Command names, error text, JSON keys and --events output stay the same in every locale. The choice is kept in the operator workspace.
 
       --accept-unqualified
-          Plan a follower on a network the support matrix marks not-qualified (mainnet today). Without this flag, xone setup refuses mainnet (#1164).
+          Plan a follower on a network the support matrix marks not-qualified (mainnet today). Without this flag, xone setup refuses mainnet.
 
   -h, --help
           Print help

@@ -1,11 +1,11 @@
 # Local monitoring stack (ops/grafana/docker-compose.yml). Point the target at your node's
 # --metrics.addr/--metrics.port. The `node` job is node_exporter on the same host; set the
-# mountpoint regex below to the filesystem of the datadir (#666, the disk alerts use it).
+# mountpoint regex below to the filesystem of the datadir (the disk alerts use it).
 global:
   scrape_interval: 15s
 rule_files:
   - /etc/prometheus/alerts.yml
-# #661: alerts go to the opt-in Alertmanager (compose profile "alerts"); without it they stay
+# alerts go to the opt-in Alertmanager (compose profile "alerts"); without it they stay
 # visible in Prometheus only.
 alerting:
   alertmanagers:
@@ -15,7 +15,7 @@ scrape_configs:
   - job_name: xone
     static_configs:
       - targets: ["host.docker.internal:6060"]
-    # more instances (#663): one file each under targets/, written by xone-targets.sh; each
+    # more instances: one file each under targets/, written by xone-targets.sh; each
     # carries node and network labels, and deleting a file stops its scrape
     file_sd_configs:
       - files: ["/etc/prometheus/targets/*.json"]

@@ -1,4 +1,4 @@
-//! Bundle and private-transaction methods (#2240).
+//! Bundle and private-transaction methods.
 //!
 //! `eth_sendRawTransactionConditional` (op-geth `internal/sequencerapi/api.go`, reth's
 //! `L2EthApiExt`) checks the conditional and then submits the transaction as
@@ -139,7 +139,7 @@ impl Conditional {
     }
 
     /// op-geth `StateDB.CheckTransactionConditional`.
-    /// `root` gives the true storage root of an account from its row's (GAP-1233).
+    /// `root` gives the true storage root of an account from its row's.
     fn check_state(
         &self,
         s: &dyn xone_state::StateRead,

@@ -1,4 +1,4 @@
-//! #1498: a gas-heavy execution benchmark, run by hand (`#[ignore]`, so no gate runs it):
+//! a gas-heavy execution benchmark, run by hand (`#[ignore]`, so no gate runs it):
 //!
 //! ```text
 //! cargo test --release -p xone-executor --lib gas_bench -- --ignored --nocapture
@@ -34,7 +34,7 @@ const KECCAK_LOOP: &[u8] = &[0x5b, 0x60, 0x20, 0x60, 0x00, 0x20, 0x50, 0x60, 0x0
 /// JUMP)`: a hash chain seeded by the sender, so no two hashes of the block have the same input.
 /// [`KECCAK_LOOP`] hashes the same 32 zero bytes every time, which the global keccak cache of
 /// `alloy-primitives` (`keccak-cache-global`) answers; under several threads every lookup then
-/// lands on one cache entry (#2088 measured it).
+/// lands on one cache entry (the parallel-execution work measured it).
 const KECCAK_CHAIN: &[u8] = &[
     0x33, 0x60, 0x00, 0x52, 0x5b, 0x60, 0x20, 0x60, 0x00, 0x20, 0x60, 0x00, 0x52, 0x60, 0x04, 0x56,
 ];
@@ -50,7 +50,7 @@ struct Mem {
 }
 
 impl StateRead for Mem {
-    // the node's views are `Sync`, so the parallel path reads them directly (#2358)
+    // the node's views are `Sync`, so the parallel path reads them directly
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         Some(self)
     }
@@ -307,7 +307,7 @@ fn gas_bench() {
     crate::parallel::set_enabled(false);
 }
 
-/// #2088: Amsterdam blocks that carry their access list. Each workload runs once serially to get
+/// Amsterdam blocks that carry their access list. Each workload runs once serially to get
 /// the list the header commits to; then serial and `--exec.parallel` runs each get the verified list
 /// offered (as newPayload offers it, outside the timed part) and must give the serial diff, receipts
 /// and list hash. The parallel runs must take the BAL-scheduled path.

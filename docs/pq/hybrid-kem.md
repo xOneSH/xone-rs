@@ -1,4 +1,4 @@
-# Hybrid RLPx key establishment: combiner and capability (#1957)
+# Hybrid RLPx key establishment: combiner and capability
 
 Groundwork only. Every network keeps today's ECIES handshake. The capability exists as a name and a disabled rule in `crates/xone-net/src/rlpx.rs` (`PQ_HYBRID_CAP = "xpq"`, `pq_hybrid_enabled() == false`). It is never put in our Hello, because the Hello is built only from eth versions and named sub-protocols. A peer that sends it gets the same eth version and the same sub-protocols as without it (`pq_hybrid_capability_is_ignored_while_disabled`). The prototype lives in the non-shipping lab, `labs/pq/src/kem.rs`, and no shipping crate depends on `fips203` (`labs/pq/tests/no_ship.rs`). The design follows [proposals/transport-identity.md](proposals/transport-identity.md).
 
@@ -34,8 +34,8 @@ Before activation the rule is `pq_hybrid_enabled() == false`, so step 1 never se
 
 From [lab-results-2026-11-17-mlkem.md](lab-results-2026-11-17-mlkem.md) (single shared host, not a target): a whole hybrid key agreement, both sides in one process, has a p50 of about 310 µs. About 150 µs of that is the two secp256k1 ECDH operations, and 152 µs is ML-KEM keygen, encaps and decaps. The combiner is 0.14 µs. The extra bytes are 1,184 B in auth plus 1,088 B in ack, once per connection.
 
-## 5. Left for activation (#1961)
+## 5. Left for activation
 
 - The exact auth/ack extension encoding, with vectors in two clients (Gate Q-4).
 - A production ML-KEM implementation registered in [implementations.md](implementations.md) and audited. `fips203 0.5.0` is lab input only.
-- The Apothem default switch (#1961 section 6). Mainnet is not changed by this plan.
+- The Apothem default switch (the PQ fork activation plan section 6). Mainnet is not changed by this plan.

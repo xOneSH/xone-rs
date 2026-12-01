@@ -1,5 +1,5 @@
 """Record geth-XDC answers to calls together with the state each call read, so the sweep can
-replay them without the chain's state (#155, #158).
+replay them without the chain's state.
 
 Read-only, through build.py's rate-limited ssh + curl. Per call: the request, the archive's answer,
 `debug_traceCall` with `prestateTracer` (every account, code and slot the call reads) and
@@ -98,7 +98,7 @@ def main(net, method, overrides, only=None):
             if base == "debug_traceCall":
                 # Struct logs show the gas of every step. Under net2040's Amsterdam rows (from
                 # 21600) the execution gas is capped at 2^24 and the rest is a reservoir, which
-                # the GAS opcode and the CALL costs show differently (open in #154); the logger's
+                # the GAS opcode and the CALL costs show differently; the logger's
                 # gasCost of a step that runs out of gas is the attempted cost, also open. So the
                 # calls give 10,000,000 gas and the out-of-gas template is left out.
                 tpl = [dict({"gas": "0x989680"}, **o) for o in tpl if o.get("gas") != "0x5974"]

@@ -1,8 +1,8 @@
-//! `--beacon.light` (#2087): follow the finalized execution block that the beacon sync committee
+//! `--beacon.light`: follow the finalized execution block that the beacon sync committee
 //! signs, from a beacon API with the light-client endpoints, without a consensus client. Each
 //! verified finalized block is handed to engine-sync, the same backfill path the Engine API's
 //! `forkchoiceUpdated` takes. The node follows finality (about two epochs behind the head), or
-//! with `--beacon.light.head` the signed optimistic head (#2554).
+//! with `--beacon.light.head` the signed optimistic head.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ use xone_sync::beacon_light::{verify_bootstrap, Store};
 use super::{core::Core, gaprpc::beacon_get_with};
 use crate::lifecycle::{Service, ServiceError};
 
-/// #2555: the latest verified finalized beacon root, in the datadir, so a restart starts from it.
+/// the latest verified finalized beacon root, in the datadir, so a restart starts from it.
 const CHECKPOINT_FILE: &str = "beacon-light.checkpoint";
 
 /// The saved checkpoint: `0x<root> <slot>` on one line.
@@ -102,7 +102,7 @@ impl Service for BeaconFollowService {
     }
 }
 
-/// The beacon URLs of `--beacon.light` (#2556): each request goes to the preferred one, then
+/// The beacon URLs of `--beacon.light`: each request goes to the preferred one, then
 /// the others in turn; the one that answers becomes preferred. Headers go with every request.
 pub(crate) struct Beacon {
     urls: Vec<String>,
@@ -191,7 +191,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
 }
 
 fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &AtomicBool) {
-    // #2555: a verified checkpoint saved by an earlier run is newer than the flag's; when its
+    // a verified checkpoint saved by an earlier run is newer than the flag's; when its
     // bootstrap is no longer served, the flag's root is used
     let saved = load_checkpoint(&core.dir).map(|(r, _)| r);
     let roots: Vec<[u8; 32]> = saved.into_iter().chain([flag_root]).collect();
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(fork_version_at(&serde_json::json!([]), 5), None);
     }
 
-    /// #2556: the first URL refuses the connection, the second answers with the header on the
+    /// the first URL refuses the connection, the second answers with the header on the
     /// wire and becomes preferred; a header with a line break is refused before any IO.
     #[test]
     fn a_down_url_fails_over_and_the_header_goes_on_the_wire() {

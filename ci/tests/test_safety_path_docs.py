@@ -1,4 +1,4 @@
-"""#820: every document names the signer safety record where the node opens it,
+"""Every document names the signer safety record where the node opens it,
 <datadir>/xone/safety (`services::safety_file::dir`, used by producer.rs), never datadir/safety."""
 import re
 import unittest

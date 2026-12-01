@@ -3,7 +3,7 @@
     clippy::expect_used,
     reason = "test code: the vectors are trusted inputs and a panic is the failure signal"
 )]
-//! EIP-7702 pool rules (#1504): the set-code checks of geth `ValidateTransaction` and the
+//! EIP-7702 pool rules: the set-code checks of geth `ValidateTransaction` and the
 //! authority reservation of `validateAuth` / `checkDelegationLimit`, under Ethereum rules only.
 mod common;
 
@@ -232,7 +232,7 @@ fn time_forked_chains_gate_set_code_txs_at_the_head_time() {
     assert_eq!(one(&mut p, &s, &hoodi_tx(0)), Ok(()));
 }
 
-/// #1500: a pool on a head that has not moved since start (a node started on an imported chain,
+/// a pool on a head that has not moved since start (a node started on an imported chain,
 /// as Hive runs it) gates the time forks at the head time it starts at, with no reset between.
 #[test]
 fn the_head_time_applies_before_the_first_reset() {

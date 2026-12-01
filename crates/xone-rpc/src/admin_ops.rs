@@ -1,4 +1,4 @@
-//! Nethermind and Besu operator methods of the `admin` namespace (#2278). `admin` is off unless the
+//! Nethermind and Besu operator methods of the `admin` namespace. `admin` is off unless the
 //! API list names it.
 //!
 //! - `admin_pauseBlockProcessing`, `admin_resumeBlockProcessing`, `admin_isBlockProcessingPaused`
@@ -14,7 +14,7 @@
 //!   a time; Ethereum networks only, and an import only while the node follows no peer. The node log
 //!   has the result. `end` 0 is the head (export) or no bound (import).
 //! - `admin_exportEraHistory(dir, start, end)` / `admin_importEraHistory(dir, start, end, checksums?)`
-//!   (Nethermind EraE, #2377): the same rules, for pre- and post-merge `.ere` / `.erae` `noproofs`
+//!   (Nethermind EraE): the same rules, for pre- and post-merge `.ere` / `.erae` `noproofs`
 //!   files. An export also writes `checksums_sha256.txt`. The optional fourth import argument is a
 //!   sha256 list (`<sha256> <filename>` per line); when it is omitted, `checksums_sha256.txt` in
 //!   the directory is used if present. Era1 and EraE share the export and import task flags, so

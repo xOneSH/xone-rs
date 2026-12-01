@@ -1,6 +1,6 @@
 # Follow a trusted RPC head (`--debug.rpc-consensus-url`)
 
-For tests and debugging only. An Ethereum-rules node can follow the head of another node without a consensus client (#2311). It works like Reth `--debug.rpc-consensus-url`.
+For tests and debugging only. An Ethereum-rules node can follow the head of another node without a consensus client. It works like Reth `--debug.rpc-consensus-url`.
 
 ```sh
 xone --override.genesis genesis.json --authrpc.jwtsecret jwt.hex \

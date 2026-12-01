@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--gcmode archive` (issue #152): net2040 blocks 0..=899 imported with a 64-block state window.
+//! `--gcmode archive`: net2040 blocks 0..=899 imported with a 64-block state window.
 //! The state of blocks far below the window is served from the history tables: its root, recomputed
 //! from the rows, is the header's state root; the RPC reads and `eth_call` at an old block answer what
 //! they answered while that block was the head; an unwind and the reimport restore the history rows,
@@ -123,9 +123,9 @@ fn archive_serves_the_state_of_every_block() {
                 at_head[&n],
                 "the RPC at {n}"
             );
-            // #2038: the RPC's retention check does not stop at the state window either
+            // the RPC's retention check does not stop at the state window either
             assert_eq!(core.state_held(n), Ok(()), "state_held at {n}");
-            // #2071: so does `eth_getProof`; its proof hashes to the block's state root
+            // so does `eth_getProof`; its proof hashes to the block's state root
             let slot = B256::with_last_byte(1);
             let p = rpc.get_proof(b.header.hash(), VALIDATOR, &[slot]).unwrap();
             assert_eq!(

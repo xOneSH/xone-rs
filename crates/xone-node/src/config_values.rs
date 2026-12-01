@@ -1,5 +1,5 @@
 //! The effective config as flat `table.key` values, for Nethermind's `debug_getConfigValue`
-//! (opt-in `debug` namespace, #2235).
+//! (opt-in `debug` namespace).
 //!
 //! The source is the `dumpconfig` view ([`Config::redacted`]): the ethstats secret, URL user info,
 //! the dev mnemonic and seed, and the state-service token are already `<redacted>`. On top of that,

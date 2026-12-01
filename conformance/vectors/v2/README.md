@@ -1,4 +1,4 @@
-# V2 follower vectors (XB-11) and BFT vectors (XB-15)
+# V2 follower vectors and BFT vectors
 
 Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bft-*` files) `bft_vectors.rs`. Never edit by hand: the archive builders are in `build/`, the pinned-geth oracle is `crates/xone-consensus/oracle/v2` (PIN = `conformance/PIN`).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision a follower over SSH (#648): a verified inventory, then an upload, a checksum check and an unpack.
+"""Provision a follower over SSH: a verified inventory, then an upload, a checksum check and an unpack.
 
   xone-remote.py inventory [USER@]HOST [--dry-run]
   xone-remote.py provision [USER@]HOST --tarball xone-V-linux-x86_64.tar.gz --version V [--dry-run]

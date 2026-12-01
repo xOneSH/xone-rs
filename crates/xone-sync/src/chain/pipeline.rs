@@ -1,4 +1,4 @@
-//! One-block-in-flight commit pipeline (#247).
+//! One-block-in-flight commit pipeline.
 //!
 //! Block N's ADR-005 S1–S7 run on a commit thread. The import thread may execute N+1 on
 //! a snapshot of the published head plus N's uncommitted diff. The head is published only
@@ -30,7 +30,7 @@ enum Job<S> {
         /// No other writer while it commits ([`Store::commit_through`]).
         gate: Arc<Mutex<()>>,
         committed_cache: Arc<Mutex<Option<Link>>>,
-        /// #2051: build the rows under a read lock.
+        /// build the rows under a read lock.
         split: bool,
     },
     Stop,
@@ -76,6 +76,7 @@ fn worker<S: Store>(rx: Receiver<Job<S>>) {
                 committed_cache,
                 split,
             } => {
+                let t = std::time::Instant::now();
                 let r = crate::timing::time(crate::timing::Stage::Commit, || {
                     let _gate = lock(&gate);
                     if split {
@@ -88,6 +89,7 @@ fn worker<S: Store>(rx: Receiver<Job<S>>) {
                     }
                 });
                 if r.is_ok() {
+                    crate::timing::set_last_commit(t.elapsed());
                     crate::timing::block(rec.block.header.gas_used);
                     if let Ok(s) = store.try_read() {
                         *lock(&committed_cache) = s.committed();
@@ -208,14 +210,14 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: super::HeaderCheck> 
         Ok(())
     }
 
-    /// #2051: the block in flight, as (hash, its parent, its diff).
+    /// the block in flight, as (hash, its parent, its diff).
     pub(crate) fn inflight_block(&self) -> Option<(B256, B256, Arc<StateDiff>)> {
         let p = self.started_pipeline()?;
         let g = lock(&p.inflight);
         g.as_ref().map(|i| (i.hash, i.parent, Arc::clone(&i.diff)))
     }
 
-    /// [`ChainRead::with_state`] that also opens the block in flight, as the head plus its diff (#2051).
+    /// [`ChainRead::with_state`] that also opens the block in flight, as the head plus its diff.
     pub fn with_state_open(
         &self,
         hash: B256,
@@ -235,7 +237,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: super::HeaderCheck> 
 
     /// The in-flight parent's diff, when `parent` is still committing: execution then runs on a snapshot of the
     /// published head plus that diff. `None` when it is not: the parent's own post-state (`Store::state_at`) is used,
-    /// as before #1282, because a copied snapshot cannot compute a state root.
+    /// as before the pipelined commit, because a copied snapshot cannot compute a state root.
     pub(crate) fn inflight_overlay(&self, parent: B256) -> Result<Option<StateDiff>, InsertError> {
         self.inflight_parent_diff(parent)
     }

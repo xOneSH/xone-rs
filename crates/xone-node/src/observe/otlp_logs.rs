@@ -1,4 +1,4 @@
-//! #2318 `--logs.otlp <url>`: log events exported over OTLP/HTTP next to the traces of
+//! `--logs.otlp <url>`: log events exported over OTLP/HTTP next to the traces of
 //! `--tracing.otlp`, as reth `--logs-otlp` does.
 //!
 //! Each event that `--logs.otlp.filter` admits is queued (bounded, never blocking the logging

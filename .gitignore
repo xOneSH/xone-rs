@@ -27,14 +27,14 @@ rustc-ice-*.txt
 conformance/geth-src
 __pycache__/
 
-# xone-replay: archive block cache, persisted-state checkpoints (XA-05)
+# xone-replay: archive block cache, persisted-state checkpoints
 /conformance/harness/cache/
 /conformance/harness/state/
 
 # ci/release.sh output
 /dist/
 
-# Official EEST fixture archive and extract (#10). Fetched by conformance/eest/fetch.sh; not vendored.
+# Official EEST fixture archive and extract. Fetched by conformance/eest/fetch.sh; not vendored.
 /conformance/eest/fixtures.tar.gz
 /conformance/eest/fixtures/
 /conformance/eest-bench/fixtures_benchmark.tar.gz

@@ -1,4 +1,4 @@
-//! Stateless execution from a geth witness (#2286): geth `core.ExecuteStateless` behind
+//! Stateless execution from a geth witness: geth `core.ExecuteStateless` behind
 //! `engine_executeStatelessPayloadV*`. The block runs on a state that holds only the witness:
 //! trie nodes by hash, contract codes and ancestor headers (`stateless.ExtWitness`, the encoding
 //! `newPayloadWithWitness*` answers). Nothing is read from or written to the node's stores.
@@ -183,7 +183,7 @@ fn index(nodes: &HashMap<B256, &[u8]>, root: B256) -> HashMap<Vec<u8>, Vec<u8>> 
 
 /// What a stateless run found missing, read from the message of its error (the wording is
 /// `View`'s below). A prover that builds a witness from `eth_getProof` fetches what is named and
-/// runs again (#2613).
+/// runs again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Miss {
     Account(Address),
@@ -705,7 +705,7 @@ mod tests {
     }
 
     /// A parent state and a V1 reward checkpoint on top of it: epoch and reward period 15, so block
-    /// 30 pays the blocks 1..=15, listed by the masternodes of block 0 (#2612).
+    /// 30 pays the blocks 1..=15, listed by the masternodes of block 0.
     struct XdcChain {
         flat: MemFlat,
         /// the block whose masternode list pays the window: 0 for V1, the epoch switch for V2
@@ -917,7 +917,7 @@ mod tests {
         (spec, chain, parent, header, nodes)
     }
 
-    /// #2612: a V2 epoch-switch block replays from the witness alone to the node's own state and
+    /// a V2 epoch-switch block replays from the witness alone to the node's own state and
     /// receipts roots; the witness carries the masternodes of the switch at block 31, and without
     /// them the replay fails with a typed missing-input error.
     #[test]
@@ -959,7 +959,7 @@ mod tests {
         assert!(e.contains("missing witness data: masternodes at 31"), "{e}");
     }
 
-    /// #2612: a V1 reward checkpoint block replays from the witness alone (the geth fields plus the
+    /// a V1 reward checkpoint block replays from the witness alone (the geth fields plus the
     /// `xdpos` object, through its JSON form) to the state root of the node's own run, and a witness
     /// that lacks one XDPoS input fails with a typed missing-input error.
     #[test]

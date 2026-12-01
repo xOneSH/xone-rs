@@ -1,4 +1,4 @@
-# Pinned competitor binaries of the nightly xbench run (#3027). `archive_sha256` is checked after
+# Pinned competitor binaries of the nightly xbench run. `archive_sha256` is checked after
 # the download, `binary_sha256` after the unpack. Change a pin only together with both values.
 # xOneRS itself is the build under test: nightly.py takes it from --xone or $XONE_BIN.
 

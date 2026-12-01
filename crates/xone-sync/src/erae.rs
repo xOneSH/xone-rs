@@ -1,4 +1,4 @@
-//! EraE / `.ere` history archives (#2377, GAP-0482): read, verify and write the e2store
+//! EraE / `.ere` history archives: read, verify and write the e2store
 //! files Nethermind and ethpandaops publish for pre- and post-merge Ethereum history
 //! ([e2store-format-specs `formats/ere.md`](https://github.com/eth-clients/e2store-format-specs/blob/main/formats/ere.md),
 //! Nethermind `Nethermind.EraE`). Pure functions over byte slices: no file or network I/O.

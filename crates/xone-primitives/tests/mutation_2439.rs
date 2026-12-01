@@ -1,4 +1,4 @@
-//! #2439: tests for the xone-primitives mutation survivors (equivalent ones are listed in
+//! tests for the xone-primitives mutation survivors (equivalent ones are listed in
 //! docs/security/mutation-consensus-2026-11-20.md).
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: failure is a panic
 

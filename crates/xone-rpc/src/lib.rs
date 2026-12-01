@@ -1,4 +1,4 @@
-//! JSON-RPC for xOne (XB-22). Specification: `spec/rpc/`.
+//! JSON-RPC for xOne. Specification: `spec/rpc/`.
 //!
 //! [`server`] is the JSON-RPC 2.0 core: request and batch parsing, the case-sensitive method
 //! registry, ADR-007 quotas and the error shapes of geth `rpc/errors.go`. The handlers
@@ -57,6 +57,7 @@ pub mod reexec;
 pub mod reth;
 pub mod server;
 pub mod simulate;
+pub mod stateless_input;
 pub mod statesvc;
 pub mod subscriptions;
 pub mod testing;

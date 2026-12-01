@@ -34,12 +34,13 @@
 
 ## Dependency updates
 
-- `.github/dependabot.yml` opens weekly update pull requests for Cargo and GitHub Actions, and monthly for the `Dockerfile` base.
-- The owner reviews them. A lockfile-only pull request merges after the local gates (`cargo deny --locked check`, `cargo audit`, the full gate above).
+- Automatic version-update pull requests are off. Dependency bumps for Cargo, GitHub Actions and the `Dockerfile` base are batched weekly into one maintainer commit that lands after the local gates (`cargo deny --locked check`, `cargo audit`, the full gate above).
+- An urgent security advisory is not held for the weekly batch. Security alerts stay on in the repository settings.
+- Workflow actions keep the 40-character hash pins that `ci/check-workflows.sh` requires.
 
 ## Version stamp
 
-`xone --version` is the one version string: `xone/v<semver>-<commit8>[-dirty]-<DDMMYYYY>/<os>-<arch>/rustc<version>`. The p2p client name, `web3_clientVersion`, the ethstats `node` and `client` fields and the `xone_build_info` label read the same string. The word `unknown` must not appear in it. A release build refuses a stamp with `unknown` or `-dirty`. Before v0.3.0 the client name was `xOneRS`; the Engine `engine_getClientVersionV1` `name` is `xone` and its `code` stays `XR` (GAP-1289).
+`xone --version` is the one version string: `xone/v<semver>-<commit8>[-dirty]-<DDMMYYYY>/<os>-<arch>/rustc<version>`. The p2p client name, `web3_clientVersion`, the ethstats `node` and `client` fields and the `xone_build_info` label read the same string. The word `unknown` must not appear in it. A release build refuses a stamp with `unknown` or `-dirty`. Before v0.3.0 the client name was `xOneRS`; the Engine `engine_getClientVersionV1` `name` is `xone` and its `code` is `XO` (`XR` up to v0.2.10).
 
 ## Scope and conduct
 
@@ -47,4 +48,4 @@
 - Build only code that an XDC network executes today (plan K9).
 - Do not change a consensus RLP encoding, a header hash or a wire format (plan B10, line 3).
 - No C or C++ EVM through FFI, no JIT and no parallel EVM without a measurement and an owner decision. No git-revision tracking of an upstream branch for a consensus dependency (plan C13).
-- No direct push to `main`. The owner enables branch protection with `check` and `assurance` as required checks (issue #593).
+- No direct push to `main`. The owner enables branch protection with `check` and `assurance` as required checks.

@@ -123,7 +123,9 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "debug_traceChain" => (2, 3),
         "debug_codeByHash" => (1, 2),
         "debug_preimage" => (1, 1),
-        "debug_executionWitness" | "debug_executionWitnessByBlockHash" => (1, 1),
+        "debug_executionWitness"
+        | "debug_executionWitnessByBlockHash"
+        | "debug_getStatelessInput" => (1, 1),
         "debug_accountRange" => (2, 6),
         "debug_storageRangeAt" => (5, 5),
         "debug_accountAt" => (3, 3),
@@ -161,12 +163,12 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "overlay_callConstructor" => (2, 2),
         "overlay_getLogs" => (1, 2),
         "eth_getTransactionBySenderAndNonce" => (2, 2),
-        // #2234: geth `TransactionAPI`, Reth `eth_getAccount`, Erigon PoW stubs
+        // geth `TransactionAPI`, Reth `eth_getAccount`, Erigon PoW stubs
         "eth_sign" | "eth_signTypedData" | "eth_getAccount" | "eth_submitHashrate" => (2, 2),
         "eth_signTransaction" => (1, 1),
         "eth_resend" => (1, 3),
         "eth_submitWork" => (3, 3),
-        // #2235: geth `HandlerT`, `DebugAPI`, tracers `API`; Nethermind and Besu debug extras
+        // geth `HandlerT`, `DebugAPI`, tracers `API`; Nethermind and Besu debug extras
         "debug_traceBlockFromFile" => (1, 2),
         "debug_traceTransactionByBlockAndIndex"
         | "debug_traceTransactionByBlockhashAndIndex"
@@ -195,9 +197,9 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "eth_etherbase" => (0, 0),
         "perm_getAccountsAllowlist" | "perm_reloadPermissionsFromFile" => (0, 0),
         "perm_addAccountsToAllowlist" | "perm_removeAccountsFromAllowlist" => (1, 1),
-        // #2236: Reth
+        // Reth
         "trace_transactionOpcodeGas" | "trace_blockOpcodeGas" => (1, 1),
-        // #2238: Besu, Nethermind, Reth, geth
+        // Besu, Nethermind, Reth, geth
         "txpool_besuStatistics"
         | "txpool_besuTransactions"
         | "net_localEnode"
@@ -230,7 +232,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "miner_changeTargetGasLimit"
         | "miner_setExtra"
         | "miner_setEtherbase" => (1, 1),
-        // #2237: Erigon, Nethermind
+        // Erigon, Nethermind
         "ots_getHeaderByNumber"
         | "erigon_getBlockReceiptsByBlockHash"
         | "erigon_getLogs"
@@ -265,7 +267,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
 
 /// geth decodes the arguments it was given in order and reports a missing one after them
 /// (`parsePositionalArguments`): a malformed first argument of these methods is reported even when
-/// a later one is missing (#2732).
+/// a later one is missing.
 fn first_argument_error(method: &str, args: &[serde_json::Value]) -> Option<RpcError> {
     use crate::types::{arg_err, parse_address, parse_hash};
     let s = args.first()?.as_str()?;

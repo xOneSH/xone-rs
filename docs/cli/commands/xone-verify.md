@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Verify chain blocks without holding the state (#2613).
+Verify chain blocks without holding the state.
 
 Usage: xone verify <COMMAND>
 

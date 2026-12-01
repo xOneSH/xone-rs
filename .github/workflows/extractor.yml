@@ -1,6 +1,6 @@
 name: extractor
 
-# The cryo extractor reads every block-range dataset from a dev node (#2584): ci/extractor-compat.sh
+# The cryo extractor reads every block-range dataset from a dev node: ci/extractor-compat.sh
 # with a fixed transaction set and expected row counts. Weekly and on RPC changes.
 on:
   schedule:

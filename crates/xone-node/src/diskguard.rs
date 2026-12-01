@@ -24,12 +24,12 @@ use crate::{
 };
 
 /// Read by the chain service; written by the guards. Open by default. Each guarded filesystem
-/// (the datadir, and a history tree on another one, issue #673) owns one bit: the gate is closed
+/// (the datadir, and a history tree on another one) owns one bit: the gate is closed
 /// while any bit is set, so it reopens only when every filesystem is admissible.
 #[derive(Clone, Default)]
 pub struct ImportGate(Arc<AtomicU32>);
 
-/// The gate bit `admin_pauseBlockProcessing` sets (Nethermind, #2278); the disk guards use the
+/// The gate bit `admin_pauseBlockProcessing` sets (Nethermind); the disk guards use the
 /// low bits.
 pub const PAUSE_SLOT: u8 = 31;
 
@@ -37,7 +37,7 @@ impl ImportGate {
     pub fn stopped(&self) -> bool {
         self.0.load(Ordering::Relaxed) != 0
     }
-    /// An operator paused block processing (#2278).
+    /// An operator paused block processing.
     pub fn paused(&self) -> bool {
         self.0.load(Ordering::Relaxed) & (1u32 << PAUSE_SLOT) != 0
     }
@@ -118,7 +118,7 @@ impl Guard {
     }
 
     /// The watermark of a volume whose size changed (an online resize): the state and the
-    /// two-sample exit count stay, the lines move with the new size (issue #673).
+    /// two-sample exit count stay, the lines move with the new size.
     pub fn set_watermark(&mut self, wm: DiskWatermark) {
         self.wm = wm;
     }
@@ -250,7 +250,27 @@ impl Staleness {
     }
 }
 
+/// Whether free space calls for a triggered prune: below the line, off the archive mode, and a
+/// cooldown after the last one. A zero line is off. Pure; the guard keeps the clock.
+pub fn should_prune(
+    free: u64,
+    below: u64,
+    archive: bool,
+    since_last: Option<Duration>,
+    cooldown: Duration,
+) -> bool {
+    below != 0 && !archive && free < below && since_last.is_none_or(|d| d >= cooldown)
+}
+
+/// `--prune.trigger.free-space`: the line, the cooldown and the prune to run.
+pub struct PruneTrigger {
+    pub below: u64,
+    pub cooldown: Duration,
+    pub run: Arc<dyn Fn() + Send + Sync>,
+}
+
 pub struct DiskGuard {
+    prune: Option<PruneTrigger>,
     path: PathBuf,
     limits: Limits,
     gate: GateSlot,
@@ -265,6 +285,7 @@ impl DiskGuard {
     /// `exit` is asked to stop the node when free space is exhausted.
     pub fn new(path: PathBuf, limits: Limits, gate: ImportGate, exit: Shutdown) -> Self {
         Self {
+            prune: None,
             path,
             limits,
             gate: gate.slot(0),
@@ -281,6 +302,13 @@ impl DiskGuard {
     pub fn on_slot(mut self, n: u8, name: &str) -> Self {
         self.gate = self.gate.gate.slot(n);
         self.name = name.to_owned();
+        self
+    }
+
+    /// Run `t.run` when free space falls below `t.below` (never on an archive node: the caller
+    /// does not set it there).
+    pub fn with_prune(mut self, t: PruneTrigger) -> Self {
+        self.prune = Some(t);
         self
     }
 
@@ -317,6 +345,7 @@ impl Service for DiskGuard {
             self.exited.clone(),
         );
         let every = Duration::from_secs(u64::from(self.limits.disk_sample_secs.max(1)));
+        let prune = self.prune.take();
         let (tx, rx) = mpsc::channel::<()>();
         self.quit = Some(tx);
         self.worker = thread::Builder::new()
@@ -328,6 +357,7 @@ impl Service for DiskGuard {
                 // a failed sample is not a reason to stop the node, but enough of them close the gate
                 let mut stale = Staleness::default();
                 let (mut wm, mut total_seen) = (wm, total);
+                let mut last_prune: Option<std::time::Instant> = None;
                 loop {
                     match space(&path) {
                         Ok((total, free)) => {
@@ -351,6 +381,14 @@ impl Service for DiskGuard {
                                 exited.store(true, Ordering::Relaxed);
                                 exit.request();
                                 return;
+                            }
+                            if let Some(t) = &prune {
+                                if should_prune(free, t.below, false, last_prune.map(|i| i.elapsed()), t.cooldown) {
+                                    last_prune = Some(std::time::Instant::now());
+                                    crate::observe::metrics::PRUNE_TRIGGERED.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!("xone-node: prune_triggered free={free} below={}; one bounded prune", t.below);
+                                    (t.run)();
+                                }
                             }
                         }
                         Err(e) => {
@@ -395,6 +433,18 @@ mod tests {
         assert!(gate.stopped() && !gate.paused() && gate.guarded());
         gate.slot(0).set(false);
         assert!(!gate.stopped());
+    }
+
+    #[test]
+    fn prune_trigger_decision() {
+        let (hr, gb) = (Duration::from_secs(3600), 1u64 << 30);
+        let go = |free, below, archive, since| should_prune(free, below, archive, since, hr);
+        assert!(go(gb, 2 * gb, false, None), "below the line, first time");
+        assert!(!go(3 * gb, 2 * gb, false, None), "above the line");
+        assert!(!go(gb, 0, false, None), "off");
+        assert!(!go(gb, 2 * gb, true, None), "never on an archive node");
+        assert!(!go(gb, 2 * gb, false, Some(hr / 2)), "inside the cooldown");
+        assert!(go(gb, 2 * gb, false, Some(hr)), "cooldown over");
     }
 
     fn g() -> Guard {
@@ -461,7 +511,7 @@ mod tests {
         assert!(!gate.stopped());
     }
 
-    /// #673: the gate is closed while any filesystem's bit is set, and reopens only when every bit
+    /// the gate is closed while any filesystem's bit is set, and reopens only when every bit
     /// is clear.
     #[test]
     fn the_gate_reopens_only_when_every_filesystem_is_admissible() {
@@ -548,7 +598,7 @@ mod tests {
         assert!(total > 0 && free <= total);
     }
 
-    /// #673: when the volume grows, the stop line follows its new size: a free amount that was
+    /// when the volume grows, the stop line follows its new size: a free amount that was
     /// below the old line is above the new one only if the line moved, and the state is kept.
     #[test]
     fn a_resized_volume_moves_the_lines_and_keeps_the_state() {

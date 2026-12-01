@@ -1,6 +1,6 @@
 {
   "name": "amsterdam-2d-gas-21600",
-  "coupling": "EIP-8037 two-dimensional gas at the net2040 Amsterdam fork (issue 120). The program SSTOREs slot 0 from empty to 1. Header fields (number, timestamp, miner, gasLimit, difficulty, baseFee) are those of net2040 block 21,600 in conformance/vectors/headers/net2040.jsonl; the transaction is synthetic (that block has no transactions). gasUsed, executionGas and stateGas are the xone-sweep executor result, not an archive receipt.",
+  "coupling": "EIP-8037 two-dimensional gas at the net2040 Amsterdam fork. The program SSTOREs slot 0 from empty to 1. Header fields (number, timestamp, miner, gasLimit, difficulty, baseFee) are those of net2040 block 21,600 in conformance/vectors/headers/net2040.jsonl; the transaction is synthetic (that block has no transactions). gasUsed, executionGas and stateGas are the xone-sweep executor result, not an archive receipt.",
   "network": "net2040",
   "block": {
     "number": 21600,

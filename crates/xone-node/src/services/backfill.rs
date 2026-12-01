@@ -1,4 +1,4 @@
-//! History backfill after snap sync (#196).
+//! History backfill after snap sync.
 //!
 //! Downloads verified headers, bodies and receipts below the current manifest floors,
 //! down to `--history.bodies-from` / `--history.receipts-from`. Uses [`Peers::subscribe`]
@@ -11,7 +11,9 @@ use tokio::{
     sync::{mpsc, watch},
     time::{timeout, Instant},
 };
+use xone_consensus::v2::epoch_switch;
 use xone_consensus::verify::Body;
+use xone_db::mdbx::T;
 use xone_net::{
     eth::{GetHeaders, Message, Origin},
     peers::{Event, Peers},
@@ -23,7 +25,12 @@ use xone_sync::stages::backfill::{
 };
 use xone_sync::store::Store;
 
-use super::{chain::to_body, core::Core, snapsync::receipts_of};
+use super::{
+    chain::to_body,
+    core::Core,
+    hist::{switch_of_row, switch_row, Switch},
+    snapsync::receipts_of,
+};
 use crate::lifecycle::{Service, ServiceError};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,7 +57,7 @@ impl BackfillService {
         receipts_from: Option<u64>,
     ) -> Self {
         let (stop, _) = watch::channel(false);
-        // #1509: under `--history.pre-merge=drop` peers are never asked for the blocks the node
+        // under `--history.pre-merge=drop` peers are never asked for the blocks the node
         // prunes (and advertises as not served): the barrier is at least the merge block
         let floor = core.pre_merge_floor;
         Self {
@@ -102,11 +109,11 @@ impl Service for BackfillService {
 
 struct Peer {
     version: u64,
-    /// #1617: set aside until then after a timeout or a short answer.
+    /// set aside until then after a timeout or a short answer.
     aside: Option<Instant>,
 }
 
-/// #1617: how long a peer that timed out or answered short is not picked.
+/// how long a peer that timed out or answered short is not picked.
 const ASIDE: Duration = Duration::from_secs(60);
 
 async fn run(
@@ -343,6 +350,300 @@ async fn step(
     }
 }
 
+/// Headers asked for in one reverse request (geth serves at most 1024).
+const EPOCH_BATCH: u64 = 1024;
+/// Pause between two batches: the index is a background job, never in the way of the live follower.
+const EPOCH_PAUSE: Duration = Duration::from_millis(100);
+
+/// Epoch-switch index below a snap pivot. A snap-synced node holds no header below its pivot, so
+/// `XDPoS_getBlockInfoByEpochNum` of an older epoch has no row. This walks headers down from a trusted
+/// one (the first stored header, or the lowest `ConsensusEpoch` row of an earlier run), checks the
+/// parent-hash chain, and writes the row of every switch it finds. No block is executed and the headers
+/// are not stored: only the 48-byte rows are.
+pub struct EpochBackfillService {
+    core: std::sync::Arc<Core>,
+    peers: Peers,
+    rt: Handle,
+    stop: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EpochBackfillService {
+    pub fn new(core: std::sync::Arc<Core>, peers: Peers, rt: Handle) -> Self {
+        let (stop, _) = watch::channel(false);
+        Self {
+            core,
+            peers,
+            rt,
+            stop,
+            task: None,
+        }
+    }
+}
+
+impl Service for EpochBackfillService {
+    fn name(&self) -> &str {
+        "epoch-backfill"
+    }
+
+    fn start(&mut self) -> Result<(), ServiceError> {
+        let (events, mut stop) = (self.peers.subscribe(), self.stop.subscribe());
+        let (core, peers) = (self.core.clone(), self.peers.clone());
+        self.task = Some(self.rt.spawn(async move {
+            epoch_run(core, peers, events, &mut stop).await;
+        }));
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stop.send_replace(true);
+        if let Some(t) = self.task.take() {
+            let _ = self
+                .rt
+                .block_on(async { timeout(Duration::from_millis(1500), t).await });
+        }
+    }
+}
+
+/// The `ConsensusEpoch` rows full import would write for `headers`: one per header that
+/// [`epoch_switch::of_header`] calls a switch, built the way `History` builds the row.
+pub(crate) fn switch_rows(
+    spec: &xone_chainspec::ChainSpec,
+    headers: &[Header],
+) -> Vec<(u64, Vec<u8>)> {
+    let Some(v2) = spec.xdpos.v2.as_ref() else {
+        return Vec::new();
+    };
+    headers
+        .iter()
+        .filter(|h| h.number >= v2.switch_block)
+        .filter_map(|h| {
+            let (is_switch, epoch) = epoch_switch::of_header(v2, spec.xdpos.epoch, h).ok()?;
+            is_switch.then(|| {
+                let round = h.extra_fields_v2().map_or(0, |f| f.round);
+                let w = Switch {
+                    number: h.number,
+                    hash: h.hash(),
+                    round,
+                    epoch,
+                };
+                (h.number, switch_row(&w))
+            })
+        })
+        .collect()
+}
+
+enum Out {
+    Done,
+    More,
+    Wait,
+    Err(String),
+}
+
+async fn epoch_run(
+    core: std::sync::Arc<Core>,
+    peers: Peers,
+    mut events: mpsc::Receiver<Event>,
+    stop: &mut watch::Receiver<bool>,
+) {
+    let mut known: HashMap<PeerId, Peer> = HashMap::new();
+    let mut next_id = ID_BASE + (1 << 30);
+    let mut anchor = None;
+    let mut last_err = Instant::now() - Duration::from_secs(60);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        while let Ok(ev) = events.try_recv() {
+            note(&mut known, ev);
+        }
+        let pause = match epoch_step(
+            &core,
+            &peers,
+            &mut events,
+            &mut known,
+            &mut next_id,
+            &mut anchor,
+            stop,
+        )
+        .await
+        {
+            Out::Done => {
+                eprintln!("epoch-backfill: done");
+                return;
+            }
+            Out::More => EPOCH_PAUSE,
+            Out::Wait => IDLE,
+            Out::Err(e) => {
+                if last_err.elapsed() > Duration::from_secs(10) {
+                    eprintln!("epoch-backfill: {e}");
+                    last_err = Instant::now();
+                }
+                IDLE
+            }
+        };
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(pause) => {}
+            ev = events.recv() => {
+                if let Some(ev) = ev { note(&mut known, ev); } else { return; }
+            }
+        }
+    }
+}
+
+/// The trusted header to walk down from: the lowest `ConsensusEpoch` row below the first stored header
+/// (written by an earlier run from a verified chain), else the first stored header.
+fn epoch_anchor(core: &Core, h0: u64) -> Option<(u64, alloy_primitives::B256)> {
+    let row = core
+        .hist
+        .read()
+        .src
+        .as_ref()
+        .and_then(|s| s.rows(T::ConsensusEpoch).ok())
+        .and_then(|r| r.into_iter().next())
+        .filter(|(n, _)| *n < h0)
+        .and_then(|(n, r)| switch_of_row(n, &r));
+    match row {
+        Some(w) => Some((w.number, w.hash)),
+        None => header_at(core, h0).map(|h| (h0, h.hash())),
+    }
+}
+
+async fn epoch_step(
+    core: &Core,
+    peers: &Peers,
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    next_id: &mut u64,
+    anchor: &mut Option<(u64, alloy_primitives::B256)>,
+    stop: &mut watch::Receiver<bool>,
+) -> Out {
+    let Some(v2) = core.spec.xdpos.v2.as_ref() else {
+        return Out::Done;
+    };
+    if anchor.is_none() {
+        let Some((h0, _, _)) = floors(core) else {
+            return Out::Wait;
+        };
+        let first = core
+            .hist
+            .read()
+            .src
+            .as_ref()
+            .and_then(|s| s.rows(T::ConsensusEpoch).ok())
+            .and_then(|r| r.first().map(|(n, _)| *n));
+        if first.is_none_or(|n| n >= h0) {
+            let rows = gap_rows(core, h0, first);
+            let put = core.chain.with_store_mut(|s| {
+                rows.iter()
+                    .try_for_each(|(n, r)| s.put_consensus(T::ConsensusEpoch, *n, r))
+            });
+            if let Err(e) = put {
+                return Out::Err(e.to_string());
+            }
+        }
+        *anchor = epoch_anchor(core, h0);
+    }
+    let Some((num, hash)) = *anchor else {
+        return Out::Wait;
+    };
+    if num <= v2.switch_block {
+        return Out::Done;
+    }
+    let Some(peer) = pick(known, Instant::now()) else {
+        return Out::Wait;
+    };
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    let query = GetHeaders {
+        origin: Origin::Hash(hash),
+        amount: EPOCH_BATCH,
+        skip: 0,
+        reverse: true,
+    };
+    if peers
+        .send(
+            &peer,
+            Message::GetBlockHeaders {
+                id: Some(id),
+                query,
+            },
+        )
+        .is_err()
+    {
+        return Out::Wait;
+    }
+    let got = wait_msg(events, known, &peer, id, stop, |m| match m {
+        Message::BlockHeaders { headers, .. } => Some(headers.clone()),
+        _ => None,
+    })
+    .await;
+    let headers = match got {
+        Ok(h) => h,
+        Err(e) => return into_out(set_aside(known, peer, e)),
+    };
+    // newest first from the anchor, linked by parent hash: nothing is trusted but the anchor
+    if let Err(e) = super::engine_sync::accept_reverse_headers(hash, &headers) {
+        drop_peer(peers, known, peer, &e);
+        return Out::Err(e);
+    }
+    if headers.len() < 2 {
+        return into_out(set_aside(known, peer, "no header below the anchor".into()));
+    }
+    match apply_reply(core, hash, &headers) {
+        Ok(a) => {
+            *anchor = Some(a);
+            Out::More
+        }
+        Err(Bad::Peer(e)) => {
+            drop_peer(peers, known, peer, &e);
+            Out::Err(e)
+        }
+        Err(Bad::Local(e)) => Out::Err(e),
+    }
+}
+
+enum Bad {
+    Peer(String),
+    Local(String),
+}
+
+/// A reply to the reverse request from `anchor`: refused whole when it does not link to the anchor
+/// by parent hash, else its switch rows are written and the oldest header is the next anchor.
+fn apply_reply(
+    core: &Core,
+    anchor: alloy_primitives::B256,
+    headers: &[Header],
+) -> Result<(u64, alloy_primitives::B256), Bad> {
+    super::engine_sync::accept_reverse_headers(anchor, headers).map_err(Bad::Peer)?;
+    let rows = switch_rows(&core.spec, headers);
+    core.chain
+        .with_store_mut(|s| {
+            rows.iter()
+                .try_for_each(|(n, r)| s.put_consensus(T::ConsensusEpoch, *n, r))
+        })
+        .map_err(|e| Bad::Local(e.to_string()))?;
+    let oldest = &headers[headers.len() - 1];
+    Ok((oldest.number, oldest.hash()))
+}
+
+/// The switches among the stored headers from `h0` up to the first `ConsensusEpoch` row: the window
+/// the snap install kept, which the walk below `h0` never sees.
+fn gap_rows(core: &Core, h0: u64, first_row: Option<u64>) -> Vec<(u64, Vec<u8>)> {
+    let end = first_row.unwrap_or(u64::MAX);
+    let headers: Vec<Header> = (h0..end).map_while(|n| header_at(core, n)).collect();
+    switch_rows(&core.spec, &headers)
+}
+
+fn into_out(s: Step) -> Out {
+    match s {
+        Step::Err(e) => Out::Err(e),
+        Step::Wait => Out::Wait,
+        Step::Done => Out::Done,
+    }
+}
+
 fn floors(core: &Core) -> Option<(u64, u64, u64)> {
     core.chain.with_store(|s| match s.scan().manifest {
         xone_db::ManifestState::Ok(m) => Some((
@@ -361,7 +662,7 @@ fn header_at(core: &Core, n: u64) -> Option<Header> {
     })
 }
 
-/// #1617: an eth/101 peer that is not set aside. eth/101 carries request ids the follower cannot steal; an
+/// an eth/101 peer that is not set aside. eth/101 carries request ids the follower cannot steal; an
 /// eth/100 reply has no id, so `wait_msg` could never match it and such a peer is not picked. A peer that
 /// timed out or answered short is set aside for [`ASIDE`], so the next request goes to another peer.
 fn pick(known: &HashMap<PeerId, Peer>, now: Instant) -> Option<PeerId> {
@@ -372,7 +673,7 @@ fn pick(known: &HashMap<PeerId, Peer>, now: Instant) -> Option<PeerId> {
         .map(|(id, _)| *id)
 }
 
-/// #1617: a timeout or a short answer sets the peer aside (the peer stays connected; the follower still uses it).
+/// a timeout or a short answer sets the peer aside (the peer stays connected; the follower still uses it).
 fn set_aside(known: &mut HashMap<PeerId, Peer>, peer: PeerId, why: String) -> Step {
     if why != "stopped" {
         if let Some(p) = known.get_mut(&peer) {
@@ -509,7 +810,7 @@ mod peer_pick_tests {
 
     #[test]
     fn a_silent_peer_is_set_aside_and_the_next_request_goes_to_another() {
-        // #1617: two eth/101 peers, the first (lowest id) never answers
+        // two eth/101 peers, the first (lowest id) never answers
         let (a, b) = (PeerId::from([1u8; 64]), PeerId::from([2u8; 64]));
         let mut known = HashMap::from([(a, peer(101)), (b, peer(101))]);
         let now = Instant::now();
@@ -532,7 +833,7 @@ mod peer_pick_tests {
 
     #[test]
     fn an_eth100_peer_whose_replies_carry_no_id_is_not_picked() {
-        // #1617: a bare (eth/100) reply has no request id, so it could never be matched
+        // a bare (eth/100) reply has no request id, so it could never be matched
         let a = PeerId::from([1u8; 64]);
         let known = HashMap::from([(a, peer(100))]);
         assert_eq!(pick(&known, Instant::now()), None);
@@ -587,5 +888,101 @@ mod tests {
         assert_eq!((s.bodies_from, s.receipts_from), (Some(0), Some(7)));
         assert_eq!(above_floor(None, merge), None);
         assert_eq!(above_floor(Some(merge + 5), merge), Some(merge + 5));
+    }
+
+    /// The rows of a synthetic header chain are the switches a full import records (round rule), and
+    /// the stored row reads back as the same switch.
+    #[test]
+    fn switch_rows_are_the_switches_import_would_write() {
+        use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
+        let mut spec = Network::Apothem.spec();
+        spec.xdpos.epoch = 10;
+        let v2 = spec.xdpos.v2.as_mut().unwrap();
+        v2.switch_block = 3;
+        v2.switch_epoch = 0;
+        let chain: Vec<Header> = (3..=45u64)
+            .map(|n| Header {
+                number: n,
+                extra_data: ExtraFieldsV2 {
+                    round: n,
+                    quorum_cert: QuorumCert {
+                        proposed_block_info: BlockInfo {
+                            hash: alloy_primitives::B256::ZERO,
+                            round: n - 1,
+                            number: n - 1,
+                        },
+                        signatures: vec![],
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra()
+                .into(),
+                ..Header::default()
+            })
+            .collect();
+        let rows = switch_rows(&spec, &chain);
+        // the V2 switch block, the first V2 block (its QC is that block), then each round multiple of 10
+        assert_eq!(
+            rows.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            [3, 4, 10, 20, 30, 40]
+        );
+        let w = switch_of_row(20, &rows[3].1).unwrap();
+        assert_eq!((w.hash, w.round, w.epoch), (chain[17].hash(), 20, 2));
+    }
+
+    /// A reply whose parent link is broken is refused and nothing is written; a good one writes the
+    /// switch rows and the oldest header becomes the anchor.
+    #[test]
+    fn a_reply_is_checked_before_its_rows_are_written() {
+        use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
+        let x = Network::Apothem;
+        let s = service(x.spec(), &x.genesis().unwrap(), "reply");
+        let sb = s.core.spec.xdpos.v2.as_ref().unwrap().switch_block;
+        let mut parent = alloy_primitives::B256::ZERO;
+        let mut chain: Vec<Header> = Vec::new();
+        for n in sb..=sb + 1800 {
+            let round = n - sb + 900;
+            let h = Header {
+                number: n,
+                parent_hash: parent,
+                extra_data: ExtraFieldsV2 {
+                    round,
+                    quorum_cert: QuorumCert {
+                        proposed_block_info: BlockInfo {
+                            hash: alloy_primitives::B256::ZERO,
+                            round: round - 1,
+                            number: n - 1,
+                        },
+                        signatures: vec![],
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra()
+                .into(),
+                ..Header::default()
+            };
+            parent = h.hash();
+            chain.push(h);
+        }
+        chain.reverse(); // newest first, as a reverse request answers
+        let rows = |c: &Core| {
+            c.chain
+                .with_store(|st| st.reader().rows(T::ConsensusEpoch))
+                .unwrap()
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+        };
+        let anchor = chain[0].hash();
+        let mut broken = chain.clone();
+        broken[5].parent_hash = alloy_primitives::B256::repeat_byte(9);
+        assert!(matches!(
+            apply_reply(&s.core, anchor, &broken),
+            Err(Bad::Peer(_))
+        ));
+        assert!(rows(&s.core).is_empty(), "nothing written");
+        let (n, h) = apply_reply(&s.core, anchor, &chain).ok().unwrap();
+        assert_eq!((n, h), (sb, chain[1800].hash()));
+        assert_eq!(rows(&s.core), [sb, sb + 1, sb + 900, sb + 1800]);
     }
 }

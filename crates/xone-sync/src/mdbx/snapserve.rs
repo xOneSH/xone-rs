@@ -1,4 +1,4 @@
-//! Snap/1 answers from paged table walks and streamed proofs (#285): serving a small
+//! Snap/1 answers from paged table walks and streamed proofs: serving a small
 //! range does not allocate memory proportional to the whole state.
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,12 +44,12 @@ fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
         .collect()
 }
 
-/// Changeset rows a window may hold; a longer window is refused (answered empty) (#2840).
+/// Changeset rows a window may hold; a longer window is refused (answered empty).
 const MAX_WINDOW_ROWS: usize = 4_000_000;
 /// Rows read per page of a changeset or a head table.
 const WINDOW_PAGE: usize = 1024;
 
-/// The state after a block below the head of a node on disk state (#2840): the head tables with
+/// The state after a block below the head of a node on disk state: the head tables with
 /// the values the changesets above the block give back, and the head trie rows with the nodes of
 /// the reverted paths on top. A pivot is a few dozen blocks below the serving node's head, so the
 /// window is what lets an xone-rs node serve snap/1 to a syncing node at all. It is built once per
@@ -65,7 +65,7 @@ pub struct Window {
     nodes: HashMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
-/// The last window built: a syncing node asks many ranges of one pivot (#2840).
+/// The last window built: a syncing node asks many ranges of one pivot.
 static WINDOW: Mutex<Option<Arc<Window>>> = Mutex::new(None);
 
 fn head_root(rd: &xone_db::mdbx::Rd<'_>) -> Option<B256> {
@@ -303,7 +303,7 @@ pub struct DiskSnap {
     number: u64,
     head: u64,
     root: B256,
-    /// A block below the head of a node on disk state: served through a [`Window`] (#2840).
+    /// A block below the head of a node on disk state: served through a [`Window`].
     windowed: bool,
 }
 
@@ -320,7 +320,7 @@ impl DiskSnap {
             if !history::is_archive(&rd) {
                 // A history walk of a non-archive store spills the changesets and scans the whole
                 // table on every request: only a window over the trie rows of a node on disk state
-                // serves a block below the head (#2840), and only one whose changesets are kept.
+                // serves a block below the head, and only one whose changesets are kept.
                 if !store.cfg.disk_state || header.number < store.base {
                     return Err(Missing::Block(hash));
                 }
@@ -466,7 +466,7 @@ impl DiskSnap {
             let rlp = match self.with_storage_root(h, acc) {
                 Ok(a) => a.rlp(),
                 Err(e) => {
-                    // #1629: a failed read fails the answer; no trie without the account
+                    // a failed read fails the answer; no trie without the account
                     failed = Some(e);
                     return false;
                 }
@@ -520,7 +520,7 @@ impl DiskSnap {
     /// The true `storage_root` of a contract. EOAs never have storage. With the trie rows it is
     /// the one in the account trie: an account row keeps the storage root of the account's last
     /// account change, not of its last slot change (an import writes the rows of the accounts a
-    /// block changed, #2840). Without them, only a synthetic `chain.rlp` contract with
+    /// block changed). Without them, only a synthetic `chain.rlp` contract with
     /// `EMPTY_ROOT_HASH` and non-empty slots needs a rebuild.
     fn with_storage_root(
         &self,
@@ -617,7 +617,7 @@ impl DiskSnap {
                 rest
             };
             for compact in items {
-                // SEC-1295: an empty node costs no bytes, so the lookups are bounded as well
+                // an empty node costs no bytes, so the lookups are bounded as well
                 loads += 1;
                 let n = Self::node_from_trie(trie, compact);
                 used = used.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
@@ -647,7 +647,7 @@ impl DiskSnap {
             let acc = match self.with_storage_root(h, acc) {
                 Ok(a) => a,
                 Err(e) => {
-                    // #1629: abort the walk and fail the answer, not a short range
+                    // abort the walk and fail the answer, not a short range
                     failed = Some(e);
                     return false;
                 }
@@ -723,7 +723,7 @@ impl DiskSnap {
             let rlp = match self.with_storage_root(h, acc) {
                 Ok(a) => a.rlp(),
                 Err(e) => {
-                    // #1629: a failed read fails the answer; no trie without the account
+                    // a failed read fails the answer; no trie without the account
                     failed = Some(e);
                     return;
                 }
@@ -771,7 +771,7 @@ impl DiskSnap {
             let (mut set, mut last, mut abort) = (Vec::new(), None, false);
             self.walk_slots(&rd, &from, |ha, hs, v| {
                 // the next account's slots: this one is whole, which needs no proof; a stop here
-                // marked as a cut gave every answer one account and its proof (#2840)
+                // marked as a cut gave every answer one account and its proof
                 if ha != *account {
                     return false;
                 }
@@ -878,7 +878,7 @@ impl DiskSnap {
         if req.root != self.root {
             // a node with trie rows holds a full state: the search below walks every account (and
             // builds storage tries) for one request, which on mainnet held the one serving task for
-            // hours while every other peer timed out (#2840); a root it does not hold is answered
+            // hours while every other peer timed out; a root it does not hold is answered
             // empty, as geth does
             if self.trie_root_matches(&self.rd()?) {
                 return Ok(out);
@@ -977,7 +977,7 @@ impl DiskSnap {
                 let rlp = match self.with_storage_root(h, acc) {
                     Ok(a) => a.rlp(),
                     Err(e) => {
-                        // #1629: a failed read fails the answer; no trie without the account
+                        // a failed read fails the answer; no trie without the account
                         failed = Some(e);
                         return;
                     }

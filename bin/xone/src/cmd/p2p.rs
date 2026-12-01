@@ -1,4 +1,4 @@
-//! `xone p2p key generate|enode` and `xone p2p bootnode` (issue #178). The work is
+//! `xone p2p key generate|enode` and `xone p2p bootnode`. The work is
 //! `xone_node::p2p`; this reads the flags and prints.
 
 use std::{net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
@@ -72,7 +72,7 @@ pub fn p2p(m: &ArgMatches) -> ExitCode {
     }
 }
 
-/// `xone p2p check` (#660): the listed peers, a network's seeds and a datadir's peer files.
+/// `xone p2p check`: the listed peers, a network's seeds and a datadir's peer files.
 fn check(s: &ArgMatches) -> Result<(), String> {
     let mut targets: Vec<String> = s
         .get_many::<String>("enode")
@@ -110,7 +110,7 @@ fn check(s: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-/// #2690 `xone p2p header|body`: one block's header or body as a named peer serves it.
+/// `xone p2p header|body`: one block's header or body as a named peer serves it.
 fn fetch(s: &ArgMatches, body: bool) -> Result<(), String> {
     use alloy_primitives::hex;
     use serde_json::json;

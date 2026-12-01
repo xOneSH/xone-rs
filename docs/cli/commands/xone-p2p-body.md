@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Dial one peer, fetch the header of the block (by number or hash), then its body (GetBlockBodies), and print the transactions, uncles and withdrawals as JSON (#2690). Exit 1 when the peer does not answer or does not have the body.
+Dial one peer, fetch the header of the block (by number or hash), then its body (GetBlockBodies), and print the transactions, uncles and withdrawals as JSON. Exit 1 when the peer does not answer or does not have the body.
 
 Usage: xone p2p body [OPTIONS] --enode <enode> <number|hash>
 

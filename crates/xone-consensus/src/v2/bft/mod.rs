@@ -1,4 +1,4 @@
-//! The active V2 protocol as a deterministic step machine (plan #1 R3.4, issue #35): votes and
+//! The active V2 protocol as a deterministic step machine (the rebuild plan R3.4): votes and
 //! timeouts in, certificates and rounds out, every signature behind the safety unit.
 //!
 //! `Bft::step(chain, durability, event) -> effects` reads the chain only through [`Chain`] and holds no
@@ -81,7 +81,7 @@ pub struct EpochFacts {
 /// Read-only chain facts. An answer that cannot be derived is an `Err`, never a guess: a driver
 /// derives the epoch of a block from its parent walk, not from a table written on import, so that a
 /// validator that joined mid-V2 or crossed the switch through sync has the same facts as one that
-/// imported every block (xOneGo #718).
+/// imported every block.
 pub trait Chain {
     /// A header the node has executed, canonical or on a side branch.
     fn header(&self, hash: &B256) -> Option<Arc<HeaderFacts>>;
@@ -165,7 +165,7 @@ pub enum Effect {
         round: u64,
         first: B256,
         second: B256,
-        /// Both signed votes, the held one first: the evidence (#2606).
+        /// Both signed votes, the held one first: the evidence.
         votes: Box<(xone_primitives::Vote, xone_primitives::Vote)>,
     },
     /// The safety unit refused to sign.

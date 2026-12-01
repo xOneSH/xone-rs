@@ -230,7 +230,7 @@ pub struct XdcPrecompiles {
     removed: std::collections::HashSet<alloy_primitives::Address>,
 }
 
-/// #484: results of the pure, input-priced precompiles, shared by every execution of the process.
+/// results of the pure, input-priced precompiles, shared by every execution of the process.
 ///
 /// Only a successful output is kept, with the regular gas it charged; the key is the fork row (so
 /// a MODEXP or BN254 repricing, or a precompile that appears or disappears at a fork, never reuses
@@ -346,7 +346,7 @@ impl XdcPrecompiles {
     ) {
         for &(from, to) in moves {
             if from == to {
-                // An override of the address without a move (#1970): the precompile stops there
+                // An override of the address without a move: the precompile stops there
                 // and the account code runs. The address stays warm: EIP-2929 warms the fork's
                 // precompile addresses, as geth's `Prepare` with `ActivePrecompiles(rules)`.
                 self.removed.insert(from);

@@ -1,10 +1,10 @@
-# Ethereum EL+CL profile (#1513): one xone execution client under --chain, one Lighthouse beacon
+# Ethereum EL+CL profile: one xone execution client under --chain, one Lighthouse beacon
 # node with checkpoint sync, and a shared JWT secret. Guide: docs/ops/ethereum.md.
 #   cp ops/compose/ethereum.env.sample ops/compose/.env && edit XONE_IMAGE, CHAIN, CHECKPOINT_URL
 #   docker compose -f ops/compose/ethereum.yml --env-file ops/compose/.env up -d
 # `down` keeps the volumes (chain data and jwt.hex). Only `down -v` deletes them.
 # Status: experimental. xone under --chain is not yet qualified for production on any Ethereum
-# network (#1464); use it for testing, and pin both images by digest before you depend on them.
+# network; use it for testing, and pin both images by digest before you depend on them.
 services:
   # Writes a 32-byte hex JWT secret once; both clients read the same file (execution-apis
   # authentication.md). An existing non-empty secret is kept.
@@ -12,11 +12,11 @@ services:
     image: ${INIT_IMAGE:-busybox:1.36}
     restart: "no"
     # Runs as root once: a new named volume is root-owned. The secret is then handed to the xone
-    # image user (uid 10001) and is not world-readable.
+    # image user (uid 10001) as mode 0400 (owner-read, not group- or world-readable).
     command:
       - sh
       - -c
-      - test -s /jwt/jwt.hex || (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /jwt/jwt.hex); chown 10001:10001 /jwt/jwt.hex && chmod 0440 /jwt/jwt.hex
+      - test -s /jwt/jwt.hex || (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /jwt/jwt.hex); chown 10001:10001 /jwt/jwt.hex && chmod 0400 /jwt/jwt.hex
     volumes:
       - jwt:/jwt
 
@@ -69,7 +69,7 @@ services:
         condition: service_completed_successfully
       xone:
         condition: service_started
-    # The image's default user: it owns its data volume and, as root, reads the 0440 secret.
+    # The image's default user: it owns its data volume and, as root, reads the 0400 secret.
     command:
       - lighthouse
       - bn

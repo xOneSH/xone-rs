@@ -1,4 +1,4 @@
-//! `xone upgrade prepare|status|rollback|run` (#2313 / GAP-0463):
+//! `xone upgrade prepare|status|rollback|run`:
 //! verify and stage an upgrade binary for a target block height, switch at `--halt.block`
 //! when the running node exits cleanly (0), and support rollback without lowering `xone/safety/`.
 
@@ -147,7 +147,7 @@ fn verify_gpg(sig: &Path, target: &Path, keyring: Option<&Path>) -> Result<(), S
         cmd.arg("--homedir").arg(&dir);
         temp_home = Some(dir);
     }
-    // SEC-1331: the status lines say which key signed and how far it is trusted; the exit status
+    // the status lines say which key signed and how far it is trusted; the exit status
     // alone accepts a good signature from any key in the keyring
     let out = cmd
         .arg("--no-auto-key-retrieve")
@@ -172,7 +172,7 @@ fn verify_gpg(sig: &Path, target: &Path, keyring: Option<&Path>) -> Result<(), S
     gpg_status_ok(&String::from_utf8_lossy(&out.stdout), keyring.is_none())
 }
 
-/// SEC-1331: a gpg `--status-fd` report accepts the release only with a `VALIDSIG` and no bad,
+/// a gpg `--status-fd` report accepts the release only with a `VALIDSIG` and no bad,
 /// expired or revoked signature. With the operator's own keyring (`need_trust`) the signing key
 /// must also be fully or ultimately trusted there; with `--keyring` the isolated keyring holds only
 /// the keys given.
@@ -333,7 +333,7 @@ fn cmd_prepare(s: &ArgMatches) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .join(&datadir)
     };
-    // SEC-1331: the copy that is staged is the file that is hashed and verified
+    // the copy that is staged is the file that is hashed and verified
     let stage_dir = upgrades_dir(&abs_datadir).join(&name);
     fs::create_dir_all(&stage_dir).map_err(|e| format!("{}: {e}", stage_dir.display()))?;
     let tmp_bin = stage_dir.join(format!("xone.tmp.{}", std::process::id()));
@@ -671,7 +671,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// SEC-1331: only a VALIDSIG passes, and without --keyring only from a trusted key.
+    /// only a VALIDSIG passes, and without --keyring only from a trusted key.
     #[test]
     fn audit_sec1331_gpg_status_needs_a_valid_trusted_signature() {
         let good = "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG AA Rel\n[GNUPG:] VALIDSIG F1 2026-11-28 0 4 0 22 8 00 F1\n";
@@ -691,7 +691,7 @@ mod tests {
         assert!(gpg_status_ok("", false).is_err());
     }
 
-    /// SEC-1331 with a real gpg (skipped when gpg is not installed): a key outside --keyring is
+    /// The VALIDSIG rule with a real gpg (skipped when gpg is not installed): a key outside --keyring is
     /// refused, the key in it is accepted, and the staged copy has the verified digest.
     #[test]
     fn audit_sec1331_keyring_signatures_with_gpg() {

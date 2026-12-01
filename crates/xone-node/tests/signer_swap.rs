@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2300 (GAP-0444): runtime validator identity switch (`xone_setSigner`, `xone_clearSigner`)
+//! runtime validator identity switch (`xone_setSigner`, `xone_clearSigner`)
 //! over local IPC without restarting the node, enforcing HTTP/WS refusal, mainnet refusal,
 //! quiet-window safety fencing, audit logging (`signer-swaps.log`), and two-node failover with
 //! zero double signatures.
@@ -214,7 +214,7 @@ fn runtime_signer_swap_from_standby_and_back_with_audit_log() {
     assert_eq!(log[1].to, None);
     assert_eq!(log[1].reason, "xone_clearSigner");
 
-    // 6. #2853: a planned handover loads the key with no wait (the answer says 0 s, not the 2 s default).
+    // 6. A planned handover loads the key with no wait (the answer says 0 s, not the 2 s default).
     let ho = ipc_rpc(
         &ipc,
         "xone_setSigner",

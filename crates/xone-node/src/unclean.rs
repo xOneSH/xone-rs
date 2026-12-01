@@ -1,4 +1,4 @@
-//! Unclean-shutdown record (#2695), as geth's `rawdb.PushUncleanShutdownMarker` /
+//! Unclean-shutdown record, as geth's `rawdb.PushUncleanShutdownMarker` /
 //! `PopUncleanShutdownMarker` and its "Unclean shutdown detected" warning: each start pushes its
 //! boot time to `<datadir>/unclean-shutdowns.json` (the last 10 kept) and a clean stop pops it.
 //! Entries left from earlier runs are crashes, OOM kills or `kill -9`; they are logged at start

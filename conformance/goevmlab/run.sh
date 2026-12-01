@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Differential EVM fuzzing of xone against geth (and any other client given) with goevmlab (#2666).
+# Differential EVM fuzzing of xone against geth (and any other client given) with goevmlab.
 # Usage: conformance/goevmlab/run.sh <xone-binary> [minutes]
 # Builds goevmlab and geth's `evm` at the pins below, then runs generic-fuzzer until a mismatch or
 # the time limit. xone joins through goevmlab's revme driver (a wrapper maps its arguments to

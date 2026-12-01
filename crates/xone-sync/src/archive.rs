@@ -153,7 +153,7 @@ pub fn create_block_file_as(path: &Path, gzip: bool) -> io::Result<BlockWriter> 
     Ok(block_writer(File::create(path)?, gzip))
 }
 
-/// [`create_block_file_as`] for a file that must not exist yet (GAP-1335): the open fails on any
+/// [`create_block_file_as`] for a file that must not exist yet: the open fails on any
 /// file or link already at `path`, so the export never writes through a link it did not make.
 pub fn create_new_block_file_as(path: &Path, gzip: bool) -> io::Result<BlockWriter> {
     let f = std::fs::OpenOptions::new()

@@ -1,4 +1,4 @@
-//! `xone doctor` (#475): read-only checks of the host limits a long sync runs into, before it
+//! `xone doctor`: read-only checks of the host limits a long sync runs into, before it
 //! starts. Descriptor limit, address-space limit against the MDBX map, `vm.max_map_count`, the
 //! cgroup memory budget, the datadir's disk headroom and the system clock's synchronisation.
 //!
@@ -18,7 +18,7 @@ pub const NOFILE_RECOMMENDED: u64 = 65_536;
 /// Spare descriptors for the journal, checkpoint, log, metrics and config files, DNS and discovery.
 pub const NOFILE_MARGIN: u64 = 256;
 
-/// Descriptors the configuration can hold open at once (#2681): peers, segment readers, the
+/// Descriptors the configuration can hold open at once: peers, segment readers, the
 /// HTTP and WS connection caps and a fixed margin.
 pub fn nofile_need(cfg: &Config) -> u64 {
     u64::from(cfg.p2p.max_peers)
@@ -44,7 +44,7 @@ fn raise_with(
     (to > from && set(to)).then_some((from, to))
 }
 
-/// Raise the soft `RLIMIT_NOFILE` to the hard limit, as geth's fdlimit.Raise and reth do (#2681);
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit, as geth's fdlimit.Raise and reth do;
 /// returns (from, to) when it changed. No-op off Unix.
 pub fn raise_nofile() -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -84,7 +84,7 @@ pub const CGROUP_MEMORY_MIN: u64 = 2 << 30;
 pub const CGROUP_MEMORY_RECOMMENDED: u64 = 8 << 30;
 
 /// Clock offset (seconds) above which a warning is given, and above which the check fails: XDPoS
-/// refuses blocks from the future and a validator's late seal misses its turn (#643).
+/// refuses blocks from the future and a validator's late seal misses its turn.
 pub const CLOCK_WARN_S: f64 = 0.1;
 pub const CLOCK_FAIL_S: f64 = 1.0;
 
@@ -132,7 +132,7 @@ pub fn host_clock() -> Clock {
     c
 }
 
-/// The clock finding (#643): reported before a sync or a signer starts, never corrected here.
+/// The clock finding: reported before a sync or a signer starts, never corrected here.
 pub fn clock_finding(c: &Clock) -> Finding {
     let src = c
         .source
@@ -170,7 +170,7 @@ pub fn clock_finding(c: &Clock) -> Finding {
     }
 }
 
-/// Distributions the release is qualified on (#678): the binary needs glibc 2.34 or newer, the
+/// Distributions the release is qualified on: the binary needs glibc 2.34 or newer, the
 /// packages are tested on Debian 12, Ubuntu 22.04/24.04 and Rocky Linux 9 (ci/test-packaging.sh).
 const SUPPORTED_OS: &[(&str, u32)] = &[
     ("debian", 12),
@@ -186,7 +186,7 @@ fn os_release_field(text: &str, key: &str) -> Option<String> {
         .map(|v| v.trim().trim_matches('"').to_owned())
 }
 
-/// The operating system against the supported list (#678): unsupported is a warning, not a stop.
+/// The operating system against the supported list: unsupported is a warning, not a stop.
 pub fn os_finding(root: &Path) -> Finding {
     let Some(text) = read(&root.join("etc/os-release")) else {
         return unknown("os", "/etc/os-release is not readable");
@@ -210,7 +210,7 @@ pub fn os_finding(root: &Path) -> Finding {
     }
 }
 
-/// A pending reboot, told apart from pending package updates (#678). Only reads the files the
+/// A pending reboot, told apart from pending package updates. Only reads the files the
 /// package managers leave; never restarts anything.
 pub fn reboot_finding(root: &Path) -> Finding {
     let updates = read(&root.join("var/lib/update-notifier/updates-available"))
@@ -276,10 +276,10 @@ pub struct Host {
     pub cgroup_root: PathBuf,
     /// `(total, free)` bytes of the filesystem holding a path.
     pub space: fn(&Path) -> std::io::Result<(u64, u64)>,
-    /// The time service state (#643).
+    /// The time service state.
     pub clock: fn() -> Clock,
-    /// Filesystem root for `etc/os-release`, `run/reboot-required` and the update notifier
-    /// (#678); `/` on the real host.
+    /// Filesystem root for `etc/os-release`, `run/reboot-required` and the update notifier;
+    /// `/` on the real host.
     pub root: PathBuf,
 }
 
@@ -398,7 +398,7 @@ impl Source {
 }
 
 /// The first numeric limit in `file` from `rel` up to `base` (a parent slice may hold it while
-/// the leaf says `max`); values from 2^62 up are the kernel's "no limit" (#2683).
+/// the leaf says `max`); values from 2^62 up are the kernel's "no limit".
 fn limit_up(base: &Path, rel: &str, file: &str) -> Option<u64> {
     let mut cur = Some(Path::new(rel.trim().trim_start_matches('/')));
     while let Some(r) = cur {
@@ -412,7 +412,7 @@ fn limit_up(base: &Path, rel: &str, file: &str) -> Option<u64> {
     None
 }
 
-/// The effective memory limit in bytes and where it came from (#2683, geth `memlimit`): cgroup v2
+/// The effective memory limit in bytes and where it came from (geth `memlimit`): cgroup v2
 /// `memory.max`, then cgroup v1 `memory.limit_in_bytes`, each walked up to the root, then
 /// `MemTotal`. `/proc/meminfo` is read next to `proc_self`. Other OSes: `None`, as before.
 pub fn effective_memory_limit(host: &Host) -> Option<(u64, Source)> {
@@ -695,7 +695,7 @@ mod cache_default_tests {
 mod clock_tests {
     use super::*;
 
-    /// #643: unsynchronised and far-off clocks are reported; a healthy one is ok; nothing known
+    /// unsynchronised and far-off clocks are reported; a healthy one is ok; nothing known
     /// is unknown, not guessed.
     #[test]
     fn clock_states() {

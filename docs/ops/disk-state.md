@@ -3,7 +3,7 @@
 By default xone keeps the head state in memory: every row of `HashedAccounts` and
 `HashedStorages` is loaded into a `MemFlat` at start, and every trie node is in memory. That is
 fine for net2040 and too much for Apothem (327,356 accounts, about 158 M slots: over 40 GB).
-`--state.disk` is the first of three steps to bound that (plan: issue #145).
+`--state.disk` is the first of three steps to bound that (plan: the disk-backed state issue).
 
 ## Default
 
@@ -34,7 +34,7 @@ unless asked.
 load the whole state into memory to answer snap/1. `xone snapshot export` streams the
 tables (or the retained changeset window) with bounded pages, checks the pivot root
 without building a `MemFlat`, and writes hashed account and slot rows when a preimage
-is missing (#517).
+is missing.
 
 ## Part 2: trie nodes on disk
 
@@ -105,7 +105,7 @@ With `--syncmode snap --state.disk` the download holds no state in memory.
   several requests resumed from the tables (no finished range asked for again), a pivot that moves.
   `state_root_sorted` and `storage_root_sorted` equal `root_of_sorted_rows` and the row roots.
 
-## Growing the datadir volume (#746)
+## Growing the datadir volume
 
 `ops/xone-storage-grow.sh /data/xone --add 100G` plans growing an ext4 or xfs filesystem on one
 LVM logical volume. It prints the exact device (LV path, mapper path, LV UUID), the volume-group
@@ -116,8 +116,8 @@ it never formats or shrinks. Growing online changes no file in the datadir, so c
 identity stay the same.
 
 
-## Frozen history chunks (#194)
+## Frozen history chunks
 
-Closed XSEG chunks below the committed floor may be rewritten as zstd-compressed version-2 files (ADR-005 section 6.5). Readers accept v1 and v2 side by side. `xone db compact-history` freezes a stopped datadir. Size comparisons against a live network belong with #149.
+Closed XSEG chunks below the committed floor may be rewritten as zstd-compressed version-2 files (ADR-005 section 6.5). Readers accept v1 and v2 side by side. `xone db compact-history` freezes a stopped datadir. Size comparisons against a live network belong with the Apothem datadir size issue.
 
-`--chain mainnet --syncmode snap` with `--state.disk=false` is refused at config check (#1496): the mainnet state does not fit in memory.
+`--chain mainnet --syncmode snap` with `--state.disk=false` is refused at config check: the mainnet state does not fit in memory.

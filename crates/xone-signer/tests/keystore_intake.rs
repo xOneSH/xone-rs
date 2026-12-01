@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #61: the hostile keystore-v3 matrix of the issue's acceptance rows, in its own test binary so the
+//! the hostile keystore-v3 matrix of the issue's acceptance rows, in its own test binary so the
 //! process memory high-water mark measures this intake only. Every key and password is generated.
 //! The fuzz target over the same boundary is `fuzz/fuzz_targets/keystore_decrypt.rs`.
 

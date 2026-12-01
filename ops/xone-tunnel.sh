@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-tunnel.sh (#649): reach a remote node's private RPC through SSH, without exposing it.
+# xone-tunnel.sh: reach a remote node's private RPC through SSH, without exposing it.
 #
 #   ops/xone-tunnel.sh open user@host [--remote-port 8545] [--local-port 8545]
 #   ops/xone-tunnel.sh list

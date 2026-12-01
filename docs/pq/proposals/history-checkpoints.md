@@ -1,8 +1,8 @@
 # Proposal B2: history and checkpoint authentication for fresh bootstrap and light clients
 
-Issue #20 (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
+The PQ transport, history, bridges and release research issue, track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
 
 ## 1. Problem
 
@@ -14,7 +14,7 @@ A fresh node trusts something to find the chain. Today that something is classic
 | geth-XDC QC-verified pivot | The candidate's three children carry QCs verified against the epoch-switch list fetched **from the serving peer**; the code says the peer is the trust root | `spec/bootstrap-anchor.md`, `engine_v2/snap_pivot.go:218-258` |
 | xOne anchor | An RLP manifest binding `chain_id`, `genesis_hash`, checkpoint `(number, hash)`, `state_root`, validators and a proof of headers whose QCs verify against that validator list; freshness by `created_at` and `max_age`; **one 32-byte pin must come from outside the manifest** | `spec/bootstrap-anchor.md`, `xone_sync::bootstrap::verify_anchor` |
 
-The anchor proof is made of ECDSA signatures (T09-T15): votes and QCs of the validators. After a quantum computer exists, the keys of validators who have ever signed are recoverable from public data. An attacker can then build a **long-range history**: an alternative chain, or a forged anchor, whose certificates verify against an old validator list. A signature change in the future does not make old signatures unforgeable (issue #20, Why). The spec already says "a stale set is the usual way a long-range history is made to look signed" and bounds it with freshness.
+The anchor proof is made of ECDSA signatures (T09-T15): votes and QCs of the validators. After a quantum computer exists, the keys of validators who have ever signed are recoverable from public data. An attacker can then build a **long-range history**: an alternative chain, or a forged anchor, whose certificates verify against an old validator list. A signature change in the future does not make old signatures unforgeable (Why). The spec already says "a stale set is the usual way a long-range history is made to look signed" and bounds it with freshness.
 
 ## 2. Assumptions
 

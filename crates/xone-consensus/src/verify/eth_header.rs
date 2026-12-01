@@ -22,7 +22,7 @@ const MAX_EXTRA_DATA: usize = 32;
 /// geth `params.MaxGasLimit`: `0x7fffffffffffffff`.
 const MAX_GAS_LIMIT: u64 = 0x7fff_ffff_ffff_ffff;
 
-/// The optional header fields each fork adds (#2668): `withdrawalsRoot` from Shanghai,
+/// The optional header fields each fork adds: `withdrawalsRoot` from Shanghai,
 /// `parentBeaconBlockRoot` from Cancun and `requestsHash` from Prague; a header has a field
 /// exactly when its fork is active (geth `verifyHeader`, execution-specs `Header` per fork).
 fn fork_fields(spec: &ChainSpec, h: &Header) -> Result<(), HeaderError> {
@@ -113,7 +113,7 @@ fn gas_and_base_fee(h: &Header, parent: &Header, london: bool) -> Result<(), Hea
     if h.gas_limit > MAX_GAS_LIMIT {
         return Err(HeaderError::GasLimitAboveMax(h.gas_limit));
     }
-    // #2668: the limit's own bounds come before the gas used against it; both refuse the block
+    // the limit's own bounds come before the gas used against it; both refuse the block
     if h.gas_limit < super::header::MIN_GAS_LIMIT {
         return Err(HeaderError::GasLimitTooLow(h.gas_limit));
     }
@@ -247,7 +247,7 @@ pub fn validate_pre_merge(
 }
 
 /// geth `misc.VerifyDAOHeaderExtraData`: the fork block and the 9 after it carry `dao-hard-fork`
-/// on a pro-fork chain and must not on a no-fork chain (#2893).
+/// on a pro-fork chain and must not on a no-fork chain.
 fn dao_extra(spec: &ChainSpec, h: &Header) -> Result<(), HeaderError> {
     use xone_chainspec::dao::{DAO_EXTRA, DAO_EXTRA_RANGE};
     let Some((fork, support)) = spec.dao_fork() else {
@@ -473,7 +473,7 @@ mod tests {
         );
     }
 
-    /// #2668: GasLimitHigherThan2p63m1, GasLimitIsZero and bcMergeToShanghai/shanghaiBeforeTransition.
+    /// GasLimitHigherThan2p63m1, GasLimitIsZero and bcMergeToShanghai/shanghaiBeforeTransition.
     #[test]
     fn gas_limit_cap_and_fork_fields() {
         assert_eq!(

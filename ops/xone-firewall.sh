@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-firewall.sh (#647): print a reviewable firewall plan for an xone follower. Prints only;
+# xone-firewall.sh: print a reviewable firewall plan for an xone follower. Prints only;
 # nothing is applied. Review it, then run the printed commands yourself.
 #
 #   ops/xone-firewall.sh                      # stock ports, ufw commands

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the host for what a source build of xone needs (issue #631). Check-only by default: it changes nothing.
+# Check the host for what a source build of xone needs. Check-only by default: it changes nothing.
 #   ops/check-build-deps.sh            print what is present and what is missing, with the exact install command
 #   ops/check-build-deps.sh --install  run that command (Debian or Ubuntu, as root); it asks first unless --yes is also given
 # Needs: a C compiler and make (libmdbx), clang and libclang (bindgen), git, python3, and rustup with the toolchain

@@ -1,4 +1,4 @@
-//! eth/68+ `NewPooledTransactionHashes` and eth/72 `GetCells` / `Cells` (#1398).
+//! eth/68+ `NewPooledTransactionHashes` and eth/72 `GetCells` / `Cells`.
 
 use alloy_primitives::{Bytes, B256};
 use alloy_rlp::{Decodable, Encodable, Header};

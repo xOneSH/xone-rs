@@ -1,6 +1,6 @@
 # Continuous fuzzing
 
-GAP-1261 (#2970). The cargo-fuzz targets in `fuzz/` (22 targets: P2P decoders, NAT gateway replies, the asmap file, snap messages, RPC params, keystore unlock, MDBX codecs, Engine payloads, consensus headers and certificates) are built for OSS-Fuzz, or ClusterFuzzLite as the fallback, by one script.
+The cargo-fuzz targets in `fuzz/` (22 targets: P2P decoders, NAT gateway replies, the asmap file, snap messages, RPC params, keystore unlock, MDBX codecs, Engine payloads, consensus headers and certificates) are built for OSS-Fuzz, or ClusterFuzzLite as the fallback, by one script.
 
 | Path | Use |
 |---|---|
@@ -8,7 +8,7 @@ GAP-1261 (#2970). The cargo-fuzz targets in `fuzz/` (22 targets: P2P decoders, N
 | `fuzz/oss-fuzz/project.yaml`, `Dockerfile` | The `projects/xoners/` files for google/oss-fuzz |
 | `.clusterfuzzlite/` | The same build from the checkout itself (batch fuzzing on a self-hosted runner) |
 
-Submitting `projects/xoners/` to google/oss-fuzz needs a public repository and a primary contact; both are owner actions (#2936).
+Submitting `projects/xoners/` to google/oss-fuzz needs a public repository and a primary contact; both are owner actions.
 
 ## Run the build locally
 

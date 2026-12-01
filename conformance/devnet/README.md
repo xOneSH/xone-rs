@@ -1,4 +1,4 @@
-# #1494 local devnet (Prague at genesis, 127.0.0.1 only)
+# Local devnet for the CL-grade payload builder (Prague at genesis, 127.0.0.1 only)
 
 xOneRS, geth 1.17.10 and Lighthouse v8.3.3 on one throwaway chain (chain id 3151908, 6 s slots,
 mainnet preset, N interop validators). Nothing here starts a daemon; `run.sh` only prints commands.

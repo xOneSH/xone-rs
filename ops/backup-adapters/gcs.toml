@@ -1,4 +1,4 @@
-# xone db backup/restore adapter (#2301): Google Cloud Storage, with gsutil.
+# xone db backup/restore adapter: Google Cloud Storage, with gsutil.
 put  = 'gsutil -q cp "$FILE" "gs://BUCKET/xone/$NAME"'
 get  = 'gsutil -q cp "gs://BUCKET/xone/$NAME" "$FILE"'
 list = 'gsutil ls gs://BUCKET/xone/parts/'

@@ -49,7 +49,7 @@ impl Cost {
 }
 
 /// Methods the consensus client and sync probes use. They must not wait behind a long `eth_*`
-/// or import job on the shared `spawn_blocking` pool (#2397).
+/// or import job on the shared `spawn_blocking` pool.
 pub(crate) fn is_live_method(method: &str) -> bool {
     method.starts_with("engine_")
         || matches!(
@@ -67,7 +67,7 @@ fn all_live(methods: &[&str]) -> bool {
 }
 
 /// Methods that read only the head snapshot or a constant: answered on the transport task, with
-/// no worker-pool hop (#3026: the two cross-thread wake-ups cost more than the call).
+/// no worker-pool hop (the two cross-thread wake-ups cost more than the call).
 fn is_inline_method(method: &str) -> bool {
     matches!(
         method,
@@ -75,8 +75,8 @@ fn is_inline_method(method: &str) -> bool {
     )
 }
 
-/// A bounded worker pool: a full queue is refused, never grown (#2450). The queue is a lock-free
-/// MPMC channel, so idle workers do not contend on one receiver lock (#3026).
+/// A bounded worker pool: a full queue is refused, never grown. The queue is a lock-free
+/// MPMC channel, so idle workers do not contend on one receiver lock.
 struct LiveRpcPool {
     tx: crossbeam_channel::Sender<Box<dyn FnOnce() + Send>>,
 }
@@ -138,13 +138,13 @@ pub struct Ctx<'a> {
     /// The transport's event hub and polling filters (`filters.rs`).
     pub hub: &'a Hub,
     pub filters: &'a crate::filters::Filters,
-    /// The last tip suggestion and the head it was sampled at (#494).
+    /// The last tip suggestion and the head it was sampled at.
     pub tip_cache: &'a std::sync::Mutex<Option<(alloy_primitives::B256, alloy_primitives::U256)>>,
-    /// Decoded receipts by block hash (#488).
+    /// Decoded receipts by block hash.
     pub receipt_cache: &'a Mutex<crate::receipt_cache::ReceiptCache>,
-    /// `eth_feeHistory` rows by block hash (#788).
+    /// `eth_feeHistory` rows by block hash.
     pub fee_cache: &'a Mutex<crate::fee_cache::FeeCache>,
-    /// Complete JSON for the `result` field, written by a streaming handler (#496, #501).
+    /// Complete JSON for the `result` field, written by a streaming handler.
     /// When set, the transport emits these bytes instead of serializing the returned Value.
     pub raw_result: &'a Mutex<Option<Vec<u8>>>,
     /// Listener transport (`http`, `ws`, `ipc`, or `rpc`).
@@ -226,7 +226,7 @@ impl Registry {
     }
 }
 
-/// #2316: whether a request that took `took` is logged under `--rpc.slow`.
+/// whether a request that took `took` is logged under `--rpc.slow`.
 pub fn slow_request(threshold: Option<Duration>, took: Duration) -> bool {
     threshold.is_some_and(|t| took >= t)
 }
@@ -260,13 +260,13 @@ pub struct Limits {
     /// Requests of one transport that wait inside `eth_sendRawTransactionSync` at once; the next
     /// is `-32005`.
     pub tx_sync_waiters: usize,
-    /// Interval at which the server pings a WebSocket client (#502; geth `wsPingInterval`).
+    /// Interval at which the server pings a WebSocket client (geth `wsPingInterval`).
     pub ws_ping_interval: Duration,
     /// Time a WebSocket Ping may wait for its Pong before the connection is closed.
     pub ws_pong_timeout: Duration,
-    /// Negotiate RFC 7692 permessage-deflate on WebSocket upgrades (`--ws.compression`, #2317).
+    /// Negotiate RFC 7692 permessage-deflate on WebSocket upgrades (`--ws.compression`).
     pub ws_compression: bool,
-    /// Subscriptions one WebSocket or IPC connection may hold (#267).
+    /// Subscriptions one WebSocket or IPC connection may hold.
     pub subs_per_conn: usize,
     /// Subscriptions all connections together may hold.
     pub subs_total: usize,
@@ -275,15 +275,17 @@ pub struct Limits {
     pub body_bytes: usize,
     pub batch_items: usize,
     pub response_bytes: usize,
-    /// Read-only members of one batch that run at once (#493); 1 runs a batch in order, as before.
+    /// Read-only members of one batch that run at once; 1 runs a batch in order, as before.
     pub batch_parallel: usize,
     /// Bytes the decoded-receipt cache may hold (`receipt_cache::cache_bytes_for` of `--cache`).
     pub receipt_cache_bytes: usize,
-    /// #2303 `--rpc.historical`: below-floor reads go to an archive endpoint.
+    /// `--rpc.historical`: below-floor reads go to an archive endpoint.
     pub historical: crate::historical::Historical,
-    /// #2306 `--rpc.txforward`: accepted raw transactions also go to a trusted upstream.
+    /// `--builder.disallow`: addresses `flashbots_validateBuilderSubmissionV3` to `V5` refuse.
+    pub builder_disallow: std::collections::HashSet<alloy_primitives::Address>,
+    /// `--rpc.txforward`: accepted raw transactions also go to a trusted upstream.
     pub txforward: crate::txforward::TxForward,
-    /// #2333 `--rpc.txforward.local`: false with a forwarder is forward-only.
+    /// `--rpc.txforward.local`: false with a forwarder is forward-only.
     pub txforward_local: bool,
     /// Concurrency per class C0..C3 (C0 is bounded by the transport's own in-flight limit).
     pub class_concurrency: [usize; 4],
@@ -301,10 +303,12 @@ pub struct Limits {
     /// Admit legacy transactions signed without a chain ID (not EIP-155 replay protected) through
     /// `eth_sendRawTransaction` (geth `--rpc.allow-unprotected-txs`); refused by default.
     pub allow_unprotected_txs: bool,
+    /// Write addresses in public RPC results as `xdc...` (geth-XDC `--enable-xdc-prefix`).
+    pub xdc_prefix: bool,
     /// Deadline of a message holding `eth_call` (geth `--rpc.evmtimeout`); zero keeps the class
     /// deadline.
     pub evm_timeout: Duration,
-    /// #2316 `--rpc.slow`: requests at least this long are logged; None is off.
+    /// `--rpc.slow`: requests at least this long are logged; None is off.
     pub slow: Option<Duration>,
     /// HTTP: time to receive a request head. hyper starts this timer when it waits for the next
     /// request, so it also bounds an idle keep-alive connection (geth `ReadHeaderTimeout`).
@@ -313,7 +317,7 @@ pub struct Limits {
     pub http_body_timeout: Duration,
     /// HTTP: longest time a response write may make no progress (geth `WriteTimeout`).
     pub http_write_timeout: Duration,
-    /// Fee oracle behind `eth_gasPrice` and `eth_maxPriorityFeePerGas` (geth `--gpo.*`, #2296).
+    /// Fee oracle behind `eth_gasPrice` and `eth_maxPriorityFeePerGas` (geth `--gpo.*`).
     pub gpo: GasOracle,
 }
 
@@ -368,6 +372,7 @@ impl Default for Limits {
             batch_parallel: 4,
             receipt_cache_bytes: crate::receipt_cache::CACHE_BYTES,
             historical: crate::historical::Historical(None),
+            builder_disallow: Default::default(),
             txforward: crate::txforward::TxForward(None),
             txforward_local: true,
             class_concurrency: [usize::MAX >> 4, 32, 8, 2],
@@ -384,6 +389,7 @@ impl Default for Limits {
             call_gas_cap: 50_000_000,
             tx_fee_cap: 1.0,
             allow_unprotected_txs: false,
+            xdc_prefix: false,
             evm_timeout: Duration::from_secs(5),
             slow: None,
             http_header_timeout: Duration::from_secs(30),
@@ -416,7 +422,7 @@ impl Bucket {
         }
     }
     /// `Ok` and the cost is taken, or `Err(seconds)` until the bucket holds `cost`. A cost above
-    /// the burst needs a full bucket and empties it (#1596), so a batch that costs more than
+    /// the burst needs a full bucket and empties it, so a batch that costs more than
     /// `bucket_burst` is admitted after the Retry-After instead of never.
     pub fn take(&mut self, now_ms: u64, cost: u64) -> Result<(), u64> {
         let dt = now_ms.saturating_sub(self.last_ms);
@@ -439,7 +445,7 @@ impl Bucket {
 mod bucket_burst_tests {
     use super::Bucket;
 
-    /// #1596: a cost above the burst waits for a full bucket, then is admitted and empties it.
+    /// a cost above the burst waits for a full bucket, then is admitted and empties it.
     #[test]
     fn a_cost_above_the_burst_is_admitted_from_a_full_bucket() {
         let mut b = Bucket::new(400, 200, 0);
@@ -456,7 +462,7 @@ pub struct Conn {
     pub bucket: Mutex<Bucket>,
     pub in_flight: Arc<Semaphore>,
     pub id: u64,
-    /// Authenticated principal of this connection or request (#541).
+    /// Authenticated principal of this connection or request.
     pub principal: Mutex<Option<crate::policy::Principal>>,
 }
 
@@ -481,20 +487,20 @@ pub struct Rpc {
     pub(crate) receipt_cache: Mutex<crate::receipt_cache::ReceiptCache>,
     pub(crate) fee_cache: Mutex<crate::fee_cache::FeeCache>,
     class_sem: [Arc<Semaphore>; 4],
-    /// `engine_*` lane, apart from the public probes (#2450).
+    /// `engine_*` lane, apart from the public probes.
     engine_pool: Option<LiveRpcPool>,
     /// Public live probes (`eth_syncing`, `eth_blockNumber`, ...).
     live_pool: Option<LiveRpcPool>,
     pub(crate) global_bucket: Mutex<Bucket>,
     /// Set by the node's watchdog: C2 and C3 answer `-32005 "node busy"` (ADR-007 section 3, rule 6).
     pub shed: AtomicBool,
-    /// `--rpc.record` (issue #197): every dispatched request, minus the denied methods.
+    /// `--rpc.record`: every dispatched request, minus the denied methods.
     pub recorder: Option<Arc<crate::record::Recorder>>,
-    /// `--graphql`: serve EIP-1767 at `/graphql` on this HTTP transport (#172).
+    /// `--graphql`: serve EIP-1767 at `/graphql` on this HTTP transport.
     pub graphql: bool,
     /// The transport name written by the recorder (`http`, `ws`, `ipc`).
     pub transport: &'static str,
-    /// Per-method calls and latency (#473); the node shares one across its transports.
+    /// Per-method calls and latency; the node shares one across its transports.
     pub methods: Arc<crate::method_stats::MethodStats>,
     start: Instant,
     next_conn: Mutex<u64>,
@@ -549,6 +555,7 @@ impl Rpc {
             &mut reg,
             &["eth", "net", "web3", "txpool", "admin", "debug", "xdpos"].map(String::from),
         );
+        let hub = Arc::new(Hub::with_xdc_prefix(limits.xdc_prefix));
         let sem = |i: usize| {
             Arc::new(Semaphore::new(
                 limits.class_concurrency[i].min(Semaphore::MAX_PERMITS),
@@ -563,7 +570,7 @@ impl Rpc {
             global_bucket: Mutex::new(Bucket::new(limits.bucket_burst, limits.bucket_per_sec, 0)),
             limits,
             policy: Default::default(),
-            hub: Arc::default(),
+            hub,
             filters: Default::default(),
             tip_cache: Default::default(),
             receipt_cache: Default::default(),
@@ -604,7 +611,7 @@ impl Rpc {
         if method == "eth_call" && !self.limits.evm_timeout.is_zero() {
             self.limits.evm_timeout
         } else if method == "eth_sendRawTransactionSync" {
-            // the wait has its own bound and answers error 4 at it (#173)
+            // the wait has its own bound and answers error 4 at it
             self.limits.tx_sync_max_timeout + Duration::from_secs(1)
         } else {
             self.limits.deadline[cost.index()]
@@ -744,6 +751,24 @@ impl Rpc {
         let bytes = raw
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.limits.xdc_prefix && crate::json::xdc_prefix_applies(method) {
+            return match bytes {
+                Some(b) => {
+                    let out = serde_json::from_slice::<Value>(&b).ok().and_then(|mut v| {
+                        crate::json::xdc_prefix_result(method, &mut v);
+                        serde_json::to_vec(&v).ok()
+                    });
+                    (r, Some(out.unwrap_or(b)))
+                }
+                None => (
+                    r.map(|mut v| {
+                        crate::json::xdc_prefix_result(method, &mut v);
+                        v
+                    }),
+                    None,
+                ),
+            };
+        }
         (r, bytes)
     }
 
@@ -799,7 +824,7 @@ impl Rpc {
     }
 
     /// [`Self::handle_value`] with `allow[c]`, the members of class `c` that may run at once in a
-    /// parallel batch run: the class permits the message holds (#2552). C0 is not bounded.
+    /// parallel batch run: the class permits the message holds. C0 is not bounded.
     fn handle_value_with(
         &self,
         v: &Value,
@@ -821,7 +846,7 @@ impl Rpc {
                 // Cancellation (deadline or dropped request) is checked between members, so a
                 // timed-out batch stops starting new work.
                 //
-                // #458: the encoded size of the answers is counted as they are made. Once it
+                // the encoded size of the answers is counted as they are made. Once it
                 // passes `response_bytes`, that member and every later one get "response too
                 // large" under their own ids instead of running, so the batch never builds (or
                 // serializes) a reply far above the cap (geth `batchResponseMaxSize`).
@@ -833,12 +858,12 @@ impl Rpc {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    // #493: a run of read-only members, at most `batch_parallel`, runs at once;
+                    // a run of read-only members, at most `batch_parallel`, runs at once;
                     // any other member (a send, a filter, a subscription, an admin call) runs
                     // alone, after everything before it and before everything after it.
                     let mut j = i + 1;
                     if par > 1 && is_read_only(&items[i]) {
-                        // #2552: a run never holds more members of a class than the message has
+                        // a run never holds more members of a class than the message has
                         // class permits for, so a batch cannot exceed the class concurrency.
                         let class = |r: &Value| {
                             self.cost_of(r.get("method").and_then(Value::as_str).unwrap_or(""))
@@ -913,12 +938,14 @@ impl Rpc {
 
     /// Encode a parsed message, keeping a streaming `result` as raw JSON.
     fn handle_raw(&self, v: &Value, cancel: &AtomicBool, allow: [usize; 4]) -> Option<Vec<u8>> {
+        // The one place every HTTP, WS and IPC reply is encoded: restore `json::bigint` numbers.
         match v {
             Value::Array(_) => self
                 .handle_value_with(v, cancel, allow)
                 .and_then(|out| serde_json::to_vec(&out).ok()),
             other => self.one_bytes(other, cancel),
         }
+        .map(crate::json::unmark)
     }
 
     /// Charges one subscription request to the connection's and the transport's token buckets
@@ -1016,7 +1043,7 @@ impl Rpc {
                 Ok(p) => permits.push(p),
                 Err(_) => return self.rejected_msg(&msg, RpcError::limit(json!(1)), Some(1)),
             }
-            // #2552: up to one more permit per extra member a parallel run could start, if free
+            // up to one more permit per extra member a parallel run could start, if free
             allow[c] = 1;
             while allow[c] < per_class[c].min(par) {
                 match sem.clone().try_acquire_owned() {

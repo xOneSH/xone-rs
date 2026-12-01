@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/xone-compare.py (issue #711): fake nodes on loopback.
+# Failing fixtures for ops/xone-compare.py: fake nodes on loopback.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail() { echo "FAIL: $*" >&2; exit 1; }

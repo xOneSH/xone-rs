@@ -14,14 +14,14 @@ use crate::secure_file::{read_secret_file, AllowInsecurePermissions, FileError};
 
 pub const NODE_KEY_FILE: &str = "nodekey";
 
-/// #1956: the versioned node-key container for a future PQ node identity, next to `nodekey`.
+/// the versioned node-key container for a future PQ node identity, next to `nodekey`.
 /// It is an `xone-pq-1` file (`docs/pq/keystore.md`), so it names its algorithm id and binds
 /// it into the MAC. Nothing in the node reads it: the devp2p identity stays the secp256k1
 /// `nodekey` above, and no PQ id is active (`AlgorithmId::from_id`).
 pub const PQ_NODE_KEY_FILE: &str = "nodekey.pq";
 
 /// Read `<datadir>/nodekey.pq` if it exists. `Ok(None)` when there is none. The file must be
-/// mode 0600 like `nodekey`. Unused until a PQ transport identity activates (#1957).
+/// mode 0600 like `nodekey`. Unused until a PQ transport identity activates.
 pub fn load_pq(
     datadir: &Path,
     password: &crate::secret::Password,

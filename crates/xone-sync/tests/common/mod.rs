@@ -210,7 +210,7 @@ impl World {
         let pre_slots = BTreeMap::from([((counter(), slot), p.flat.storage(counter(), slot))]);
         let mut flat = p.flat.clone();
         diff.apply(&mut flat).unwrap();
-        // `--state.disk` writes the trie storage root into the account row (GAP-1233).
+        // `--state.disk` writes the trie storage root into the account row.
         // The next block's VectorExecutor pre-state is read from this flat and must
         // match that row, so the accounts in the diff and the model carry the root
         // of their slots, not the empty default.

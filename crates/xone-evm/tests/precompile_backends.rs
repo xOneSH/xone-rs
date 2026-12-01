@@ -1,4 +1,4 @@
-//! #2598: 0x01 (ECRECOVER) runs on libsecp256k1 and 0x0b-0x11 (BLS12-381) on blst, through revm's
+//! 0x01 (ECRECOVER) runs on libsecp256k1 and 0x0b-0x11 (BLS12-381) on blst, through revm's
 //! `secp256k1` and `blst` features. This test proves the switch changes no consensus result:
 //!
 //! - ECRECOVER: libsecp256k1 against revm's k256 path (both compiled in) on the same inputs.

@@ -60,7 +60,7 @@ pub(crate) fn trienode(rd: &Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
     if let Some(v) = rd.get(T::TrieNodes, key).ok()? {
         return Some(v);
     }
-    // packed lookup misses: try the legacy key of the same position (#1309, #510 migration)
+    // packed lookup misses: try the legacy key of the same position (packed-path migration)
     let (prefix, nibs) = pathpack::unpack_packed(key)?;
     rd.get(T::TrieNodes, &pathpack::legacy_key(&prefix, &nibs))
         .ok()?
@@ -153,7 +153,7 @@ fn commit(env: &Env, f: &mut Flush) -> R<()> {
     Ok(())
 }
 
-/// Meta row of a trie rebuild in progress (#526): `source_root || cursor || accounts_root`.
+/// Meta row of a trie rebuild in progress: `source_root || cursor || accounts_root`.
 const REBUILD_KEY: &[u8] = b"trierebuild";
 
 fn rebuild_progress(env: &Env) -> R<Option<(B256, B256, B256)>> {
@@ -183,12 +183,12 @@ fn cancelled(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
-/// Meta: TrieNodes keys are packed nibble paths (#510). Absent: legacy one-byte-per-nibble keys.
+/// Meta: TrieNodes keys are packed nibble paths. Absent: legacy one-byte-per-nibble keys.
 const TRIEPATHS_KEY: &[u8] = b"triepaths";
 const TRIEPATHS_PACKED: u8 = 2;
 
 /// Marks every `TrieNodes` row as packed, in `tx`: for a datadir whose rows this node wrote itself in
-/// the packed layout (the snap download), so that [`migrate_packed_paths`] does not walk them (GAP-1217).
+/// the packed layout (the snap download), so that [`migrate_packed_paths`] does not walk them.
 pub fn mark_packed(tx: &Wr) -> R<()> {
     tx.put(T::Meta, TRIEPATHS_KEY, &[TRIEPATHS_PACKED])
 }
@@ -238,7 +238,7 @@ pub fn migrate_packed_paths(env: &Env) -> R<()> {
 /// Rebuilds `TrieNodes` from the flat tables behind `flat` and returns the state root. The marker is
 /// not written here: the caller checks the root against the header, then writes it.
 ///
-/// Progress is checkpointed with the source root and the last finished account (#526). A kill or
+/// Progress is checkpointed with the source root and the last finished account. A kill or
 /// cancel leaves that checkpoint; a later call with the same `source_root` continues after it, and
 /// a different source root discards the stale rows. Memory is bounded: the trie is written and
 /// pruned every [`CHUNK_ACCOUNTS`] accounts, and a storage trie every [`CHUNK_SLOTS`] slots.
@@ -262,7 +262,7 @@ pub fn workers() -> usize {
 /// ranges of about 600 accounts each on a mainnet-sized state.
 const TASK_BITS: u32 = 12;
 /// Finished tasks a worker may run ahead of the one the writer is at (memory: each holds its rows,
-/// a few MB): enough that a slow task or a slow commit does not idle the others (GAP-1220).
+/// a few MB): enough that a slow task or a slow commit does not idle the others.
 const WINDOW: usize = 128;
 
 /// One task of [`rebuild_parallel_with`]: the accounts of a key range, or one part of the storage
@@ -431,7 +431,7 @@ pub(crate) fn join_parts(
 
 /// Builds the storage tries of the accounts in `[lo, hi)`: one read transaction, the accounts and
 /// their slots scanned together in key order. An account of at most [`CHUNK_SLOTS`] slots is built
-/// in one pass ([`rowbuild`], GAP-1220); a larger one that is not built in parts by inserts, writing
+/// in one pass ([`rowbuild`]); a larger one that is not built in parts by inserts, writing
 /// its rows as it goes and pruning, so that one huge contract does not sit in memory whole.
 fn build_task(
     env: &Arc<Env>,
@@ -448,7 +448,7 @@ fn build_task(
         let ha = B256::try_from(k.as_slice()).map_err(|_| MdbxError::corrupted())?;
         let mut acc = Account::decode(&mut v.as_slice()).map_err(|_| MdbxError::corrupted())?;
         acc.storage_root = match (pre, pre.and_then(|p| p.roots.get(&ha))) {
-            // built while the slots downloaded (GAP-1225): its rows are in the table
+            // built while the slots downloaded: its rows are in the table
             (_, Some(root)) => *root,
             // the table keeps prebuilt rows: whatever else this account has there goes first
             (Some(_), None) => {
@@ -573,17 +573,17 @@ pub fn rebuild_parallel(env: &Arc<Env>, workers: usize) -> R<B256> {
     rebuild_parallel_with(env, workers, &BTreeMap::new(), None)
 }
 
-/// Storage tries built before the verify step (GAP-1225, [`super::prebuild`]): each account's
+/// Storage tries built before the verify step ([`super::prebuild`]): each account's
 /// storage root; their rows are in `TrieNodes` already.
 pub struct Prebuilt {
     pub roots: std::collections::HashMap<B256, B256>,
 }
 
 /// [`rebuild_parallel`], with the storage tries of the `large` accounts built in parts on several
-/// threads (GAP-1220): an account and the number of leading nibbles of its parts (16^n parts), each
+/// threads: an account and the number of leading nibbles of its parts (16^n parts), each
 /// the node at that position, joined by the writer. The rows are those of the whole build; parts
 /// that do not join (a position above them is not a branch) give way to the whole build. A storage
-/// trie in `pre` is not built again: its rows are read from there (GAP-1225).
+/// trie in `pre` is not built again: its rows are read from there.
 pub fn rebuild_parallel_with(
     env: &Arc<Env>,
     workers: usize,
@@ -686,7 +686,7 @@ pub fn rebuild_parallel_with(
                 }
                 Ok(())
             };
-            // The account trie first, from the accounts as stored (GAP-1220): its rows are the first
+            // The account trie first, from the accounts as stored: its rows are the first
             // of the table and go in as appends, built on 16 threads. Each storage root computed
             // below is checked against the stored one; where any differs, the account trie is
             // built again from the computed roots at the end, so the rows and the root are those of
@@ -966,7 +966,7 @@ mod batch_tests {
         let dir = std::env::temp_dir().join(format!("xone-trierows-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
-        // raw two-byte keys: the unique-key layout of an older datadir (GAP-1224)
+        // raw two-byte keys: the unique-key layout of an older datadir
         let env = Arc::new(Env::open_unique_trie_nodes(&dir, &names).unwrap());
         let tx = env.write().unwrap();
         for i in 0..50u8 {

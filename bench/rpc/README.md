@@ -1,4 +1,4 @@
-# RPC comparison on a pinned request set (#2968)
+# RPC comparison on a pinned request set
 
 Compares two JSON-RPC endpoints, for example xOneRS and geth-XDC, on the same request set at the same
 chain height. Read-only. Run both nodes on one host, synced to the same block, with RPC on localhost,

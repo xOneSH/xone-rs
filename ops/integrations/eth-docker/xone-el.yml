@@ -1,4 +1,4 @@
-# Eth Docker execution-client file for xone under --chain (#2637), in the shape of Eth Docker's
+# Eth Docker execution-client file for xone under --chain, in the shape of Eth Docker's
 # ethrex.yml / reth.yml: service `execution` (alias eth1), Eth Docker's variables, and the shared
 # JWT at /var/lib/ee-secret/jwtsecret, so every Eth Docker consensus client reaches it at
 # http://execution:8551. Copy it to the Eth Docker directory and add it to COMPOSE_FILE with a CL:

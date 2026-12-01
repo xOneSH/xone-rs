@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--netrestrict` (#175) through the real entry points: `Peers::dial`, `Peers::accept` and
+//! `--netrestrict` through the real entry points: `Peers::dial`, `Peers::accept` and
 //! `Discv4`.
 
 use std::{
@@ -29,7 +29,7 @@ fn now_ms() -> u64 {
     )
     .unwrap()
 }
-/// #175: `--netrestrict` refuses dials and inbound connections outside the list and keeps
+/// `--netrestrict` refuses dials and inbound connections outside the list and keeps
 /// discovery inside it; a peer inside the list connects.
 #[tokio::test]
 async fn netrestrict_keeps_dials_inbound_and_discovery_inside_the_list() {

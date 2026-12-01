@@ -1,4 +1,4 @@
-//! #1958 lab prototype: a hybrid (secp256k1 AND ML-DSA-65) QC verifier behind the #1956
+//! Lab prototype of PQ masternode signatures: a hybrid (secp256k1 AND ML-DSA-65) QC verifier behind the crypto-agility
 //! `PqVerifier` interface. Research only: it is never linked by a shipping crate
 //! (`tests/no_ship.rs`), and the shipping rule `never_active` refuses every PQ id, so nothing here
 //! can run on a public network. The format and rules are `docs/pq/proposals/validators-qc-tc.md`

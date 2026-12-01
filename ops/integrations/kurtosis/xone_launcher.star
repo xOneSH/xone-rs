@@ -1,6 +1,6 @@
-# xone execution-client launcher for ethpandaops/ethereum-package (#2635), to go in src/el/xone/.
+# xone execution-client launcher for ethpandaops/ethereum-package, to go in src/el/xone/.
 # Adapted from the package's ethrex launcher (MIT, ethpandaops/ethereum-package); ports, flags and
-# genesis handling are xone's. Upstream steps (outside this repository, see #2936): add EL_TYPE.xone
+# genesis handling are xone's. Upstream steps (outside this repository): add EL_TYPE.xone
 # to package_io/constants.star, a default image, the dispatch entry in el_launcher.star, and
 # .github/tests/xone.yaml (ops/integrations/kurtosis/xone.yaml here).
 shared_utils = import_module("../../shared_utils/shared_utils.star")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/check-monitoring.py (issue #696): a fake node and a fake Prometheus on loopback.
+# Failing fixtures for ops/check-monitoring.py: a fake node and a fake Prometheus on loopback.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail() { echo "FAIL: $*" >&2; exit 1; }

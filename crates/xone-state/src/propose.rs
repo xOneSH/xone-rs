@@ -1,5 +1,5 @@
 //! Calculate a proposed state root and the hashed trie updates of a bounded delta,
-//! without committing them (#795).
+//! without committing them.
 //!
 //! The view is not mutated: a later [`StateRead::root_with`] of the same or another
 //! delta still starts from the original state.

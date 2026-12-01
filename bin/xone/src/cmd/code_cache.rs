@@ -1,4 +1,4 @@
-//! `xone verify stateless --data-dir`: a bounded cache of contract code (#2613).
+//! `xone verify stateless --data-dir`: a bounded cache of contract code.
 //!
 //! `--state proofs` asks the endpoint for the code of every contract a block touches, and most
 //! blocks touch the same few. The cache keeps each code under `<data-dir>/codes/<code hash>`.

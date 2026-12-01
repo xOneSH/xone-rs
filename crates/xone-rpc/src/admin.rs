@@ -1,12 +1,12 @@
 //! `admin_*` subset (geth `node/api.go` `adminAPI`): `nodeInfo`, `peers`, `addPeer`,
-//! `addTrustedPeer`, `removePeer`, `removeTrustedPeer`; the operator bans of #867 (reth
+//! `addTrustedPeer`, `removePeer`, `removeTrustedPeer`; the operator bans (reth
 //! `admin_banPeer`/`admin_unbanPeer`): `banPeer`, `unbanPeer`, `bannedPeers`. Bans are by node id,
 //! refuse the node in and out whatever its address or marks, do not change its reputation score,
-//! hold at most 4096 ids and last until the node restarts. And #866 `txPoolGeneration` (how many
+//! hold at most 4096 ids and last until the node restarts. And `txPoolGeneration` (how many
 //! transactions the pool has admitted) and `clearTxPool([generation])`, which removes the pool
 //! transactions admitted up to that generation (all held now without one) and returns
-//! `{generation, removed}`; and #1185 `removePendingTransaction(hash)`, which drops one held
-//! transaction and returns whether the pool had it; and #1215 `logging`, a read-only view of the active global and per-module log levels; and #1177 fills `nodeInfo`/`peers` from the bound sockets and sessions and adds `rpcEndpoints` for the live HTTP and WebSocket URLs (secrets redacted); and #1186 `setGasFloor` updates the producer gas-floor target and returns the effective value; and #1216 `setGasCeil` updates the producer gas ceiling the same way; and #1217 `setMinTip` updates the pool minimum tip for future admission, optionally revalidating already held transactions; and #1187 `miner_start` / `miner_stop` pause and resume block production (served only with the admin namespace, using the already validated signer). Like every admin method they are served only where the admin
+//! `{generation, removed}`; and `removePendingTransaction(hash)`, which drops one held
+//! transaction and returns whether the pool had it; and `logging`, a read-only view of the active global and per-module log levels; and it fills `nodeInfo`/`peers` from the bound sockets and sessions and adds `rpcEndpoints` for the live HTTP and WebSocket URLs (secrets redacted); and `setGasFloor` updates the producer gas-floor target and returns the effective value; and `setGasCeil` updates the producer gas ceiling the same way; and `setMinTip` updates the pool minimum tip for future admission, optionally revalidating already held transactions; and `miner_start` / `miner_stop` pause and resume block production (served only with the admin namespace, using the already validated signer). Like every admin method they are served only where the admin
 //! namespace is enabled (authenticated or local transports).
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
 use serde_json::{json, Value};
 
 /// The `admin_nodeInfo` object (geth shape), also the element of `erigon_nodeInfo`. `enr` is
-/// there once discovery runs; Kurtosis reads `.result.enr` (#2635).
+/// there once discovery runs; Kurtosis reads `.result.enr`.
 pub(crate) fn node_info_json(n: &crate::api::NodeInfo) -> Value {
     let mut v = json!({
         "id": n.id, "name": n.name, "enode": n.enode, "ip": n.ip, "listenAddr": n.listen_addr,
@@ -32,7 +32,7 @@ pub(crate) fn node_info_json(n: &crate::api::NodeInfo) -> Value {
 pub fn register(r: &mut Registry) {
     crate::ops_compat::register_admin(r);
     crate::admin_ops::register(r);
-    // #866: an operator clears the local pool, up to a generation it read before
+    // an operator clears the local pool, up to a generation it read before
     r.add("admin_txPoolGeneration", Cost::C0, |c, _| {
         c.be.pool
             .generation()
@@ -272,7 +272,7 @@ pub fn register(r: &mut Registry) {
     r.add("admin_stopHTTP", Cost::C0, |c, _| {
         Ok(json!(c.be.net.stop_http()?))
     });
-    // geth's older names of startHTTP/stopHTTP, still registered there (#2238)
+    // geth's older names of startHTTP/stopHTTP, still registered there
     r.add("admin_startRPC", Cost::C0, |c, p| {
         Ok(json!(c.be.net.start_http(
             opt_str(p, 0)?,
@@ -304,7 +304,7 @@ pub fn register(r: &mut Registry) {
     r.add("admin_peerDiagnostics", Cost::C0, sync_diagnostics);
 }
 
-/// Structured peer and synchronization diagnostics (#1115).
+/// Structured peer and synchronization diagnostics.
 fn sync_diagnostics(c: &crate::server::Ctx, _: &crate::types::Params) -> crate::types::R {
     use crate::json::{h256, q};
     let (number, hash) = c.be.chain.head();
@@ -409,7 +409,7 @@ fn export_chain(c: &crate::server::Ctx, p: &crate::types::Params) -> crate::type
     Ok(json!(c.be.net.export_chain(path, first, last)?))
 }
 
-/// Drop userinfo from a URL so a password or JWT never appears in admin output (#1177).
+/// Drop userinfo from a URL so a password or JWT never appears in admin output.
 pub(crate) fn redact_url(s: String) -> String {
     let Some((scheme, rest)) = s.split_once("://") else {
         return s;

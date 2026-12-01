@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::as_conversions)] // test code
-//! The XB-14 import tests of `crates/xone-sync/tests/import.rs`, run on `MdbxStore` (real MDBX, the
+//! The staged-import tests of `crates/xone-sync/tests/import.rs`, run on `MdbxStore` (real MDBX, the
 //! segments on the in-memory disk): offline import of the committed Apothem vectors (blocks 0 to
 //! 1,800) through the staged pipeline with the real executor, export and re-import byte for byte,
 //! restart after a kill at each of ten points (under F1 and F2), and the pipeline bounds. Same

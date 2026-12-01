@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Onboarding entry-point check (issues #683, #724). Reads docs/ops/capabilities.json and fails when:
+"""Onboarding entry-point check. Reads docs/ops/capabilities.json and fails when:
  - a capability names a command that is not a subcommand or flag of xone (a removed or renamed command),
  - a guide or evidence path does not exist, or a 'working' capability has no evidence,
  - a quickstart code block in README.md or docs/ops/first-node.md runs a command of a planned or not-qualified capability,

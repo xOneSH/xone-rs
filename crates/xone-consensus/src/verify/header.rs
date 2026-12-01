@@ -124,7 +124,7 @@ impl<'a> HeaderVerifier<'a> {
         now: u64,
         ctx: &Context,
     ) -> Result<(), HeaderError> {
-        // #2668: an Ethereum block numbered 0 is refused for its number (bcInvalidHeaderTest/wrongNumber)
+        // an Ethereum block numbered 0 is refused for its number (bcInvalidHeaderTest/wrongNumber)
         if header.number == 0 && header.ethereum_layout && self.spec.ethereum_rules {
             return Err(HeaderError::EthNumber {
                 have: 0,
@@ -134,10 +134,10 @@ impl<'a> HeaderVerifier<'a> {
         if header.number == 0 {
             return Err(HeaderError::Genesis);
         }
-        // Hive/Ethereum headers are not XDPoS-sealed (#1350): parent link, then the
+        // Hive/Ethereum headers are not XDPoS-sealed: parent link, then the
         // post-Merge or pre-Merge rules.
         if header.ethereum_layout {
-            // #1566: on an XDC chain a header that decodes in the Ethereum layout (a short `extraData` and
+            // on an XDC chain a header that decodes in the Ethereum layout (a short `extraData` and
             // empty validators, validator and penalties) would skip the seal, turn and QC checks. Every real
             // XDPoS header carries its seal in `validator`, so such a header is refused.
             if !self.spec.ethereum_rules {
@@ -653,6 +653,6 @@ impl<'a> HeaderVerifier<'a> {
 }
 
 fn parent_epoch_base(switch: u64, epoch: u64) -> u64 {
-    // epoch 0 is refused at load (#1577); never divide by it here
+    // epoch 0 is refused at load; never divide by it here
     switch - switch.checked_rem(epoch).unwrap_or(0)
 }

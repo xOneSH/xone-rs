@@ -4,7 +4,7 @@
     clippy::as_conversions,
     reason = "test code: fixtures are trusted inputs and a panic is the failure signal"
 )]
-//! The bootstrap anchor, the retention table and the pivot plan (XA-09, issue #14).
+//! The bootstrap anchor, the retention table and the pivot plan.
 //!
 //! Real data: `tests/bootstrap/` holds headers and answers of the Apothem archive (`$XONE_ARCHIVE_SSH:21105`,
 //! read-only, 2026-11-11, geth-XDC at `conformance/PIN`); nothing in it is typed by hand. Synthetic

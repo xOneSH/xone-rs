@@ -1,4 +1,4 @@
-//! Deterministic transaction-gossip scheduler (#828).
+//! Deterministic transaction-gossip scheduler.
 //!
 //! Wraps [`super::propagate`] behind a controllable clock and a recorded event
 //! log. The same seed and schedule always produce the same trace. A failed

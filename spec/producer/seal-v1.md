@@ -1,4 +1,4 @@
-# V1 Prepare and Seal (XB-23)
+# V1 Prepare and Seal
 
 ## Rule
 

@@ -1,4 +1,4 @@
-//! `xone bench build` (#2590): repeatable block-building time on a datadir, with nothing committed.
+//! `xone bench build`: repeatable block-building time on a datadir, with nothing committed.
 //!
 //! Tempo `bin/tempo/src/payload_bench.rs`: open the datadir, fill a pool with signed transactions
 //! from generated accounts, and build a payload on the tip many times (warm-up plus iterations).

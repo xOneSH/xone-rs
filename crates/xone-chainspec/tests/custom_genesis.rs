@@ -169,7 +169,7 @@ fn rename(obj: &mut Value, from: &str, to: &str) {
     m.insert(to.into(), v);
 }
 
-/// #1576: keys are matched without regard to case, as Go's decoder does: a mis-cased `alloc` keeps
+/// keys are matched without regard to case, as Go's decoder does: a mis-cased `alloc` keeps
 /// its accounts (same genesis hash) and mis-cased XDPoS keys load to the same spec.
 #[test]
 fn genesis_keys_match_without_regard_to_case() {
@@ -217,7 +217,7 @@ fn genesis_keys_match_without_regard_to_case() {
     ));
 }
 
-/// #1575: an XDPoS genesis that the heuristic sends to Ethereum rules is named, with the reason.
+/// an XDPoS genesis that the heuristic sends to Ethereum rules is named, with the reason.
 #[test]
 fn an_xdpos_genesis_under_ethereum_rules_names_the_reason() {
     let g = net2040();
@@ -239,7 +239,7 @@ fn an_xdpos_genesis_under_ethereum_rules_names_the_reason() {
         .contains("extraData is 40 bytes"));
 }
 
-/// #1974: alloc storage keys and values shorter than 32 bytes are left-padded, as geth.
+/// alloc storage keys and values shorter than 32 bytes are left-padded, as geth.
 #[test]
 fn short_alloc_storage_is_left_padded() {
     let mut short = net2040();
@@ -266,7 +266,7 @@ fn short_alloc_storage_is_left_padded() {
     assert!(xone_chainspec::Genesis::from_json(&twice.to_string()).is_err());
 }
 
-/// #1575: `config.xoneRules` names the rule set and wins over the shape of the file; without it the
+/// `config.xoneRules` names the rule set and wins over the shape of the file; without it the
 /// shape decides exactly as before.
 #[test]
 fn the_explicit_rules_key_decides_and_its_absence_keeps_the_heuristic() {
@@ -303,7 +303,7 @@ fn the_explicit_rules_key_decides_and_its_absence_keeps_the_heuristic() {
         Some("config sets `xoneRules: ethereum`")
     );
 
-    // the key matches without regard to case, as the other config keys (#1576)
+    // the key matches without regard to case, as the other config keys
     let mut cased = g.clone();
     cased["config"]["XoneRules"] = serde_json::json!("Ethereum");
     assert!(load(&cased).unwrap().ethereum_rules);
@@ -513,7 +513,7 @@ fn official_style_subnet_genesis_loads() {
     assert_eq!(h.hash(), spec.genesis_hash);
 }
 
-/// #1494: the genesis `conformance/devnet/genesis.sh` writes (steps 1-3, no tool run) is a
+/// the genesis `conformance/devnet/genesis.sh` writes (steps 1-3, no tool run) is a
 /// post-Merge Ethereum genesis with Prague at time 0 and the deposit contract at 0x4242..42.
 #[test]
 fn devnet_1494_genesis_script_output_loads() {
@@ -573,7 +573,7 @@ fn smc_keys_are_read_or_refused_never_dropped() {
     }
 }
 
-/// #2115: geth-XDC main (fce9eb4e1, Hacken F-2026-19608) adds `XDPoS.v2.roundSkipTCBlock`, after
+/// geth-XDC main (fce9eb4e1, Hacken F-2026-19608) adds `XDPoS.v2.roundSkipTCBlock`, after
 /// which a header that skips rounds must carry a timeout certificate. xOne does not implement that
 /// rule yet, so a genesis that schedules it is refused at load instead of followed under the old
 /// rule (a silent split). Unset, as on every shipped network, both clients use the old rule.

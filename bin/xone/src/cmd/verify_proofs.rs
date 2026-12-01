@@ -1,4 +1,4 @@
-//! `xone verify stateless --state proofs` (#2613): the witness of a block built from the
+//! `xone verify stateless --state proofs`: the witness of a block built from the
 //! endpoint's `eth_getProof` and `eth_getCode`, for endpoints with no `debug_executionWitness`
 //! (geth-XDC).
 //!

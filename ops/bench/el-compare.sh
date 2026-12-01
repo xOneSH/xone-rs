@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1498: sample each execution client in turn on this host, then write the comparison table.
+# sample each execution client in turn on this host, then write the comparison table.
 #   ops/bench/el-compare.sh <minutes> <out-dir> NAME=RPC_URL,DATADIR[,PID[,METRICS_URL]] ...
 # Example (each client synced to the same Hoodi range, one at a time, same disk):
 #   ops/bench/el-compare.sh 30 out xone=http://127.0.0.1:8545,/data/xone,1234,http://127.0.0.1:6060/metrics \

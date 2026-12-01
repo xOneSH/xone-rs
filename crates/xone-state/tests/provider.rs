@@ -148,7 +148,7 @@ fn readers_share_a_view_across_threads() {
     });
 }
 
-/// #1280: a leader builds on the highest-QC parent while the uncertified head is still canonical.
+/// a leader builds on the highest-QC parent while the uncertified head is still canonical.
 /// The parent is in the retained window; `root_with` must not report it as outside that window.
 #[test]
 fn root_with_on_the_parent_of_the_head_matches_an_unwind() {
@@ -200,7 +200,7 @@ fn mixed(k: u64) -> StateDiff {
     d
 }
 
-/// #2051: the root of block k+1 asked over block k's diff while k is not committed (the overlapped
+/// the root of block k+1 asked over block k's diff while k is not committed (the overlapped
 /// import) is the root a sequential import computes, block by block, and the commits that follow
 /// leave the same head root.
 #[test]

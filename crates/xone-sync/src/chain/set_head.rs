@@ -41,7 +41,7 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
         self.set_head_with(target, Unwound::Drop)
     }
 
-    /// [`Self::set_head`] that keeps the blocks above as side records with their state diffs (#2714),
+    /// [`Self::set_head`] that keeps the blocks above as side records with their state diffs,
     /// so a forkchoice back to them adopts them without running them again.
     pub fn set_head_keep(&self, target: u64) -> Result<(), SetHeadError> {
         self.set_head_with(target, Unwound::Keep)

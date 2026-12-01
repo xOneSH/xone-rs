@@ -1,10 +1,10 @@
 # Ponytail whole-repo audit of xOneRS
 
-Method: the whole-repo audit of [ponytail](https://github.com/dietrichgebert/ponytail) (`skills/ponytail-audit/SKILL.md` at `96608e0`), run by hand, lean part only (delete, reuse, std or native, yagni, merge). Tree: `origin/main` at `bd1e0c3`, 2026-11-14. Every finding was checked with a grep of the whole tree, tests, conformance and scripts included.
+Method: the whole-repo audit of [ponytail](https://github.com/dietrichgebert/ponytail) (`skills/ponytail-audit/SKILL.md` at `96608e0`), run by hand, lean part only (delete, reuse, std or native, yagni, merge). Tree: `main` of 2026-11-14, 2026-11-14. Every finding was checked with a grep of the whole tree, tests, conformance and scripts included.
 
 **What this repo does:** xOneRS is a Rust execution client for the XDC network (XDPoS V1 and V2). It follows, syncs, serves RPC and produces blocks, and it is checked block by block against geth-XDC. Assumed load: a validator or RPC node at chain tip on mainnet, Apothem and net2040, plus CI and developer builds.
 
-Rules for this audit: nothing is proposed that a consensus rule, the gate DAG (#5, #57) or an accepted interface item needs. Those items are listed under "Kept on purpose" with the reason.
+Rules for this audit: nothing is proposed that a consensus rule, the gate DAG or an accepted interface item needs. Those items are listed under "Kept on purpose" with the reason.
 
 ## Should fix
 
@@ -48,15 +48,15 @@ Rules for this audit: nothing is proposed that a consensus rule, the gate DAG (#
 
 ## Not filed (covered elsewhere or not shippable now)
 
-- **Snap pre-pivot completeness is not wired.** `finish`, `History`, `Need` and `Incomplete` (`crates/xone-snap/src/client.rs:978-1066`, about 100 lines) are used only by `crates/xone-snap/tests/sync.rs` and `conformance/snap`. This is the acceptance of #37: wire it there, do not delete it.
+- **Snap pre-pivot completeness is not wired.** `finish`, `History`, `Need` and `Incomplete` (`crates/xone-snap/src/client.rs:978-1066`, about 100 lines) are used only by `crates/xone-snap/tests/sync.rs` and `conformance/snap`. This is the acceptance of the snap/1 client and server issue: wire it there, do not delete it.
 - **Two copies of libsecp256k1.** `secp256k1` 0.30 comes from the `reth-ecies` pin (`crates/xone-net/Cargo.toml:19-21`) and 0.31 from `alloy-primitives` 1.7. Both are upstream pins. Revisit when the reth pin moves (`docs/adr/ADR-002.md` decision item 4).
 
 ## Kept on purpose
 
 | Item | Why it stays |
 |---|---|
-| `Verifier`, `Secp256k1Verifier`, one implementation (`crates/xone-primitives/src/crypto.rs:151`) | The #17 acceptance asks for an interface with an algorithm id and domain tag (`docs/pq/README.md:25`). |
-| `RemoteSigner` and `Fenced<R>`, one test implementation (`crates/xone-signer/src/remote.rs:36`, `crates/xone-consensus/src/unit.rs:91`) | #40 and `docs/adr/ADR-010-signer-safety.md` require the fenced remote-signer interface. |
+| `Verifier`, `Secp256k1Verifier`, one implementation (`crates/xone-primitives/src/crypto.rs:151`) | The PQ track A crypto inventory and interfaces issue acceptance asks for an interface with an algorithm id and domain tag (`docs/pq/README.md:25`). |
+| `RemoteSigner` and `Fenced<R>`, one test implementation (`crates/xone-signer/src/remote.rs:36`, `crates/xone-consensus/src/unit.rs:91`) | the keystore and remote-signer issue and `docs/adr/ADR-010-signer-safety.md` require the fenced remote-signer interface. |
 | `WideBalance` on `num-bigint` (`crates/xone-primitives/src/wide_balance.rs:30`) | Consensus: geth-XDC balances can pass 2^256 (`spikes/wide-balance/REPORT.md`); `U256` cannot hold them. |
 | `signal-hook` (`crates/xone-node/src/lifecycle.rs:59`) | `tokio::signal` needs the runtime in the lifecycle thread and pulls `signal-hook-registry` anyway. No net cut. |
 | `libmdbx` FFI (`Cargo.toml`, `crates/xone-db/src/mdbx.rs`) | `docs/adr/ADR-005-storage-and-publication.md`; the one audited unsafe crate. |
@@ -67,15 +67,15 @@ Verdict: healthy at the size of the product. Fix 1 and 2 first; the rest are sma
 
 Lean: about -2,372 lines from the default build, about -60 lines of source, -1 direct dependency (and 1 moved to dev), -19 crates from the CI test graph.
 
-Not checked: build time (not measured), the split of the seven src files over 1,000 lines (`crates/xone-sync/src/mdbx/mod.rs` and others), and the correctness parts of the ponytail audit (bugs, security, scale), which the gap audit (#152-#188) and the review issues cover.
+Not checked: build time (not measured), the split of the seven src files over 1,000 lines (`crates/xone-sync/src/mdbx/mod.rs` and others), and the correctness parts of the ponytail audit (bugs, security, scale), which the gap audit and the review issues cover.
 
 ## Issues
 
 | # | Issue |
 |---|---|
-| 1 | #206 |
-| 2 | #207 |
-| 3 | #208 |
-| 4 | #209 |
-| 5 | #210 |
-| 6 | #211 |
+| 1 | the default-members issue |
+| 2 | the unused storage traits issue |
+| 3 | the snap testkit feature issue |
+| 4 | the single same_set issue |
+| 5 | the shared now() helper issue |
+| 6 | the unused dependencies issue |

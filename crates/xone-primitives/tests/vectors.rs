@@ -484,7 +484,7 @@ fn header_rejects_non_canonical_rlp() {
 
 #[test]
 fn header_decodes_without_chain_context() {
-    // xOneGo #711: the header format must not depend on a chain id. The decoder
+    // the header format must not depend on a chain id. The decoder
     // has no chain parameter; chain 2040 (not on any allow-list) and Apothem
     // headers go through the same function, and an XDPoS chain with a custom id
     // is checked in xone-chainspec (tests/custom_chain_id.rs).

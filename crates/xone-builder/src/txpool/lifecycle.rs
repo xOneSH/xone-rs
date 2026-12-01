@@ -1,4 +1,4 @@
-//! Bounded transaction lifecycle events (#810).
+//! Bounded transaction lifecycle events.
 //!
 //! Admission, replacement, eviction, mining, invalidation and reorg reinjection produce one
 //! event each. A replacement is one linked old/new event. Only hashes and a reason are
@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 
 /// Default events kept if the observer has not drained them.
 pub const CAP: usize = 1024;
-/// Latest status retained per hash for `txpool_getLifecycle` (#1182).
+/// Latest status retained per hash for `txpool_getLifecycle`.
 pub const HISTORY_CAP: usize = 4096;
 
 /// Lifecycle status of one hash, as `txpool_getLifecycle` and `txLifecycle` name it.

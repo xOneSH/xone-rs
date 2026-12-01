@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only comparison of an old follower and an xone node before a cutover (issue #711).
+"""Read-only comparison of an old follower and an xone node before a cutover.
   xone-compare.py --old URL --new URL [--samples 8] [--max-lag 50]
 Checks, with eth_chainId, eth_getBlockByNumber and eth_blockNumber only (no key, no write):
  1. both nodes report the same chain id and the same genesis hash;

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! Scheduled snapshots (#2298) on the committed Apothem vectors. Two intervals give two files that
+//! Scheduled snapshots on the committed Apothem vectors. Two intervals give two files that
 //! `import_datadir` accepts, and retention then deletes only the oldest one. An export that is held
 //! in the middle of writing does not stop block import, on memory state and on disk state, and the
 //! file it then finishes still imports.
@@ -147,7 +147,7 @@ fn held_export_does_not_stop_import(tag: &str, disk: bool) {
     let core = open(&dir, disk);
     import(&core, &blocks, 1, 125);
     // an anchor below the head. Memory state: its rows are copied under the lock, then the lock
-    // is let go. Disk state: one read view, the head tables with the newer changesets (#2342).
+    // is let go. Disk state: one read view, the head tables with the newer changesets.
     let at = 120;
     let snap = dir.join("held.snap");
     let (started_tx, started) = channel();
@@ -186,7 +186,7 @@ fn a_held_export_does_not_stop_import_on_memory_state() {
     held_export_does_not_stop_import("snapheld-mem", false);
 }
 
-/// #2342: a disk-state export at an anchor below the head finishes while blocks import, and it
+/// a disk-state export at an anchor below the head finishes while blocks import, and it
 /// installs with the anchor root of its header.
 #[test]
 fn a_held_export_below_the_head_does_not_stop_import_on_disk_state() {
@@ -232,7 +232,7 @@ fn a_detached_view_on_disk_state_keeps_its_version_while_blocks_commit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2342: on disk state the root of a canonical block below the head comes from the head tables
+/// on disk state the root of a canonical block below the head comes from the head tables
 /// and the changesets of the newer blocks, and matches its header for every block in the window.
 #[test]
 fn disk_state_root_of_a_block_below_the_head_matches_its_header() {

@@ -1,4 +1,4 @@
-# `xone sync-status --json`: a stable stage for scripts (#3071)
+# `xone sync-status --json`: a stable stage for scripts
 
 `xone sync-status --json` prints one JSON object per sample, one line each, from the node's RPC. It
 only reads (`eth_blockNumber`, `eth_getBlockByNumber`, `eth_syncing`, `net_peerCount`) and sends nothing

@@ -1,4 +1,4 @@
-//! A documented [`NodeBuilder`] for using xOneRS as a library (#198).
+//! A documented [`NodeBuilder`] for using xOneRS as a library.
 //!
 //! Replace RPC modules (and later, additional services) before [`NodeBuilder::build`]
 //! calls the same assembly path as the `xone` binary (`services::build`).
@@ -67,7 +67,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Adds RPC namespace `namespace` (#1520, ADR-012 rule 5): `register` adds its
+    /// Adds RPC namespace `namespace` (ADR-012 rule 5): `register` adds its
     /// `<namespace>_*` methods. It is served on each listener whose API list names it, with the
     /// same transport, policy and quotas as the built-in ones. A built-in or repeated namespace
     /// stops [`Self::build`]. In-process extensions attach with `built.core.exex_register(id)`.

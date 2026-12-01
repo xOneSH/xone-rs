@@ -1,4 +1,4 @@
-module github.com/XDCIndia/xOne/conformance/exporter
+module github.com/xOneSH/xone-rs/conformance/exporter
 
 go 1.25.0
 

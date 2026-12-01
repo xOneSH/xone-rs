@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Named local instances, per-instance lock and action history (#633 #707 #726).
+"""Named local instances, per-instance lock and action history.
 
 State lives under $XONE_HOME (default /etc/xone/managed): instances.json, locks/NAME.lock, history/NAME.jsonl.
 

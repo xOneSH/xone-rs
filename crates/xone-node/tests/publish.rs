@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! #712: stream a snapshot to a local object store and import it from the immutable URL.
+//! stream a snapshot to a local object store and import it from the immutable URL.
 
 mod common;
 

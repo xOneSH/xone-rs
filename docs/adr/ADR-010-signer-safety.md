@@ -1,11 +1,11 @@
 # ADR-010: Signer safety (anti-equivocation state)
 
-Status: proposed (Gate B and D design review). Nothing here is proven on a real disk or on two hosts. Issue: XDCIndia/xOne#12 (XA-07). Depends on ADR-005 (XA-06).
+Status: proposed (Gate B and D design review). Nothing here is proven on a real disk or on two hosts. Issue: signer anti-equivocation state. Depends on ADR-005.
 Code: `crates/xone-consensus/src/v2/safety.rs` (pure rules, record bytes, fence), `crates/xone-db/src/safety.rs` (store trait, in-memory fault store), `sim/` (simulator). Test plan: `tests/signer/PLAN.md`.
 
 ## 0. Sources
 
-- **[G file:line]** geth-XDC `XDCIndia/go-ethereum` at the pin named in issue #12 (`6fc8e8c2088b7f18264f5663036669d04fa7becf`). The copy read is a plain source tree without `.git`; its lines agree with the issue's links (`vote.go:292-297`, `timeout.go:225-296`). Paths are under `consensus/XDPoS/engines/engine_v2/` unless they start with `core/` or `params/`.
+- **[G file:line]** geth-XDC `XDCIndia/go-ethereum` at the pin named in the signer anti-equivocation state issue (`6fc8e8c2088b7f18264f5663036669d04fa7becf`). The copy read is a plain source tree without `.git`; its lines agree with the issue's links (`vote.go:292-297`, `timeout.go:225-296`). Paths are under `consensus/XDPoS/engines/engine_v2/` unless they start with `core/` or `params/`.
 - **[A file:line]** Aptos `safety-rules`, `aptos-labs/aptos-core` main at `c60a164e56d06d5a3681aa3d58d4c4aaa093946c`, `consensus/safety-rules/src/`. Read through the GitHub API on 2026-11-11.
 - CometBFT's signing discipline is named by the issue. I did not read it.
 - **[D]** a decision of this ADR. **[U]** not verified.
@@ -35,7 +35,7 @@ The signer is the address of the validator key (`x.signer`, set with the sign fu
 
 ## 3. The safety record
 
-All integers little endian. `SafetyRecord::encode`, 339 bytes (format version 2, XB-23; version 1 had three slots and 299 bytes):
+All integers little endian. `SafetyRecord::encode`, 339 bytes (format version 2; version 1 had three slots and 299 bytes):
 
 ```
 off  len  field
@@ -53,7 +53,7 @@ off  len  field
 ```
 
 - The checksum is keccak256 (same choice as ADR-005 section 6.2). Decode checks length, magic, version, checksum, and that an unset lock is all zero. Any failure is a refusal to sign, never a reset to zero (this removes G5).
-- Only rounds, hashes and numbers of QCs are kept. The certificates stay in chaindata. `BlockRef` has the fields of `BlockInfo` (XB-04, branch `feat/xb-04-header-vectors-v2-types`); it is replaced by it when that merges.
+- Only rounds, hashes and numbers of QCs are kept. The certificates stay in chaindata. `BlockRef` has the fields of `BlockInfo` (branch `feat/xb-04-header-vectors-v2-types`); it is replaced by it when that merges.
 - **Monotonic invariant:** every field of a new record is `>=` the same field of the old one (`SafetyRecord::dominates`). `decide`, `observe_qc`, `observe_tc` and `sight` can only raise. A test and the simulator check it.
 - `per-type highest signed round`: the three `signed` slots. `highest_voted_round` is the highest vote only (geth G11; section 7).
 
@@ -119,20 +119,20 @@ Rules: no signature exists before the `Ack`. The record in memory is replaced on
 **Timeout rule (decision [D]).** Signing a timeout for round r:
 
 1. is refused if r is below `highest_voted_round` (no timeout under a round already voted: [A] `safety_rules_2chain.rs:37-42`);
-2. records `signed[timeout] = (r, digest)` in the same write that precedes the signature, and does not raise `highest_voted_round` (geth G11, #1281);
+2. records `signed[timeout] = (r, digest)` in the same write that precedes the signature, and does not raise `highest_voted_round` (geth G11);
 3. therefore blocks every later vote for a round `< r` (`TimedOut`); geth votes only at `currentRound`, which never goes below a round it timed out;
 4. is allowed after a vote for the same round r (a node may vote, then time out), and a repeat of the same timeout is a replay (G8: geth sends it every period);
-5. a repeat vote, proposal or V1 seal with another digest for round r is `Conflict`. A timeout of the same round with another digest (another `gapNumber`, G9) is signed: geth `sendTimeout` recomputes the gap from the current head (#1294);
+5. a repeat vote, proposal or V1 seal with another digest for round r is `Conflict`. A timeout of the same round with another digest (another `gapNumber`, G9) is signed: geth `sendTimeout` recomputes the gap from the current head;
 6. does not block a proposal (`Propose` has its own record).
 
-A vote that was authorised and written but never sent is not released after a timeout for the same or a later round was signed (retry protection). A timeout itself does not raise the vote bound: a late proposal for that round can still be voted, as in geth G11 (#1281).
+A vote that was authorised and written but never sent is not released after a timeout for the same or a later round was signed (retry protection). A timeout itself does not raise the vote bound: a late proposal for that round can still be voted, as in geth G11.
 
 ## 8. Cross-host fencing and stale restore
 
 Decision [D]: a **conservative quiet window with observation**, not a lease or epoch token. Every start (cold start, crash restart, failover, restore, `init`) is unproven. The rule, as implemented by `Fence` and `SafetyRecord::sight`:
 
 1. At start the fence is closed: no signature of any kind.
-2. The window is `W = 2 * TimeoutPeriod * Base^MaxExponent` of the V2 config for the highest known round (G12). Mainnet now: `2 * 60 * 1.0 = 120 s`. It is counted in wall seconds of a monotonic clock, not in loop iterations (#1435). A second counts only while the node has at least 3 peers (`FENCE_MIN_PEERS`) and has heard a valid gossip message (vote, timeout, QC or TC verified against the masternode set) in the last 5 s (`FENCE_GOSSIP_FRESH`). `Fence::credit` adds the whole seconds since the last call, so a late loop loses no second; time without peers, or after the gossip is older than 5 s, is skipped. A partitioned node does not open.
+2. The window is `W = 2 * TimeoutPeriod * Base^MaxExponent` of the V2 config for the highest known round (G12). Mainnet now: `2 * 60 * 1.0 = 120 s`. It is counted in wall seconds of a monotonic clock, not in loop iterations. A second counts only while the node has at least 3 peers (`FENCE_MIN_PEERS`) and has heard a valid gossip message (vote, timeout, QC or TC verified against the masternode set) in the last 5 s (`FENCE_GOSSIP_FRESH`). `Fence::credit` adds the whole seconds since the last call, so a late loop loses no second; time without peers, or after the gossip is older than 5 s, is skipped. A partitioned node does not open.
 3. During the window every message verified as signed by our key that this process did not emit (vote, timeout, a QC or TC signature, the validator of a sealed header) is checked with `SafetyRecord::sight(kind, round, digest)`. If it is above the record (round above the slot of that kind, or the same round with another digest) the record is raised to it and persisted, and the window restarts from zero (`Fence::sighted`). A sighting that the record already covers changes nothing.
 4. When `W` counted seconds pass with no unexplained sighting, the fence opens. A sighting after that closes it again by the same rule.
 
@@ -149,7 +149,7 @@ Residual risks (not claimed to be covered; the simulator covers none of them):
 - R2. Two hosts that open at the same moment, or a host that starts while the other is partitioned away from it, can both sign until a sighting arrives. A random extra delay in `[0, W)` on start lowers the chance of the first case and is not specified here. Open question 2.
 - R3. After a restore the first `W` seconds are a blackout of this validator (120 s on mainnet today). The same blackout applies to every ordinary restart, because a restore cannot be told from a restart. Open question 2.
 
-## 9. Interface to XA-06
+## 9. Interface to storage publication (ADR-005)
 
 `BlockWriter::durability()` returns `Durability`. The driver passes it to `decide` for every intent. `Durability::Durable` is the only value that allows a signature; `Degraded(Reconciling | NoSpace | Io | FsyncFailed)` is `Refusal::Degraded(cause)` for every kind, a retry included. A signature may refer only to a head of a published generation (ADR-005 sections 2 and 11): the consensus step builds the intent only from published data. The safety store has its own failure state (section 4); it does not use `Durability`.
 
@@ -169,12 +169,12 @@ Seeds and runtime are in the PR. Seeded mutants: no write before sign (caught), 
 
 ## 12. Open questions for the owner
 
-1. **Timeout rule.** Decided (#1281) and confirmed by the owner on 2026-11-22: follow geth G11 (`engine_v2/vote.go:404-411` bounds a vote by the voted round only; `sendTimeout` does not raise it). A timeout does not raise `highest_voted_round`, so a late proposal for the same round can still be voted until a TC moves the round. The double-vote rule (one digest per vote round) is unchanged. A vote below a signed timeout round is still refused, and the lock rule is unchanged. An authorised vote is still not re-released after a later timeout of that round. Code: `decide` in `crates/xone-consensus/src/v2/safety.rs` (vote bound `<=` on the voted round, timeout bound `<`); tests `timeout_rule`, `late_proposal_is_voted_after_timeout_of_the_same_round`, `no_vote_below_a_signed_timeout`.
+1. **Timeout rule.** Decided and confirmed by the owner on 2026-11-22: follow geth G11 (`engine_v2/vote.go:404-411` bounds a vote by the voted round only; `sendTimeout` does not raise it). A timeout does not raise `highest_voted_round`, so a late proposal for the same round can still be voted until a TC moves the round. The double-vote rule (one digest per vote round) is unchanged. A vote below a signed timeout round is still refused, and the lock rule is unchanged. An authorised vote is still not re-released after a later timeout of that round. Code: `decide` in `crates/xone-consensus/src/v2/safety.rs` (vote bound `<=` on the voted round, timeout bound `<`); tests `timeout_rule`, `late_proposal_is_voted_after_timeout_of_the_same_round`, `no_vote_below_a_signed_timeout`.
 2. **Quiet window.** Approve `W = 2 * TimeoutPeriod * Base^MaxExponent` (120 s now) on every start, or a shorter window for a start that follows a clean stop? A clean-stop marker is itself part of what a restore can bring back. Add a random start delay (R2)?
 3. **Store form.** Two-slot file in `datadir/xone/safety/` (section 4) instead of an MDBX environment: approve?
 4. **Lease.** Is a shared lease service wanted for validators with failover? It adds a dependency and a way to stop signing.
 5. **Round numbering.** Is round 0 never signed correct at the V2 switch? I did not check which round the first V2 block carries (`GetRoundNumber` returns 0 at or below the switch block, `utils.go:801-810`) **[U]**.
-6. **Timeout payload.** Decided (#1294): two different gaps in one round can happen (a late epoch block while the round is still open). The unit signs the new timeout digest, as geth does. The double-vote rule is unchanged.
+6. **Timeout payload.** Decided: two different gaps in one round can happen (a late epoch block while the round is still open). The unit signs the new timeout digest, as geth does. The double-vote rule is unchanged.
 7. **Chain facts.** `extends_lock` and `qc_round` come from the consensus step. Is it accepted that the safety unit trusts them (a bug there is a consensus-step bug), or should the unit re-check ancestry from headers it reads itself?
 8. **Key custody.** Who owns `xone signer init` and the rule "new key, new directory"?
 
@@ -182,15 +182,15 @@ Seeds and runtime are in the PR. Seeded mutants: no write before sign (caught), 
 
 See `tests/signer/PLAN.md`. Gate B: the real file store under the ADR-005 fault matrix and the same kill points; layering fixture. Gate D: two hosts with throwaway keys on a local devnet, restore and failover cases, producer qualification. Any conflicting signature or lowered record blocks Gate D.
 
-## 14. Addendum (XB-23): the unit, the V1 seal slot, the join
+## 14. Addendum: the unit, the V1 seal slot, the join
 
 - `xone_consensus::unit::SafetyUnit` is the section 10 unit: it owns the key (`Backend`: the local key, or a remote signer with its fencing token), decides, writes, then signs. A signature needs an `Authorized` value that only that module can build (`compile_fail` doctest); `xone-builder` signs only through the `Sealer` trait, and `ci/layering.py` still allows only `xone-consensus` and `xone-node` to depend on `xone-signer`. A sign transaction goes through the unit and does not change the record.
 - A fourth slot, `Kind::SealV1`, holds V1 seals and M2 co-signatures by block number. A V1 height and a V2 round are different counters; in one slot a V1 height (millions on Apothem) would refuse every V2 round after the switch. The slot does not raise `highest_voted_round`. Format version 2.
 - `SafetyRecord::join` (fieldwise maximum): the BFT machine keeps its own copy of the record for its observations (QCs, TC, lock), the unit holds every signature including proposals. `drive` hands the machine's record to `Sealer::sign_joined`, which joins it before the write, so the machine's later writes cannot lower a proposal round.
 - `FileSafety` (`xone-node`) is the two-slot file of section 4, with an exclusive lock. Still not run under the ADR-005 fault matrix (Gate B).
-- The quiet window of section 8 is a parameter of `SafetyUnit::open`. Since #118 (XB-30) it is a parameter of the network, `ChainSpec::quiet_window`: the formula of section 8 on the newest V2 config, at least 120 s on mainnet and Apothem, never 0 (net2040 120 s, the devnets 20 s). `--miner.quietwindow` can only raise it (`plan` refuses a lower value). The producer feeds `SafetyUnit::sight` with every vote and timeout that recovers to our key and with every V2 head whose validator signature recovers to it; an unexplained one is written to the record and restarts the window. Mainnet is still refused by the producer in this slice.
+- The quiet window of section 8 is a parameter of `SafetyUnit::open`. Since the ADR-010 quiet window issue it is a parameter of the network, `ChainSpec::quiet_window`: the formula of section 8 on the newest V2 config, at least 120 s on mainnet and Apothem, never 0 (net2040 120 s, the devnets 20 s). `--miner.quietwindow` can only raise it (`plan` refuses a lower value). The producer feeds `SafetyUnit::sight` with every vote and timeout that recovers to our key and with every V2 head whose validator signature recovers to it; an unexplained one is written to the record and restarts the window. Mainnet is still refused by the producer in this slice.
 
-## 15. Addendum (#2853): planned key handover
+## 15. Addendum: planned key handover
 
 Evidence: on net2040 (2026-11-25) a borrowed seat loaded by `xone signer set-identity` waited the full 120 s window, and net2040 times a slot out after 60 s. The seat missed turns, so a planned key move could not mint at once. Section 14 made `--miner.quietwindow` raise-only on purpose, so a lower value is not the right tool.
 

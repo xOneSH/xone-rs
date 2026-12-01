@@ -1,4 +1,4 @@
-//! #2583 `xone db re-execute`: run a stored block range again, in parallel chunks, each from the
+//! `xone db re-execute`: run a stored block range again, in parallel chunks, each from the
 //! state of its first block's parent, and compare gas used and every receipt with
 //! the stored ones. Nothing is written to the store.
 
@@ -15,7 +15,7 @@ const REEXEC: u64 = 1 << 40;
 
 /// A chunk's later blocks run on an overlay that has no trie to root; the state root is not
 /// compared (the stored receipts and gas are).
-struct NoRoot<V>(V);
+pub(crate) struct NoRoot<V>(pub(crate) V);
 
 impl<V: StateRead> StateRead for NoRoot<V> {
     fn account(&self, a: Address) -> Option<xone_state::Account> {

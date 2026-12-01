@@ -1,4 +1,4 @@
-//! The `overlay` namespace (#2577; Erigon `rpc/jsonrpc/overlay_api.go`, Nethermind
+//! The `overlay` namespace (Erigon `rpc/jsonrpc/overlay_api.go`, Nethermind
 //! `IOverlayRpcModule`): history re-run with replaced contract code. Opt-in (`--http.api overlay`).
 //! Nothing it executes is written to storage.
 

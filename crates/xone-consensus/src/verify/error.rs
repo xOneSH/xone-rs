@@ -22,7 +22,7 @@ pub enum HeaderError {
     NoV2Section,
     #[error("the context kind does not match the consensus version of block {0}")]
     WrongContext(u64),
-    /// #1566: a header in the Ethereum layout on a chain with XDC rules.
+    /// a header in the Ethereum layout on a chain with XDC rules.
     #[error(
         "block {0} is in the Ethereum header layout (no XDPoS seal) on a chain with XDC rules"
     )]
@@ -153,7 +153,7 @@ pub enum HeaderError {
     /// geth `params.MaxGasLimit` (`consensus/beacon`, `consensus/ethash` `verifyHeader`).
     #[error("gas limit {0} is above the maximum 2^63-1")]
     GasLimitAboveMax(u64),
-    /// #2668: an Ethereum header numbered 0 is not a child of any block.
+    /// an Ethereum header numbered 0 is not a child of any block.
     #[error("block number {have} is not parent {parent} plus one")]
     EthNumber { have: u64, parent: u64 },
     /// EIP-4895: a header carries `withdrawalsRoot` from Shanghai on, and not before.

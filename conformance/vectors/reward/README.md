@@ -1,4 +1,4 @@
-# Reward vectors (XB-10)
+# Reward vectors
 
 Checkpoint reward maps of the Apothem archive (`$XONE_ARCHIVE_SSH:21105`, read-only, at most 4 requests per second, export date 2026-11-11, geth-XDC at `conformance/PIN`), the net2040 archive where it was reachable, and made-up windows. Read by `crates/xone-consensus/tests/reward_vectors.rs`. Never edit a vector by hand: run `build/` again.
 

@@ -33,7 +33,7 @@ pub struct SlotRow {
     pub value: U256,
 }
 
-/// An account keyed by `keccak(address)` when the address preimage is not held (#517).
+/// An account keyed by `keccak(address)` when the address preimage is not held.
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct HashedAccountRow {
     pub hash: B256,
@@ -42,7 +42,7 @@ pub struct HashedAccountRow {
     pub code_hash: B256,
 }
 
-/// A slot keyed by `keccak(address)` and `keccak(slot)` when a preimage is not held (#517).
+/// A slot keyed by `keccak(address)` and `keccak(slot)` when a preimage is not held.
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct HashedSlotRow {
     pub account: B256,
@@ -329,7 +329,7 @@ pub enum PinsError {
 /// A pins file: one `<block number> <0x block hash>` per line, `#` starts a comment. A pin is the
 /// number and hash of an epoch-switch header (or of the checkpoint): the one fact a manifest cannot
 /// carry about itself (`spec/bootstrap-anchor.md`, "What is still trusted"). A `chunk ...` line
-/// pins a seeded history chunk and is read by `xone_node::history_seed::parse_chunk_pins` (#3122).
+/// pins a seeded history chunk and is read by `xone_node::history_seed::parse_chunk_pins`.
 pub fn parse_pins(text: &str) -> Result<Vec<(u64, B256)>, PinsError> {
     let mut out = Vec::new();
     for (i, l) in text.lines().enumerate() {

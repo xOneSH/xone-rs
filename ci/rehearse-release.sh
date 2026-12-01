@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release rehearsal (XB-26) on a loopback geth-XDC devnet. systemd cannot be used without privileges, so
+# Release rehearsal on a loopback geth-XDC devnet. systemd cannot be used without privileges, so
 # the unit's job is done by ops/run-xone.sh, started from a temp /etc/xone-style env file
 # (sourced with `set -a`, which is what EnvironmentFile= does for plain KEY=VALUE lines).
 #

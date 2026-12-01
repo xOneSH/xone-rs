@@ -1,4 +1,4 @@
-"""Special-transaction admission vectors (XB-16): the candidate pool of a recent head of the Apothem and net2040 archives
+"""Special-transaction admission vectors: the candidate pool of a recent head of the Apothem and net2040 archives
 (0x88 storage words of the gap block, and the three lists of XDPoS_getMasternodesByNumber), and real sign transactions
 to 0x89 sent by masternodes and by penalised candidates, rebuilt from the RPC fields (the hash is checked).
 

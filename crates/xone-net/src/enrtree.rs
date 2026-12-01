@@ -1,4 +1,4 @@
-//! Verification of signed DNS discovery trees (EIP-1459 `enrtree`), #842. Pure functions: no DNS
+//! Verification of signed DNS discovery trees (EIP-1459 `enrtree`). Pure functions: no DNS
 //! query, no socket, no connection to discv4. A caller fetches TXT strings; this module decides
 //! whether each is acceptable. Nothing here produces a dial: a verified ENR record is only a
 //! candidate that the existing netrestrict, trust, capacity and XDC status-handshake rules still judge.
@@ -10,7 +10,7 @@
 //! at most [`MAX_CHILDREN`] names; a walk visits at most [`MAX_ENTRIES`] entries and refuses a name
 //! it has seen (so a cycle ends).
 //!
-//! Trust model (#1478): DNS is an untrusted transport here, and answers are not DNSSEC-validated,
+//! Trust model: DNS is an untrusted transport here, and answers are not DNSSEC-validated,
 //! as in geth (`p2p/dnsdisc`) and EIP-1459. Authenticity comes from the URL: the pinned key signs
 //! the root, the root commits to the tree by hash, and every entry must hash to the name that
 //! pointed at it. An attacker on the DNS path (spoofing, a poisoned cache, an unsigned zone) can
@@ -347,7 +347,7 @@ fn int_be(v: &[u8]) -> u16 {
 }
 
 /// One TXT lookup on port 53, trying each `nameserver` of `/etc/resolv.conf` in order (or
-/// 1.1.1.1 when there is none) until one answers (#1479).
+/// 1.1.1.1 when there is none) until one answers.
 pub fn lookup_txt(name: &str) -> Result<String, TreeError> {
     let servers: Vec<std::net::SocketAddr> = nameservers()
         .into_iter()
@@ -376,7 +376,7 @@ pub fn lookup_txt_any(
 
 const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A fresh 16-bit transaction id per query (#1624): the per-process random keys of `RandomState`
+/// A fresh 16-bit transaction id per query: the per-process random keys of `RandomState`
 /// mixed with a counter and the clock, so a spoofed answer cannot reuse a known constant.
 fn query_id() -> [u8; 2] {
     use std::hash::{BuildHasher, Hasher};
@@ -393,7 +393,7 @@ fn query_id() -> [u8; 2] {
 }
 
 /// One TXT lookup at `ns`: over UDP, and again over TCP when the UDP answer has the TC
-/// (truncated) bit set, as RFC 1035 4.2.1 / RFC 7766 ask and Go's resolver (geth) does (#1477).
+/// (truncated) bit set, as RFC 1035 4.2.1 / RFC 7766 ask and Go's resolver (geth) does.
 pub fn lookup_txt_at(
     ns: std::net::SocketAddr,
     name: &str,
@@ -432,7 +432,7 @@ pub fn lookup_txt_at(
 }
 
 /// The answer to the query `q`: same id, QR set, RCODE 0 (no error) and the same question
-/// (names compared without case) (#1624).
+/// (names compared without case).
 fn is_answer(msg: &[u8], q: &[u8]) -> bool {
     msg.len() >= q.len()
         && q.len() >= 12
@@ -515,7 +515,7 @@ fn dns_query(name: &str, id: [u8; 2]) -> Vec<u8> {
 
 /// The TXT text of the answer: the first record that is a tree entry (`enrtree-root:v1`,
 /// `enrtree-branch:`, `enrtree://`, `enr:`), else the first non-empty one. A name can hold other
-/// TXT records (SPF, site verification) before the tree root (#1624).
+/// TXT records (SPF, site verification) before the tree root.
 fn dns_txt_answer(msg: &[u8]) -> Option<String> {
     let mut all = dns_txt_records(msg)?;
     let i = all
@@ -612,7 +612,7 @@ pub fn resolve_url_with(
 }
 
 /// The text form of a signed ENR (EIP-778): `enr:` and the record in unpadded base64url, as geth
-/// `admin_nodeInfo` shows it (#2635).
+/// `admin_nodeInfo` shows it.
 pub fn enr_text(record: &[u8]) -> String {
     format!("enr:{}", b64url_encode(record))
 }
@@ -810,7 +810,7 @@ mod tests {
         out
     }
 
-    /// #1505: our ENR carries `eth`, a record with an `eth` list decodes (a byte-string-only
+    /// our ENR carries `eth`, a record with an `eth` list decodes (a byte-string-only
     /// reader refused it), and the filter sees the fork id; a record without `eth` gives `None`.
     #[test]
     fn enr_eth_entry_round_trips_through_the_tree_reader() {
@@ -818,7 +818,7 @@ mod tests {
         let mut d =
             crate::discv4::Discv4::new(SecretKey::from_slice(&[3u8; 32]).unwrap(), addr, 30303);
         let enr = |d: &crate::discv4::Discv4| format!("enr:{}", b64(&d.local_enr()));
-        // #2635: the text `admin_nodeInfo.enr` shows is the same record
+        // the text `admin_nodeInfo.enr` shows is the same record
         assert_eq!(enr_text(&d.local_enr()), enr(&d));
         let (ep, eth) = enr_parts(&enr(&d)).unwrap();
         assert_eq!((ep.1, ep.2), (addr.ip(), 30303));
@@ -972,7 +972,7 @@ mod tests {
         addr
     }
 
-    /// #1624: an SPF record before the root record does not hide the root.
+    /// an SPF record before the root record does not hide the root.
     #[test]
     fn the_tree_record_is_picked_among_other_txt_records() {
         let q = dns_query("example.org", [1, 2]);
@@ -993,7 +993,7 @@ mod tests {
         );
     }
 
-    /// #1624: ids vary per query; another id, an error RCODE or another question is not the answer.
+    /// ids vary per query; another id, an error RCODE or another question is not the answer.
     #[test]
     fn an_answer_must_match_the_id_rcode_and_question() {
         let ids: Vec<_> = (0..8).map(|_| query_id()).collect();
@@ -1020,7 +1020,7 @@ mod tests {
         assert_eq!(got.ok().as_deref(), Some("enrtree-root:v1 udp"));
     }
 
-    /// #1477: a truncated UDP answer is asked again over TCP and the full answer wins.
+    /// a truncated UDP answer is asked again over TCP and the full answer wins.
     #[test]
     fn a_truncated_udp_answer_is_retried_over_tcp() {
         let ns = server("partial", true, "enrtree-root:v1 full");
@@ -1061,7 +1061,7 @@ mod tests {
         assert_eq!(parse_nameservers(Some("search x\n")).len(), 1);
     }
 
-    /// #1479: a first nameserver that never answers does not stop the lookup.
+    /// a first nameserver that never answers does not stop the lookup.
     #[test]
     fn a_silent_first_nameserver_falls_back_to_the_next() {
         let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1125,7 +1125,7 @@ mod tests {
         );
     }
 
-    /// #1478: forged DNS answers (another key's root, a swapped leaf, an older root) are refused
+    /// forged DNS answers (another key's root, a swapped leaf, an older root) are refused
     /// by the tree's own signature and hashes, with no DNSSEC.
     #[test]
     fn forged_dns_answers_are_refused_without_dnssec() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The cryo extractor reads every block-range dataset from a dev node (#2584).
+# The cryo extractor reads every block-range dataset from a dev node.
 # Usage: ci/extractor-compat.sh <xone-binary> [--update]
 # Starts `xone --dev` (loopback RPC with eth, trace and debug), sends the fixed transaction set of
 # ci/extractor-compat-txs.py, runs a pinned cryo for each dataset over the blocks it made and

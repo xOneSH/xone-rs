@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--snapshot.background-verify` (#2305) on the committed Apothem vectors. A full node's snapshot
+//! `--snapshot.background-verify` on the committed Apothem vectors. A full node's snapshot
 //! at block 100 is installed into an empty datadir. Replaying blocks 1..=100 on a separate disk-state
 //! store reaches the anchor (`xone_snapshot_verified` 1). An anchor whose state root was tampered
 //! with ends in a mismatch that fails `/readyz`. A hole in the history stops the pass with
@@ -74,8 +74,8 @@ fn replay_verifies_the_anchor_a_tampered_anchor_fails_and_missing_history_stops(
     .unwrap();
     let min = scratch("sv-min");
     let done = import_datadir(&spec, &min, &snap, Some(&pins), now(), 7 * DAY, None).unwrap();
-    // a datadir that holds the imported chain is refused before `--seed` writes a chunk into it
-    // (#3122); an empty one is not
+    // a datadir that holds the imported chain is refused before `--seed` writes a chunk into it;
+    // an empty one is not
     assert!(matches!(
         ensure_empty_datadir(&min),
         Err(ImportDatadirError::NotEmpty)

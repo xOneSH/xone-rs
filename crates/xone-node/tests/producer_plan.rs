@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 //! `--mine` is refused unless a keystore and a password file are named, and always on chain id 50 in
 //! this build (temporary, until Gate D); Apothem (51) is allowed. The refusal is typed and comes before anything is opened.
-//! Every chain signs behind the ADR-010 quiet window of its chainspec, which configuration can only raise (#118).
+//! Every chain signs behind the ADR-010 quiet window of its chainspec, which configuration can only raise.
 
 use xone_chainspec::Network;
 use xone_consensus::v2::safety::Fence;
@@ -59,7 +59,7 @@ fn a_keystore_and_a_password_file_must_be_named() {
     assert_eq!(p.quiet, 20);
 }
 
-/// #118: on net2040 the fence is closed for the 120 ticks of its window and a sighting closes it again.
+/// on net2040 the fence is closed for the 120 ticks of its window and a sighting closes it again.
 #[test]
 fn the_net2040_fence_is_closed_for_its_quiet_window() {
     let p = plan(&cfg(true, true), &Network::Net2040.spec()).unwrap();
@@ -90,7 +90,7 @@ fn the_quiet_window_can_only_be_raised() {
     assert_eq!(plan(&c, &net2040).unwrap().quiet, 300);
 }
 
-/// #2853: the default wait stays 120 s; a lowered handover wait is accepted down to 0, is not a way to
+/// the default wait stays 120 s; a lowered handover wait is accepted down to 0, is not a way to
 /// lower `--miner.quietwindow`, and logs a warning that names both numbers.
 #[test]
 fn a_handover_wait_below_the_default_is_accepted_and_warns() {
@@ -164,4 +164,34 @@ fn a_remote_signer_cannot_share_the_keystore_and_needs_an_address() {
     c.set("signer.remote", "http://127.0.0.1:9000/v1/sign")
         .unwrap();
     assert_eq!(plan(&c, &devnet), Err(ProducerError::NoSignerAddress));
+}
+
+/// chain 50 + `--mine` is refused whatever the files; chain 50 + `--mine.shadow` (no `--mine`) plans.
+#[test]
+fn mainnet_mine_is_refused_and_shadow_plans() {
+    let mainnet = Network::Mainnet.spec();
+    assert_eq!(
+        plan(&cfg(true, true), &mainnet),
+        Err(ProducerError::PublicNetwork(50))
+    );
+    let mut c = Config::default();
+    c.set("mine.shadow", "true").unwrap();
+    c.set("keystore", "/k.json").unwrap();
+    c.set("password", "/pw").unwrap();
+    assert!(plan(&c, &mainnet).is_ok());
+    // and still needs a key
+    let mut c = Config::default();
+    c.set("mine.shadow", "true").unwrap();
+    assert_eq!(plan(&c, &mainnet), Err(ProducerError::NoKeystore));
+}
+
+/// `--mine.shadow` and `--mine` are mutually exclusive, refused at config validation.
+#[test]
+fn shadow_and_mine_are_mutually_exclusive() {
+    let mut c = Config::default();
+    c.set("mine", "true").unwrap();
+    c.set("mine.shadow", "true").unwrap();
+    assert!(c.check().unwrap_err().to_string().contains("--mine.shadow"));
+    c.set("mine", "false").unwrap();
+    assert!(c.check().is_ok());
 }

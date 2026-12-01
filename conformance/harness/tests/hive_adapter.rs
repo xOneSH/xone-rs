@@ -1,4 +1,4 @@
-//! #465: the Hive exclusion manifest is explicit, and every excluded suite has a reason.
+//! the Hive exclusion manifest is explicit, and every excluded suite has a reason.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde::Deserialize;
@@ -42,7 +42,7 @@ fn exclusions_name_ethereum_only_suites_with_reasons() {
     for must in ["ethash", "clique", "optimism"] {
         assert!(names.contains(must), "missing exclusion {must}");
     }
-    // The Engine API suites run on Ethereum rules (#1508); they are not excluded.
+    // The Engine API suites run on Ethereum rules; they are not excluded.
     for gone in [
         "engine",
         "engine-auth",
@@ -57,7 +57,6 @@ fn exclusions_name_ethereum_only_suites_with_reasons() {
         assert!(
             !names.is_empty() && e.reason.to_lowercase().contains("xdc")
                 || e.reason.contains("Ethereum")
-                || e.reason.contains("#214")
                 || e.reason.contains("blob")
                 || e.reason.contains("XDC")
                 || e.reason.contains("XDPoS")

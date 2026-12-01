@@ -1,4 +1,4 @@
-//! Sequential calls that keep their writes in a throw-away overlay (issue #159). The base
+//! Sequential calls that keep their writes in a throw-away overlay. The base
 //! view is never mutated.
 
 use std::{
@@ -192,7 +192,7 @@ pub fn simulate<V: StateRead, E: Env>(
     Ok(out)
 }
 
-/// [`simulate`] with every call traced by `kind` (`debug_simulateV1`, `trace_simulateV1`, #2235):
+/// [`simulate`] with every call traced by `kind` (`debug_simulateV1`, `trace_simulateV1`):
 /// each block's state overrides, then its calls in order, on one throw-away overlay of `view`.
 pub fn simulate_traced<V: StateRead, E: Env>(
     spec: &ChainSpec,
@@ -222,7 +222,7 @@ pub fn simulate_traced<V: StateRead, E: Env>(
     Ok(out)
 }
 
-/// [`simulate_traced`] with live step hooks, a JavaScript tracer (`debug_simulateV1`, #2235): the
+/// [`simulate_traced`] with live step hooks, a JavaScript tracer (`debug_simulateV1`): the
 /// tracer re-arms the hooks after each call it finishes; one outcome per call, in order.
 #[allow(
     clippy::too_many_arguments,
@@ -317,7 +317,7 @@ fn apply_overrides<V: StateRead>(
 /// Precompile relocations of one simulated block. Under `ethereum_rules` an override of a
 /// precompile address that does not move it also stops the precompile there, as geth's
 /// `StateOverride.Apply` deletes every overridden address from the precompile set: the override
-/// code runs instead (execution-apis `ethSimulate-override-precompile-code-without-move`, #1970).
+/// code runs instead (execution-apis `ethSimulate-override-precompile-code-without-move`).
 /// Such an address is given as `(addr, addr)`. XDC chains keep only the explicit moves.
 pub(crate) fn sim_precompile_moves(ethereum_rules: bool, o: &Overrides) -> Vec<(Address, Address)> {
     o.accounts
@@ -505,9 +505,9 @@ fn unsigned_tx(spec: &ChainSpec, m: &crate::call::CallMsg, nonce: u64, base_fee:
 
 #[cfg(test)]
 thread_local! {
-    /// Transactions run by [`simulate_full`] on this thread (#1613 test hook).
+    /// Transactions run by [`simulate_full`] on this thread (test hook).
     static SIM_TX_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Run the body again for every call, as before #1613 (the reference in tests).
+    /// Run the body again for every call, as before the incremental simulate (the reference in tests).
     static SIM_NO_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -521,7 +521,7 @@ fn sim_no_batch() -> bool {
     false
 }
 
-/// Run each block through the real block executor on a throw-away fork (#1365).
+/// Run each block through the real block executor on a throw-away fork.
 /// `gas_cap` is `--rpc.gascap` (the cross-block budget; 0 is unlimited).
 #[allow(
     clippy::too_many_arguments,
@@ -656,7 +656,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
                 nxt.insert(c.msg.from, nonce.saturating_add(1));
             }
         }
-        // #1613: geth gives call k the gas left after calls 1..k-1 ran (`min(block gas left, RPC
+        // geth gives call k the gas left after calls 1..k-1 ran (`min(block gas left, RPC
         // budget left)` when gas is omitted or larger). The calls are added to the body with the
         // gas they asked for (`requested`), and the executor sets each limit as the block runs
         // (`execute_simulated_filled`), so the body runs once, not once per call. When a limit
@@ -868,7 +868,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
             );
             raws.push(tx.unsigned_raw());
             senders.push(tx.from);
-            // the per-call reference (tests) builds every limit here, as before #1613, without a fill
+            // the per-call reference (tests) builds every limit here, as before the incremental simulate, without a fill
             requested.push((!sim_no_batch()).then_some(if c.gas_set {
                 c.msg.gas
             } else {
@@ -1081,7 +1081,7 @@ mod tests {
         }
     }
 
-    /// #2274: a JS tracer on simulated blocks: one outcome per call across blocks, the hooks reset
+    /// a JS tracer on simulated blocks: one outcome per call across blocks, the hooks reset
     /// between calls, and a later block sees an earlier block's writes.
     #[test]
     fn simulate_traced_live_runs_every_call_with_fresh_hooks() {
@@ -1282,7 +1282,7 @@ mod tests {
         (out, SIM_TX_RUNS.with(|c| c.get()))
     }
 
-    /// #1613: a block of calls to contracts whose output is the GAS left (`0xc0`), or that store it
+    /// a block of calls to contracts whose output is the GAS left (`0xc0`), or that store it
     /// and then return it (`0xc1`), so every result depends on the exact limit each call ran with.
     /// `gases[i]` is the gas of call `i` (`None` = omitted). Returns the result and the runs.
     fn sim_gas_probe(
@@ -1361,7 +1361,7 @@ mod tests {
         (out, SIM_TX_RUNS.with(|c| c.get()))
     }
 
-    /// #1613: the batched run with the executor's gas fill gives the result of the per-call
+    /// the batched run with the executor's gas fill gives the result of the per-call
     /// reference (each call run on the body before it), bit for bit, for omitted, set and clipped
     /// gas, an RPC cap and a block gas limit that run out, in at most two runs of the body.
     #[test]
@@ -1403,14 +1403,11 @@ mod tests {
                 ),
             }
             let n = gases.len();
-            assert!(
-                runs <= 2 * n,
-                "{gases:?}: {runs} runs for {n} calls (#1613)"
-            );
+            assert!(runs <= 2 * n, "{gases:?}: {runs} runs for {n} calls");
         }
     }
 
-    /// #1613: omitted gas no longer runs the growing body once per call.
+    /// omitted gas no longer runs the growing body once per call.
     #[test]
     fn simulate_full_without_gas_runs_the_body_at_most_twice() {
         for m in [1u8, 2, 5, 20] {
@@ -1503,7 +1500,7 @@ mod tests {
 
     #[test]
     fn override_precompile_code_without_move_runs_the_code() {
-        // execution-apis `ethSimulate-override-precompile-code-without-move` (#1970).
+        // execution-apis `ethSimulate-override-precompile-code-without-move`.
         let spec = xone_chainspec::EthereumNetwork::Mainnet
             .spec()
             .expect("mainnet spec");
@@ -1531,7 +1528,7 @@ mod tests {
             let (reference, ref_runs) = sim_transfers(n, Some(30_000), true);
             same_out(&batched, &reference);
             let n = usize::from(n);
-            assert_eq!(runs, n, "each call runs once (#1613)");
+            assert_eq!(runs, n, "each call runs once");
             assert_eq!(ref_runs, n * (n + 1) / 2);
         }
     }
@@ -1597,7 +1594,7 @@ mod tests {
     }
 }
 
-/// One step of [`trace_sequence`]: a call object or a signed transaction (#1112).
+/// One step of [`trace_sequence`]: a call object or a signed transaction.
 #[derive(Debug, Clone)]
 pub enum SeqItem {
     Call(Box<CallMsg>),
@@ -1633,7 +1630,7 @@ fn tx_to_msg(t: &Tx) -> CallMsg {
     }
 }
 
-/// Sequential calls and signed transactions on a throw-away overlay of `view` (#1112).
+/// Sequential calls and signed transactions on a throw-away overlay of `view`.
 /// Writes stay on the overlay; the base view and the canonical chain are not written.
 pub fn trace_sequence<V: StateRead, E: Env>(
     spec: &ChainSpec,
@@ -1730,7 +1727,7 @@ pub fn trace_sequence_live<V: StateRead, E: Env>(
 }
 
 /// The fee recipient `mev_simBundle` measures, with its balance before the first transaction and
-/// after each one (#2240).
+/// after each one.
 #[derive(Debug, Clone)]
 pub struct BundleRun {
     pub recipient: Address,
@@ -1739,7 +1736,7 @@ pub struct BundleRun {
 }
 
 /// Signed transactions applied in order on a throw-away overlay of `view` under `header`
-/// (`mev_simBundle`, #2240). A failed transaction's state is kept, as in a block. The measured
+/// (`mev_simBundle`). A failed transaction's state is kept, as in a block. The measured
 /// account is the one the fee is credited to: the author (`coinbase` when given, else the sealer of
 /// `parent`, the block `view` is the state after), or the owner of its masternode once TIPTRC21Fee is active.
 #[allow(
@@ -1797,7 +1794,7 @@ pub fn balances_after_each<V: StateRead, E: Env>(
     })
 }
 
-/// Account as it stands after applying `items` on a throw-away overlay of `view` (#1113 helper).
+/// Account as it stands after applying `items` on a throw-away overlay of `view` (helper).
 pub fn account_after_sequence<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,

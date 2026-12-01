@@ -62,7 +62,7 @@ fn pow(x: f64, n: u64) -> f64 {
     a1 * scale
 }
 
-/// The largest unbiased exponent of a normal f64 (IEEE 754 binary64, #1738).
+/// The largest unbiased exponent of a normal f64 (IEEE 754 binary64).
 const F64_MAX_EXP: i64 = 1023;
 /// The smallest unbiased exponent of a normal f64.
 const F64_MIN_EXP: i64 = -1022;

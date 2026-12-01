@@ -1,4 +1,4 @@
-# PQ signature-verify precompiles in the lab build, 2026-11-27 (#2979)
+# PQ signature-verify precompiles in the lab build, 2026-11-27
 
 Research only. **No shipping crate changes**: the precompiles live in `labs/pq` (`src/precompile.rs`), which `bin/xone` does not depend on (`labs/pq/tests/no_ship.rs`). They are not at any address in `crates/xone-evm`, and no network schedules them. EIP-8355 and EIP-8052 are drafts. **This is a single-host measurement, not a target**: the host ran a Hive simulation during the runs, so it does not meet the "no other load" rule of [`docs/perf.md`](../perf.md). The p50 spread across runs is inside 10 % for every row; p99 is not used for any conclusion.
 
@@ -36,7 +36,7 @@ Run every Wycheproof case: `labs/pq/testdata/wycheproof-tsv.py <dir> > all.tsv`,
 3. **Keccak-PRNG**: the EIP says the construction "MUST define" the counter width and order but does not. The lab follows the ETHFALCON code: `state = keccak256(salt ++ msg)`, block `k` is `keccak256(state ++ u64_be(k))`, 16-bit big-endian chunks, rejection at 61445. All 100 ETHFALCON KATs agree.
 4. **Message length**: the precompile takes a 32-byte message (EIP "Required Checks"). The KATs use longer messages; they go through the same internal `hash_to_point`.
 5. **Signature padding**: `s2` is decoded from 626 bytes with zero padding after the encoding; nonzero padding is rejected.
-6. **Errors**: `FALCON_CORE` returns empty output on a well-formed invalid signature and fails (all gas) on a malformed one, as the EIP says. EIP-8355 does the opposite (always 32 bytes). A frame-transaction VERIFY frame (#2977) would have to handle both conventions.
+6. **Errors**: `FALCON_CORE` returns empty output on a well-formed invalid signature and fails (all gas) on a malformed one, as the EIP says. EIP-8355 does the opposite (always 32 bytes). A frame-transaction VERIFY frame would have to handle both conventions.
 
 ## 4. Results (median of three runs; spread = (max - min) / median of the p50s)
 
@@ -46,7 +46,7 @@ Command: `cargo build --release -p pq-lab && target/release/pq-lab --precompiles
 |---|---|
 | Date | 2026-11-27, about 19:15 IST |
 | Host | shared development VM, 8 vCPU "Intel(R) Xeon(R) Processor", no CPU pinning, not idle (Hive simulation running) |
-| Commit | `main` @ `8a19e15c` plus this change; rustc 1.94.0, workspace release profile |
+| Commit | `main` of 2026-11-27 plus this change; rustc 1.94.0, workspace release profile |
 | Pins | `ml-dsa =0.1.2`, `sha3 =0.10.9`, `k256 0.13.4`, `secp256k1 0.30` (libsecp256k1) |
 
 | Call | Case | Input bytes | Draft gas | p50 | p50 spread | p99 | Mgas/s at the draft gas |

@@ -8,7 +8,7 @@ snap/1 is a request and answer protocol next to eth on one RLPx connection. A re
 
 ### Capability and code offset
 
-- The Hello lists `snap/1`. geth-XDC lists `snap/1` and `snap/2` when it is not itself syncing by snap or fast (`eth/backend.go:866-886`, `advertiseSnapV2`); the highest shared version is used, so xOne offers snap/1 only (snap/2 has no trie-node requests, no healing, and is a non-goal of XB-17).
+- The Hello lists `snap/1`. geth-XDC lists `snap/1` and `snap/2` when it is not itself syncing by snap or fast (`eth/backend.go:866-886`, `advertiseSnapV2`); the highest shared version is used, so xOne offers snap/1 only (snap/2 has no trie-node requests, no healing, and is a non-goal of the snap and fast sync work).
 - Offsets are assigned over the shared capabilities sorted by name, then version, from 16 (`p2p/peer.go:438-459` `matchProtocols`, `:43` `baseProtocolLength`). eth (100 or 101) is 229 messages (`eth/protocols/eth/protocol.go:89`), so snap code `c` is RLPx code `16 + 229 + c`. In `xone_net::rlpx::Conn` (which adds 16) that is eth-relative code `229 + c`; `conformance/snap/src/lib.rs` `SNAP_BASE` is this number.
 - snap/1 has 8 messages (`eth/protocols/snap/protocol.go:45`); a code outside 0 to 7 is an error (`handler.go:193`). A response that is not asked for is a protocol error (`handlers.go:128-153` through `tracker.Fulfil`).
 - geth handles snap only for a peer that finished the eth Status exchange. `conformance/snap` therefore runs Hello and Status before the first snap request. While a snap request is open the eth frames that arrive (gossip, votes) are read and dropped, so that they cannot block the answer (xOneGo `a3a92e02`, the head-of-line stall).
@@ -48,7 +48,7 @@ geth reads the root and code hash of a slim account as free-length byte strings.
 
 ## The server
 
-`server::Server` answers from a `Snapshot`: the accounts and storage by hashed key, the account trie and every storage trie with all their nodes, and the code table. It is built from the flat tables (`Snapshot::from_flat`) or from hashed state (`from_hashed`, what a snap-synced node holds). Only the state it was built from is served; any other root is answered empty (geth serves the layers of its snapshot tree, `handlers.go:62-64`). A node with no snapshot has no `Snapshot` and so no `Server`: it must not advertise snap/1. There is no stub that answers empty (XDCIndia/xOneGo#733).
+`server::Server` answers from a `Snapshot`: the accounts and storage by hashed key, the account trie and every storage trie with all their nodes, and the code table. It is built from the flat tables (`Snapshot::from_flat`) or from hashed state (`from_hashed`, what a snap-synced node holds). Only the state it was built from is served; any other root is answered empty (geth serves the layers of its snapshot tree, `handlers.go:62-64`). A node with no snapshot has no `Snapshot` and so no `Server`: it must not advertise snap/1. There is no stub that answers empty (an xOneGo lesson).
 
 ### Answers (geth-XDC line for each rule)
 

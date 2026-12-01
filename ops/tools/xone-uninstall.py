@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Uninstall plan for a managed xone install (#635). Keeps data, keys and safety records.
+"""Uninstall plan for a managed xone install. Keeps data, keys and safety records.
 
   xone-uninstall.py plan  [--root /]      list what would be removed and what stays
   xone-uninstall.py apply [--root /] --yes   remove only the REMOVE list; stop the units yourself first

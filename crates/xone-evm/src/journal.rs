@@ -1,4 +1,4 @@
-//! Journal wrapper that gives revm geth-XDC wide-balance semantics (XA-02 option B).
+//! Journal wrapper that gives revm geth-XDC wide-balance semantics (wide-balance spike, option B).
 //!
 //! revm stores balances as U256 and its transfer, selfdestruct and affordability code cannot see
 //! a wider value. [`WideJournal`] wraps `Journal<DB>` and keeps the true value of a wide account in
@@ -85,7 +85,7 @@ pub fn account_true_balance(acc: &Account, side: Option<&WideBalance>) -> WideBa
         .unwrap_or_else(|| WideBalance::from(acc.info.balance))
 }
 
-/// EIP-7610 (#2890): whether an account holds storage in the state the transaction starts from.
+/// EIP-7610: whether an account holds storage in the state the transaction starts from.
 /// A create into such an address is a collision. The executor's state overlay answers it; a
 /// database that cannot tell (the in-memory test databases) says no.
 pub trait StorageProbe {
@@ -109,7 +109,7 @@ pub struct WideJournal<DB: Database + StorageProbe> {
     /// First credit above the legal bound seen in this transaction. The handler turns it into an
     /// error before the transaction is committed.
     pub fault: Option<WideBalanceError>,
-    /// EIP-7610: a create into an address with storage is a collision (Ethereum rules, #2890).
+    /// EIP-7610: a create into an address with storage is a collision (Ethereum rules).
     pub eip7610: bool,
     /// EIP-8298 (Bogota): accounts that adopted code through `SETCODEFROM` in this transaction.
     /// The block access list records their code change as the adopted hash; the executor takes it

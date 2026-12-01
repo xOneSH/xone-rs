@@ -1,4 +1,4 @@
-# Parallel transaction execution (#260, #2088)
+# Parallel transaction execution
 
 `--exec.parallel` opts in to a prototype scheduler that speculates plain
 EVM transactions against the parent state, validates them in block order,
@@ -9,7 +9,7 @@ Serial execution remains the default and the correctness oracle. Special
 transactions, TRC21 token-fee transactions and traces stay on the serial
 path. Workers never compute a state root or publish a canonical head.
 
-## Amsterdam blocks with a block access list (#2088)
+## Amsterdam blocks with a block access list
 
 An Amsterdam block runs in parallel only when newPayload delivered its
 EIP-7928 block access list and the list hashes to the header commitment

@@ -1,4 +1,4 @@
-//! `xone config-diff` (#636): what a config edit changes, before it is saved.
+//! `xone config-diff`: what a config edit changes, before it is saved.
 //!
 //! Both files are read as typed [`Config`]s, so equivalent TOML (other order, spacing, quoting,
 //! a default spelled out) gives no change. The new file is validated; each changed setting is

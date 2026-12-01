@@ -1,6 +1,6 @@
 # net2040: what each sync mode of xone actually does
 
-Run of 2026-11-12, binary `xOne/v0.1.0-46e87696-12112026/linux-x86_64/rustc1.94.0` (main at 46e8769,
+Run of 2026-11-12, binary `xOne/v0.1.0` (built 12 Nov 2026, linux-x86_64, rustc1.94.0) (the Apothem-follow merge,
 sha256 `088d9d75...0569`), one node per mode, each reporting to `https://skynet.xdcindia.com/old/stats?net=2040`.
 Peer: the geth-XDC archive `enode://0337f630...a9@192.0.2.11:35071` (v1.17.10-xdc.21) plus
 discovery. Reference: the archive RPC on $XONE_ARCHIVE_SSH (`127.0.0.1:10071`, read only).
@@ -15,7 +15,7 @@ discovery. Reference: the archive RPC on $XONE_ARCHIVE_SSH (`127.0.0.1:10071`, r
 | archive | `--gcmode archive` | **accepted and ignored**: same 128-block state window as full | `xone-rs-net2040-archive-b` | 192.0.2.13 |
 | minimal | `--minimal` after `xone snapshot import` | anchored start, window retention (spec/bootstrap/minimal-mode.md) | `xone-rs-net2040-minimal-b` | 192.0.2.12 (not yet run) |
 
-Cause (code at 46e8769): `Config::set` checked `syncmode` against `snap|fast|full` and `gcmode` against
+Cause (code at the Apothem-follow merge): `Config::set` checked `syncmode` against `snap|fast|full` and `gcmode` against
 `full|archive` and stored the string; nothing reads `cfg.sync.mode`, and `cfg.sync.gcmode` reaches only
 the ethstats hello. The RLPx Hello offers `eth` only (`crates/xone-net/src/rlpx.rs`: "With `eth` the only
 capability we offer"), and the snap/1 client in `crates/xone-snap` (codec, proofs, state download, healing)
@@ -27,7 +27,7 @@ Fix on `fix/sync-modes`: `snap`, `fast` and `gcmode archive` are refused with a 
 alike, and the default sync mode is `full`. Wiring snap/1 (capability, pivot, state install into the
 store, switch to execution) and an archive state store are features, not part of this fix.
 
-Feature on `feat/xb-17-snap-in-node` (XB-17): every node offers and serves snap/1 and xpre/1 (xOne's preimage
+Feature on `feat/xb-17-snap-in-node`: every node offers and serves snap/1 and xpre/1 (xOne's preimage
 capability), `--syncmode snap` fills an empty datadir at a pivot and `fast` is its alias; `gcmode archive`
 stays refused. Rules: `spec/snap/pivot.md`, `spec/snap/preimages.md`, `spec/bootstrap/snap-install.md`. The
 snap and fast sections below are the second run, on that build.
@@ -42,8 +42,8 @@ equality with the archive at 9 heights, SIGTERM restart resumes). The live node 
 
 ### snap: `xone-rs-net2040-snap-follow`
 
-Second run, 2026-11-12 06:01 UTC, build `xOne/v0.1.0-24e39236-12112026` (branch `feat/xb-17-snap-in-node`,
-main 7cab738 merged; sha256 `4eb17d33...1f4f`). Host 192.0.2.10, dir `$DATA/xone-net2040-snap`, fresh
+Second run, 2026-11-12 06:01 UTC, build `xOne/v0.1.0` (built 12 Nov 2026) (branch `feat/xb-17-snap-in-node`,
+main the gate D rehearsal merge merged; sha256 `4eb17d33...1f4f`). Host 192.0.2.10, dir `$DATA/xone-net2040-snap`, fresh
 datadir, ports p2p 30323, http 8555, ws 8556, metrics 6063.
 
 ```
@@ -104,7 +104,7 @@ SIGTERM by exact pid at 06:02:52Z: `chain: state checkpoint of block 772378 writ
 restarted it at 06:02:57Z: `snap: the datadir holds a chain: continuing it (snap sync fills an empty datadir only)`,
 `chain: following from block 772378`; equal with the archive again at 772,380, at head - 10 and for the
 masternodes at the head. Board: `xone-rs-net2040-snap-follow` active, `syncMode:"snap"`, clientVersion
-`24e39236`.
+the snap-in-node branch build.
 
 Below the window the node refuses with the typed error, as an imported datadir does:
 
@@ -170,7 +170,7 @@ geth archive eth_getBalance 0x…88 @0x10 -> 0x3f870857a3e0e3800000
 
 The flag does not change what the node keeps: `--gcmode archive` is a full node with a mislabel on the board.
 
-Since 04:51Z on the XB-17 build the node runs without `--gcmode archive` (refused) and is the snap/1 and xpre/1
+Since 04:51Z on the sync-modes build the node runs without `--gcmode archive` (refused) and is the snap/1 and xpre/1
 source of the snap and fast runs above.
 
 ### minimal: `xone-rs-net2040-minimal-b`
@@ -199,10 +199,10 @@ cd /data/xone-net2040-minimal && env XONE_ETHSTATS=<minimal value> setsid nohup 
 | surface | tested here |
 | --- | --- |
 | `--syncmode full` | yes, through the live node (`net2040-follow.md`) |
-| `--syncmode snap`, `--syncmode fast` | yes: accepted and ignored at 46e8769, refused on `fix/sync-modes`, snap sync on `feat/xb-17-snap-in-node` (above) |
+| `--syncmode snap`, `--syncmode fast` | yes: accepted and ignored at the Apothem-follow merge, refused on `fix/sync-modes`, snap sync on `feat/xb-17-snap-in-node` (above) |
 | `--snap.pins` | not run here (the two-peer pin was used); the pins file form is the one of `snapshot import` |
 | `--gcmode full` | yes (snap-follow, fast-b) |
-| `--gcmode archive` | yes: accepted and ignored at 46e8769, refused on `fix/sync-modes` |
+| `--gcmode archive` | yes: accepted and ignored at the Apothem-follow merge, refused on `fix/sync-modes` |
 | `--minimal`, `snapshot export`, `snapshot import` | prepared, not run (above) |
 | `--syncfromblock`, `import <file>`, `export <file>` | not tested in this run |
 
@@ -216,8 +216,8 @@ cd /data/xone-net2040-minimal && env XONE_ETHSTATS=<minimal value> setsid nohup 
 
 ## Resync 2026-11-12, second run
 
-All three anchored nodes were wiped (`rm -rf data`) and resynced one at a time, build 24e39236. The
-full producer `xone-rs-net2040-follow` (1676b87) and `xone-rs-net2040-archive-b` kept running. Time is
+All three anchored nodes were wiped (`rm -rf data`) and resynced one at a time, build the snap-in-node branch build. The
+full producer `xone-rs-net2040-follow` (the head-from-history-tip fix) and `xone-rs-net2040-archive-b` kept running. Time is
 from the start of the loop (after the old loop exited) to "following at the tip": node head within 1
 of archive node B for three polls in a row. Peak RSS is VmRSS sampled every second.
 
@@ -245,13 +245,13 @@ Verification on each node against archive node B: `eth_getBlockByNumber(n, true)
 anchor, pivot + 1, two later heights and head - 10; `XDPoS_getMasternodesByNumber` at the head equal
 (13 masternodes); `eth_getBlockByNumber(firstRetained - 1)` gives the typed -32000 refusal and
 `firstRetained` itself is served. Board: all three `active:true`; `syncMode` is `snap` for snap and
-fast, `full` for minimal (#123).
+fast, `full` for minimal.
 
 RPC sweep before the resync (all five nodes against archive node B, archive node B against $XONE_ARCHIVE_SSH): blocks with
 and without transactions by number and hash, transaction, receipt, logs, balance, code, storage, nonce,
 masternodes, chainId, net_version are equal inside each window, including `validators`, `validator`
-and `penalties`. Differences: the refusal `pivot` field gives the head (#121); `eth_subscribe` gives an
-id but no notification on any node (#122); `XDPoS_getCandidates` is refused on both sides with
+and `penalties`. Differences: the refusal `pivot` field gives the head; `eth_subscribe` gives an
+id but no notification on any node; `XDPoS_getCandidates` is refused on both sides with
 different messages (no issue). archive node B runs `--syncmode full` with no `--gcmode archive` and
 refuses state below about head - 4100 (the archive on $XONE_ARCHIVE_SSH serves it).
 
@@ -268,12 +268,12 @@ eligible turns, each block equal on archive node B (hash, miner, child parentHas
 Round 770296 (index 3, 0x00ce) timed out in the cutover gap before fast-b started, while no signer
 held the key; this is the known gap of the protocol (stop geth, wait 3 blocks), not a producer miss.
 
-## Resync 2026-11-12, third run (build xOne/v0.1.0-85a75a23-12112026)
+## Resync 2026-11-12, third run (build `xOne/v0.1.0` (built 12 Nov 2026))
 
-Build 85a75a23 is main with PR #126 (XB-36, old bodies served without the import lock). The four
+The old-bodies merge build is main with the old bodies and receipts serving change (old bodies served without the import lock). The four
 follower nodes (snap-follow, fast-b, minimal-b, archive node B) were swapped to it first (binary as
 `xone.new`, STOP, stop by pid, `mv`, restart of the loop with the ethstats env); the live producer
-`xone-rs-net2040-follow` (build 1676b87c, pid 476871) was not touched and only read over RPC. Then snap,
+`xone-rs-net2040-follow` (build the head-from-history-tip fix, pid 476871) was not touched and only read over RPC. Then snap,
 fast and minimal were wiped and resynced one at a time. Time is from the start of the loop (minimal:
 from the start of `snapshot import`) to node head within 1 of archive node B for three polls. Peak RSS is
 VmRSS sampled every second.
@@ -306,16 +306,16 @@ Verification against archive node B (`eth_getBlockByNumber(n, true)` equal at th
 1, two later heights and head - 10): all EQUAL on the three nodes. `XDPoS_getMasternodesByNumber` at
 the head equal (13 masternodes). `eth_getBlockByNumber(firstRetained - 1)` gives the typed -32000
 refusal and `firstRetained` itself is served (snap 778058, fast 778076, minimal 778153). Board: all
-three active; `syncMode` snap for snap and fast, `full` for minimal (#123 still open).
+three active; `syncMode` snap for snap and fast, `full` for minimal (the --minimal sync mode on ethstats issue still open).
 
 RPC sweep on the new build (rpc/sweep.py, five nodes against archive node B, archive node B against $XONE_ARCHIVE_SSH):
 blocks by number and hash with and without transactions (including `validators`, `validator`,
 `penalties`), transaction, receipt, logs, balance, code, storage, nonce at the head and at retained
 heights, `XDPoS_getMasternodesByNumber`, chainId, net_version are equal inside the window. The
 typed refusal below the window is the only difference on the follower nodes, as designed. Still open
-and already filed: the refusal `pivot` field equals the head (#121, e.g. snap 779928 at head 779926);
+and already filed: the refusal `pivot` field equals the head (e.g. snap 779928 at head 779926);
 `eth_subscribe newHeads` returns an id and delivers nothing within 20 s on every node, the producer
-included (#122); minimal board `syncMode` (#123). Not issues: archive node B refuses state older than
+included; minimal board `syncMode`. Not issues: archive node B refuses state older than
 about head - 4100 (`--syncmode full`, no `--gcmode archive`) while $XONE_ARCHIVE_SSH serves it;
 `XDPoS_getCandidates` is refused on both sides with different messages; `web3_clientVersion` is not
 available on the geth archive on $XONE_ARCHIVE_SSH. No new difference was found, so no new issue was opened.
@@ -337,11 +337,11 @@ rounds (eligible turns 3, seals 3). Stopping geth before the producer starts lea
 fast-b, whose cutover waited for 3 blocks with no 0x00ce signer); minimal-b sealed its first
 block 83 s after start for the same reason.
 
-## Resync 2026-11-12, fourth run (build xOne/v0.1.0-8fe27572-12112026)
+## Resync 2026-11-12, fourth run (build `xOne/v0.1.0` (built 12 Nov 2026))
 
-Build 8fe27572 is main with PR #130 (sibling stale-round guard, pool re-inject). The four followers
+The stale-round sibling merge build is main with the stale-round sibling fix change (sibling stale-round guard, pool re-inject). The four followers
 (snap-follow, fast-b, minimal-b, archive node B) were swapped to it by exact pid with their ethstats
-env kept; fast-b came from the release stamp 9465ddb4, kept as `xone.prev-9465ddb4`. The live
+env kept; fast-b came from the v0.1.0 release build, kept as `xone.prev`. The live
 producer (pid 3497548) was not touched. The old contents of each datadir were deleted before the
 resync (the follow node disk is at 99 %, 27 GB free). Time is from the start of the loop (minimal: from the start
 of `snapshot import`) to node head within 1 of archive node B for three polls; peak RSS is VmRSS sampled
@@ -373,15 +373,15 @@ Verification against archive node B: `eth_getBlockByNumber(n, true)` equal at th
 two later heights and head - 10 on all three nodes; `XDPoS_getMasternodesByNumber` at the head equal
 (13); the typed -32000 refusal at firstRetained - 1 and `firstRetained` served (snap 780919, fast
 780928, minimal 781000). Board: all four active; `syncMode` snap for snap and fast, `full` for
-minimal (#123 still open).
+minimal (the --minimal sync mode on ethstats issue still open).
 
 RPC sweep (rpc/sweep.py, five nodes against archive node B, archive node B against $XONE_ARCHIVE_SSH): equal inside every
 window (blocks by number and hash with and without transactions including validators, validator and
 penalties, transaction, receipt, logs, balance, code, storage, nonce, masternodes, chainId,
 net_version); the only follower difference is the typed refusal below the window. Still open and
-filed: the refusal `pivot` field equals the head (#121, e.g. snap 782786 at head 782786); `eth_subscribe
-newHeads` returns an id and delivers nothing within 20 s on every node type (#122); minimal board
-`syncMode` (#123). Not issues: archive node B refuses state below about head - 4100 (no `--gcmode
+filed: the refusal `pivot` field equals the head (e.g. snap 782786 at head 782786); `eth_subscribe
+newHeads` returns an id and delivers nothing within 20 s on every node type; minimal board
+`syncMode`. Not issues: archive node B refuses state below about head - 4100 (no `--gcmode
 archive`); `XDPoS_getCandidates` is refused on both sides with different messages. No new difference.
 
 Mint readiness, borrowed seats, one at a time (mint-c33a.log, mint-00ce.log): 3 of 3 eligible turns

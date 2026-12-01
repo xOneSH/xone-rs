@@ -1,4 +1,4 @@
-//! `--dev` state fixtures (#2257): account changes that `anvil_setBalance` and the other dev
+//! `--dev` state fixtures: account changes that `anvil_setBalance` and the other dev
 //! setters ask for, applied to the state of one dev block before its first transaction, as
 //! `ApplyTIPSigningHardFork` is applied to its block. The block that carries a patch executes
 //! the same way when it is built, imported and executed again (traces, receipts), so its state
@@ -77,7 +77,7 @@ pub fn install(number: u64, parent: B256, patch: DevPatch) {
     ANY.store(true, Ordering::Release);
 }
 
-/// Drop the patches of blocks above `number` (a dev chain taken back, #2257).
+/// Drop the patches of blocks above `number` (a dev chain taken back).
 pub fn forget_above(number: u64) {
     lock().retain(|(n, _), _| *n <= number);
 }
@@ -95,7 +95,7 @@ pub fn patch_for(number: u64, parent: B256) -> Option<Arc<DevPatch>> {
     lock().get(&(number, parent)).cloned()
 }
 
-/// `--dev` impersonated senders (#2270): the signing hash of a transaction that
+/// `--dev` impersonated senders: the signing hash of a transaction that
 /// `eth_sendTransaction` admitted for an impersonated account, carrying the dummy signature
 /// `r = s = 1`, to that account. Recovery answers it instead of the address the dummy signature
 /// recovers to, so the transaction executes as its sender when it is built, imported and executed

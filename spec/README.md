@@ -56,8 +56,8 @@ A rule with no source line is not a rule. A value that a page states must come f
 | [completeness](snap/completeness.md) | the pre-pivot headers, bodies, receipts and gap snapshots without which the sync is not complete |
 | [pivot](snap/pivot.md) | `--syncmode snap` in the node: head minus 64, the anchor proof, the pin, what is downloaded and checked in which order |
 | [preimages](snap/preimages.md) | xpre/1, the xOne-only preimage capability; snap sync needs an xOne peer
-| [witness](snap/witness.md) | xpre/2: block witness node hashes (#1197)
-| [les](snap/les.md) | les/2: on-demand account and storage proofs (#1198) |
+| [witness](snap/witness.md) | xpre/2: block witness node hashes
+| [les](snap/les.md) | les/2: on-demand account and storage proofs |
 
 ### Keys (xone-signer)
 | Page | Rule |
@@ -97,7 +97,7 @@ A rule with no source line is not a rule. A value that a page states must come f
 | [ordering-and-eviction](txpool/ordering-and-eviction.md) | replacement, queue, promotion, demotion, slot bounds, price heaps, expiry |
 | [propagation](txpool/propagation.md) | broadcast, announce and fetch as pure functions; ADR-007 Q5 and Q6 intake |
 
-### Sync (xone-sync, XB-14)
+### Sync (xone-sync)
 
 | Page | Rule |
 | --- | --- |

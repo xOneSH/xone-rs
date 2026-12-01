@@ -1,4 +1,4 @@
-# Branch protection for `main` (#593)
+# Branch protection for `main`
 
 The repository already:
 

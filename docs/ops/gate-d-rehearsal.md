@@ -1,4 +1,4 @@
-# Gate D rehearsal: the producer among geth-XDC validators (XB-47, issue #47)
+# Gate D rehearsal: the producer among geth-XDC validators
 
 What this is: a rehearsal of Gate D (an isolated producer, soaked, with fault cases) on a **private loopback
 devnet**: three geth-XDC validators, one xone validator and one xone follower, each validator with its own throwaway
@@ -9,7 +9,7 @@ what is still open.
 
 ## Setup
 
-- xone: this branch (`feat/xb-47-gate-d-rehearsal`, on `origin/main` 46e8769), release build. geth-XDC
+- xone: this branch (`feat/xb-47-gate-d-rehearsal`, on `origin/main` the Apothem-follow merge), release build. geth-XDC
   1.17.10-xdc.21 built from the pin (`conformance/PIN`, `6fc8e8c2`).
 - Chain (`ops/devnet/gen-gate-d.py`): chain id 4747, `epoch 30, gap 10`, V2 switch at block 30 (`switchEpoch 1`),
   2 s blocks, V2 timeout period 10 s, every fork in net2040's order compressed below block 160 (homestead and
@@ -36,26 +36,26 @@ Each was found on this devnet, fixed at the cause with the geth-XDC place it fol
 
 | # | Defect | Evidence | Fix (geth-XDC) | Test |
 |---|---|---|---|---|
-| 1 | **Peer BFT messages were dropped.** The chain service matched `Message::Bft` into `_ => {}`; the producer's machine never saw a peer vote, timeout or SyncInfo, so its highest QC was the one in the tip header (the tip's parent) and `v2_tick` returned silently on "QC block is not the head" in every leader round. This is the net2040 miss (rounds 760369, 760382, build 0771fe10). | Same build with only the routing off: 0 of 7 eligible turns, every round logged `the highest QC is for block N-1 ... not the head N; 0 peer votes received`; the validator was then penalised out of the next epoch. | The follower hands them to the producer, which verifies and handles them in the machine and relays a clean one (`Bfter.Vote/Timeout/SyncInfo`, `eth/bft/handler.go:187-229`). `b4e2ffe` | devnet A/B (below) |
-| 2 | **Amsterdam header fields not built.** From Amsterdam every produced block lacked the access-list hash and the empty withdrawals/blob/beacon/requests values; every node, its own import included, refused it (`header sets a post-London field`). net2040 is past Amsterdam (21600). | blocks 58 to 80 of run 2: 8 of 8 turns `not produced`. | `core.FillAmsterdamHeader` (`core/state_processor.go:789-809`, worker `miner/xdpos_worker.go:693-702`), empty withdrawals list in the body; checked by `verifyNoUnsealedFields` (`consensus/XDPoS/xdpos.go:770-797`). `b4e2ffe` | `build::tests::amsterdam_fields_follow_fill_amsterdam_header` |
-| 3 | **Gas ceiling 420M** on a chain with a `DynamicGasLimitBlock` row: below the row a V2 block on a 60M geth parent broke the 1/1024 bound. | block 34, run 1: `invalid gas limit: have 420000000, parent 60000000`. | geth's default `GasCeil` 60M (`miner/miner.go:70`); bound `engine_v2/verifyHeader.go:117-123`. `b4e2ffe` | `gaslimit::tests::below_the_row_a_default_ceiling_stays_in_bound` |
-| 4 | **Genesis not a V1 epoch switch** in the node history: the first V2 reward of a chain that switches at its first checkpoint had no window. | `block 60 (round 30) not produced: reward: no second epoch switch below block 60` (also in `first-mint-local.md`). | `XDPoS.IsEpochSwitch` (`xdpos_api.go:228-235`) and the reward walk (`eth/hooks/engine_v2_hooks.go:688-718`) count block 0. `b4e2ffe` | `hist::tests::genesis_is_a_v1_epoch_switch` |
-| 5 | **Producer sealed with no peers.** Restarted while the leader of the next round, it sealed within its first second with 0 peers; the block reached no one. | run 4, round 311; run 5 R1 with the guard off: round 217. | No proposal or seal until synced: a peer, the chain service's caught-up proof once since the start, no peer announcing a block above our head (`miner/xdpos_worker.go:383-387`). `6ea75ea` | devnet R1/R2 (below) |
-| 6 | **No way off our own uncertified head.** When the network left a block of ours (timed out, the next leader built a sibling on the QC block), xone refused every peer for good ("does not know our head"). Same for a V1 same-height fork (run 6, block 17). | run 4: stuck at 340 while the network went on; run 6: stuck at 17. | A peer that does not know our head, or holds it as a side block, is asked for its chain from the committed block (V1: 128 below); a branch that ends above our head is adopted: unwind through `Chain::set_head` (never below the committed block), `HistInner::pop_to`, import, our blocks back if it fails. geth: `keepsV2Head`/`writeBlockAndSetHead` (`core/blockchain.go:2419-2442`), a leader proposes on the highest-QC block (`engine_v2/engine.go:3294-3319`). The safety record is not touched. `6ea75ea`, `3d385ef` | `chain::tests::a_longer_branch_is_found_above_our_committed_block`; devnet R1 |
-| 7 | **Sign transactions: pool authority and announcement.** The pool admitted special transactions from this node only (set once), so no geth validator's sign transaction entered an xone block; xone never announced its own, so it reached a geth block once in 42. | blocks 1-640 on `3d385ef`: geth signs in xone blocks 0 of 126, xone signs in geth blocks 1 of 42. | Authority follows the head's candidates (`legacypool.go:924-939`, `eth/backend.go:474-485`); own sign tx sent to the peers (`eth/handler.go` `txBroadcastLoop`). `956767d` | devnet (requirement 3) |
-| 8 | **Pending block re-sent before sync.** After a kill -9 in the seal window and an 80 s start (host fsync stall), the restart re-sent the stale pending block at once. | run 7, block 653. | `pending.rlp` is finished only once synced, dropped if the chain moved on. `956767d` | devnet A1 |
-| 9 | Follower: a peer whose last announcement is a block we already hold, or that only lags our newest block, was set aside for 60 s; an answer that starts on a block we hold was a ban. | follower `f` 10 blocks behind in run 3. | not set aside. `b4e2ffe`, `3d385ef` | |
-| 11 | **Leader did not build the sibling.** When the head had no QC and the highest QC was for its parent, xone (the leader) logged `the highest QC is for block 809 ... not the head 810` and let its round time out; the next geth leader built the sibling and xone adopted it. | round 803, after fault C. | Take the uncertified head off (`Core::unwind_to`) and build on the QC block, as geth's leader proposes on the highest-QC block (`engine_v2/engine.go:3294-3319`; geth keeps its head as a side block, `core/blockchain.go:2419-2442`, xone executes on its head only). `d60fe5e` | soak |
-| 12 | **Proposal fed before its block was readable** (the round-37 misses). | 6 occurrences, one caught with all three votes in the pool. | The producer reads the head from the history tip, not the store (`Core::import` commits before it pushes the history). `1676b87` | soak after 11:38 |
-| 15 | **Sign block imported with its child was not signed** (from the xOneTS rehearsal, TS defect 15, issue #132). The producer signed only the head it saw in a tick; a sign block and its child imported within one tick (after a restart) got no sign transaction. | xOneTS soak: blocks 5280 and 6810. | On a new head, sign every sign block imported since the last head seen, within the 30-block freshness window (`miner/xdpos_worker.go:231-246`, `:1119`, `:1192-1209`); the first head after a start signs the tip only. `skipped_sign_blocks` | `crates/xone-node/tests/sign_blocks.rs` |
-| 10 | Durability was a constant `Durable` passed to the machine and the unit. | code | the store's `durability()` before every signature (ADR-010 section 9), logged at start and on change. `b4e2ffe` | |
+| 1 | **Peer BFT messages were dropped.** The chain service matched `Message::Bft` into `_ => {}`; the producer's machine never saw a peer vote, timeout or SyncInfo, so its highest QC was the one in the tip header (the tip's parent) and `v2_tick` returned silently on "QC block is not the head" in every leader round. This is the net2040 miss (rounds 760369, 760382, build the txpool, RPC exposure and keystore merge). | Same build with only the routing off: 0 of 7 eligible turns, every round logged `the highest QC is for block N-1 ... not the head N; 0 peer votes received`; the validator was then penalised out of the next epoch. | The follower hands them to the producer, which verifies and handles them in the machine and relays a clean one (`Bfter.Vote/Timeout/SyncInfo`, `eth/bft/handler.go:187-229`). the BFT routing fixes | devnet A/B (below) |
+| 2 | **Amsterdam header fields not built.** From Amsterdam every produced block lacked the access-list hash and the empty withdrawals/blob/beacon/requests values; every node, its own import included, refused it (`header sets a post-London field`). net2040 is past Amsterdam (21600). | blocks 58 to 80 of run 2: 8 of 8 turns `not produced`. | `core.FillAmsterdamHeader` (`core/state_processor.go:789-809`, worker `miner/xdpos_worker.go:693-702`), empty withdrawals list in the body; checked by `verifyNoUnsealedFields` (`consensus/XDPoS/xdpos.go:770-797`). the BFT routing fixes | `build::tests::amsterdam_fields_follow_fill_amsterdam_header` |
+| 3 | **Gas ceiling 420M** on a chain with a `DynamicGasLimitBlock` row: below the row a V2 block on a 60M geth parent broke the 1/1024 bound. | block 34, run 1: `invalid gas limit: have 420000000, parent 60000000`. | geth's default `GasCeil` 60M (`miner/miner.go:70`); bound `engine_v2/verifyHeader.go:117-123`. the BFT routing fixes | `gaslimit::tests::below_the_row_a_default_ceiling_stays_in_bound` |
+| 4 | **Genesis not a V1 epoch switch** in the node history: the first V2 reward of a chain that switches at its first checkpoint had no window. | `block 60 (round 30) not produced: reward: no second epoch switch below block 60` (also in `first-mint-local.md`). | `XDPoS.IsEpochSwitch` (`xdpos_api.go:228-235`) and the reward walk (`eth/hooks/engine_v2_hooks.go:688-718`) count block 0. the BFT routing fixes | `hist::tests::genesis_is_a_v1_epoch_switch` |
+| 5 | **Producer sealed with no peers.** Restarted while the leader of the next round, it sealed within its first second with 0 peers; the block reached no one. | run 4, round 311; run 5 R1 with the guard off: round 217. | No proposal or seal until synced: a peer, the chain service's caught-up proof once since the start, no peer announcing a block above our head (`miner/xdpos_worker.go:383-387`). the synced-guard producer branch | devnet R1/R2 (below) |
+| 6 | **No way off our own uncertified head.** When the network left a block of ours (timed out, the next leader built a sibling on the QC block), xone refused every peer for good ("does not know our head"). Same for a V1 same-height fork (run 6, block 17). | run 4: stuck at 340 while the network went on; run 6: stuck at 17. | A peer that does not know our head, or holds it as a side block, is asked for its chain from the committed block (V1: 128 below); a branch that ends above our head is adopted: unwind through `Chain::set_head` (never below the committed block), `HistInner::pop_to`, import, our blocks back if it fails. geth: `keepsV2Head`/`writeBlockAndSetHead` (`core/blockchain.go:2419-2442`), a leader proposes on the highest-QC block (`engine_v2/engine.go:3294-3319`). The safety record is not touched. the synced-guard producer branch, the branch-fetch fix | `chain::tests::a_longer_branch_is_found_above_our_committed_block`; devnet R1 |
+| 7 | **Sign transactions: pool authority and announcement.** The pool admitted special transactions from this node only (set once), so no geth validator's sign transaction entered an xone block; xone never announced its own, so it reached a geth block once in 42. | blocks 1-640 on the branch-fetch fix: geth signs in xone blocks 0 of 126, xone signs in geth blocks 1 of 42. | Authority follows the head's candidates (`legacypool.go:924-939`, `eth/backend.go:474-485`); own sign tx sent to the peers (`eth/handler.go` `txBroadcastLoop`). the sign-transaction admission fix | devnet (requirement 3) |
+| 8 | **Pending block re-sent before sync.** After a kill -9 in the seal window and an 80 s start (host fsync stall), the restart re-sent the stale pending block at once. | run 7, block 653. | `pending.rlp` is finished only once synced, dropped if the chain moved on. the sign-transaction admission fix | devnet A1 |
+| 9 | Follower: a peer whose last announcement is a block we already hold, or that only lags our newest block, was set aside for 60 s; an answer that starts on a block we hold was a ban. | follower `f` 10 blocks behind in run 3. | not set aside. the BFT routing fixes, the branch-fetch fix | |
+| 11 | **Leader did not build the sibling.** When the head had no QC and the highest QC was for its parent, xone (the leader) logged `the highest QC is for block 809 ... not the head 810` and let its round time out; the next geth leader built the sibling and xone adopted it. | round 803, after fault C. | Take the uncertified head off (`Core::unwind_to`) and build on the QC block, as geth's leader proposes on the highest-QC block (`engine_v2/engine.go:3294-3319`; geth keeps its head as a side block, `core/blockchain.go:2419-2442`, xone executes on its head only). the QC-block sibling fix | soak |
+| 12 | **Proposal fed before its block was readable** (the round-37 misses). | 6 occurrences, one caught with all three votes in the pool. | The producer reads the head from the history tip, not the store (`Core::import` commits before it pushes the history). the head-from-history-tip fix | soak after 11:38 |
+| 15 | **Sign block imported with its child was not signed** (from the xOneTS rehearsal, TS defect 15). The producer signed only the head it saw in a tick; a sign block and its child imported within one tick (after a restart) got no sign transaction. | xOneTS soak: blocks 5280 and 6810. | On a new head, sign every sign block imported since the last head seen, within the 30-block freshness window (`miner/xdpos_worker.go:231-246`, `:1119`, `:1192-1209`); the first head after a start signs the tip only. `skipped_sign_blocks` | `crates/xone-node/tests/sign_blocks.rs` |
+| 10 | Durability was a constant `Durable` passed to the machine and the unit. | code | the store's `durability()` before every signature (ADR-010 section 9), logged at start and on change. the BFT routing fixes | |
 
-Diagnostics added: once per round the early return of `v2_tick` that fired (QC block, head, peer votes received); timeouts sent with the head, the votes received and the highest QC round; `sealed and sent (seal X ms, import Y ms)`; a BFT step whose persist-and-sign takes over 500 ms (`ea42d9a`).
+Diagnostics added: once per round the early return of `v2_tick` that fired (QC block, head, peer votes received); timeouts sent with the head, the votes received and the highest QC round; `sealed and sent (seal X ms, import Y ms)`; a BFT step whose persist-and-sign takes over 500 ms (the seal-timing log commit).
 
 ## Builds
 
-`b4e2ffe` (fixes 1-4, 9, 10), `6ea75ea` (5, 6), `3d385ef` (6, V1 fork, history check), `956767d` (7, 8), `ea42d9a` and
-`c743c76` (diagnostics), `d60fe5e` (11), `1676b87` (12), `7202993` (merge of `origin/main` a3e71b4, #114 follow lag; both rule sets
+the BFT routing fixes (fixes 1-4, 9, 10), the synced-guard producer branch (5, 6), the branch-fetch fix (6, V1 fork, history check), the sign-transaction admission fix (7, 8), the seal-timing log commit and
+the round-timeout diagnostics commit (diagnostics), the QC-block sibling fix (11), the head-from-history-tip fix (12), `7202993` (merge of `origin/main` the follow-lag merge, the NewBlock extension during a poll change follow lag; both rule sets
 kept in `chain.rs`). Each was built from this tree with `cargo build --release -j 6`; the devnet binaries were copied
 next to the work directory so a rebuild never replaced a running one.
 
@@ -71,9 +71,9 @@ producer: round 7, head 36: the highest QC is for block 35 round 6, not the head
 turns: {"rounds": 48, "eligible": 7, "sealed": 0, "missed": 7, "missed_rounds": [4, 8, 12, 16, 20, 24, 28]}  then epoch 1: 3 masternodes, xone penalised
 ```
 
-With the routing on (the first build of `b4e2ffe`'s fixes): 27 of 27 eligible turns over rounds 1-115, then 34 of 34 over rounds 1-144 with all of `b4e2ffe`.
+With the routing on (the first build of the BFT routing fixes): 27 of 27 eligible turns over rounds 1-115, then 34 of 34 over rounds 1-144 with all of the BFT routing fixes.
 
-## 1. Turns: 600 V2 blocks with 4 validators (`956767d`, run on the nvme volume)
+## 1. Turns: 600 V2 blocks with 4 validators (the sign-transaction admission fix, run on the nvme volume)
 
 Blocks 31-631 (V2 rounds 1-601), from geth's chain data (`turns.py`):
 
@@ -87,7 +87,7 @@ only forensics lines are geth's `HighestCommittedQCs value not set` at the V2 sw
 committed QCs exist). All five nodes at block 646 `0x92d72baa...` when the window closed. 95% upper bound on the miss
 rate with 140 turns and 0 misses: about 3/140 = 2.1%.
 
-## 2. Faults (`ea42d9a`, = `956767d` plus seal timing in the log)
+## 2. Faults (the seal-timing log commit, = the sign-transaction admission fix plus seal timing in the log)
 
 Run 2026-11-12 10:11-10:23 (local time), blocks 632-884, V2 rounds 602-880. Record = xone's safety record
 (`record.py`): highest voted round / vote / timeout / propose slot / lock round / highest QC / highest TC. Every field
@@ -108,12 +108,12 @@ forensics lines are `HighestCommittedQCs value not set`, at the V2 switch). Turn
 47 sealed, 18 missed: 15 to the injected faults and the devnet's 35 s redial, 1 to the missing sibling proposal
 (fixed by 11), 2 to the head race (683, 687; fixed by 12).
 
-## 3. Sign transactions (`956767d`, blocks 1-640)
+## 3. Sign transactions (the sign-transaction admission fix, blocks 1-640)
 
 42 sign blocks (every 15th): each has the sign transactions of all four masternodes. xone's sign transaction is in a
 geth block 41 times of 42 (once in its own), geth's are in xone blocks 23 times of 126 (xone seals one block in
 four); 125 of 168 land in block N+1, the other 43 in N+2 or N+3, all far inside the 30-block window of `isSigningTxStale`.
-Before fix 7 (`3d385ef`, same blocks): xone's in geth blocks 1 of 42, geth's in xone blocks 0 of 126.
+Before fix 7 (the branch-fetch fix, same blocks): xone's in geth blocks 1 of 42, geth's in xone blocks 0 of 126.
 
 ## 4. Durability
 
@@ -124,8 +124,8 @@ Before fix 7 (`3d385ef`, same blocks): xone's in geth blocks 1 of 42, geth's in 
 ## 5. Soak
 
 Unattended 2026-11-12 10:22:58-12:31:16 (2 h 08 min) after the fault cases, scripted planned restarts every 15 min
-(every third a kill -9), nothing else touched. Builds: `c743c76` from 10:23, `7202993` from 10:27 (planned restart),
-`1676b87` from 11:38 (the soak's own planned restart took it).
+(every third a kill -9), nothing else touched. Builds: the round-timeout diagnostics commit from 10:23, `7202993` from 10:27 (planned restart),
+the head-from-history-tip fix from 11:38 (the soak's own planned restart took it).
 
 | | |
 |---|---|
@@ -134,9 +134,9 @@ Unattended 2026-11-12 10:22:58-12:31:16 (2 h 08 min) after the fault cases, scri
 | restarts | 9: two binary swaps (SIGTERM), 7 scripted (5 SIGTERM, 2 kill -9) |
 | eligible turns (xone leader) | 860 |
 | sealed by xone | 829 |
-| missed | 31: 30 inside the 9 restart windows (the node down, then without peers until the geth nodes redialled; 5 after each kill -9, which replays from the last state checkpoint for about 60 s), 1 the head race (round 1477, before `1676b87`) |
+| missed | 31: 30 inside the 9 restart windows (the node down, then without peers until the geth nodes redialled; 5 after each kill -9, which replays from the last state checkpoint for about 60 s), 1 the head race (round 1477, before the head-from-history-tip fix) |
 | timeouts | 31, all of xone's missed rounds; no other validator missed a round |
-| on `1676b87`, outside restart windows | epochs 102-152: 352 eligible, 341 sealed, 11 missed, all in the three restart windows; 0 others (95% bound on the miss rate outside restarts about 3/341 = 0.9%) |
+| on the head-from-history-tip fix, outside restart windows | epochs 102-152: 352 eligible, 341 sealed, 11 missed, all in the three restart windows; 0 others (95% bound on the miss rate outside restarts about 3/341 = 0.9%) |
 | seal time (record write + sync + signature) | 872 seals: median 19 ms, p99 27 ms, max 445 ms; no `slow safety write` |
 | safety | 1,027 heights sealed by xone, 0 with two hashes; the record only rose (final: voted 4571, propose 4571, timeout 4337, lock 4569, highest QC 4570, highest TC 4347); 0 refusals; geth: 0 bad blocks, 0 forensics proofs |
 | sign transactions | 243 sign blocks; xone signed 239 (the 4 others fell in restart windows), its transaction in a geth block 197 times; geth signs in xone blocks 344 times |
@@ -157,9 +157,9 @@ blocks). After xone's restarts g1 did not redial it, so g1 received xone's block
   until a child of the sibling arrives (`keepsV2Head`, `core/blockchain.go:2419-2442`). It happened once here, after
   fault C (round 801/803, block 810): geth reorged (`Chain reorg detected number=809 drop=1 add=2`), xone and the
   follower adopted the same branch (`adopted the branch of peer 5d340cd3: 1 block(s) of ours dropped, 2 imported`).
-  xone was the leader of round 803 and did not build the sibling (it built on the head only); fix 11 (`d60fe5e`)
+  xone was the leader of round 803 and did not build the sibling (it built on the head only); fix 11 (the QC-block sibling fix)
   makes it do so.
-- Two rules of that path, found by the xOneTS Gate D fault case A1 (TB-12, issue #128) and mirrored in
+- Two rules of that path, found by the xOneTS Gate D fault case A1 and mirrored in
   `producer.rs` (`behind_head`, `reinject`; tests `crates/xone-node/tests/sibling.rs`):
   1. **No sibling when the head's round is at or above ours.** The head's round proves a QC or TC of a round at or
      above ours; a quorum has left our round and votes only in its own (`engine_v2/vote.go:414-421`), so our sibling
@@ -175,7 +175,7 @@ xone has no static peers here (so that fault B can isolate it), so after a resta
 redial it, about 35 s; the synced guard (fix 5) keeps it from sealing until then, and its turns in that window are
 missed (cause: devnet peering, not the producer). On a public network xone dials its own peers.
 
-## The round-37 investigation (fixed, `1676b87`)
+## The round-37 investigation (fixed, the head-from-history-tip fix)
 
 Symptom: xone is the leader of round R; it stays in round R-1 for the full 10 s timeout although block R-1 was
 imported and geth formed its QC within milliseconds; xone sends a timeout for R-1, the network times R out. Seen at
@@ -186,7 +186,7 @@ Ruled out on the way: missing votes (`3 peer votes received for round 682`, thre
 stalled producer thread (the round timer fired on time), a late block (imported 0.6 s after geth minted it), the gap
 number (same formula as `engine_v2/vote.go:226-230`), peer bans, the host's fsync (seals at 8-21 ms on nvme).
 
-Caught with the detail line of `c743c76` (soak, round 1477):
+Caught with the detail line of the round-timeout diagnostics commit (soak, round 1477):
 
 ```
 10:43:27 chain: imported 1 blocks, head 1474
@@ -202,26 +202,26 @@ the store and only then derives its history row and pushes it. A tick in between
 ms) saw the new head, fed `Proposal(head)` while `HistChain::header` could not read the block, `on_proposal` returned
 on the missing header, and `fed` kept the block from being fed again; the three votes had arrived before the import
 (geth formed its QC 50 ms after minting), each `form_qc` at a vote found no block, and nothing ran it after. Fix
-(`1676b87`): the tick and the pending-block check take the head from the history tip, the only view the machine
+(the head-from-history-tip fix): the tick and the pending-block check take the head from the history tip, the only view the machine
 reads. The soak ran this build from its 11:38 restart (numbers below).
 
 ## What blocks a borrowed-seat test on net2040
 
 From this rehearsal (the owner runs the seat; these are the producer-side facts):
 
-1. Fixes 1-8 and 11 are preconditions: without 1 a seat misses every turn (the net2040 abort of 0771fe10), without 2
+1. Fixes 1-8 and 11 are preconditions: without 1 a seat misses every turn (the net2040 abort of the txpool, RPC exposure and keystore merge), without 2
    every block past Amsterdam is refused, without 5/6/8 a restart can leave the node on its own branch, without 7 the
    seat's sign transactions reach the chain only through its own blocks. They are on this branch (`7202993`).
 2. **The quiet window is 0 on every chain but 50 and 51** (`ProducerService::new`: `SafetyUnit::open_or_init(store,
    signer, 0)`; `plan` refuses only 50 and 51): on net2040 the ADR-010 fence (`W = 2 * TimeoutPeriod * Base^MaxExponent`,
    120 s there) is not applied and no sighting of our own signature is fed to it. A second process with the same key
    is kept out only by the operator rule (stop the old signer, confirm 0 processes, then start). The mint-gate skill's
-   pre-flight asks for a fence that works across hosts; it is not there. Fixed by #118: the window is the network's
+   pre-flight asks for a fence that works across hosts; it is not there. Fixed by the ADR-010 quiet window issue: the window is the network's
    (`ChainSpec::quiet_window`, 120 s on net2040, only raised by `--miner.quietwindow`) and sightings of our key in
    votes, timeouts and V2 headers feed `SafetyUnit::sight`.
 3. A restart costs the turns until the node is peered and has proved itself caught up (fix 5); on the devnet that was
    35 s of geth redial. Restart a seat right after one of its seals.
-4. A seat on a build before `1676b87` misses a turn whenever the head race (previous section) hits the round before its
+4. A seat on a build before the head-from-history-tip fix misses a turn whenever the head race (previous section) hits the round before its
    own: about one head in 350 here.
 5. Branch adoption (fix 6) is refused while an account holds a balance above 2^256 (the history keeps those at the tip
    only); net2040 and Apothem were not checked for such accounts here.

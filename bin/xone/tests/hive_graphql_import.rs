@@ -1,4 +1,4 @@
-//! #1447: the official Hive `ethereum/graphql` chain imports through Shanghai (block 33)
+//! the official Hive `ethereum/graphql` chain imports through Shanghai (block 33)
 //! and Cancun (block 34).
 
 use std::{

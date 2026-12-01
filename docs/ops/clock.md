@@ -1,4 +1,4 @@
-# Clock synchronisation (#643)
+# Clock synchronisation
 
 XDPoS checks block timestamps against the local clock: a node whose clock runs ahead or behind
 rejects valid blocks as "from the future" or seals late and misses its turn as a signer. Check

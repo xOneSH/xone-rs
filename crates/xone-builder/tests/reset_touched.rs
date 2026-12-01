@@ -5,7 +5,7 @@
     clippy::disallowed_methods,
     reason = "test code: the vectors are trusted inputs and a panic is the failure signal"
 )]
-//! #815: `Pool::reset_touched` (revalidate the senders a block touched) must leave the pool exactly as the
+//! `Pool::reset_touched` (revalidate the senders a block touched) must leave the pool exactly as the
 //! full `Pool::reset` does, over generated block sequences, and must not read an untouched sender.
 mod common;
 

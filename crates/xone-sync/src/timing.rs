@@ -1,4 +1,4 @@
-//! Per-stage sync timers (#2055): where an import spends its time, counted where each stage runs,
+//! Per-stage sync timers: where an import spends its time, counted where each stage runs,
 //! so the `imported N blocks` log line, the metrics and `xone bench sync` read the same numbers
 //! without strace. Process-wide counters, as `xone_db::mdbx::commit_stats`.
 
@@ -16,7 +16,7 @@ pub enum Stage {
     Commit,
     /// History, head publication and checkpoint after the commit (the node).
     History,
-    /// Pruning and freezing after a run of blocks (the node, once per run: GAP-1212).
+    /// Pruning and freezing after a run of blocks (the node, once per run).
     Prune,
 }
 
@@ -56,6 +56,8 @@ impl Stage {
 static NANOS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
 static GAS: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds of the newest block commit not yet taken by [`take_last_commit`].
+static LAST_COMMIT: AtomicU64 = AtomicU64::new(0);
 
 /// Add `d` to `stage`.
 pub fn add(stage: Stage, d: Duration) {
@@ -75,6 +77,21 @@ pub fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
 pub fn block(gas: u64) {
     BLOCKS.fetch_add(1, Ordering::Relaxed);
     GAS.fetch_add(gas, Ordering::Relaxed);
+}
+
+/// Note the store commit time of the block the commit thread just finished. The commit thread
+/// stores it before it acknowledges the block, so the importer that waited for the
+/// acknowledgement reads that block's commit with [`take_last_commit`].
+pub fn set_last_commit(d: Duration) {
+    LAST_COMMIT.store(
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Release,
+    );
+}
+
+/// The commit time noted by [`set_last_commit`] since the previous call, zero when none was.
+pub fn take_last_commit() -> Duration {
+    Duration::from_nanos(LAST_COMMIT.swap(0, Ordering::Acquire))
 }
 
 /// The counters at one moment; [`Splits::since`] gives an interval.

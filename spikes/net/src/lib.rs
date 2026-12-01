@@ -1,4 +1,4 @@
-//! XA-03 spike S2: the smallest devp2p session that can speak the XDC eth/100 and eth/101 wire
+//! Spike S2: the smallest devp2p session that can speak the XDC eth/100 and eth/101 wire
 //! over `reth-ecies`. reth's own `P2PStream` cannot (REPORT.md, "What needed a workaround"), so
 //! the p2p layer (Hello, snappy, Ping/Pong, message-id offset) is rebuilt here in about 150 lines.
 //! Test-only: nothing here is shipped.

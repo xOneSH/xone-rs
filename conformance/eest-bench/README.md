@@ -1,4 +1,4 @@
-# EEST benchmark fixtures (#2670)
+# EEST benchmark fixtures
 
 The execution-specs benchmark release (`PIN`, `tests-benchmark@v0.0.11`): worst-case blocks for
 each opcode, precompile and scenario, filled at set gas limits (`for_<fork>_at_<gas>M`). From
@@ -22,8 +22,8 @@ as a speed one. They are ordinary blockchain fixtures, run with `xone evm blockt
   precompile (16.6 Mgas/s uncachable, 23.8 cachable); `point_evaluation.json` takes 4.9 s against
   3.5 s for geth `evm blocktest` v1.17.10 on the same host. The cause was not the `portable`
   build (no change without it) but the c-kzg trusted-setup load (precompute 8, about 2.5 s)
-  that revm's `c-kzg` feature does before the first call. With the precompile on blst (#2946):
+  that revm's `c-kzg` feature does before the first call. With the precompile on blst:
   the 1M file 2.6 s to 0.05 s, `point_evaluation_uncachable` at 150M 6.0 s to 3.3 s (geth
   3.1 s wall, 6.7 s CPU). The cost per call is about the same on both paths.
 
-benchmarkoor (ethpandaops) has no xone client yet; adding one is an upstream change (#2936).
+benchmarkoor (ethpandaops) has no xone client yet; adding one is an upstream change.

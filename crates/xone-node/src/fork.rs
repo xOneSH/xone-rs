@@ -1,9 +1,9 @@
-//! `--dev.fork` (#735): an isolated development chain that pins a remote block and lazily
+//! `--dev.fork`: an isolated development chain that pins a remote block and lazily
 //! fetches proven account, storage and code from that block. The source is contacted only
 //! with read methods; no transaction is sent to it. Repeated starts reuse the pinned block
 //! written in `<datadir>/dev/fork.json`.
 //!
-//! `--dev.fork-tx <hash>` (#2602) pins the parent of the transaction's block and, at start, runs
+//! `--dev.fork-tx <hash>` pins the parent of the transaction's block and, at start, runs
 //! the block's transactions before it (and the transaction itself with `--dev.fork-tx-after`) on
 //! the pinned state with the XDC executor and the block's own environment. Each receipt is
 //! compared with the source's; the first difference stops the start. The resulting writes overlay
@@ -48,7 +48,7 @@ const READ_METHODS: &[&str] = &[
 const ACCOUNT_CAP: usize = 4096;
 const SLOT_CAP: usize = 16_384;
 const CODE_CAP: usize = 512;
-/// The proven-read cache file (#2601): format version, size bound, and flush interval.
+/// The proven-read cache file: format version, size bound, and flush interval.
 const CACHE_VERSION: u32 = 1;
 const CACHE_MAX_BYTES: u64 = 256 << 20;
 const CACHE_FLUSH_EVERY: usize = 256;
@@ -65,7 +65,7 @@ pub struct Pin {
     pub parent_hash: B256,
     /// Chain id reported by the source; the local `--dev` chain id stays 1337.
     pub source_chain_id: u64,
-    /// `--dev.fork-tx` (#2602): the transaction whose block follows the pinned block.
+    /// `--dev.fork-tx`: the transaction whose block follows the pinned block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx: Option<PinTx>,
 }
@@ -120,7 +120,7 @@ impl Pin {
         }
         let mut t = p.clone();
         t.set_extension("json.tmp");
-        // the URL can carry a provider API key: owner-only, as dev.rs and netgen.rs (#1607)
+        // the URL can carry a provider API key: owner-only, as dev.rs and netgen.rs
         let body = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         let write = || -> std::io::Result<()> {
             use std::io::Write as _;
@@ -164,7 +164,7 @@ pub fn parse_block_spec(s: &str) -> Result<String, String> {
     }
 }
 
-/// The largest fork source answer read (#1633).
+/// The largest fork source answer read.
 const MAX_ANSWER: u64 = 64 << 20;
 
 /// A JSON-RPC URL for `--dev.fork`: http(s), no credentials.
@@ -172,7 +172,7 @@ pub fn parse_fork_url(url: &str) -> Result<String, String> {
     let t = wire::parse_target(url, ["https", "http"], "/")?;
     let scheme = if t.tls { "https" } else { "http" };
     let path = if t.path.is_empty() { "/" } else { &t.path };
-    // an IPv6 host keeps its brackets, so the URL parses again (#1633)
+    // an IPv6 host keeps its brackets, so the URL parses again
     Ok(format!("{scheme}://{}:{}{path}", t.url_host(), t.port))
 }
 
@@ -183,7 +183,7 @@ pub fn resolve(url: &str, spec: Option<&str>, datadir: &Path, resume: bool) -> R
 }
 
 /// [`resolve`], or with `tx` (`--dev.fork-tx` hash and `--dev.fork-tx-after`) the parent of the
-/// transaction's block (#2602). A stored pin for another transaction is refused.
+/// transaction's block. A stored pin for another transaction is refused.
 pub fn resolve_at(
     url: &str,
     spec: Option<&str>,
@@ -283,14 +283,14 @@ pub struct Fork {
     codes: Mutex<Lru<B256, Bytes>>,
     /// Proof requests sent to the source.
     pub requests: AtomicU64,
-    /// Reads answered by the on-disk cache (#2601).
+    /// Reads answered by the on-disk cache.
     pub hits: AtomicU64,
     disk: Option<Mutex<Disk>>,
-    /// `--dev.fork-tx` (#2602): the writes of the replayed transactions, read before the pin.
+    /// `--dev.fork-tx`: the writes of the replayed transactions, read before the pin.
     overlay: std::sync::OnceLock<Replayed>,
 }
 
-/// The state the replayed transactions of `--dev.fork-tx` wrote (#2602).
+/// The state the replayed transactions of `--dev.fork-tx` wrote.
 #[derive(Debug, Default)]
 pub struct Replayed {
     pub diff: StateDiff,
@@ -300,7 +300,7 @@ pub struct Replayed {
     pub gas_used: u64,
 }
 
-/// `<dir>/fork/<source chain id>/<block hash>.json` (#2601): proven values (not the proofs) of one
+/// `<dir>/fork/<source chain id>/<block hash>.json`: proven values (not the proofs) of one
 /// pin, shared by every dev datadir that forks the same block.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CacheFile {
@@ -501,7 +501,7 @@ impl Fork {
         Self::with_cache(pin, None)
     }
 
-    /// With `cache`, proven reads are loaded from and kept in the pin's file under it (#2601).
+    /// With `cache`, proven reads are loaded from and kept in the pin's file under it.
     pub fn with_cache(pin: Pin, cache: Option<&Path>) -> Result<Self, String> {
         Ok(Self {
             rpc: Mutex::new(Rpc::new(&pin.url)?),
@@ -521,7 +521,7 @@ impl Fork {
         self.overlay.get()
     }
 
-    /// `--dev.fork-tx` (#2602): fetch the transaction's block and its parent from the source
+    /// `--dev.fork-tx`: fetch the transaction's block and its parent from the source
     /// (`debug_getRawBlock`, else `debug_getBlockRlp`; each checked against its hash), run the
     /// transactions before the fork point on the pinned state with the source chain's rules, and
     /// compare each receipt with `eth_getTransactionReceipt`. On success the writes overlay the pin.
@@ -635,7 +635,7 @@ impl Fork {
         v
     }
 
-    /// The account after the replayed transactions (#2602), else at the pin.
+    /// The account after the replayed transactions, else at the pin.
     pub fn account(&self, address: Address) -> Result<Option<Account>, String> {
         if let Some(a) = self
             .overlay
@@ -647,7 +647,7 @@ impl Fork {
         self.pinned_account(address)
     }
 
-    /// The slot after the replayed transactions (#2602), else at the pin.
+    /// The slot after the replayed transactions, else at the pin.
     pub fn storage(&self, address: Address, slot: B256) -> Result<U256, String> {
         if let Some(o) = self.overlay.get() {
             if let Some(v) = o.diff.storage.get(&(address, slot)) {
@@ -1040,7 +1040,7 @@ impl Rpc {
         );
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
-        // bounded: a source that keeps sending cannot grow the buffer without end (#1633)
+        // bounded: a source that keeps sending cannot grow the buffer without end
         let r = (&mut s).take(MAX_ANSWER + 1).read_to_end(&mut raw);
         if raw.len() as u64 > MAX_ANSWER {
             return Err(format!("fork source answer above {MAX_ANSWER} bytes"));
@@ -1185,7 +1185,7 @@ mod tests {
         assert!(parse_fork_url("http://127.0.0.1:8545").is_ok());
     }
 
-    /// #1633: an IPv6 fork URL keeps its brackets and opens; Host carries the port; the answer
+    /// an IPv6 fork URL keeps its brackets and opens; Host carries the port; the answer
     /// read is bounded.
     #[test]
     fn ipv6_fork_url_round_trips_and_host_has_the_port() {
@@ -1333,7 +1333,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// #2601: a second fork on the same pin answers from the cache file and sends no proof
+    /// a second fork on the same pin answers from the cache file and sends no proof
     /// request; a file for another pin is ignored; `off` disables the cache.
     #[test]
     fn proven_reads_persist_per_pin_and_a_foreign_file_is_ignored() {
@@ -1398,7 +1398,7 @@ mod tests {
         assert_eq!(cache_dir(Some("/x")), Some(PathBuf::from("/x")));
         let _ = std::fs::remove_dir_all(dir);
     }
-    /// #2602 test state: accounts only, BLOCKHASH none, no code.
+    /// Fork-at-transaction test state: accounts only, BLOCKHASH none, no code.
     struct Mem(BTreeMapState);
     type BTreeMapState = std::collections::BTreeMap<Address, Account>;
     impl StateRead for Mem {
@@ -1476,7 +1476,7 @@ mod tests {
         ))
     }
 
-    /// #2602: the first transaction of a two-transfer block runs alone (the second does not), the
+    /// the first transaction of a two-transfer block runs alone (the second does not), the
     /// receipt matches the source's, and a source receipt with other gas stops the replay.
     #[test]
     fn replay_runs_the_prefix_and_stops_on_a_receipt_difference() {
@@ -1560,7 +1560,7 @@ mod tests {
         assert!(e.contains("gasUsed") && e.contains("transaction 0"), "{e}");
     }
 
-    /// #2602: `--dev.fork-tx` pins the parent of the transaction's block and stores the
+    /// `--dev.fork-tx` pins the parent of the transaction's block and stores the
     /// transaction; a restart for another transaction is refused; the overlay is read first.
     #[test]
     fn fork_tx_pins_the_parent_and_the_overlay_is_read_first() {

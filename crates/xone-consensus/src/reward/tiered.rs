@@ -15,7 +15,10 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, U256};
 use xone_chainspec::{ChainSpec, V2Config};
 
-use super::{inflation, pay, proportional, tier_reward, Holders, RewardMap, RewardWindow, Split};
+use super::{
+    fold, inflation, pay, proportional, put_tier, tier_reward, Holders, Record, RewardMap,
+    RewardWindow, Split,
+};
 use crate::chain::Error;
 
 /// The V2 config of the checkpoint's round.
@@ -53,21 +56,42 @@ pub fn rewards(
     holders: &Holders,
     parent_root: B256,
 ) -> Result<RewardMap, Error> {
+    rewards_record(spec, number, cfg, window, holders, parent_root).map(|r| r.0)
+}
+
+/// [`rewards`] and the `--store-reward` record of the payout.
+pub fn rewards_record(
+    spec: &ChainSpec,
+    number: u64,
+    cfg: &V2Config,
+    window: &RewardWindow,
+    holders: &Holders,
+    parent_root: B256,
+) -> Result<(RewardMap, Record), Error> {
     let v2 = spec.xdpos.v2.as_ref().ok_or(Error::NoV2)?;
     let foundation = spec.xdpos.foundation_wallet;
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }
     if number <= super::v1::checkpoint_period(spec) || number == v2.switch_block.saturating_add(1) {
-        return Ok(RewardMap::new());
+        return Ok((RewardMap::new(), Record::new()));
     }
     let proportional = spec.tip_proportional_reward.is_active(number);
     let t = window.tier_counts();
     let mut out = RewardMap::new();
-    for (reward, signers) in [
-        (cfg.masternode_reward, &t.masternode),
-        (cfg.protector_reward, &t.protector),
-        (cfg.observer_reward, &t.observer),
+    let mut rec = Record::new();
+    for (reward, signers, keys) in [
+        (cfg.masternode_reward, &t.masternode, ("signers", "rewards")),
+        (
+            cfg.protector_reward,
+            &t.protector,
+            ("signersProtector", "rewardsProtector"),
+        ),
+        (
+            cfg.observer_reward,
+            &t.observer,
+            ("signersObserver", "rewardsObserver"),
+        ),
     ] {
         let chain_reward = inflation(spec, number, tier_reward(reward)?);
         let paid = if proportional {
@@ -75,6 +99,7 @@ pub fn rewards(
         } else {
             fixed(chain_reward, signers)
         };
+        let mut by_signer = BTreeMap::new();
         pay(
             holders,
             number,
@@ -82,8 +107,10 @@ pub fn rewards(
             foundation,
             &paid,
             Split::Upgrade,
-            &mut out,
+            &mut by_signer,
         )?;
+        fold(&by_signer, &mut out);
+        put_tier(&mut rec, keys, signers, &paid, &by_signer);
     }
-    Ok(out)
+    Ok((out, rec))
 }

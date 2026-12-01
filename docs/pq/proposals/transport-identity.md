@@ -1,8 +1,8 @@
 # Proposal B1: P2P identity and transport (RLPx, discovery, ENR)
 
-Issue #20 (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
+The PQ transport, history, bridges and release research issue, track B research. **Research only. No change to the network, no code in shipping crates.** Gate: [governance-activation.md](governance-activation.md).
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
 
 ## 1. What exists today
 
@@ -60,7 +60,7 @@ Options for identity, each a research question: (a) keep secp256k1 for identity 
 ### 4.4 Budgets
 
 - Added handshake bytes (arithmetic): 1,184 B in auth and 1,088 B in ack for ML-KEM-768, plus any PQ identity signature if option (b). Per connection, once.
-- Added handshake CPU: not measured. The cost lab has no ML-KEM row (`../lab-results-2026-11-11.md` section 8; `docs/pq/cost-lab-plan.md` (PR 281) Q6 plans it).
+- Added handshake CPU: not measured. The cost lab has no ML-KEM row (`../lab-results-2026-11-11.md` section 8; `docs/pq/cost-lab-plan.md` Q6 plans it).
 - Frames: unchanged, symmetric (T27). Grover-type margins for AES-256 are outside the analysis (threat model section 1).
 - Flood: a handshake from an unauthenticated peer makes the responder do one encapsulation. A per-source rate limit and the existing peer caps apply; the cost needs Q6.
 

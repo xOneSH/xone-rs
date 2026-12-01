@@ -1,4 +1,4 @@
-//! #2582 `xone bench big-block`: heavy payloads built from real history (reth `bin/reth-bb`).
+//! `xone bench big-block`: heavy payloads built from real history (reth `bin/reth-bb`).
 //!
 //! Each payload is the transactions of `merge` consecutive stored blocks. Its blocks run as
 //! segments, each with its own header (number, time, coinbase, base fee), on top of the earlier

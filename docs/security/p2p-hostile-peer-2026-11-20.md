@@ -1,4 +1,4 @@
-# Hostile-peer pass, 2026-11-20 (XOR-AUD-07)
+# Hostile-peer pass, 2026-11-20
 
 Scripted hostile peer against a real `xone --dev --nodiscover` node on loopback:
 `crates/xone-net/tests/hostile_peer.rs`. Run it with a built node (the path is read at compile time):

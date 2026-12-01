@@ -5,8 +5,8 @@
     clippy::disallowed_methods,
     reason = "test code: a panic is the failure report"
 )]
-//! Snapshot export and import (XB-18, issue #38): the container, the state round trip, resume,
-//! the malicious manifests of XA-09, damaged content, and minimal-mode pruning.
+//! Snapshot export and import: the container, the state round trip, resume,
+//! the malicious manifests of the snapshot security work, damaged content, and minimal-mode pruning.
 //!
 //! The chain is synthetic and signed with keys made here: Apothem's rules at pivot 85,000,101, so
 //! the window is the real derived one (4,500 headers, 1,799 bodies, 3,149 blocks of gap pools), the
@@ -450,12 +450,12 @@ fn a_pins_file_is_required_and_is_the_trust_root() {
     assert_eq!(parse_pins(&text).unwrap().len(), 2);
     assert!(parse_pins("85000100\n").is_err());
     assert!(parse_pins("x 0x00\n").is_err());
-    // a seeded-chunk pin line (#3122) is not a block pin
+    // a seeded-chunk pin line is not a block pin
     let with_chunk = format!("{text}chunk headers 0 99999 0x{}\n", "22".repeat(32));
     assert_eq!(parse_pins(&with_chunk).unwrap().len(), 2);
 }
 
-/// Each malicious manifest of XA-09 is refused with its typed error, and nothing is written: not
+/// Each malicious snapshot manifest is refused with its typed error, and nothing is written: not
 /// the store, not the staging area.
 #[test]
 fn every_malicious_manifest_is_refused_before_any_write() {
@@ -846,7 +846,7 @@ fn export_refuses_what_it_cannot_prove_or_does_not_hold() {
         export(&f.spec, &f.store, &side, &params(), &mut sink),
         Err(ExportError::MissingCode(h)) if h == c
     ));
-    // the streamed export (#1246) may have written chunks before it found the missing code or gap, so the library
+    // the streamed export may have written chunks before it found the missing code or gap, so the library
     // call leaves a partial stream; it has no trailer and cannot be installed. `export_datadir` removes its
     // `.part` file on any failure (crates/xone-node/tests/export_part.rs), so nothing is left on disk.
     let _ = &sink;

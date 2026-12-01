@@ -1,4 +1,4 @@
-"""#622: hidden terminal password entry for `xone account` (runs when a built xone exists)."""
+"""Hidden terminal password entry for `xone account` (runs when a built xone exists)."""
 import glob
 import os
 import pathlib

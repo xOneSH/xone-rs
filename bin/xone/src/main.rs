@@ -1,4 +1,4 @@
-//! xOneRS command line (XB-19): geth-compatible flags, `init`, `dumpconfig`, a bounded
+//! xOneRS command line: geth-compatible flags, `init`, `dumpconfig`, a bounded
 //! start and stop. `--version` and `version` print and exit before anything is read.
 
 #![forbid(unsafe_code)]
@@ -44,7 +44,7 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// `dumpconfig --schema` and docs/config/schema.json (#543).
+/// `dumpconfig --schema` and docs/config/schema.json.
 fn config_schema() -> String {
     serde_json::to_string_pretty(&xone_node::config::Config::json_schema()).unwrap_or_default()
 }
@@ -157,7 +157,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         },
         None => Config::default(),
     };
-    // #684: a misspelled XONE_ variable is reported before anything long starts; `checkconfig`
+    // a misspelled XONE_ variable is reported before anything long starts; `checkconfig`
     // (the unattended validation) refuses it
     let unknown = flags::unknown_env(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     for u in &unknown {
@@ -193,7 +193,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
     }
-    // #2697: one core count for every compute pool, logged once
+    // one core count for every compute pool, logged once
     if let Some(n) = cfg.sync.cpu_cores {
         xone_primitives::cpus::set_cpus(n);
     }
@@ -206,7 +206,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             ""
         }
     );
-    // #780, #2683: with no --cache the default follows the effective memory limit (cgroup v2,
+    // with no --cache the default follows the effective memory limit (cgroup v2,
     // v1, parent slices, else host RAM); an explicit one above a third of it is lowered
     let cache_given = m.value_source("cache") == Some(ValueSource::CommandLine)
         || env(&flags::env_name("cache")).is_some()
@@ -309,7 +309,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// `xone checkconfig` (#466): every configuration check a start makes before it opens anything,
+/// `xone checkconfig`: every configuration check a start makes before it opens anything,
 /// read-only. The datadir is not created, the marker not written, no port bound.
 fn checkconfig(cfg: &Config) -> ExitCode {
     #[cfg(not(feature = "profiling"))]
@@ -324,7 +324,7 @@ fn checkconfig(cfg: &Config) -> ExitCode {
         errid::report(&e.to_string());
         return ExitCode::from(2);
     }
-    // #1218: claim the pid file before services start, so a second start is refused first.
+    // claim the pid file before services start, so a second start is refused first.
     let _pidfile = match cfg.pid_file.as_ref() {
         Some(path) => match xone_node::pidfile::PidFile::create(path) {
             Ok(f) => Some(f),
@@ -335,17 +335,17 @@ fn checkconfig(cfg: &Config) -> ExitCode {
     if let Err(e) = cfg.sync_stop() {
         return fail(e);
     }
-    // #2299: `--halt.*` with `--mine`
+    // `--halt.*` with `--mine`
     if let Err(e) = cfg.halt() {
         return fail(e);
     }
-    // #1581: the values a start parses when it opens the services
+    // the values a start parses when it opens the services
     if let Err(e) = cfg.check_values() {
         return fail(e);
     }
     match datadir::check_chain(cfg) {
         Ok((m, existing)) => {
-            // GAP-1330: the snap pin rule a start applies (SEC-1302)
+            // the snap pin rule a start applies
             if cfg.sync.mode == xone_node::config::SyncMode::Snap {
                 let pins = datadir::resolve(cfg)
                     .map_err(|e| e.to_string())
@@ -381,7 +381,8 @@ fn checkconfig(cfg: &Config) -> ExitCode {
 fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
     xone_executor::set_parallel_execution(cfg.exec_parallel);
     xone_executor::set_tx_state_history(cfg.history_tx_state);
-    // #700: a dev datadir xone created itself is removed when the node stops or fails to start;
+    xone_executor::set_store_reward(cfg.store_reward);
+    // a dev datadir xone created itself is removed when the node stops or fails to start;
     // an operator's --datadir is never touched
     struct Owned(Option<std::path::PathBuf>);
     impl Drop for Owned {
@@ -392,7 +393,7 @@ fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
         }
     }
     let _owned = Owned(dev.as_ref().and_then(|d| d.owned.clone()));
-    // #2681: raise the soft open-file limit to the hard limit, then compare it with the need
+    // raise the soft open-file limit to the hard limit, then compare it with the need
     if let Some((from, to)) = xone_node::doctor::raise_nofile() {
         tracing::info!(from, to, "open-file limit raised");
     }
@@ -404,7 +405,7 @@ fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
             "open-file limit is below the configured need: raise the hard limit (LimitNOFILE or --ulimit nofile)"
         );
     }
-    // #643: an unsynchronised clock is said before a sync or a signer starts; never corrected
+    // an unsynchronised clock is said before a sync or a signer starts; never corrected
     if dev.is_none() {
         let c = xone_node::doctor::clock_finding(&xone_node::doctor::host_clock());
         if matches!(
@@ -414,7 +415,7 @@ fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
             eprintln!("xone: warning: clock {}", c.detail);
         }
     }
-    // #703: the connection file goes with the node; a reader never sees a stale one
+    // the connection file goes with the node; a reader never sees a stale one
     struct Conn(Option<std::path::PathBuf>);
     impl Drop for Conn {
         fn drop(&mut self) {
@@ -442,6 +443,40 @@ fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
 /// The tracing subscriber: verbosity, vmodule and format from the config, to stdout or `--log.file`.
 /// When `--tracing.otlp` is set, the OTLP layer is attached before the subscriber is installed
 /// and a bounded export worker is started.
+/// What the `--ui` log view must never show: the ethstats value and its secret, tokens, the dev
+/// seed, and the key, password and JWT files (their paths and their contents).
+fn log_secrets(cfg: &Config) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if let Some(u) = &cfg.ethstats {
+        v.push(u.clone());
+        if let Some((pre, _)) = u.rsplit_once('@') {
+            v.extend(pre.rsplit_once(':').map(|(_, s)| s.to_owned()));
+        }
+    }
+    v.extend(cfg.rpc_state_token.clone());
+    v.extend(cfg.dev.mnemonic.clone());
+    v.extend(cfg.dev.seed.clone());
+    let files = [
+        &cfg.http.jwt_secret,
+        &cfg.ws.jwt_secret,
+        &cfg.authrpc.jwt_secret,
+        &cfg.mining.password_file,
+        &cfg.mining.keystore,
+        &cfg.mining.signer_tls_key_password,
+        &cfg.metrics_push.influx_password_file,
+    ];
+    for p in files.into_iter().flatten() {
+        v.push(p.display().to_string());
+        if let Ok(c) = std::fs::read_to_string(p) {
+            // a key file is not a secret text; the password and JWT files are, and are short
+            if c.len() < 256 {
+                v.push(c.trim().to_owned());
+            }
+        }
+    }
+    v
+}
+
 fn logs(cfg: &Config) -> Result<(Logs, Option<Otlp>, Option<OtlpLogs>), String> {
     let otlp = if let Some(url) = cfg.logging.otlp.as_deref().filter(|u| !u.is_empty()) {
         let mut o = Otlp::new(OtlpCfg {
@@ -469,6 +504,12 @@ fn logs(cfg: &Config) -> Result<(Logs, Option<Otlp>, Option<OtlpLogs>), String> 
     let mut l = Logs::new(levels, format, &sink).map_err(|e| e.to_string())?;
     if let Some(tee) = cfg.logging.stdout_tee().map_err(|e| e.to_string())? {
         l = l.tee_stdout(tee);
+    }
+    if cfg.ui.enabled {
+        l = l.tail(log_secrets(cfg));
+    }
+    if cfg.logging.journald {
+        l = l.journald(&cfg.logging.journald_filter);
     }
     l.start().map_err(|e| e.to_string())?;
     Ok((l, otlp, otlp_logs))
@@ -505,16 +546,21 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
             ),
         );
     }
-    // #1495: a far head above an empty datadir starts with snap sync (Ethereum rules only)
+    // a far head above an empty datadir starts with snap sync (Ethereum rules only)
     let switched = services::auto_snap(cfg, &spec);
     let cfg = switched.as_ref().unwrap_or(cfg);
+    // JWT secret mode check up front: a JWT secret others can read stops the start now, not when the RPC
+    // server opens after a snap download that can take hours
+    if let Err(e) = services::rpc::jwt_preflight(cfg, spec.ethereum_rules) {
+        return fail(e);
+    }
     let shutdown = Shutdown::default();
     if let Err(e) = shutdown.install_signals() {
         return fail(e);
     }
     // snap sync writes before the services (and their disk guard) exist: admit it on a first
     // sample, and let a guard of its own stop it at the exit line. An external
-    // `--datadir.ancient` volume is admitted too (#673).
+    // `--datadir.ancient` volume is admitted too.
     let mut snap_guards = Vec::new();
     if cfg.sync.mode == xone_node::config::SyncMode::Snap {
         let mut volumes = vec![cfg.datadir.clone()];
@@ -584,7 +630,7 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
                 Err(e) => eprintln!("xone: --dev.connection-file {}: {e}", p.display()),
             }
         }
-        // #710: one line, after every service started, with the ports actually bound; only
+        // one line, after every service started, with the ports actually bound; only
         // addresses and paths, never a secret
         note(
             cfg,
@@ -610,7 +656,7 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
     }
 }
 
-/// jemalloc (#249): ethrex measured the inline purge at about 12 % of block execution CPU before
+/// jemalloc: ethrex measured the inline purge at about 12 % of block execution CPU before
 /// it moved purging to a background thread, as here.
 #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
 #[global_allocator]
@@ -629,7 +675,7 @@ fn allocator_background() -> bool {
     false
 }
 
-/// #2685: jemalloc counters for `/metrics` and `debug_memStats`, after an epoch advance.
+/// jemalloc counters for `/metrics` and `debug_memStats`, after an epoch advance.
 #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
 fn jemalloc_stats() -> Option<xone_rpc::memstats::AllocStats> {
     use tikv_jemalloc_ctl::{epoch, stats};
@@ -645,7 +691,7 @@ fn jemalloc_stats() -> Option<xone_rpc::memstats::AllocStats> {
     })
 }
 
-/// jemalloc's heap sampler behind `--pprof` (#2592). A `profiling` build compiles the sampler in;
+/// jemalloc's heap sampler behind `--pprof`. A `profiling` build compiles the sampler in;
 /// jemalloc reads its options only at start, and this crate forbids the `unsafe` export of
 /// `malloc_conf`, so the process is started with [`HEAP_CONF`] in `_RJEM_MALLOC_CONF`.
 #[cfg(all(feature = "jemalloc", feature = "profiling", not(target_env = "msvc")))]
@@ -693,6 +739,43 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// Every `XONE_` variable the release scripts read is a known name, so a release shell that
+    /// also runs `xone` gets no unknown-variable warning for it.
+    #[test]
+    fn release_script_env_names_are_known() {
+        let scripts = [
+            include_str!("../../../ci/release.sh"),
+            include_str!("../../../ci/publish.sh"),
+            include_str!("../../../ci/package.sh"),
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for text in scripts {
+            let mut rest = text;
+            while let Some(i) = rest.find("XONE_") {
+                let tail = &rest[i..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(tail.len());
+                if end > "XONE_".len() {
+                    names.insert(tail[..end].to_owned());
+                }
+                rest = &tail[end.max(1)..];
+            }
+        }
+        for n in [
+            "XONE_SIGN",
+            "XONE_MINISIGN_SECRET",
+            "XONE_DRY_RUN",
+            "XONE_UNSIGNED",
+        ] {
+            assert!(
+                names.contains(n),
+                "{n} is no longer read by the release scripts"
+            );
+        }
+        assert_eq!(flags::unknown_env(names), Vec::<String>::new());
+    }
+
     #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
     #[test]
     fn jemalloc_hooks_report_counters() {
@@ -710,7 +793,7 @@ mod tests {
         assert_eq!(v.iter().map(|b| u64::from(*b)).sum::<u64>(), 1 << 20);
     }
 
-    /// GAP-1289 (#3035): diversity trackers group by the first segment of the Hello id. The Hello
+    /// diversity trackers group by the first segment of the Hello id. The Hello
     /// client id, `web3_clientVersion` and the ethstats `client` are all the node name built from
     /// this stamp, with or without `--identity`, so all start with `xone/`.
     #[test]
@@ -841,7 +924,7 @@ mod tests {
             assert!(seen.insert(n.clone()), "{n} twice");
         }
         assert_eq!(flags::env_name("http.api"), "XONE_HTTP_API");
-        // #684: a typo is named with its closest variable; known non-flag names are quiet
+        // a typo is named with its closest variable; known non-flag names are quiet
         let u = flags::unknown_env(
             [
                 "XONE_SYNCMOD",
@@ -966,7 +1049,7 @@ mod tests {
         );
     }
 
-    /// #2694: one committed page per subcommand, and no page for a command that is gone.
+    /// one committed page per subcommand, and no page for a command that is gone.
     #[test]
     fn command_pages_are_current() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli");
@@ -998,7 +1081,7 @@ mod tests {
             .any(|(p, _)| p == "commands/xone-db-stage-run.md"));
     }
 
-    /// #531: the committed completions and manual page are what the command tree generates.
+    /// the committed completions and manual page are what the command tree generates.
     #[test]
     fn completions_and_manpage_are_current() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli");

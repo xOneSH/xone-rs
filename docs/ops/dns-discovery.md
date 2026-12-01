@@ -1,6 +1,6 @@
-# EIP-1459 DNS discovery trees (#1159)
+# EIP-1459 DNS discovery trees
 
-`--discovery.dns` is already in xOneRS (PR #1107, #979). It is opt-in: a node
+`--discovery.dns` is already in xOneRS. It is opt-in: a node
 verifies a signed `enrtree://` URL and dials the listed peers through the usual
 netrestrict, trust, capacity and handshake rules. No XDC network publishes a
 tree yet, and no URL or key is pinned in a chain spec.
@@ -11,7 +11,7 @@ domain, and keeping the signing key are the remaining human steps. Do not
 publish, and do not pin a URL or key in a chain spec, until the owner has
 approved the domain and the key custody.
 
-## Trust model: why there is no DNSSEC check (#1478)
+## Trust model: why there is no DNSSEC check
 
 DNS only carries the tree; it is not trusted. Like geth (`p2p/dnsdisc`) and
 EIP-1459, xOneRS does not validate DNSSEC. The `enrtree://` URL pins the
@@ -26,7 +26,7 @@ custody is what matters.
 
 Lookups go to the `nameserver` entries of `/etc/resolv.conf` in order (at most
 three, 1.1.1.1 when there is none). A truncated UDP answer is asked again over
-TCP (#1477, #1479).
+TCP.
 
 ## Build a tree
 

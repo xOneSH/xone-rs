@@ -32,7 +32,7 @@ pub fn first_v2_block(pool: &[Address], max: usize) -> Vec<Address> {
 
 /// geth `verifyHeader` and `yourturnAligned` (`verifyHeader.go:480`, `mining.go:67`): the leader of
 /// `round` is `masternodes[round % epoch % len]`. The round is the absolute round, not the rounds
-/// since the switch block; the list is the one of the epoch the block is in (xOneGo #675).
+/// since the switch block; the list is the one of the epoch the block is in.
 pub fn leader_index(round: u64, epoch: u64, len: usize) -> Result<usize, Error> {
     let n = u64::try_from(len).map_err(|_| Error::TooMany(len))?;
     let i = round

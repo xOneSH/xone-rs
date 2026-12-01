@@ -1,4 +1,4 @@
-//! #2665 `--vmtrace firehose`: the Firehose 3.0 console protocol of StreamingFast, as the
+//! `--vmtrace firehose`: the Firehose 3.0 console protocol of StreamingFast, as the
 //! instrumented geth (`streamingfast/go-ethereum` branch `firehose-fh3.0`, `eth/tracers/firehose.go`).
 //!
 //! At start the node prints `FIRE INIT 3.0 xone <version>`. After each block becomes canonical, a
@@ -830,7 +830,7 @@ mod tests {
         assert!(parse_config(Some(r#"{"maxSize":1}"#)).is_err());
     }
 
-    /// #2665: one legacy transaction whose root call makes a child call that logs: the block, its
+    /// one legacy transaction whose root call makes a child call that logs: the block, its
     /// header, the transaction trace, two calls with parent indexes, the log on the child call and
     /// in the receipt, the root call's balance change, ordered ordinals, and the FIRE BLOCK line.
     #[test]

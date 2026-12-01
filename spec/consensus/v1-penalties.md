@@ -21,7 +21,7 @@ At a V1 checkpoint, the masternodes of the previous epoch that did not sign enou
 
 `penalties_v1(era, prev_masternodes, sign_counts)` returns the candidates with fewer than `MinimunMinerBlockPerEpoch` counted blocks, in the order of `prev_masternodes`. A missing masternode list is `MissingMasternodes`. No counted block at all is `MissingSignData`: scanning nothing would penalise everyone, which is the erigon defect `64f97f9b75` turned upside down. The counts are scanned in ascending block order by the caller (`scan_blocks`), never newest first (erigon `61baa21489`).
 
-The comeback and sticky part is XB-10. Both hooks end with it: a masternode that was penalised `LimitPenaltyEpoch + 1` epochs ago (a `Penalties` entry of the checkpoint `number - 5 * epoch`) and is a candidate again is penalised again unless it sent a sign transaction for a block `% MergeSignRange == 0` among the last `RangeReturnSigner` (150) blocks (`hooks.go:242-297`). It needs the block bodies, so a missing body will be a typed error there. From `TIPRandomize` the penalties are the rule's list followed by the comebacks; below it, the comebacks alone (`hooks.go:297-301`).
+The comeback and sticky part is the penalty engine. Both hooks end with it: a masternode that was penalised `LimitPenaltyEpoch + 1` epochs ago (a `Penalties` entry of the checkpoint `number - 5 * epoch`) and is a candidate again is penalised again unless it sent a sign transaction for a block `% MergeSignRange == 0` among the last `RangeReturnSigner` (150) blocks (`hooks.go:242-297`). It needs the block bodies, so a missing body will be a typed error there. From `TIPRandomize` the penalties are the rule's list followed by the comebacks; below it, the comebacks alone (`hooks.go:297-301`).
 
 `verify_checkpoint_penalties(header_bytes, computed)` is geth's byte compare of the header's `Penalties` with the computed list (`errInvalidCheckpointPenalties`).
 
@@ -50,5 +50,5 @@ Apothem is tested; `TIP2019` is block 1, `TIPSigning` 3,000,000, `TIPRandomize` 
 
 ## Not covered
 
-- Comebacks, sticky penalties and the sign-transaction scan: XB-10.
+- Comebacks, sticky penalties and the sign-transaction scan: the penalty engine.
 - V2 penalties (`engine_v2`).

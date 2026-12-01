@@ -335,8 +335,8 @@ impl<'a> BodyVerifier<'a> {
     }
 
     /// [`Self::verify_body`]; `tx_root_derived` skips only the transaction-root comparison, for a
-    /// header whose `tx_root` the caller computed from this same `body` (Engine API `newPayload`,
-    /// #2464). A header that came from elsewhere must pass `false`.
+    /// header whose `tx_root` the caller computed from this same `body` (Engine API `newPayload`).
+    /// A header that came from elsewhere must pass `false`.
     pub fn verify_body_with(
         &self,
         header: &Header,
@@ -345,7 +345,7 @@ impl<'a> BodyVerifier<'a> {
     ) -> Result<(), BodyError> {
         let (n, t, spec) = (header.number, header.timestamp, self.spec);
         let size = Self::block_size(header, body);
-        // EIP-7934 (#1966): Osaka is a timestamp fork on Ethereum networks
+        // EIP-7934: Osaka is a timestamp fork on Ethereum networks
         if spec.is_osaka_at(n, header.timestamp) && size > MAX_BLOCK_SIZE {
             return Err(BodyError::BlockOversized(size));
         }
@@ -378,7 +378,7 @@ impl<'a> BodyVerifier<'a> {
             }
         }
         if header.ethereum_layout && !spec.merge.is_active(n) {
-            // Pre-merge Ethereum (Hive) carries uncles; the uncle hash is rlp(uncles) (#1350).
+            // Pre-merge Ethereum (Hive) carries uncles; the uncle hash is rlp(uncles).
             let computed = keccak256(alloy_rlp::encode(&body.uncles));
             if header.uncle_hash != computed {
                 return Err(BodyError::UncleHashMismatch {
@@ -410,7 +410,7 @@ impl<'a> BodyVerifier<'a> {
         match (&header.withdrawals_hash, &body.withdrawals) {
             (Some(_), None) => return Err(BodyError::WithdrawalsMissing),
             (Some(h), Some(w)) => {
-                // #2668: each item decodes as geth's `types.Withdrawal` before the root is taken
+                // each item decodes as geth's `types.Withdrawal` before the root is taken
                 for item in w {
                     decode_withdrawal(item).map_err(BodyError::WithdrawalDecode)?;
                 }
@@ -577,7 +577,7 @@ fn decode_withdrawal(item: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// #2668 bc4895-withdrawals/withdrawalsAmountBounds: a 9-byte amount is not a uint64.
+    /// ethereum/tests bc4895-withdrawals/withdrawalsAmountBounds: a 9-byte amount is not a uint64.
     #[test]
     fn a_withdrawal_with_a_field_over_uint64_does_not_decode() {
         // [0, 0, 0x11.., amount]: a list of 24 bytes plus the amount's own length
@@ -601,7 +601,7 @@ mod tests {
     /// Hoodi genesis is Shanghai: its empty body carries an empty withdrawals list, so the block
     /// is 583 bytes (geth and public Hoodi RPCs answer `size` 0x247). XDC unchanged: an XDC
     /// genesis has no withdrawals root and its empty body has no list.
-    /// #2629: a built block stops taking transactions below the EIP-7934 cap minus the buffer.
+    /// a built block stops taking transactions below the EIP-7934 cap minus the buffer.
     #[test]
     fn size_budget_stops_below_cap() {
         let h = Header::default();
@@ -670,7 +670,7 @@ mod tests {
         assert!(matches!(r, Err(BodyError::TxDecode(_))), "{r:?}");
     }
 
-    /// #245: the compare-only path gives the verdict of the deriving path, a wrong root or bloom
+    /// the compare-only path gives the verdict of the deriving path, a wrong root or bloom
     /// included.
     #[test]
     fn receipt_roots_from_the_executor_give_the_derived_verdict() {
@@ -721,7 +721,7 @@ mod tests {
         ));
     }
 
-    /// #1966 (EIP-7934): on Ethereum Osaka is a timestamp fork, so the RLP cap starts at
+    /// EIP-7934: on Ethereum Osaka is a timestamp fork, so the RLP cap starts at
     /// `osakaTime`; a block at `MAX_BLOCK_SIZE` is accepted and one byte over is rejected, an
     /// empty withdrawals list counts (`0xc0`). Before Osaka time the cap does not apply.
     #[test]
@@ -973,7 +973,7 @@ mod tests {
         assert!(Receipt::decode(&bad).is_err());
     }
 
-    /// #2464 timing: the transaction root that `verify_body_with(.., true)` no longer recomputes, for a
+    /// Transaction-root timing: the transaction root that `verify_body_with(.., true)` no longer recomputes, for a
     /// 60M-gas block of plain transfers (2,857 transactions).
     /// `cargo test -p xone-consensus --release --lib tx_root_timing -- --ignored --nocapture`
     #[test]
@@ -1023,14 +1023,14 @@ mod tests {
         assert_eq!(v.verify_body_with(&h, &body, true), Ok(()));
     }
 
-    /// Per-function walk (#2115): geth-XDC `checkSigningTxBound` caps signing transactions at
+    /// Per-function walk: geth-XDC `checkSigningTxBound` caps signing transactions at
     /// `2 * cfg.XDPoS.MaxMasternodesV2` (`core/block_validator.go:299` at the pin, `:323` on main),
     /// and the mainnet and Apothem `XDPoSConfig` leave that field unset (`params/config.go:90`,
     /// `:1058`), so geth's cap is 0 there: once `SigningTxBoundBlock` is given a real block (today
     /// the 99,999,999,999 placeholder, never active here), geth refuses every block that carries a
     /// signing transaction, its own miner's included (`miner/worker.go:124` falls back to 256).
     /// xOne fills the network constant (108 and 15, `xone-chainspec` `apply_network_constants`) and
-    /// allows 216 and 30. This pins xOne's side of the split until the rule is settled (#2570).
+    /// allows 216 and 30. This pins xOne's side of the split until the rule is settled.
     #[test]
     fn the_signing_bound_reads_the_network_constant_not_an_unset_config_field() {
         let bound = 100_000_000;

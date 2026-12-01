@@ -1,4 +1,4 @@
-//! #2298 `--snapshot.interval`, `--snapshot.dir`, `--snapshot.keep`: the node writes an anchored
+//! `--snapshot.interval`, `--snapshot.dir`, `--snapshot.keep`: the node writes an anchored
 //! snapshot every N blocks and keeps the newest K, as Erigon and Nethermind snapshot schedules do.
 //!
 //! A background thread checks every [`TICK`] for the latest block with a proof (the committed epoch

@@ -1,6 +1,6 @@
 # ADR-006: Snapshot distribution
 
-* Status: **Proposed.** Recorded after the fact from plan #1 (B4); issue #587 (trust binding: #14, HTTPS fetch: #185). The format is on main; the HTTPS fetch is not.
+* Status: **Proposed.** Recorded after the fact from the rebuild plan (B4); the ADR record and acceptance issue (trust binding: the authenticated bootstrap anchor issue, HTTPS fetch: the HTTPS snapshot import issue). The format is on main; the HTTPS fetch is not.
 * Date: 2026-11-14
 * Follows: `spec/bootstrap/snapshot-format.md`, `spec/bootstrap-anchor.md`, `docs/ops/snapshot.md`.
 
@@ -18,7 +18,7 @@ Mirrors are cheap and untrusted; a pin plus an anchor check is small and decides
 ## Consequences
 
 - A snapshot of the wrong chain or a forged state is refused with a typed error.
-- The built-in HTTPS fetch and the published pin list are open work (#185, #14).
+- The built-in HTTPS fetch and the published pin list are open work.
 
 ## Owner acceptance record
 

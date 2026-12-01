@@ -56,7 +56,7 @@ pub struct XdcRules {
     pub sign_tx_route: bool,
     /// A transaction to 0x91 to 0x94 is an empty transaction (geth `IsTIPXDCXReceiver`).
     pub xdcx_empty_route: bool,
-    /// Mutant (#120): BALANCE and SELFBALANCE push `U256::MAX` instead of the 256-bit mask.
+    /// Mutant: BALANCE and SELFBALANCE push `U256::MAX` instead of the 256-bit mask.
     pub omit_balance_mask: bool,
     /// Official Ethereum fork order (`--state.eth` / `ChainSpec.ethereum_rules`).
     /// EIP-8037's transaction caps apply only when this is set.
@@ -65,7 +65,7 @@ pub struct XdcRules {
     /// `None`: the Cancun or Prague constant by `spec_id`.
     pub blob_fee_fraction: Option<u64>,
     /// Bogota (`bogotaTime`, Ethereum rules only): Amsterdam's `spec_id` plus the Bogota EIPs that
-    /// xone-evm adds on top (#2977). Never set on an XDC network.
+    /// xone-evm adds on top. Never set on an XDC network.
     pub bogota: bool,
 }
 
@@ -79,7 +79,7 @@ pub fn rules(spec: &ChainSpec, n: u64) -> Result<XdcRules, SpecError> {
 }
 
 /// As [`rules`], with the block timestamp and difficulty so Ethereum `*Time` forks and the
-/// Merge (difficulty 0) are visible (#1447). The XDC path ignores `time` and `difficulty`.
+/// Merge (difficulty 0) are visible. The XDC path ignores `time` and `difficulty`.
 pub fn rules_at(
     spec: &ChainSpec,
     n: u64,
@@ -193,7 +193,7 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
         marker_opcodes: false,
         max_refund_quotient: if spec.london.is_active(n) { 5 } else { 2 },
         non_zero_calldata_gas: if spec.istanbul.is_active(n) { 16 } else { 68 },
-        // #2668: upstream geth `StaticCall` touches the callee unconditionally (`AddBalance(addr, 0)`),
+        // upstream geth `StaticCall` touches the callee unconditionally (`AddBalance(addr, 0)`),
         // so EIP-161 deletes an empty callee from Byzantium on; only geth-XDC waits for Istanbul.
         static_call_touch: true,
         modexp_eip2565: spec.berlin.is_active(n),
@@ -268,7 +268,7 @@ impl XdcRules {
         if self.spec_id >= SpecId::CANCUN {
             // XDC has no blobs and geth never sets a blob base fee; Ethereum fixtures supply
             // `currentExcessBlobGas`. revm wants a blob base fee from Cancun on.
-            // Hive / official Ethereum: Cancun uses 3338477, Prague 5007716 (#1350).
+            // Hive / official Ethereum: Cancun uses 3338477, Prague 5007716.
             let fraction = if let Some(f) = self.blob_fee_fraction {
                 f
             } else if self.spec_id >= SpecId::PRAGUE {
@@ -319,7 +319,7 @@ pub fn max_blobs_per_tx(spec_id: SpecId) -> Option<u64> {
 /// EIP-4844 `fake_exponential(factor, numerator, denominator)` without overflow: a term that
 /// leaves U256, or a result above u128, gives `u128::MAX` (no blob transaction can pay it).
 /// revm's version wraps in a release build, so a header with a huge `excess_blob_gas` looped for
-/// ever before the header check could refuse it (#1964).
+/// ever before the header check could refuse it.
 pub fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> u128 {
     if denominator == 0 {
         return u128::from(factor);
@@ -340,7 +340,7 @@ pub fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> u128 {
 
 #[cfg(test)]
 mod ethereum_rules_tests {
-    /// #1964: the bounded `fake_exponential` equals revm's on every real excess, and a huge excess
+    /// the bounded `fake_exponential` equals revm's on every real excess, and a huge excess
     /// (the EEST `invalid_negative_excess_blob_gas` header) returns at once instead of looping.
     #[test]
     fn blob_price_is_revm_s_and_a_huge_excess_ends() {
@@ -476,7 +476,7 @@ mod ethereum_rules_tests {
         assert_eq!(price(&one), Some(1));
     }
 
-    /// #1447: the official Hive GraphQL genesis uses `shanghaiTime` / `cancunTime`, not `*Block`.
+    /// the official Hive GraphQL genesis uses `shanghaiTime` / `cancunTime`, not `*Block`.
     fn hive_graphql_spec() -> ChainSpec {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/vectors/hive/graphql/genesis.json");
@@ -504,7 +504,7 @@ mod ethereum_rules_tests {
         let r34 = rules_at(&spec, 34, 1_444_660_049, U256::ZERO).unwrap();
         assert_eq!(r34.spec_id, SpecId::CANCUN);
         assert!(spec.is_cancun_at(34, 1_444_660_049));
-        // #2668: under Ethereum rules STATICCALL touches its callee before Istanbul too (geth)
+        // under Ethereum rules STATICCALL touches its callee before Istanbul too (geth)
         assert!(r32.static_call_touch);
     }
 

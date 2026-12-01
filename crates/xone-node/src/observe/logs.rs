@@ -1,4 +1,4 @@
-//! Logging (XB-21, ADR-007 section 6): a tracing layer with a byte budget per subsystem, a
+//! Logging (ADR-007 section 6): a tracing layer with a byte budget per subsystem, a
 //! global bytes/s cap, a reserved lane for ERROR lines, a bounded queue to one writer thread,
 //! and a size-rotated file sink. The only global state in this crate is the subscriber that
 //! [`Logs`] installs on `start`.
@@ -131,7 +131,7 @@ impl std::str::FromStr for Format {
 
 /// `--log.vmodule`: `target=level` pairs, comma separated, e.g. `xone_net=4,xone_sync::snap=5`.
 /// A target is a tracing target prefix (a crate or module path), not geth's file pattern.
-/// Upper bound on the per-module filter list (#1215): enough for every crate target, small enough
+/// Upper bound on the per-module filter list: enough for every crate target, small enough
 /// that an admin query stays bounded.
 pub const MAX_VMODULE: usize = 256;
 
@@ -483,7 +483,7 @@ impl LogLayer {
 static INSTALLED: OnceLock<LogLayer> = OnceLock::new();
 static INSTALLED_STDOUT: OnceLock<LogLayer> = OnceLock::new();
 
-/// The stdout sink's layer when it runs beside `--log.file` (#2693), for its runtime levels.
+/// The stdout sink's layer when it runs beside `--log.file`, for its runtime levels.
 pub fn installed_stdout() -> Option<LogLayer> {
     INSTALLED_STDOUT.get().cloned()
 }
@@ -530,14 +530,14 @@ impl LogLayer {
         Ok(())
     }
 
-    /// The active default level and per-module filters (#1215), not the startup copy.
+    /// The active default level and per-module filters, not the startup copy.
     pub fn snapshot(&self) -> (u8, Vec<(String, u8)>) {
         let l = self.0.levels.read().unwrap_or_else(|e| e.into_inner());
         (l.verbosity, l.modules.clone())
     }
 }
 
-/// The same levels as a per-layer filter (#2318): each exporter in the subscriber keeps its own
+/// The same levels as a per-layer filter: each exporter in the subscriber keeps its own
 /// filter, and no layer's levels disable an event or span for the others.
 impl<S: Subscriber> tracing_subscriber::layer::Filter<S> for LogLayer {
     fn enabled(&self, m: &Metadata<'_>, _: &Context<'_, S>) -> bool {
@@ -549,23 +549,41 @@ impl<S: Subscriber> tracing_subscriber::layer::Filter<S> for LogLayer {
     }
 }
 
+type Targets = tracing_subscriber::filter::Targets;
+
+/// A `--log.journald.filter` directive: a default level and `target=level` entries.
+pub fn journald_filter(s: &str) -> Result<Targets, String> {
+    s.parse::<Targets>()
+        .map_err(|e| format!("log.journald.filter: {e}"))
+}
+
+fn journald_layer(filter: &str) -> Result<(tracing_journald::Layer, Targets), String> {
+    let t = journald_filter(filter)?;
+    let l = tracing_journald::layer().map_err(|e| format!("no journald socket ({e})"))?;
+    Ok((l.with_syslog_identifier("xone".into()), t))
+}
+
 /// The installed subscriber: the log writer, the OTLP span exporter and the OTLP log exporter,
-/// each behind its own per-layer filter (#2318).
+/// each behind its own per-layer filter.
 pub(crate) fn subscriber(
     log: LogLayer,
     tee: Option<LogLayer>,
     spans: Option<super::otlp::OtlpLayer>,
     records: Option<super::otlp_logs::OtlpLogsLayer>,
+    journal: Option<(tracing_journald::Layer, Targets)>,
+    tail: Option<Arc<Tail>>,
 ) -> impl Subscriber + Send + Sync {
     Registry::default()
+        .with(tail.map(|t| TailLayer(t).with_filter(log.clone())))
         .with(log.clone().with_filter(log))
-        // #2693: the second sink (stdout beside `--log.file`) behind its own levels
+        // the second sink (stdout beside `--log.file`) behind its own levels
         .with(tee.map(|t| t.clone().with_filter(t)))
         .with(spans.map(|l| {
             l.with_filter(tracing_subscriber::filter::filter_fn(|m| {
                 m.is_span() && m.target() == super::otlp::TRACE_TARGET
             }))
         }))
+        .with(journal.map(|(l, t)| l.with_filter(t)))
         .with(records.map(|l| {
             let f = l.filter.clone();
             l.with_filter(f)
@@ -628,6 +646,189 @@ impl<S: Subscriber> Layer<S> for LogLayer {
     }
 }
 
+/// `--ui` log view: the last [`Tail::CAP`] lines in memory, secrets masked on the way in. Fed by
+/// its own layer behind the main sink's levels; absent (no layer, no cost) unless `--ui` is on.
+pub struct Tail {
+    secrets: Vec<String>,
+    lines: Mutex<(u64, std::collections::VecDeque<(u64, String)>)>,
+}
+
+static TAIL: OnceLock<Arc<Tail>> = OnceLock::new();
+
+/// The installed ring buffer, `None` when `--ui` is off.
+pub fn tail() -> Option<Arc<Tail>> {
+    TAIL.get().cloned()
+}
+
+impl Tail {
+    pub const CAP: usize = 2000;
+    const R: &'static str = "<redacted>";
+
+    /// `secrets`: exact strings (ethstats value and its secret, tokens, key and password paths)
+    /// that never reach the buffer.
+    pub fn new(secrets: Vec<String>) -> Self {
+        Self {
+            secrets: secrets.into_iter().filter(|s| s.len() >= 3).collect(),
+            lines: Mutex::default(),
+        }
+    }
+
+    /// Bytes of one line that are kept; the rest is cut before redaction, so a long line costs
+    /// at most this much work on the thread that logs it.
+    pub const LINE_MAX: usize = 4096;
+    /// Appended to a line cut at [`Self::LINE_MAX`].
+    pub const CUT: &'static str = " [line cut at 4096 bytes]";
+    /// Keys whose `key=value` / `key: value` value is masked, tried in this order.
+    const KEYS: [&'static str; 7] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "jwt",
+        "authorization",
+        "mnemonic",
+    ];
+
+    /// Cuts the line to [`Self::LINE_MAX`] bytes, then masks the exact secrets (and a secret's
+    /// start left at the cut), the value of a secret-looking `key=value` or `key: value`, and
+    /// URL user info. Best effort: a secret in another shape is not found.
+    pub fn redact(&self, line: &str) -> String {
+        let mut cut = line.len().min(Self::LINE_MAX);
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut out = line[..cut].to_owned();
+        for s in &self.secrets {
+            if out.contains(s.as_str()) {
+                out = out.replace(s.as_str(), Self::R);
+            }
+        }
+        if cut < line.len() {
+            // a secret that straddles the cut leaves its start at the end of the kept part
+            for s in &self.secrets {
+                let k = (3..s.len())
+                    .rev()
+                    .find(|&k| s.is_char_boundary(k) && out.ends_with(&s[..k]));
+                if let Some(k) = k {
+                    out.truncate(out.len() - k);
+                    out.push_str(Self::R);
+                }
+            }
+        }
+        let mut out = Self::mask_keys(&out);
+        let mut parts = out.split("://").map(str::to_owned).collect::<Vec<_>>();
+        for p in parts.iter_mut().skip(1) {
+            let end = p
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(p.len());
+            if let Some(at) = p[..end].rfind('@') {
+                p.replace_range(..at, Self::R);
+            }
+        }
+        out = parts.join("://");
+        // masking can lengthen a line (a short value becomes the marker): cut again, which
+        // only drops text
+        let mut was_cut = cut < line.len();
+        if out.len() > Self::LINE_MAX {
+            let mut c = Self::LINE_MAX;
+            while !out.is_char_boundary(c) {
+                c -= 1;
+            }
+            out.truncate(c);
+            was_cut = true;
+        }
+        if was_cut {
+            out.push_str(Self::CUT);
+        }
+        out
+    }
+
+    /// One forward scan: at each position the first of [`Self::KEYS`] (ASCII case-insensitive)
+    /// followed by optional quotes or spaces, `=` or `:`, and optional quotes or spaces has its
+    /// value, up to whitespace, `,`, a quote or `}`, replaced by the marker.
+    fn mask_keys(s: &str) -> String {
+        let lower = s.to_ascii_lowercase();
+        let (b, lb) = (s.as_bytes(), lower.as_bytes());
+        let quote = |c: u8| matches!(c, b'"' | b'\'' | b' ');
+        let value_at = |i: usize, key: &str| {
+            if !lb[i..].starts_with(key.as_bytes()) {
+                return None;
+            }
+            let mut a = i + key.len();
+            while a < b.len() && quote(b[a]) {
+                a += 1;
+            }
+            if a >= b.len() || !matches!(b[a], b'=' | b':') {
+                return None;
+            }
+            a += 1;
+            while a < b.len() && quote(b[a]) {
+                a += 1;
+            }
+            let e = s[a..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '}'))
+                .map_or(s.len(), |n| a + n);
+            Some((a, e))
+        };
+        let mut out = String::with_capacity(s.len());
+        let (mut i, mut copied) = (0, 0);
+        while i < b.len() {
+            match Self::KEYS.iter().find_map(|k| value_at(i, k)) {
+                Some((a, e)) => {
+                    out.push_str(&s[copied..a]);
+                    out.push_str(Self::R);
+                    copied = e;
+                    i = e.max(a);
+                }
+                None => i += s[i..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        out.push_str(&s[copied..]);
+        out
+    }
+
+    fn push(&self, line: &str) {
+        let line = self.redact(line.trim_end());
+        let mut g = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 += 1;
+        let n = g.0;
+        if g.1.len() == Self::CAP {
+            g.1.pop_front();
+        }
+        g.1.push_back((n, line));
+    }
+
+    /// Lines with a number above `after`, oldest first, and the newest number.
+    pub fn since(&self, after: u64) -> (Vec<String>, u64) {
+        let g = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.1.iter()
+                .filter(|(n, _)| *n > after)
+                .map(|(_, l)| l.clone())
+                .collect(),
+            g.0,
+        )
+    }
+}
+
+struct TailLayer(Arc<Tail>);
+
+impl<S: Subscriber> Layer<S> for TailLayer {
+    fn on_event(&self, ev: &Event<'_>, _: Context<'_, S>) {
+        let mut f = Fields::default();
+        ev.record(&mut f);
+        let m = ev.metadata();
+        self.0.push(&format!(
+            "{} {:<5} {} {}{}",
+            wall_ms(),
+            m.level(),
+            m.target(),
+            f.msg,
+            f.rest
+        ));
+    }
+}
+
 /// Handle on the writer thread; the `Service` installs the subscriber.
 pub struct Logs {
     layer: LogLayer,
@@ -635,7 +836,10 @@ pub struct Logs {
     sink: Option<Box<dyn Write + Send>>,
     th: Option<JoinHandle<()>>,
     install: bool,
-    /// #2693: stdout beside the file sink, with its own levels and its own writer thread.
+    /// the systemd journal sink (`--log.journald`), with its own filter.
+    journal: Option<(tracing_journald::Layer, Targets)>,
+    tail: Option<Arc<Tail>>,
+    /// stdout beside the file sink, with its own levels and its own writer thread.
     tee: Option<Box<Logs>>,
 }
 
@@ -673,11 +877,32 @@ impl Logs {
             sink: Some(sink),
             th: None,
             install,
+            journal: None,
+            tail: None,
             tee: None,
         }
     }
 
-    /// #2693: also write to stdout, filtered by `levels`, beside the opened sink (`--log.file`).
+    /// `--log.journald`: also send records to the systemd journal. With no journal socket it
+    /// warns once on stderr and the node keeps its other sinks.
+    pub fn journald(mut self, filter: &str) -> Self {
+        match journald_layer(filter) {
+            Ok(j) => self.journal = Some(j),
+            Err(e) => {
+                eprintln!("warning: --log.journald is off: {e}; logging stays on stderr/stdout")
+            }
+        }
+        self
+    }
+
+    /// `--ui`: keep the last [`Tail::CAP`] lines in memory for the log view; `secrets` and other
+    /// known secret shapes are masked on the way in, best effort (see [`Tail::redact`]).
+    pub fn tail(mut self, secrets: Vec<String>) -> Self {
+        self.tail = Some(Arc::new(Tail::new(secrets)));
+        self
+    }
+
+    /// also write to stdout, filtered by `levels`, beside the opened sink (`--log.file`).
     pub fn tee_stdout(mut self, levels: LevelCfg) -> Self {
         self.tee = Some(Box::new(Self::tee_with(
             levels,
@@ -693,7 +918,7 @@ impl Logs {
         Self::with(levels, format, sink, clock, false)
     }
 
-    /// The stdout sink's layer when one runs beside the file (#2693).
+    /// The stdout sink's layer when one runs beside the file.
     pub fn tee_layer(&self) -> Option<LogLayer> {
         self.tee.as_ref().map(|t| t.layer())
     }
@@ -780,10 +1005,15 @@ impl Service for Logs {
                 self.tee_layer(),
                 super::otlp::layer(),
                 super::otlp_logs::layer(),
+                self.journal.take(),
+                self.tail.clone(),
             ))
             .map_err(|e| ServiceError(format!("a tracing subscriber is already set: {e}")))?;
             // ponytail: one process, one subscriber, so one handle; `debug_verbosity` reads it here
             let _ = INSTALLED.set(self.layer());
+            if let Some(t) = &self.tail {
+                let _ = TAIL.set(t.clone());
+            }
             if let Some(t) = self.tee_layer() {
                 let _ = INSTALLED_STDOUT.set(t);
             }
@@ -801,6 +1031,25 @@ impl Service for Logs {
 
 #[cfg(test)]
 mod tests {
+    /// A bad filter is refused; a missing journal socket is a warning, never a failure.
+    #[test]
+    fn journald_filter_and_missing_socket() {
+        assert!(journald_filter("xone_rpc=loud").is_err());
+        assert!(journald_filter("info,xone_rpc=debug").is_ok());
+        if !std::path::Path::new("/run/systemd/journal/socket").exists() {
+            assert!(journald_layer("warn").is_err());
+        }
+        let (levels, fmt) = (
+            LevelCfg {
+                verbosity: 3,
+                modules: vec![],
+            },
+            Format::Text,
+        );
+        let _ =
+            Logs::with(levels, fmt, Box::new(io::sink()), Box::new(|| 0), false).journald("warn");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -814,6 +1063,17 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Held by every test here that installs a dispatcher or changes the levels. A level change
+    /// calls `rebuild_interest_cache`; when tracing-core sees at most one live dispatcher it
+    /// rebuilds from the calling thread's default only (a thread without one has `NoSubscriber`,
+    /// whose interest is never and max level OFF). Run beside a flood test, that disabled the
+    /// flood's callsite for a while, so fewer lines reached the budgets ("suppressed > 9_000"
+    /// failed under load). Tests in other modules install dispatchers but never rebuild.
+    pub(super) fn dispatch_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn lv(v: u8) -> LevelCfg {
@@ -868,6 +1128,7 @@ mod tests {
         clock: &Arc<AtomicU64>,
         f: impl FnOnce(),
     ) -> (String, (u64, u64)) {
+        let _serial = dispatch_lock();
         let mem = Mem::default();
         let c = clock.clone();
         let mut logs = Logs::with(
@@ -998,6 +1259,7 @@ mod tests {
 
     #[test]
     fn a_runtime_level_change_is_visible_in_the_log() {
+        let _serial = dispatch_lock();
         let mem = Mem::default();
         let mut logs = Logs::with(
             lv(3),
@@ -1026,10 +1288,11 @@ mod tests {
         assert!(!out.contains("d1-before") && !out.contains("d4-other") && !out.contains("d5-"));
     }
 
-    /// #2318: in the installed stack each layer keeps its own filter: the log writer follows the
+    /// in the installed stack each layer keeps its own filter: the log writer follows the
     /// verbosity (also when it changes), the OTLP log exporter its own directive.
     #[test]
     fn the_installed_stack_keeps_each_filter() {
+        let _serial = dispatch_lock();
         let mem = Mem::default();
         let mut logs = Logs::with(
             lv(3),
@@ -1043,7 +1306,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
         let records = super::super::otlp_logs::OtlpLogsLayer::for_test(tx, "warn");
         tracing::subscriber::with_default(
-            subscriber(logs.layer(), None, None, Some(records)),
+            subscriber(logs.layer(), None, None, Some(records), None, None),
             || {
                 tracing::info!(target: "xone_net", "i1-logged-not-exported");
                 tracing::warn!(target: "xone_net", "w1-both");
@@ -1063,6 +1326,7 @@ mod tests {
 
     #[test]
     fn snapshot_reads_the_active_filters() {
+        let _serial = dispatch_lock();
         let mem = Mem::default();
         let mut logs = Logs::with(
             lv(3),
@@ -1220,10 +1484,11 @@ mod file_sink_tests {
         p
     }
 
-    /// #2693: a file sink at info and a stdout sink at debug for one module, at the same time:
+    /// a file sink at info and a stdout sink at debug for one module, at the same time:
     /// each gets only the lines its own levels allow.
     #[test]
     fn two_sinks_keep_their_own_levels() {
+        let _serial = super::tests::dispatch_lock();
         let (file, out) = (super::tests::Mem::default(), super::tests::Mem::default());
         let mut logs = Logs::with(
             super::tests::lv(3),
@@ -1242,11 +1507,14 @@ mod file_sink_tests {
         )));
         logs.start().unwrap();
         let tee = logs.tee_layer().unwrap();
-        tracing::subscriber::with_default(subscriber(logs.layer(), Some(tee), None, None), || {
-            tracing::info!(target: "xone_net", "i-net");
-            tracing::debug!(target: "xone_sync", "d-sync");
-            tracing::warn!(target: "xone_net", "w-net");
-        });
+        tracing::subscriber::with_default(
+            subscriber(logs.layer(), Some(tee), None, None, None, None),
+            || {
+                tracing::info!(target: "xone_net", "i-net");
+                tracing::debug!(target: "xone_sync", "d-sync");
+                tracing::warn!(target: "xone_net", "w-net");
+            },
+        );
         logs.stop();
         let f = String::from_utf8(file.0.lock().unwrap().clone()).unwrap();
         let o = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
@@ -1258,5 +1526,100 @@ mod file_sink_tests {
             o.contains("d-sync") && o.contains("w-net") && !o.contains("i-net"),
             "{o}"
         );
+    }
+
+    #[test]
+    fn tail_cuts_long_lines_before_redacting_in_bounded_time() {
+        use std::time::{Duration, Instant};
+        let secret = "0xfeedface00112233445566778899";
+        let t = Tail::new(vec![secret.into()]);
+        // ~650 KB of key words: the whole call stays well under the bound, the line is cut
+        let line = "token password=x secret: y jwt ".repeat(21_000);
+        let t0 = Instant::now();
+        let out = t.redact(&line);
+        let took = t0.elapsed();
+        assert!(took < Duration::from_secs(1), "650 KB line took {took:?}");
+        assert!(out.ends_with(Tail::CUT), "{}", &out[out.len() - 40..]);
+        assert!(
+            out.len() <= Tail::LINE_MAX + Tail::CUT.len(),
+            "{}",
+            out.len()
+        );
+        assert!(!out.contains("=x") && !out.contains(": y"), "{out}");
+        // a full-size line under the cap: one forward scan, many lines per second even unoptimised
+        let line = "token=a password: b ".repeat(Tail::LINE_MAX / 20);
+        assert!(line.len() <= Tail::LINE_MAX);
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let out = t.redact(&line);
+            assert!(!out.contains("=a") && !out.contains(": b"), "{out}");
+        }
+        let took = t0.elapsed();
+        assert!(took < Duration::from_secs(2), "200 x 4 KiB took {took:?}");
+        // a secret cut in half at the limit does not leave its start behind
+        let pad = "x".repeat(Tail::LINE_MAX - 12);
+        let out = t.redact(&format!("{pad}{secret} tail"));
+        assert!(!out.contains("0xfeedface"), "{}", &out[out.len() - 60..]);
+        assert!(out.ends_with(Tail::CUT), "{out}");
+        // a multi-byte character across the limit is not split
+        let out = t.redact(&"é".repeat(Tail::LINE_MAX));
+        assert!(out.len() <= Tail::LINE_MAX + Tail::CUT.len());
+        // a short line is untouched apart from masking
+        assert_eq!(t.redact("token=abc ok"), "token=<redacted> ok");
+        assert_eq!(t.redact("tokens: 3, secrets=2x"), "tokens: 3, secrets=2x");
+        // the ring keeps the cut line, not the whole one
+        t.push(&"y".repeat(4 * 1024 * 1024));
+        let (l, _) = t.since(0);
+        assert!(
+            l[0].len() <= Tail::LINE_MAX + Tail::CUT.len(),
+            "{}",
+            l[0].len()
+        );
+    }
+
+    #[test]
+    fn tail_is_bounded_and_redacts() {
+        let t = Arc::new(Tail::new(vec![
+            "node1:hunter2@stats.example".into(),
+            "hunter2".into(),
+            "/keys/UTC--validator".into(),
+        ]));
+        let logs = Logs::with(
+            LevelCfg {
+                verbosity: 3,
+                modules: vec![],
+            },
+            Format::Text,
+            Box::new(io::sink()),
+            Box::new(|| 0),
+            false,
+        );
+        tracing::subscriber::with_default(
+            subscriber(logs.layer(), None, None, None, None, Some(t.clone())),
+            || {
+                tracing::info!("ethstats node1:hunter2@stats.example up");
+                tracing::info!(password = "p4ss", "unlock {}", "/keys/UTC--validator");
+                tracing::info!("jwt: abcdef token=zzz rpc https://bob:pw@host:1/x");
+                for i in 0..Tail::CAP + 10 {
+                    tracing::info!("line {i}");
+                }
+            },
+        );
+        let (all, last) = t.since(0);
+        assert_eq!(all.len(), Tail::CAP);
+        assert_eq!(last as usize, Tail::CAP + 13);
+        assert!(all[0].contains("line 10"), "{}", all[0]);
+        let mut r = Tail::new(vec!["hunter2".into(), "/keys/UTC--validator".into()]).redact(
+            "ethstats node1:hunter2@stats.example password=\"p4ss\" /keys/UTC--validator \
+             jwt: abcdef token=zzz https://bob:pw@host:1/x ok",
+        );
+        for bad in ["hunter2", "p4ss", "UTC--", "abcdef", "zzz", "bob", ":pw@"] {
+            assert!(!r.contains(bad), "{bad}: {r}");
+        }
+        assert!(
+            r.contains("https://<redacted>@host:1/x") && r.ends_with("ok"),
+            "{r}"
+        );
+        r.clear();
     }
 }

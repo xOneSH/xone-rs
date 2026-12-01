@@ -1,4 +1,4 @@
-# promtool test rules ops/prometheus/alerts_test.yml (run from ops/prometheus), #666.
+# promtool test rules ops/prometheus/alerts_test.yml (run from ops/prometheus).
 # Two scrape targets with different instances (host:6060 xone, host:9100 node_exporter).
 rule_files:
   - alerts.yml
@@ -40,7 +40,7 @@ tests:
           - exp_labels: {severity: warning, datadir: "true"}
             exp_annotations:
               summary: "datadir free space is unknown: check the node job and its mountpoint regex in prometheus.yml"
-  # #2640: an Ethereum-rules node loses its consensus client for 10 min, then it comes back;
+  # an Ethereum-rules node loses its consensus client for 10 min, then it comes back;
   # an XDC node (no gauge) never fires
   - interval: 1m
     input_series:

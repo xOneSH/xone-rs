@@ -1,4 +1,4 @@
-"""The Hive regression gate (conformance/hive/gate.py, #1508) on synthetic libhive results."""
+"""The Hive regression gate (conformance/hive/gate.py) on synthetic libhive results."""
 import importlib.util
 import json
 from pathlib import Path
@@ -56,7 +56,7 @@ class HiveGate(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertEqual(exp["suites"]["rpc-compat"]["passed"], 1)
         self.assertEqual(len(notes), 1)
-        self.assertIn("gone #2", notes[0])
+        self.assertIn("gone (2)", notes[0])
 
     def test_suites_not_in_the_baseline_are_listed_and_added_by_update(self):
         (self.logs / "3-sync.json").write_text(json.dumps(suite("sync", [("a", True), ("b", False)])))

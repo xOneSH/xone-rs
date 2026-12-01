@@ -1,4 +1,4 @@
-# Penalty vectors (XB-10)
+# Penalty vectors
 
 | file | what |
 | --- | --- |

@@ -1,4 +1,4 @@
-//! Opt-in deterministic parallel transaction execution with serial fallback (#260, GAP-0066).
+//! Opt-in deterministic parallel transaction execution with serial fallback.
 //!
 //! Serial `run_block` stays the default and the correctness oracle. When
 //! [`enabled`] is set, a block of plain EVM transactions may be speculated
@@ -6,7 +6,7 @@
 //! on read/write or write/write conflicts, and applied as committed diffs.
 //! Special transactions, TRC21 fees and traces are not proven independent and
 //! fall back to the serial loop. An Amsterdam block runs here only with its
-//! verified access list ([`try_run_bal`], #2088); without one it runs serially. Workers never
+//! verified access list ([`try_run_bal`]); without one it runs serially. Workers never
 //! compute a state root or publish a head. A worker panic, a retry budget
 //! exhaustion, or an ineligible block also falls back. No throughput or
 //! resource measurement is claimed here.
@@ -63,7 +63,7 @@ struct SpecTx {
     gas: u64,
     success: bool,
     logs: Vec<alloy_primitives::Log>,
-    /// The fee credit held back from the block author (#2358), applied in block order.
+    /// The fee credit held back from the block author, applied in block order.
     fee: Option<(Address, U256)>,
 }
 
@@ -109,7 +109,7 @@ fn conflicts(s: &SpecTx, w: &WriteSet) -> bool {
 
 /// Outcome of a successful parallel path: receipts and cumulative gas, with
 /// committed diffs already applied to `overlay`. A fallback (`Ok(None)`) or an error leaves
-/// `overlay` untouched (#1565).
+/// `overlay` untouched.
 pub(crate) struct Done {
     pub receipts: Vec<Receipt>,
     pub used: u64,
@@ -199,7 +199,7 @@ impl Env for Proxy {
     }
 }
 
-/// #2358: the parent state and environment, when both are `Sync`, read by the workers directly.
+/// the parent state and environment, when both are `Sync`, read by the workers directly.
 #[derive(Clone, Copy)]
 struct Shared<'a> {
     parent: &'a (dyn StateRead + Sync),
@@ -404,7 +404,7 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
             specs[index] = Some(st);
         }
     }
-    // #2509: a speculation runs on the parent state, so its error (a later nonce of a sender whose
+    // a speculation runs on the parent state, so its error (a later nonce of a sender whose
     // earlier transaction is in another chunk) is not final: the serial loop decides the block
     if err_rx.try_recv().is_ok() {
         return Ok(None);
@@ -415,7 +415,7 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
 
     let mut writes = WriteSet::new();
     let mut committed: Vec<StateDiff> = Vec::new();
-    // #1565: the caller's overlay is the live EVM state, and `Ok(None)` makes the caller run the
+    // the caller's overlay is the live EVM state, and `Ok(None)` makes the caller run the
     // serial loop on it from transaction 0. Nothing is written to it until every transaction has
     // been validated; the re-speculation reads `committed`, not the overlay.
     let mut codes: Vec<BTreeMap<B256, Bytes>> = Vec::new();
@@ -482,7 +482,7 @@ fn eligible<V: StateRead>(
     if spec.amsterdam.is_active(header.number) {
         return false;
     }
-    // #2358: a sender with two transactions fails its later nonce on the parent state, and a
+    // a sender with two transactions fails its later nonce on the parent state, and a
     // transaction to another one's sender conflicts with it; either sends the block to the serial
     // loop after every worker has speculated. Decide it before spawning any worker.
     let senders: std::collections::HashSet<Address> = txs.iter().map(|t| t.from).collect();
@@ -583,7 +583,7 @@ fn speculate<V: StateRead, E: Env>(
 }
 
 /// Applies the held-back fee credit of `st` on top of its own writes, the committed ones
-/// (`latest`) and the parent, as the serial handler's `incr_balance` would (#2358). `false` sends
+/// (`latest`) and the parent, as the serial handler's `incr_balance` would. `false` sends
 /// the block to the serial loop: a zero credit that would delete an empty account (EIP-161) or a
 /// balance above the bound.
 fn credit_fee<V: StateRead>(
@@ -625,7 +625,7 @@ fn credit_fee<V: StateRead>(
     true
 }
 
-/// Mean gas per transaction below which an Amsterdam block runs serially (#2088): transfer
+/// Mean gas per transaction below which an Amsterdam block runs serially: transfer
 /// blocks were 15-20 % slower BAL-scheduled than serial in `bal_bench`.
 /// The tests and `bal_bench` exercise the list path itself on every block shape (0).
 fn bal_min_gas_per_tx() -> u64 {
@@ -636,15 +636,15 @@ fn bal_min_gas_per_tx() -> u64 {
     }
 }
 
-/// Blocks the BAL-scheduled path ran (#2088), for the benchmark and the fixture runner.
+/// Blocks the BAL-scheduled path ran, for the benchmark and the fixture runner.
 static BAL_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many blocks the BAL-scheduled path (#2088) has run in this process.
+/// How many blocks the BAL-scheduled path has run in this process.
 pub fn bal_blocks() -> u64 {
     BAL_BLOCKS.load(Ordering::Relaxed)
 }
 
-/// #2088: the state before block access index `upto + 1`: the parent with every change the
+/// the state before block access index `upto + 1`: the parent with every change the
 /// verified list records at an index up to `upto`. Transaction `i` reads the writes of the ones
 /// before it from the list, so no transaction waits for another: the list resolves the dependency
 /// graph of the block. What each transaction then writes is checked against the list.
@@ -847,7 +847,7 @@ pub(crate) struct BalDone {
     pub bals: Vec<Bal>,
 }
 
-/// #2088: an Amsterdam block whose verified list is `list`. Every transaction runs at once on the
+/// an Amsterdam block whose verified list is `list`. Every transaction runs at once on the
 /// state the list gives before it ([`BalView`]). The run is kept only when the changes of each
 /// transaction are exactly the list's at its index and agree with its diff, and the pre-execution
 /// changes in `overlay` (and in `built`, index 0) are the list's too: by induction every
@@ -1040,7 +1040,7 @@ mod tests {
         slots: BTreeMap<(Address, B256), U256>,
     }
 
-    /// Parent-state reads made off the caller thread (set under `FLAG`, #2358).
+    /// Parent-state reads made off the caller thread (set under `FLAG`).
     static WORKER_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     impl StateRead for Mem {
@@ -1098,8 +1098,8 @@ mod tests {
 
     /// `n` plain transfers from `n` funded senders on Ethereum mainnet rules between Berlin and
     /// London. Every transaction pays its fee to the coinbase, which the parallel path credits in
-    /// block order (#2358). With `shared` they all pay one recipient, so every transaction after
-    /// the first conflicts with the earlier writes (#1565).
+    /// block order. With `shared` they all pay one recipient, so every transaction after
+    /// the first conflicts with the earlier writes.
     fn run_transfers(
         n: u8,
         parallel: bool,
@@ -1210,7 +1210,7 @@ mod tests {
     fn retry_budget_fallback_runs_serial_on_clean_state() {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
         // 8 transfers: the fifth retry is at transaction 5, after 0..4 were validated, so the
-        // parallel path gives up. Before #1565 the serial loop then ran on an overlay that already
+        // parallel path gives up. Before the serial-fallback fix the serial loop then ran on an overlay that already
         // held transactions 0..4 and refused the block with a nonce error.
         let serial = run_transfers(8, false, true, false).expect("serial");
         let parallel = run_transfers(8, true, true, false).expect("parallel falls back to serial");
@@ -1230,7 +1230,7 @@ mod tests {
     #[test]
     fn shared_view_and_proxy_match_serial() {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        // #2358: the workers read a `Sync` view directly, or the proxy thread when there is none.
+        // the workers read a `Sync` view directly, or the proxy thread when there is none.
         for shared in [true, false] {
             let serial = run_transfers(4, false, shared, false).expect("serial");
             for sync in [true, false] {
@@ -1246,7 +1246,7 @@ mod tests {
     #[test]
     fn coinbase_fees_do_not_conflict_and_match_serial() {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        // #2358: 32 transfers all paying the coinbase, which used to exhaust the retry budget.
+        // 32 transfers all paying the coinbase, which used to exhaust the retry budget.
         let serial = run_transfers(32, false, false, false).expect("serial");
         let parallel = run_transfers(32, true, false, false).expect("parallel");
         same(&serial, &parallel);
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn a_sender_nonce_chain_across_chunks_matches_serial() {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        // #2509: nonces 1.. land in later chunks and speculate on the parent nonce 0; that must
+        // nonces 1.. land in later chunks and speculate on the parent nonce 0; that must
         // fall back to serial, not reject the block
         let serial = run_transfers_from(32, false, false, false, true).expect("serial");
         let parallel = run_transfers_from(32, true, false, false, true).expect("parallel");
@@ -1434,7 +1434,7 @@ mod tests {
         out.expect("block runs")
     }
 
-    /// #2088: every shape, conflicting ones included, run by the list gives the serial result
+    /// every shape, conflicting ones included, run by the list gives the serial result
     /// (diff, receipts, gas, list hash), and the list path did run.
     #[test]
     fn bal_scheduled_matches_serial_on_every_shape() {
@@ -1467,7 +1467,7 @@ mod tests {
         assert_eq!(out.diff.storage[&(c, B256::ZERO)], U256::from(29u64));
     }
 
-    /// #2088: a list that hashes to the header but is not what the block does (a changed balance,
+    /// a list that hashes to the header but is not what the block does (a changed balance,
     /// a dropped change, an extra change) or no list at all: the block runs serially and gives the
     /// serial result; the list hash of the run is the true one.
     #[test]

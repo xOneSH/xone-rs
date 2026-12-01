@@ -1,4 +1,4 @@
-//! Process resource metrics (#472): CPU time, memory, open descriptors, disk I/O and the cgroup
+//! Process resource metrics: CPU time, memory, open descriptors, disk I/O and the cgroup
 //! memory budget, read from procfs at scrape time.
 //!
 //! Every read is a small procfs or cgroupfs file, done on the metrics thread: nothing here takes a
@@ -29,7 +29,7 @@ pub struct ProcessStats {
     pub start_time_seconds: Option<u64>,
     /// OS threads of the process (`Threads:` of `/proc/self/status`).
     pub threads: Option<u64>,
-    /// jemalloc counters when the binary installed its allocator hooks (#2685).
+    /// jemalloc counters when the binary installed its allocator hooks.
     pub alloc: Option<xone_rpc::memstats::AllocStats>,
 }
 

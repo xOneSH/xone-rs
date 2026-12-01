@@ -7,7 +7,7 @@
 - Reverting a block writes its previous values back blindly. Reverting the changesets of blocks `head ... n+1` in that order gives the state, and the root, of block `n`.
 - The post-state of a block `n` below the head is the head state with the changesets above `n` read through: for a key, the changeset of the lowest block above `n` that touches it holds the value right after `n`; if none does, the head value is the answer. No replay, no copy.
 - A block on a side branch executes on the persisted post-state of its own parent, never on head state. Its writes are a diff on top of the parent view; nothing is written to the head tables for it. A view cannot write: it holds a shared borrow of the provider and has no write method, so a reader cannot change committed state and the provider cannot commit or unwind while a view is open.
-- Rewards and the parent-state reads of a block use the state before its first transaction, that is, the parent view (`SetParentState`). The state layer serves it as `at(parent)`; the consumer is XB-08.
+- Rewards and the parent-state reads of a block use the state before its first transaction, that is, the parent view (`SetParentState`). The state layer serves it as `at(parent)`; the consumer is the special-transaction work.
 - The state diff of a block includes writes outside its transactions. At the pin, the parent hash is written to the EIP-2935 history contract at the start of every block once Prague is active (and the contract is deployed and back-filled at the Prague block), and the transaction fee owner is credited. A trace of the transactions alone does not show them; on the archive, `debug_getModifiedAccountsByNumber` does.
 - Retention: the window keeps changesets for the last `retention` blocks. A hash outside it is `Missing`; unwinding below it is `Missing`.
 
@@ -22,7 +22,7 @@ All at the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 - `core/state/statedb.go:1186-1200` `deleteStorage` collects the original value of every slot of a deleted account.
 - `core/state_processor.go:276-277` `SetParentState`: rewards read the pre-transaction state of the block.
 - `core/state_processor.go:347-349` and `:589-640` `ProcessParentBlockHash` (EIP-2935 write, with the XDC deploy and back-fill at the Prague block).
-- `core/state/statedb_utils.go:16` and `:75` system-contract storage-slot maps, read through this crate by XB-08.
+- `core/state/statedb_utils.go:16` and `:75` system-contract storage-slot maps, read through this crate by the special-transaction work.
 - Storage design this implements: `docs/adr/ADR-005-storage-and-publication.md` section 1 (`AccountChangeSets`, `StorageChangeSets`, "Changesets store whole records, never deltas") and section 8 (atomic unwind).
 
 ## Networks
@@ -45,10 +45,10 @@ All four.
 
 ## Legacy
 
-- A diff expresses "delete the storage of an account, re-create the account and write new slots" with `StateDiff::wiped` (ADR-011, #443): the account is `Some`, it is in `wiped`, its old slots are removed first, then `storage` is written. A `None` account wipes by itself and is not listed. A diff with no `wiped` is the diff of before.
+- A diff expresses "delete the storage of an account, re-create the account and write new slots" with `StateDiff::wiped` (ADR-011): the account is `Some`, it is in `wiped`, its old slots are removed first, then `storage` is written. A `None` account wipes by itself and is not listed. A diff with no `wiped` is the diff of before.
 - Not in this slice: an index per key so a read does not scan the window, a persisted side index, side-branch pruning, and the MDBX binding of the flat tables and changesets.
 
-## Archive history (`--gcmode archive`, issue #152)
+## Archive history (`--gcmode archive`)
 
 - An archive datadir writes each changeset row twice in the block's MDBX transaction: by block (`AccountChangeSets`, `StorageChangeSets`, pruned to the state window) and by state key (`AccountHistory`: `keccak(address) || block`, `StorageHistory`: `keccak(address) || keccak(slot) || block`, never pruned). The value is the same prior record.
 - The state after block `n`: for each key, the first history row above `n`, else the head's row (`HashedAccounts`, `HashedStorages`). One cursor seek per read, in one read transaction (`xone_sync::mdbx::history`).

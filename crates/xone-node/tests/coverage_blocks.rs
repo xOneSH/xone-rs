@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2616: a coverage-minimal set of real-history blocks for the executor and the consensus.
+//! a coverage-minimal set of real-history blocks for the executor and the consensus.
 //!
 //! `ci/coverage-select.sh` builds this test with `-C instrument-coverage` for `xone-evm`,
 //! `xone-executor` and `xone-consensus` only (and `--cfg xone_coverage` for this file), then runs

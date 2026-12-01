@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-resync.sh (#654): start a follower's chain over from empty without losing who it is.
+# xone-resync.sh: start a follower's chain over from empty without losing who it is.
 #
 #   ops/xone-resync.sh DATADIR [--instance NAME] [--apply]   # preview, then quarantine chain data
 #   ops/xone-resync.sh DATADIR --restore QUARANTINE           # put quarantined chain data back

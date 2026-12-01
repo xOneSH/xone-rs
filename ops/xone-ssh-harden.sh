@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-ssh-harden.sh (#740): optional SSH hardening for a node host. Not part of the node.
+# xone-ssh-harden.sh: optional SSH hardening for a node host. Not part of the node.
 #
 #   ops/xone-ssh-harden.sh plan                  # checks and the files it would write
 #   ops/xone-ssh-harden.sh apply --user NAME     # write them, validate, reload sshd
@@ -18,7 +18,7 @@ set -euo pipefail
 
 ssh_etc=${SSH_ETC:-/etc/ssh}; f2b=${F2B_ETC:-/etc/fail2ban}; sshd=${SSHD:-sshd}
 conf="$ssh_etc/sshd_config.d/50-xone-hardening.conf"; jail="$f2b/jail.d/xone-sshd.local"
-mark="# managed by xone-ssh-harden.sh (#740); remove with: ops/xone-ssh-harden.sh rollback"
+mark="# managed by xone-ssh-harden.sh; remove with: ops/xone-ssh-harden.sh rollback"
 die() { echo "xone-ssh-harden: $1" >&2; exit "${2:-1}"; }
 cmd=${1:-plan}; shift || true; user=""
 while [ $# -gt 0 ]; do case "$1" in --user) user=${2:?}; shift ;; *) die "unknown argument $1" 2 ;; esac; shift; done

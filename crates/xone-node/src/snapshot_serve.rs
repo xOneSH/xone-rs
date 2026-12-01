@@ -1,4 +1,4 @@
-//! Authenticated snapshot serving (#1199): a finalized `.xsnap` and its signed manifest,
+//! Authenticated snapshot serving: a finalized `.xsnap` and its signed manifest,
 //! with admin bearer tokens, bounded concurrent downloads, and HTTP Range resume.
 //! The importer uses the same digest and pin checks as `snapshot import`.
 //! Plaintext is allowed only on loopback; otherwise TLS files are required.
@@ -209,7 +209,7 @@ pub fn parse_pins_file(text: &str) -> Result<Vec<Pin>, ServeError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // a seeded-chunk pin (`chunk <segment> <first> <last> <keccak> [bytes]`, #3122) is not a block pin
+        // a seeded-chunk pin (`chunk <segment> <first> <last> <keccak> [bytes]`) is not a block pin
         if line.split_whitespace().next() == Some("chunk") {
             continue;
         }
@@ -237,7 +237,7 @@ pub fn parse_hash(v: &str) -> Option<B256> {
     Some(B256::from(raw))
 }
 
-/// The socket address of `listen` when its host is a loopback address (#1632): an IP literal
+/// The socket address of `listen` when its host is a loopback address: an IP literal
 /// that `is_loopback`, or exactly `localhost` (bound as 127.0.0.1). A name is never resolved, so
 /// `127.0.0.1.nip.io` or `localhost.example.com` cannot pass a text-prefix test.
 fn loopback_addr(listen: &str) -> Option<std::net::SocketAddr> {
@@ -335,8 +335,7 @@ impl Service for SnapshotServe {
         let max = self.max;
         let inflight = Arc::new(AtomicUsize::new(0));
         let stop = self.stop.clone();
-        // Downloads above `max` get a 503; this caps the connections that may wait for one
-        // (GAP-1326).
+        // Downloads above `max` get a 503; this caps the connections that may wait for one.
         let slots = crate::endpoints::ConnSlots::new(max.saturating_add(EXTRA_CONNS));
         let th = thread::Builder::new()
             .name("snapshot-serve".into())
@@ -409,7 +408,7 @@ fn authorized(req: &str, token: &str) -> bool {
 enum ByteRange {
     /// `bytes=a-` or `bytes=a-b`.
     From(u64, Option<u64>),
-    /// `bytes=-n`: the last `n` bytes (#1631).
+    /// `bytes=-n`: the last `n` bytes.
     Suffix(u64),
 }
 
@@ -645,7 +644,7 @@ pub fn fetch_manifest(addr: SocketAddr, token: &str) -> Result<ServeManifest, Se
     serde_json::from_slice(&out[at + 4..]).map_err(|e| e.to_string().into())
 }
 
-/// Largest `/manifest` reply read (#1769): a peer that keeps sending is refused.
+/// Largest `/manifest` reply read: a peer that keeps sending is refused.
 const MAX_MANIFEST_REPLY: u64 = 64 * 1024 * 1024;
 
 fn read_manifest_reply(r: &mut impl Read) -> Result<Vec<u8>, ServeError> {
@@ -663,7 +662,7 @@ fn read_manifest_reply(r: &mut impl Read) -> Result<Vec<u8>, ServeError> {
 mod tests {
     use super::*;
 
-    /// #1769: the manifest reply read stops above MAX_MANIFEST_REPLY bytes.
+    /// the manifest reply read stops above MAX_MANIFEST_REPLY bytes.
     #[test]
     fn a_manifest_reply_above_the_cap_is_refused() {
         let mut big = std::io::repeat(b'x');
@@ -675,7 +674,7 @@ mod tests {
         );
     }
 
-    /// #1631: a suffix range is the last n bytes; `bytes=-0` is 416; `bytes=-` is ignored.
+    /// a suffix range is the last n bytes; `bytes=-0` is 416; `bytes=-` is ignored.
     #[test]
     fn suffix_ranges_serve_the_end_of_the_file() {
         let t = 10_000;
@@ -689,7 +688,7 @@ mod tests {
         assert_eq!(span(None, t), Some((0, 9_999)));
     }
 
-    /// #1632: only loopback IP literals and exactly `localhost` pass; names are never resolved.
+    /// only loopback IP literals and exactly `localhost` pass; names are never resolved.
     #[test]
     fn only_loopback_addresses_pass_and_names_are_refused() {
         for ok in ["127.0.0.1:80", "[::1]:80", "localhost:80", "127.0.0.2:9"] {
@@ -895,7 +894,7 @@ mod tests {
         drop(c);
     }
 
-    /// GAP-1326: connections above the download cap plus `EXTRA_CONNS` are closed at once.
+    /// connections above the download cap plus `EXTRA_CONNS` are closed at once.
     #[test]
     fn audit_gap1326_connections_are_capped() {
         let dir = scratch("conns");

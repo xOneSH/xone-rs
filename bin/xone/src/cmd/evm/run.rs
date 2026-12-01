@@ -1,4 +1,4 @@
-//! `xone evm run` (#2603, geth `evm run`): execute bytecode under the rules of a network and block,
+//! `xone evm run` (geth `evm run`): execute bytecode under the rules of a network and block,
 //! or of an Ethereum fork, and print the return data, the gas used and the status. `--trace` adds
 //! a struct-logger step trace; `--bench` repeats the run and prints the time per run.
 

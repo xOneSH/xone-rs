@@ -1,4 +1,4 @@
-# The operator book (#2696): install, run, Ethereum, operations, CLI and JSON-RPC pages from
+# The operator book: install, run, Ethereum, operations, CLI and JSON-RPC pages from
 # docs/ops, docs/cli and docs/rpc (symlinked here). `mdbook build docs/operator`;
 # links are checked by ci/check-operator-book.py.
 [book]

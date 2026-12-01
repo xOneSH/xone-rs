@@ -19,6 +19,6 @@ prints them.
 - Durability (`SyncMode`, group commit) is independent of the geometry.
 - A larger step means fewer remaps under heavy import; a smaller one means a smaller file on disk.
 
-## Automatic compaction (#1202)
+## Automatic compaction
 
 `--db.autocompact` (off by default) rewrites `chain.mdbx` at the next start after prune or finalization, only when `--db.autocompact.interval` (default 24h) has passed. The live database is never replaced while it is open. The foreground command is `xone db compact`, with `--if-due` to skip the work when the interval has not passed.

@@ -1,4 +1,4 @@
-//! The storage tries of a `--state.disk` snap download, built while the slots download (GAP-1225).
+//! The storage tries of a `--state.disk` snap download, built while the slots download.
 //!
 //! An account whose slots are all written (the slot writer says so after its commit) is hashed by
 //! a pool of threads that read its slots from the store (read transactions only) and build its
@@ -7,7 +7,7 @@
 //! during the download ([`Sink`]): round 2 had builders that wrote themselves, and the download's
 //! writes waited for their transactions; a first try here wrote them to a file of their own and
 //! the verify step spent longer reading them back than hashing them. In the DUP_SORT `TrieNodes`
-//! (GAP-1224) each storage trie is its own nested tree, so an account written out of key order
+//! each storage trie is its own nested tree, so an account written out of key order
 //! splits no other account's pages, and its rows go in as appended duplicates.
 //!
 //! At the verify step an account built at its current generation keeps its rows and its root
@@ -166,7 +166,7 @@ impl Prebuild {
     /// The slots of `ha` at generation `gen` are written up to the start of part `upto` of
     /// 16^`depth` (`usize::MAX`: all of them): build what was not queued yet, whole when `depth`
     /// is 0. A large account downloads in key order, so a part below its cursor is final and is
-    /// built while the rest downloads (GAP-1228). Never blocks.
+    /// built while the rest downloads. Never blocks.
     pub fn complete(&self, ha: B256, gen: u64, depth: usize, upto: usize) {
         let mut st = lock(&self.shared.st);
         if st.stop || st.gens.get(&ha) != Some(&gen) {
@@ -257,7 +257,7 @@ impl Sink {
     /// Writes into `tx` what was handed over so far, up to about `rows` rows (`None`: until nothing
     /// is left), and gives how many builds it took. A build of a generation that is not current is
     /// dropped. The budget keeps a transaction that carries slots or codes short: those are what
-    /// the download waits for (GAP-1228).
+    /// the download waits for.
     pub fn write(&mut self, tx: &Wr, rows: Option<usize>) -> R<usize> {
         let (mut n, mut written) = (0, 0usize);
         while rows.is_none_or(|r| written < r) {

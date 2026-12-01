@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure report
-//! Hybrid signature groundwork (#1956, #1957, #1961): never active in this build, both parts
+//! Hybrid signature groundwork: never active in this build, both parts
 //! required when a lab rule activates an id, a strict encoding, and the size impact pinned.
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};

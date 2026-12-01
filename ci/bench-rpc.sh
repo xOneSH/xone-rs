@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Loopback RPC latency of a pull request against its merge base (#3026): bench/rpc/rpc_micro.py
+# Loopback RPC latency of a pull request against its merge base: bench/rpc/rpc_micro.py
 # on both binaries in ABBA order, median p50 per method. Fails when a head p50 is more than
 # LIMIT_PCT (20) above the base p50 of the same method.
 #   ci/bench-rpc.sh <base-binary> <head-binary> [rounds]

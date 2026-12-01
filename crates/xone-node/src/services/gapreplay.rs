@@ -1,4 +1,4 @@
-//! #2868: the 0x88 candidate pool of a gap block without any state of that block. The pivot's 0x88
+//! the 0x88 candidate pool of a gap block without any state of that block. The pivot's 0x88
 //! account (proven over snap/1 against the pivot's state root) is walked back block by block with
 //! the events the 0x88 contract logged in between (receipts checked against each header's receipt
 //! root). `XDCValidator.sol` changes `candidates` and `validatorsState[c].cap` only in `propose`

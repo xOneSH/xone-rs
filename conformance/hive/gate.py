@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hive regression gate (part of #1508): compare Hive suite results with a baseline.
+"""Hive regression gate (part of the Hive rpc-compat, engine and devp2p runs): compare Hive suite results with a baseline.
 
 Usage: gate.py <hive-logs-dir> [--update]
 Reads every Hive suite result (`<hive>/workspace/logs/*.json`, the libhive TestSuite JSON:
@@ -10,7 +10,7 @@ expected-failures.json it fails when:
   - a case failed that no expected-failure entry (substring `match`, with an `issue`) covers.
 --update rewrites the passed counts and adds a suite that ran but is not in the file (its passed
 count, no expected failure); the expected failures are edited by hand, each with an issue.
-Prints first the suites expected but not run and the suites run but not expected (#2669), then a
+Prints first the suites expected but not run and the suites run but not expected, then a
 markdown table (also appended to $GITHUB_STEP_SUMMARY).
 """
 import json
@@ -44,7 +44,7 @@ def results(logs):
 
 
 def coverage(got, expected):
-    """(suites expected but not run, suites run but not expected), each sorted (#2669)."""
+    """(suites expected but not run, suites run but not expected), each sorted."""
     want = set(expected["suites"])
     return sorted(want - set(got)), sorted(set(got) - want)
 
@@ -83,7 +83,7 @@ def gate(logs, expected, update=False):
                 bad.append(f"{suite}: unexpected failure: {name}")
         for i, a in enumerate(allow):
             if i not in used:
-                notes.append(f"{suite}: expected failure now passes (prune it): {a['match']} #{a['issue']}")
+                notes.append(f"{suite}: expected failure now passes (prune it): {a['match']} ({a['issue']})")
     return bad, rows, notes
 
 

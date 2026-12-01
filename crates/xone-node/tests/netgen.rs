@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `xone network init` (issue #223): the generated files load, list every masternode, and the
+//! `xone network init`: the generated files load, list every masternode, and the
 //! genesis bytes depend only on the inputs.
 
 use alloy_primitives::Address;

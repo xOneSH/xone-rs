@@ -1,8 +1,8 @@
 # Proposal A2: PQ validator keys, votes, QC and TC
 
-Issue #19 (XA-14), track B research. **Research only. No activation, no change to the network.** See [governance-activation.md](governance-activation.md) for the gate.
+The PQ account, wallet and validator migration research issue, track B research. **Research only. No activation, no change to the network.** See [governance-activation.md](governance-activation.md) for the gate.
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md); numbers from [`../bandwidth-model.md`](../bandwidth-model.md) (arithmetic on the lab sizes, not a network measurement).
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md); numbers from [`../bandwidth-model.md`](../bandwidth-model.md) (arithmetic on the lab sizes, not a network measurement).
 
 ## 1. What exists today
 

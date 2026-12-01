@@ -1,4 +1,4 @@
-# xOneRS TypeScript starter (viem) (#705)
+# xOneRS TypeScript starter (viem)
 
 Minimal, pinned (`viem` 2.57.19, `package-lock.json`) examples for a local `xone --dev` node and
 Apothem. Node 22.18+ runs the `.ts` files directly (type stripping); there is no build step.

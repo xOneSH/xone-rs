@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ethereum/tests gate (#2668): BlockchainTests and LegacyTests (Constantinople, Cancun) under --state.eth.
+"""ethereum/tests gate: BlockchainTests and LegacyTests (Constantinople, Cancun) under --state.eth.
 
 Usage: run.py <xone-binary> [--update] [--jobs N]   (fixtures from fetch.sh)
 

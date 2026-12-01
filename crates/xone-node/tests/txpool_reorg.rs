@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #63: a branch switch hands the pool the transactions of the blocks it took off; the pool takes back
+//! a branch switch hands the pool the transactions of the blocks it took off; the pool takes back
 //! those the new branch does not include, once, through normal admission on the new head
 //! (`spec/txpool/canonical-head.md`). Real Apothem blocks 1-17; blocks 16 and 17 carry sign
 //! transactions.
@@ -69,13 +69,13 @@ fn a_branch_switch_reinjects_discarded_minus_included_once() {
     assert_eq!(pool.pending_count(), back);
     // the producer's own unwind path offers the same blocks again: the delta's reinjected
     // transactions are refused as known (the delta is the pool service's only reorg mechanism,
-    // #430's walk is gone). Only the one this test's new branch "included" can be new: the
+    // the old reinjection walk is gone). Only the one this test's new branch "included" can be new: the
     // state is not changed by the fake branch, so it is still valid here.
     let again = reinject(&pool, &dropped);
     assert!(again <= 1, "{again}");
     assert_eq!(pool.pending_count(), back + again);
 
-    // #615: everything the pool holds from one sender, by nonce, for the producer to send again
+    // everything the pool holds from one sender, by nonce, for the producer to send again
     let who = dropped
         .iter()
         .flat_map(|s| s.signs.iter().map(|t| t.sender))
@@ -145,7 +145,7 @@ fn merged_switches_follow_the_last_branch_and_stay_bounded() {
     );
 }
 
-/// #866: `clear` removes what was admitted up to a generation and nothing admitted after it, and
+/// `clear` removes what was admitted up to a generation and nothing admitted after it, and
 /// leaves the counts and the encodings consistent; without a generation it empties the pool.
 #[test]
 fn clear_up_to_a_generation_keeps_later_admissions() {
@@ -195,7 +195,7 @@ fn clear_up_to_a_generation_keeps_later_admissions() {
     assert_eq!(held(&pool), 1);
 }
 
-/// #817: the build view holds the candidates' encodings only: transactions the pool holds but the block does
+/// the build view holds the candidates' encodings only: transactions the pool holds but the block does
 /// not offer (here: filtered by the base fee) are not copied into it.
 #[test]
 fn the_build_view_does_not_copy_transactions_that_are_not_candidates() {
@@ -241,7 +241,7 @@ fn the_build_view_does_not_copy_transactions_that_are_not_candidates() {
     }
 }
 
-/// #1641: a delta the pool could not apply is put back ahead of a newer one, so a later reset
+/// a delta the pool could not apply is put back ahead of a newer one, so a later reset
 /// still offers its lost transactions.
 #[test]
 fn a_restored_branch_delta_keeps_its_lost_transactions() {
@@ -275,7 +275,7 @@ fn a_restored_branch_delta_keeps_its_lost_transactions() {
 /// the store cannot open: the store head is set back under the history tip (`Chain::set_head`, as the unwind
 /// does before it pops the history), so `PoolShared::reset` asks for the state of a block the store no longer
 /// has. The reset must then change nothing in the pool, take nothing back, and keep the branch delta for the
-/// next head (#1641); the next reset on a consistent chain does the whole job.
+/// next head; the next reset on a consistent chain does the whole job.
 #[test]
 fn audit_xdc36_a_failed_pool_reset_runs_no_post_processing_for_the_requested_head() {
     let net = Network::Apothem;

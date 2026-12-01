@@ -1,5 +1,5 @@
 //! S3 probe: stock reth v2.8.1 / alloy-trie 0.9.9 types against the geth-XDC wide-balance vectors of
-//! XA-02 (`spikes/wide-balance/vectors/encoding.json`, printed by the geth-XDC oracle).
+//! The wide-balance spike (`spikes/wide-balance/vectors/encoding.json`, printed by the geth-XDC oracle).
 //! A value at or above 2^256 is a 33- or 34-byte balance item. Every stock decoder must reject it,
 //! and `balance: U256` cannot hold it, so no stock encoder can produce it.
 

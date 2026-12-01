@@ -1,4 +1,4 @@
-//! Nethermind `health_nodeStatus` (#2240), served only when the API list names `health`. The
+//! Nethermind `health_nodeStatus`, served only when the API list names `health`. The
 //! node is healthy when `/readyz` would answer 200; `errors` are the `/readyz` causes and
 //! `messages` say them in words.
 

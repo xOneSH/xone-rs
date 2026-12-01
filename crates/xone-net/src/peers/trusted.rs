@@ -65,17 +65,17 @@ pub struct Connected {
     pub trusted: bool,
     /// It dialled us.
     pub inbound: bool,
-    /// Its remote IP, when known (#1585).
+    /// Its remote IP, when known.
     pub addr: Option<IpAddr>,
 }
 
-/// Default of [`crate::peers::Config::max_inbound_per_prefix`] (#1585): ordinary inbound sessions
+/// Default of [`crate::peers::Config::max_inbound_per_prefix`]: ordinary inbound sessions
 /// one public network prefix (IPv4 /24, IPv6 /48, the groups of discv4's subnet rule) may hold.
 pub const MAX_INBOUND_PER_PREFIX: usize = 5;
 
 /// Whether ordinary inbound sessions from the group of `ip` already hold `cap` slots, so another
-/// inbound candidate from it is refused with `TooManyPeers` (#1585). The group is the prefix, or
-/// the ASN when `map` covers the address (#2312, [`crate::asmap::group`]). A cap of 0 is off; a
+/// inbound candidate from it is refused with `TooManyPeers`. The group is the prefix, or
+/// the ASN when `map` covers the address ([`crate::asmap::group`]). A cap of 0 is off; a
 /// loopback, private or link-local address has no group and is never counted.
 pub fn prefix_full(
     connected: &[Connected],
@@ -86,7 +86,7 @@ pub fn prefix_full(
     group_full(connected, ip, cap, map, true)
 }
 
-/// #2334 `--p2p.outbound-per-group`: whether ordinary outbound sessions in the group of `ip` (its
+/// `--p2p.outbound-per-group`: whether ordinary outbound sessions in the group of `ip` (its
 /// ASN with a map, else its /24 or /48) already hold `cap` slots, so the node does not dial or
 /// keep another one there. Static and trusted sessions are not counted and are never capped. 0 is
 /// off; a loopback, private or link-local address has no group.
@@ -122,7 +122,7 @@ fn group_full(
 
 /// The most ordinary inbound peers of `max_peers` with `dial_ratio` (geth `p2p/server.go`
 /// `maxInboundConns`: `MaxPeers - MaxPeers/DialRatio`): the rest of the slots are kept for peers we
-/// dial, so inbound peers alone can never fill the node (#476). A ratio of 0 reserves nothing.
+/// dial, so inbound peers alone can never fill the node. A ratio of 0 reserves nothing.
 pub fn max_inbound(max_peers: usize, dial_ratio: usize) -> usize {
     match dial_ratio {
         0 => max_peers,
@@ -282,7 +282,7 @@ mod tests {
         );
     }
 
-    /// #1585: with a cap of 2, a third ordinary inbound candidate from one /24 (or IPv6 /48) is
+    /// with a cap of 2, a third ordinary inbound candidate from one /24 (or IPv6 /48) is
     /// refused; another prefix, a trusted session, an outbound one or a LAN address is not counted.
     #[test]
     fn inbound_sessions_are_capped_per_prefix() {
@@ -317,7 +317,7 @@ mod tests {
         assert!(!prefix_full(&lan, ip("10.0.0.3"), 2, None));
     }
 
-    /// #2312: with an asmap, peers in different prefixes of one ASN share the cap; another ASN
+    /// with an asmap, peers in different prefixes of one ASN share the cap; another ASN
     /// and an address the map does not cover are counted apart.
     #[test]
     fn with_an_asmap_the_cap_counts_per_asn() {
@@ -348,7 +348,7 @@ mod tests {
         );
     }
 
-    /// #2334: outbound sessions are capped per ASN with a map and per prefix without one; inbound
+    /// outbound sessions are capped per ASN with a map and per prefix without one; inbound
     /// and static or trusted sessions are not counted; 0 is off.
     #[test]
     fn outbound_sessions_are_capped_per_group() {

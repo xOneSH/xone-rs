@@ -178,7 +178,7 @@ impl Filters {
             }
             Feed::Pending { seen, full_tx } => {
                 // Hash the whole pool without the table lock: one slow poll must not
-                // stall every other filter call (XOR-AUD-04).
+                // stall every other filter call.
                 let (prev, full_tx) = (seen.clone(), *full_tx);
                 drop(t);
                 let (pending, queued) = c.be.pool.content();

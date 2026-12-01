@@ -1,4 +1,4 @@
-//! Optional read-only MCP interface for node diagnosis (#539).
+//! Optional read-only MCP interface for node diagnosis.
 //!
 //! Disabled by default (`--mcp`). Tools never submit transactions or touch signing keys.
 //! Amounts keep full wide-balance precision. History the node does not retain is a
@@ -104,7 +104,7 @@ impl Service for McpServer {
                 }
                 match l.accept() {
                     Ok((s, _)) => {
-                        // over the cap the stream is dropped, which closes it (GAP-1307)
+                        // over the cap the stream is dropped, which closes it
                         let Some(slot) = slots.take() else { continue };
                         let live = live.clone();
                         let _ = thread::Builder::new()
@@ -130,7 +130,7 @@ impl Service for McpServer {
     }
 }
 
-/// Connections served at once (GAP-1307).
+/// Connections served at once.
 const MAX_CONNS: usize = 16;
 
 #[derive(Clone)]
@@ -146,7 +146,7 @@ fn serve_one(mut s: TcpStream, live: &Live) {
     let Some((method, path, head, body)) = read_http(&mut s, 64 * 1024) else {
         return;
     };
-    // DNS rebinding: only a local Host header is served (#1606)
+    // DNS rebinding: only a local Host header is served
     if !crate::endpoints::host_header_is_local(&head) {
         reply(&mut s, "403 Forbidden", "text/plain", "invalid host\n");
         return;

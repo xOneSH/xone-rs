@@ -12,7 +12,7 @@ pub const BLOCK_BODIES: u64 = 0x06;
 pub const NEW_BLOCK: u64 = 0x07;
 /// `OrderTxMsg` on legacy XDC peers; drained without decoding (`handler.go:238-246`).
 pub const NEW_POOLED_TX_HASHES: u64 = 0x08;
-/// `GetPooledTransactions` on eth/100 and eth/101 (#1205). Legacy XDC used this code for `LendingTxMsg`.
+/// `GetPooledTransactions` on eth/100 and eth/101. Legacy XDC used this code for `LendingTxMsg`.
 pub const GET_POOLED_TXS: u64 = 0x09;
 pub const POOLED_TXS: u64 = 0x0a;
 pub const GET_NODE_DATA: u64 = 0x0d;

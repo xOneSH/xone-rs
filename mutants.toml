@@ -1,4 +1,4 @@
-# cargo-mutants configuration (nightly job `mutants` in .github/workflows/ci.yml; issue #15).
+# cargo-mutants configuration (nightly job `mutants` in .github/workflows/ci.yml).
 # cargo-mutants rewrites sources in a scratch copy of the tree and adds no feature, crate or
 # symbol to any build: nothing here can ship, and ci/check-release-tree.sh still rejects a
 # `mutants` feature. Scope: the crates whose rules decide consensus, unit tests only.

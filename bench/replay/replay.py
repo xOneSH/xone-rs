@@ -1,4 +1,4 @@
-"""Open-loop replay of a `--rpc.record` file (issue #197).
+"""Open-loop replay of a `--rpc.record` file.
 Run as: python3 -I replay.py RECORD.jsonl URL RATE_PER_S [--limit N]
 Each line of RECORD is {"t", "transport", "method", "params"}. Request i is sent at start + i / RATE
 whether or not earlier ones were answered (open loop: a slow server does not slow the offered load, so

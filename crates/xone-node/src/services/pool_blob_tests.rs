@@ -1,4 +1,4 @@
-//! #1500 / #1501: blob sidecars at pool ingress, kept with the transaction, served by versioned hash.
+//! blob sidecars at pool ingress, kept with the transaction, served by versioned hash.
 #![allow(clippy::unwrap_used)]
 
 use super::*;
@@ -208,7 +208,7 @@ fn xdc_pool_refuses_blob_txs_by_type() {
 /// The sidecar bytes of one version-0 zero blob: the blob, its commitment and its proof.
 const ONE: u64 = 131_072 + 48 + 48;
 
-/// #2351: `--blobpool.datacap` refuses the blob transaction that would go over it, lets a
+/// `--blobpool.datacap` refuses the blob transaction that would go over it, lets a
 /// replacement through, and frees the bytes when the transaction leaves the pool.
 #[test]
 fn datacap_bounds_the_sidecar_bytes() {
@@ -251,7 +251,7 @@ fn datacap_bounds_the_sidecar_bytes() {
     assert!(e.starts_with("blob pool full"), "{e}");
 }
 
-/// #2351: `--blobpool.maxperaccount` bounds the blob transactions of one sender, counting the
+/// `--blobpool.maxperaccount` bounds the blob transactions of one sender, counting the
 /// earlier transactions of the same batch.
 #[test]
 fn per_account_limit_holds() {
@@ -309,7 +309,7 @@ fn dyn_tx(k: &SecretKey, nonce: u64, to: Option<Address>, gas: u64, data: Vec<u8
     out
 }
 
-/// #2626: under Amsterdam the pool takes gas up to 2^32-1 and 128 KiB of initcode; Osaka keeps 2^24.
+/// under Amsterdam the pool takes gas up to 2^32-1 and 128 KiB of initcode; Osaka keeps 2^24.
 #[test]
 fn amsterdam_pool_uses_the_eip8037_and_eip7954_caps() {
     let (k, a) = key(11);
@@ -346,7 +346,7 @@ fn capped(tag: &str, funded: Address, n: u64) -> PoolShared {
     p
 }
 
-/// #2647: a full pool evicts the highest nonce of the worst paying sender for a better paying
+/// a full pool evicts the highest nonce of the worst paying sender for a better paying
 /// newcomer, never leaves a nonce gap, and still refuses a newcomer that pays no more.
 #[test]
 fn a_full_pool_evicts_the_worst_blob_tx_for_a_better_one() {
@@ -377,7 +377,7 @@ fn a_full_pool_evicts_the_worst_blob_tx_for_a_better_one() {
     assert_eq!(p.lock().blobs.values().filter(|b| b.from == a1).count(), 1);
 }
 
-/// #2648: a gapped blob tx waits in a buffer, is promoted when the missing nonce comes and is
+/// a gapped blob tx waits in a buffer, is promoted when the missing nonce comes and is
 /// dropped after a minute; regular and blob txs of one sender never mix.
 #[test]
 fn blob_txs_are_gapless_and_exclusive_per_sender() {
@@ -486,7 +486,7 @@ fn transfer(k: &SecretKey, to: Address) -> Vec<u8> {
     out
 }
 
-/// #2627: off, pool warming reads nothing; on, it reads the sender and the target of a pending
+/// off, pool warming reads nothing; on, it reads the sender and the target of a pending
 /// transaction (and nothing is written: the head does not move).
 #[test]
 fn prewarm_is_off_by_default_and_reads_the_pending_keys_when_on() {
@@ -507,7 +507,7 @@ fn prewarm_is_off_by_default_and_reads_the_pending_keys_when_on() {
     assert_eq!(p.core.head(), head);
 }
 
-/// #1500: the sidecars live in the blob store on disk, are read back from it, leave it with their
+/// the sidecars live in the blob store on disk, are read back from it, leave it with their
 /// transaction, and come back after a restart without the 64 MiB backup.
 #[test]
 fn the_blob_store_keeps_sidecars_on_disk_and_over_a_restart() {

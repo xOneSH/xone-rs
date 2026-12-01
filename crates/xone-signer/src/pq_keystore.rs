@@ -1,4 +1,4 @@
-//! #1960 groundwork: a keystore file for a labelled PQ secret (`docs/pq/keystore.md`). Nothing
+//! PQ keystore groundwork: a keystore file for a labelled PQ secret (`docs/pq/keystore.md`). Nothing
 //! in the node loads it: no PQ id is active (`never_active`), and no command writes one yet. It
 //! exists so the format, the KDF and the backup path are fixed and tested before activation.
 //!

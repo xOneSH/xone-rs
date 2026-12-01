@@ -1,4 +1,4 @@
-//! #670: a seeded `--dev` chain resumes from its datadir after a `kill -9`, and an incompatible
+//! a seeded `--dev` chain resumes from its datadir after a `kill -9`, and an incompatible
 //! datadir is refused before anything is written.
 mod fixture;
 
@@ -99,7 +99,7 @@ fn an_incompatible_or_unseeded_datadir_is_refused_before_any_write() {
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2684: `db verify-state` recomputes the head state root of a stopped datadir.
+/// `db verify-state` recomputes the head state root of a stopped datadir.
 #[test]
 fn db_verify_state_matches_a_stopped_dev_datadir() {
     let n = DevNode::start("verify-state", SEED).unwrap();
@@ -125,9 +125,9 @@ fn db_verify_state_matches_a_stopped_dev_datadir() {
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2583: `db re-execute` runs a stored dev range again with 1 and 3 tasks and reports a match.
+/// `db re-execute` runs a stored dev range again with 1 and 3 tasks and reports a match.
 /// A mined transaction reads the balance of address zero, the dev header's coinbase. The producer warms the seal
-/// signer, not the coinbase, so a replay that takes the coinbase as author is 2,500 gas short (#2672).
+/// signer, not the coinbase, so a replay that takes the coinbase as author is 2,500 gas short.
 #[test]
 fn db_re_execute_matches_a_stopped_dev_datadir() {
     let n = DevNode::start("re-execute", SEED).unwrap();
@@ -192,7 +192,7 @@ fn db_re_execute_matches_a_stopped_dev_datadir() {
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2582: `bench big-block` merges stored dev blocks that hold signed transfers and creations into
+/// `bench big-block` merges stored dev blocks that hold signed transfers and creations into
 /// payloads; every receipt and each payload's single merged state root match the stored ones.
 #[test]
 fn bench_big_block_merges_stored_blocks_and_matches_their_roots() {
@@ -288,7 +288,7 @@ fn bench_big_block_merges_stored_blocks_and_matches_their_roots() {
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2586: a Shanghai dev chain replayed under a candidate that turns Cancun on: a creation that
+/// a Shanghai dev chain replayed under a candidate that turns Cancun on: a creation that
 /// uses TSTORE fails on the chain and succeeds under the candidate, and that is the one finding.
 /// The datadir's own fork table as the candidate finds nothing.
 #[test]
@@ -477,7 +477,7 @@ detail = "control None"
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2614: with `--witness.precompute` the head's witness is made after import and served by
+/// with `--witness.precompute` the head's witness is made after import and served by
 /// `debug_executionWitness`, the same as a witness made on request.
 #[test]
 fn witness_precompute_serves_the_head_witness() {
@@ -510,7 +510,7 @@ fn witness_precompute_serves_the_head_witness() {
     let _ = std::fs::remove_dir_all(datadir);
 }
 
-/// #2614: the witness the cache serves is byte for byte the one a node without the flag makes by
+/// the witness the cache serves is byte for byte the one a node without the flag makes by
 /// executing the same block on the same datadir.
 #[test]
 fn a_precomputed_witness_equals_the_executed_one() {
@@ -590,7 +590,7 @@ fn table_entries(datadir: &std::path::Path, table: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {table} row:\n{text}"))
 }
 
-/// #2614: `--witness.keep` stores the witnesses of the last heads in the datadir (and makes them
+/// `--witness.keep` stores the witnesses of the last heads in the datadir (and makes them
 /// without `--witness.precompute`), keeps no more than its window, and after a kill -9 and a
 /// restart `debug_executionWitness` answers for those blocks from the stored rows, byte for byte
 /// as before.
@@ -652,7 +652,7 @@ fn witness_keep_serves_the_stored_witnesses_after_a_restart() {
     let _ = std::fs::remove_dir_all(kept);
 }
 
-/// #2614: without `--witness.keep` nothing is stored, `--witness.precompute` stays in memory only.
+/// without `--witness.keep` nothing is stored, `--witness.precompute` stays in memory only.
 #[test]
 fn witness_precompute_alone_stores_nothing() {
     let mut args = SEED.to_vec();
@@ -670,4 +670,99 @@ fn witness_precompute_alone_stores_nothing() {
     let datadir = a.kill_keep();
     assert_eq!(table_entries(&datadir, "Witnesses"), 0);
     let _ = std::fs::remove_dir_all(datadir);
+}
+
+/// The whole `/metrics` text of a running node.
+fn scrape_all(port: u16) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok();
+    write!(
+        s,
+        "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn sample(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in the scrape"))
+}
+
+/// A running `--dev --metrics` node exports the block import parity series, and each block it
+/// mints moves them: the import count and gas counter grow, the last-block gauges and the head
+/// received time follow the newest block.
+#[test]
+fn block_import_series_are_exported_and_move() {
+    let port = free_port();
+    let p = port.to_string();
+    let mut args = SEED.to_vec();
+    args.extend([
+        "--metrics",
+        "--metrics.addr",
+        "127.0.0.1",
+        "--metrics.port",
+        &p,
+    ]);
+    let n = DevNode::start("import-series", &args).unwrap();
+    n.rpc("evm_mine", "[2]");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let a = scrape_all(port);
+    for fam in [
+        "# TYPE xone_block_gas_used gauge",
+        "# TYPE xone_block_import_last_seconds gauge",
+        "# TYPE xone_block_import_gas_total counter",
+        "# TYPE xone_head_block_received_timestamp_seconds gauge",
+        "# TYPE xone_block_import_seconds histogram",
+    ] {
+        assert!(a.contains(fam), "missing {fam}\n{}", n.log_tail());
+    }
+    let count_a = sample(&a, "xone_block_import_seconds_count");
+    let recv_a = sample(&a, "xone_head_block_received_timestamp_seconds");
+    assert!(count_a >= 2.0, "{a}");
+    assert!(sample(&a, "xone_block_import_last_seconds") > 0.0, "{a}");
+    assert!(recv_a > 1.7e9, "{recv_a}");
+
+    // a block with a transaction: gas used moves off zero and the gas counter grows by it
+    let hexnum = |v: serde_json::Value| {
+        u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let chain = hexnum(n.rpc("eth_chainId", "[]"));
+    let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
+    // the first developer account of the public test mnemonic
+    let key = secp256k1::SecretKey::from_slice(
+        &alloy_primitives::hex::decode(
+            "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // init code: BALANCE(0x0), POP, STOP; a creation uses at least 53,000 gas
+    let init = alloy_primitives::Bytes::from(alloy_primitives::hex::decode("6000315000").unwrap());
+    let raw = xone_node::build_bench::sign(&key, chain, 0, None, price, 100_000, None, &init);
+    let h = n.rpc(
+        "eth_sendRawTransaction",
+        &format!(r#"["0x{}"]"#, alloy_primitives::hex::encode(&raw)),
+    );
+    assert!(h.is_string(), "{h} {}", n.log_tail());
+    n.rpc("evm_mine", "[1]");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let b = scrape_all(port);
+    assert!(
+        sample(&b, "xone_block_import_seconds_count") > count_a,
+        "{b}"
+    );
+    assert!(sample(&b, "xone_head_block_received_timestamp_seconds") >= recv_a);
+    assert!(
+        sample(&b, "xone_block_import_gas_total")
+            >= sample(&a, "xone_block_import_gas_total") + 53_000.0,
+        "{b}"
+    );
+    let kept = n.kill_keep();
+    let _ = std::fs::remove_dir_all(kept);
 }

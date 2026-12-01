@@ -1,4 +1,4 @@
-# CodeQL data-flow analysis of the Rust code and the workflows (GAP-1258, #2969).
+# CodeQL data-flow analysis of the Rust code and the workflows.
 # Same suites as ci/codeql.sh; dismissed results are listed in docs/security/codeql-triage.md.
 name: codeql
 on:

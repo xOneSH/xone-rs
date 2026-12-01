@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! #2387: import one locally sealed official-layout subnet block in-process.
+//! import one locally sealed official-layout subnet block in-process.
 
 mod common;
 

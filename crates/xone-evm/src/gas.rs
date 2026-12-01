@@ -69,7 +69,7 @@ pub fn intrinsic_gas(
 }
 
 /// The two gas tables of a block, built once: building them costs far more than pricing a message with
-/// them, and the transaction pool prices every transaction it is offered (XB-16).
+/// them, and the transaction pool prices every transaction it is offered.
 pub struct IntrinsicTables {
     params: GasParams,
     floor: GasParams,

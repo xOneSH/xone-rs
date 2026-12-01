@@ -1,4 +1,4 @@
-"""Read-only archive access for XB-10: ssh $XONE_ARCHIVE_SSH + curl to 127.0.0.1, <=4 requests/s, cached on disk."""
+"""Read-only archive access for the reward and penalty vectors: ssh $XONE_ARCHIVE_SSH + curl to 127.0.0.1, <=4 requests/s, cached on disk."""
 import json, os, sqlite3, subprocess, time, hashlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 db = sqlite3.connect(os.path.join(HERE, "cache.db"), timeout=120)

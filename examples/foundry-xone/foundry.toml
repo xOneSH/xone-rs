@@ -1,4 +1,4 @@
-# Foundry project for a local `xone --dev` node (#668).
+# Foundry project for a local `xone --dev` node.
 # Contracts compile here; broadcasts go only to the loopback dev endpoint.
 [profile.default]
 src = "src"

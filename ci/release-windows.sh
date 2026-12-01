@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Native Windows follower zip (#538). Must run on Windows.
+# Native Windows follower zip. Must run on Windows.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# #2383: the workspace .cargo/config.toml points CC at a POSIX wrapper. This
+# the workspace .cargo/config.toml points CC at a POSIX wrapper. This
 # script is native MSVC; do not use that wrapper (or its -DUSE_ASM_X86_64).
 export CC="${CC:-cl}"
 export CXX="${CXX:-cl}"

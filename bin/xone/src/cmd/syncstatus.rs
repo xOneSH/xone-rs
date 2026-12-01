@@ -1,4 +1,4 @@
-//! `xone sync-status` (#659): a human-readable view of a running node's sync progress over its
+//! `xone sync-status`: a human-readable view of a running node's sync progress over its
 //! RPC, with the reason when it does not move. Read-only; one sample per `--interval`.
 //!
 //! States: `empty` (no block above genesis), `syncing` (eth_syncing reports a target), `caught up`

@@ -1,7 +1,7 @@
 //! Live step hooks for tracers that must see each opcode as it runs (JavaScript tracers).
 //!
 //! The types here have no JavaScript engine. `xone-rpc` implements [`LiveHooks`] with Boa
-//! behind the `js-tracer` feature (#170).
+//! behind the `js-tracer` feature.
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use revm::{

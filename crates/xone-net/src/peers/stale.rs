@@ -1,4 +1,4 @@
-//! Stale-head eviction on Ethereum chains (#1519): a peer whose advertised latest block stays
+//! Stale-head eviction on Ethereum chains: a peer whose advertised latest block stays
 //! more than [`LAG_BLOCKS`] behind our head for [`AFTER`] gives its slot to a new peer.
 
 use std::time::Duration;
@@ -29,7 +29,7 @@ pub fn behind_since(
 
 /// The peer to evict for a new one: among the untrusted `(id, useful, latest, behind_since)` peers
 /// that have trailed for [`AFTER`], the one that answered fewest of our requests (positive
-/// reputation, #1519), then the one furthest behind.
+/// reputation), then the one furthest behind.
 pub fn pick(
     peers: impl IntoIterator<Item = (PeerId, u64, u64, Option<Instant>)>,
     now: Instant,
@@ -77,7 +77,7 @@ mod tests {
         assert_eq!(pick(peers, t0 + AFTER / 2, AFTER), None);
     }
 
-    /// #1519: a trailing peer that answers our requests keeps its slot over one that does not.
+    /// a trailing peer that answers our requests keeps its slot over one that does not.
     #[test]
     fn a_useful_trailing_peer_is_kept_over_a_useless_one() {
         let t0 = Instant::now();

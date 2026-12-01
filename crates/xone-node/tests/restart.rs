@@ -299,7 +299,7 @@ fn a_datadir_without_history_tables_is_refused() {
 }
 
 /// History pruning takes the `TxLookup` rows of the blocks it drops and keeps those of the blocks
-/// it retains (issue #326): a transaction below the retention floor is no longer located, one at or
+/// it retains: a transaction below the retention floor is no longer located, one at or
 /// above it still is, and a restart does not bring the removed rows back.
 #[test]
 fn pruning_history_removes_the_tx_lookup_rows_below_the_floor_and_keeps_the_rest() {
@@ -340,7 +340,43 @@ fn pruning_history_removes_the_tx_lookup_rows_below_the_floor_and_keeps_the_rest
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An archive catch-up leaves the transaction and log index rows out and builds them in bulk (#2054):
+/// History pruning keeps the `ConsensusEpoch` rows (48 bytes an epoch): `XDPoS_getBlockInfoByEpochNum`
+/// answers an epoch below the retention floor from them, and `Hist::all_switches` returns them.
+#[test]
+fn pruning_history_keeps_the_epoch_switch_rows_below_the_floor() {
+    use xone_db::mdbx::T;
+    use xone_sync::store::Store;
+    let dir = scratch("prune-epoch-rows");
+    let blocks = vectors(1000);
+    let core = open(&dir, Network::Apothem, 0).unwrap();
+    for b in &blocks[1..=1000] {
+        let (h, body) = parts(b);
+        core.import(h, body, xone_node::services::core::now())
+            .unwrap();
+    }
+    let row = [
+        [7u8; 32].as_slice(),
+        &5u64.to_be_bytes(),
+        &1u64.to_be_bytes(),
+    ]
+    .concat();
+    core.chain
+        .with_store_mut(|s| s.put_consensus(T::ConsensusEpoch, 10, &row))
+        .unwrap();
+    core.chain.with_store_mut(|s| s.prune(800, 800)).unwrap();
+    let kept = core
+        .hist
+        .read()
+        .src
+        .as_ref()
+        .unwrap()
+        .row(T::ConsensusEpoch, 10)
+        .unwrap();
+    assert_eq!(kept, Some(row), "the epoch row below the floor survives");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An archive catch-up leaves the transaction and log index rows out and builds them in bulk:
 /// until the build a transaction is not located, after it every location and the log index equal those
 /// of a node that wrote them block by block, and the head hash is the same.
 #[test]
@@ -476,7 +512,7 @@ fn tx_history_prunes_tx_lookup_without_pruning_bodies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2622: a large prune runs in several bounded calls, a restart between calls resumes it, imports
+/// a large prune runs in several bounded calls, a restart between calls resumes it, imports
 /// go on between calls, and the floor moves only when the index rows below it are gone.
 #[test]
 fn bounded_prune_steps_resume_and_leave_the_floor_until_done() {

@@ -43,6 +43,6 @@ Nothing weakens: a fetch that returns `Ok` but stores nothing, or stores a wrong
 
 ## Not covered
 
-- The `History` that talks eth and stores headers, bodies and receipts in the database (the node binding, XB-14); only the check and the refusal are here.
-- The check that a fetched header chain links to the anchor header and that the epoch-switch header it contains matches the anchor's masternodes (#14, `bootstrap::verify_anchor`).
-- Gap snapshots are derived from the 0x88 state at the gap block, which a pivoted node does not have; the plan lists them, `History::fetch(GapSnapshot, ..)` is the hook, and a source for them (re-derivation from a peer's proof, or the snapshot file of XB-18) is not part of this slice.
+- The `History` that talks eth and stores headers, bodies and receipts in the database (the node binding); only the check and the refusal are here.
+- The check that a fetched header chain links to the anchor header and that the epoch-switch header it contains matches the anchor's masternodes (`bootstrap::verify_anchor`).
+- Gap snapshots are derived from the 0x88 state at the gap block, which a pivoted node does not have; the plan lists them, `History::fetch(GapSnapshot, ..)` is the hook, and a source for them (re-derivation from a peer's proof, or the snapshot file) is not part of this slice.

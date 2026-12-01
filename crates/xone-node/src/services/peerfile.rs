@@ -1,4 +1,4 @@
-//! Persistent peer table (#221): the outbound peers this node completed a handshake with, kept in
+//! Persistent peer table: the outbound peers this node completed a handshake with, kept in
 //! `<datadir>/peers.json` (or `--peers.file`) across restarts, as geth's nodes database and reth's
 //! peers file do. A start dials the most recent of them after the static and trusted peers and
 //! pings them for the discovery table, so a node restarted with no bootnodes finds its peers again.
@@ -33,7 +33,7 @@ pub struct Entry {
     pub enode: String,
     /// Unix seconds of the last completed handshake.
     pub last_handshake: u64,
-    /// The peer offered snap/1 or snap/2 at its last handshake (GAP-1216): a snap sync dials these first.
+    /// The peer offered snap/1 or snap/2 at its last handshake: a snap sync dials these first.
     #[serde(default, skip_serializing_if = "is_false")]
     pub snap: bool,
 }
@@ -130,7 +130,7 @@ impl PeerFile {
         self.record_snap(enode, now, false);
     }
 
-    /// [`Self::record`], with whether the peer offered snap (GAP-1216).
+    /// [`Self::record`], with whether the peer offered snap.
     pub fn record_snap(&mut self, enode: &Enode, now: u64, snap: bool) {
         self.insert(
             Entry {

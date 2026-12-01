@@ -8,26 +8,29 @@
 
 use std::{sync::Arc, time::Duration};
 
+use super::snaprpc::{read_body, read_head, BodyError, Framing};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
 
 /// A Sepolia `engine_newPayload*` with its block access list is above 1 MiB; a refused body must
 /// not be a silent close (the consensus client reads that as an offline engine and stalls).
-const MAX_BODY: usize = 64 << 20;
+pub(super) const MAX_BODY: usize = 64 << 20;
 
-/// Open connections; a consensus client uses one or two (GAP-1326).
-const MAX_CONNS: usize = 64;
+/// Open connections; a consensus client uses one or two.
+pub(super) const MAX_CONNS: usize = 64;
 /// One request or header line.
-const MAX_LINE: usize = 8 << 10;
+pub(super) const MAX_LINE: usize = 8 << 10;
 /// Header lines in one request.
-const MAX_HEADERS: usize = 64;
+pub(super) const MAX_HEADERS: usize = 64;
 /// The rest of the head after its first line, and the body.
-const HEAD_DEADLINE: Duration = Duration::from_secs(30);
-const BODY_DEADLINE: Duration = Duration::from_secs(120);
+pub(super) const HEAD_DEADLINE: Duration = Duration::from_secs(30);
+pub(super) const BODY_DEADLINE: Duration = Duration::from_secs(120);
+/// The keep-alive idle limit: how long a connection waits for the first line of its next request.
+pub(super) const IDLE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The reply to one JSON-RPC call; `None` is "method not found".
 pub(crate) fn answer(method: &str, params: &Value, chain_id: u64, stamp: &str) -> Option<Value> {
@@ -54,7 +57,7 @@ pub(crate) fn answer(method: &str, params: &Value, chain_id: u64, stamp: &str) -
                 .collect(),
         ),
         "engine_getClientVersionV1" => json!([{
-            "code": "XR", "name": "xone", "version": stamp, "commit": "0x00000000"
+            "code": "XO", "name": "xone", "version": stamp, "commit": "0x00000000"
         }]),
         "eth_syncing" => {
             json!({"startingBlock": "0x0", "currentBlock": "0x0", "highestBlock": "0x0"})
@@ -77,14 +80,44 @@ fn reply(req: &Value, chain_id: u64, stamp: &str) -> Value {
     }
 }
 
+/// The pause after a failed `accept` (out of file descriptors, a reset before accept), doubled
+/// up to [`ACCEPT_BACKOFF_MAX`] while it keeps failing, so a stub's worker never spins.
+pub(super) const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
+pub(super) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+/// The answer to a connection over [`MAX_CONNS`]; it is written once without waiting, then closed.
+const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 34\r\nConnection: close\r\n\r\ntoo many connections; retry later\n";
+
+/// The pause after `failures` failed `accept` calls in a row: doubled from
+/// [`ACCEPT_BACKOFF_MIN`], at most [`ACCEPT_BACKOFF_MAX`].
+pub(super) fn accept_backoff(failures: u32) -> Duration {
+    ACCEPT_BACKOFF_MIN
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+        .min(ACCEPT_BACKOFF_MAX)
+}
+
+/// The 503 of a connection over [`MAX_CONNS`], never waited for: the accept loop goes on (both snap-sync stubs).
+pub(super) fn busy(sock: &TcpStream) {
+    let _ = sock.try_write(BUSY);
+}
+
 /// Serves until the returned task is aborted.
 pub(crate) async fn serve(listener: TcpListener, secret: [u8; 32], chain_id: u64, stamp: String) {
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    let mut failures = 0u32;
     loop {
-        let Ok((sock, _)) = listener.accept().await else {
-            continue;
+        let sock = match listener.accept().await {
+            Ok((sock, _)) => {
+                failures = 0;
+                sock
+            }
+            Err(_) => {
+                failures = failures.saturating_add(1);
+                tokio::time::sleep(accept_backoff(failures)).await;
+                continue;
+            }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            busy(&sock);
             drop(sock);
             continue;
         };
@@ -97,8 +130,8 @@ pub(crate) async fn serve(listener: TcpListener, secret: [u8; 32], chain_id: u64
 }
 
 /// One line of at most `MAX_LINE` bytes; a longer one is an error.
-async fn read_line_capped(
-    r: &mut BufReader<TcpStream>,
+pub(super) async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    r: &mut R,
     line: &mut String,
 ) -> std::io::Result<usize> {
     let n = (&mut *r).take(MAX_LINE as u64).read_line(line).await?;
@@ -108,31 +141,27 @@ async fn read_line_capped(
     Ok(n)
 }
 
-/// The header fields after the first line: (content length, bearer token).
-async fn read_headers(r: &mut BufReader<TcpStream>) -> std::io::Result<(usize, Option<String>)> {
-    let (mut len, mut token) = (0usize, None);
-    let mut line = String::new();
-    for _ in 0..=MAX_HEADERS {
-        line.clear();
-        if read_line_capped(r, &mut line).await? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        let l = line.trim_end();
-        if l.is_empty() {
-            return Ok((len, token));
-        }
-        if let Some((k, v)) = l.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().unwrap_or(usize::MAX),
-                "authorization" => token = v.trim().strip_prefix("Bearer ").map(str::to_owned),
-                _ => {}
-            }
-        }
-    }
-    Err(std::io::ErrorKind::InvalidData.into())
+/// After an answer that leaves body bytes unread (a refusal answered at once, 413, 501): the most
+/// read off before the close, and how long that may take. A close with unread bytes sends a TCP
+/// reset, which can make the client drop the answer before reading it.
+pub(super) const LINGER_MAX: u64 = 64 << 10;
+pub(super) const LINGER: Duration = Duration::from_secs(1);
+
+/// Closes a connection whose request body was not read: the write side first (the client sees the
+/// answer, then the end), then at most [`LINGER_MAX`] bytes for at most [`LINGER`] are read off and
+/// dropped, then the socket closes.
+pub(super) async fn linger_close(r: &mut BufReader<TcpStream>) {
+    let _ = r.get_mut().shutdown().await;
+    let _ = tokio::time::timeout(
+        LINGER,
+        tokio::io::copy(&mut (&mut *r).take(LINGER_MAX), &mut tokio::io::sink()),
+    )
+    .await;
 }
 
-/// HTTP/1.1 keep-alive, one JSON-RPC request per POST (the consensus client does not batch).
+/// HTTP/1.1 keep-alive, one JSON-RPC request per POST (the consensus client does not batch). The
+/// head and body are read as on the sync-status RPC: a chunked body is decoded, another transfer
+/// coding is 501.
 async fn conn(
     sock: TcpStream,
     secret: [u8; 32],
@@ -142,43 +171,52 @@ async fn conn(
     let mut r = BufReader::new(sock);
     loop {
         let mut line = String::new();
-        if tokio::time::timeout(
-            Duration::from_secs(120),
-            read_line_capped(&mut r, &mut line),
-        )
-        .await
-        .map_err(|_| std::io::ErrorKind::TimedOut)??
+        if tokio::time::timeout(IDLE_DEADLINE, read_line_capped(&mut r, &mut line))
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)??
             == 0
         {
             return Ok(());
         }
-        let (len, token) = tokio::time::timeout(HEAD_DEADLINE, read_headers(&mut r))
+        let h = tokio::time::timeout(HEAD_DEADLINE, read_head(&mut r, &line))
             .await
             .map_err(|_| std::io::ErrorKind::TimedOut)??;
-        if len > MAX_BODY {
-            let w = r.get_mut();
-            w.write_all(
-                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
+        if h.framing == Framing::Unsupported {
+            r.get_mut()
+                .write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            linger_close(&mut r).await;
             return Ok(());
         }
         let now = super::core::now();
-        let authorized = token.is_some_and(|t| xone_rpc::policy::verify_jwt(&secret, &t, now));
+        let token = h.auth.as_deref().and_then(|v| v.strip_prefix("Bearer "));
+        let authorized = token.is_some_and(|t| xone_rpc::policy::verify_jwt(&secret, t, now));
         let mut body = Vec::new();
-        // A refused body is read off the socket (so the 401 reaches the client) but not kept.
-        let read = tokio::time::timeout(BODY_DEADLINE, async {
-            let mut part = (&mut r).take(len as u64);
-            if authorized {
-                part.read_to_end(&mut body).await.map(|n| n as u64)
-            } else {
-                tokio::io::copy(&mut part, &mut tokio::io::sink()).await
+        // The JWT is checked on the head, before any body byte is read. A refused chunked body is
+        // not read at all: the 401 goes out at once and the connection closes after a short
+        // bounded drain, as on the sync-status RPC. A refused body with a length is read off (not
+        // kept) so a consensus client with a stale token still gets its 401 rather than a reset.
+        let skip = !authorized && h.framing == Framing::Chunked;
+        let read = if skip {
+            Ok(())
+        } else {
+            tokio::time::timeout(
+                BODY_DEADLINE,
+                read_body(&mut r, &h, authorized.then_some(&mut body)),
+            )
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?
+        };
+        match read {
+            Ok(()) => {}
+            Err(BodyError::TooLarge) => {
+                r.get_mut()
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await?;
+                linger_close(&mut r).await;
+                return Ok(());
             }
-        })
-        .await
-        .map_err(|_| std::io::ErrorKind::TimedOut)??;
-        if read != len as u64 {
-            return Ok(());
+            Err(BodyError::Io) => return Ok(()),
         }
         let (status, out) = if !authorized {
             (
@@ -195,19 +233,40 @@ async fn conn(
             }
         };
         let out = out.to_string();
+        let close = h.close || skip;
+        let close_head = if close { "Connection: close\r\n" } else { "" };
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{close_head}Content-Length: {}\r\n\r\n",
             out.len()
         );
         let w = r.get_mut();
         w.write_all(head.as_bytes()).await?;
         w.write_all(out.as_bytes()).await?;
+        if skip {
+            linger_close(&mut r).await;
+        }
+        if close {
+            return Ok(());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_accept_backs_off_within_bounds() {
+        assert_eq!(accept_backoff(1), ACCEPT_BACKOFF_MIN);
+        assert_eq!(accept_backoff(2), ACCEPT_BACKOFF_MIN * 2);
+        let mut last = Duration::ZERO;
+        for f in 1..100 {
+            let d = accept_backoff(f);
+            assert!(d >= last && d <= ACCEPT_BACKOFF_MAX, "{f}: {d:?}");
+            last = d;
+        }
+        assert_eq!(accept_backoff(u32::MAX), ACCEPT_BACKOFF_MAX);
+    }
 
     #[test]
     fn engine_calls_are_syncing_and_others_not_found() {
@@ -259,8 +318,8 @@ mod tests {
         task.abort();
     }
 
-    /// GAP-1326: an endless header line closes the connection, and connections above the cap
-    /// are closed at once.
+    /// an endless header line closes the connection, and connections above the cap
+    /// get a 503 and are closed at once.
     #[tokio::test]
     async fn audit_gap1326_head_and_connections_are_capped() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -281,13 +340,114 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut extra = TcpStream::connect(at).await.unwrap();
-        let mut b = [0u8; 1];
-        let r = tokio::time::timeout(Duration::from_secs(5), extra.read(&mut b)).await;
+        let mut got = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(5), extra.read_to_end(&mut got)).await;
+        assert!(r.is_ok(), "a connection above the cap must be closed");
         assert!(
-            matches!(r, Ok(Ok(0)) | Ok(Err(_))),
-            "a connection above the cap must be closed"
+            got.is_empty() || got.starts_with(b"HTTP/1.1 503"),
+            "{:?}",
+            String::from_utf8_lossy(&got)
         );
         drop(held);
+        task.abort();
+    }
+
+    /// Over [`MAX_CONNS`] the Engine API stub answers a new connection 503 at once and closes it,
+    /// as the HTTP sync-status stub does, while the held connections stay.
+    #[tokio::test]
+    async fn a_connection_over_the_limit_gets_503() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let task = tokio::spawn(serve(l, [7; 32], 1, "s".into()));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNS {
+            held.push(TcpStream::connect(at).await.unwrap());
+        }
+        let mut extra = TcpStream::connect(at).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), extra.read_to_end(&mut got))
+            .await
+            .expect("answered and closed")
+            .unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+        drop(held);
+        task.abort();
+    }
+
+    /// The JWT is checked before any body byte is read: a request without a token that announces
+    /// a 64 MiB chunk and sends one byte gets its 401 at once and the connection closes, while
+    /// every connection slot is held by such requests.
+    #[tokio::test]
+    async fn a_chunked_body_without_a_jwt_is_refused_before_it_is_read() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let task = tokio::spawn(serve(l, [7; 32], 1, "s".into()));
+        let req = format!(
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\nx",
+            MAX_BODY - 1
+        );
+        let t = std::time::Instant::now();
+        let mut conns = Vec::new();
+        for _ in 0..MAX_CONNS {
+            let mut c = TcpStream::connect(at).await.unwrap();
+            c.write_all(req.as_bytes()).await.unwrap();
+            conns.push(c);
+        }
+        for mut c in conns {
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got))
+                .await
+                .expect("answered and closed without the body")
+                .unwrap();
+            let got = String::from_utf8_lossy(&got);
+            assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+            assert!(got.contains("Connection: close"), "{got}");
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        task.abort();
+    }
+
+    /// A chunked body is decoded as on the sync-status RPC; another transfer coding is 501.
+    #[tokio::test]
+    async fn a_chunked_body_is_read_and_another_coding_is_501() {
+        let secret = [7; 32];
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let task = tokio::spawn(serve(l, secret, 1, "s".into()));
+        let token = xone_rpc::policy::sign_jwt(&secret, super::super::core::now());
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}"#;
+        let (a, b) = body.split_at(10);
+        let req = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+            a.len(),
+            b.len()
+        );
+        let mut c = TcpStream::connect(at).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got))
+            .await
+            .expect("answered and closed")
+            .unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        assert!(got.contains(r#""result":"0x1""#), "{got}");
+
+        let mut c = TcpStream::connect(at).await.unwrap();
+        c.write_all(
+            format!("POST / HTTP/1.1\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: gzip\r\n\r\nxx")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got))
+            .await
+            .expect("answered and closed")
+            .unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("HTTP/1.1 501"), "{got}");
         task.abort();
     }
 }

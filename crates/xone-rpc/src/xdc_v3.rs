@@ -1,4 +1,4 @@
-//! XDPoSChain v3 methods (#2252; XinFinOrg/XDPoSChain `cb1ef79`): `XDPoS_getBlockInfoByV2EpochNum`,
+//! XDPoSChain v3 methods (XinFinOrg/XDPoSChain `cb1ef79`): `XDPoS_getBlockInfoByV2EpochNum`,
 //! `XDPoS_calculateBlockInfoByV1EpochNum` and `XDPoS_getSigningTxCountByEpoch`
 //! (`consensus/XDPoS/api.go:793-924`), `eth_getOwnerByCoinbase` (`eth/api.go:67`),
 //! `XDPoS_getConfig` (`params/chainconfigview`), `eth_getTokenStats` (`internal/ethapi/api.go:2608`), `eth_etherbase` and `debug_getBlockRlp`

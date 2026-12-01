@@ -6,7 +6,7 @@ use alloy_primitives::{Bytes, B256};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 use thiserror::Error;
 
-/// A signature is an opaque byte string at this level; XB-11 checks it.
+/// A signature is an opaque byte string at this level; the V2 vote path checks it.
 type Signature = Bytes;
 
 /// `BlockInfo`: block reference used by votes and certificates.

@@ -1,4 +1,4 @@
-//! #198: assemble a node as a library, with replaceable RPC modules.
+//! assemble a node as a library, with replaceable RPC modules.
 //!
 //! Run: `cargo run -p xone-node --example node_builder`.
 //! This example only shows the builder; it does not open a datadir or start listeners.

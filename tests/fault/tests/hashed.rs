@@ -134,7 +134,7 @@ fn a_newer_schema_is_refused_and_a_new_datadir_gets_the_current_schema() {
         .find(|(k, _)| k == b"schema")
         .unwrap()
         .1;
-    // schema 6 since #2851 (packed TrieNodes branches); the build refuses the next one.
+    // schema 6 (packed TrieNodes branches); the build refuses the next one.
     // Keep this in step with SCHEMA in crates/xone-sync/src/mdbx/mod.rs.
     assert_eq!(schema, 6u64.to_le_bytes());
     edit(&mdbx, |tx| {

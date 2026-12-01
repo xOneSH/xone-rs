@@ -229,8 +229,8 @@ impl RowSnap {
 
     /// Every path costs one lookup, a storage set two more, and the answer stops past
     /// [`MAX_LOOKUPS`] as geth `maxTrieNodeLookups` (`eth/protocols/snap/handler.go`) does: a request
-    /// of paths that are not in the trie gives an empty answer and must not cost unbounded work
-    /// (SEC-1295). The account trie is built only when an account path asks for it.
+    /// of paths that are not in the trie gives an empty answer and must not cost unbounded work.
+    /// The account trie is built only when an account path asks for it.
     fn trie_nodes(&self, req: &GetTrieNodes) -> TrieNodes {
         let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
         let (mut nodes, mut used, mut loads) = (Vec::new(), 0u64, 0usize);
@@ -332,7 +332,7 @@ mod tests {
         RowSnap::new(B256::repeat_byte(0xee), StateRows { accounts, storage })
     }
 
-    /// SEC-1295: paths that are not in the trie cost no bytes; the answer still stops past
+    /// paths that are not in the trie cost no bytes; the answer still stops past
     /// MAX_LOOKUPS lookups, as geth `maxTrieNodeLookups`, for account and storage path sets.
     #[test]
     fn audit_sec1295_trie_node_lookups_are_bounded_when_nodes_are_missing() {

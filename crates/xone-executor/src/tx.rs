@@ -304,7 +304,7 @@ fn recover_at(
     if let Some(a) = known {
         return Ok(a);
     }
-    // `--dev` impersonation (#2270): the dummy signature r = s = 1 of an admitted impersonated
+    // `--dev` impersonation: the dummy signature r = s = 1 of an admitted impersonated
     // transaction; never recorded on any other node.
     if r == U256::from(1u8) && s == U256::from(1u8) {
         if let Some(a) = crate::dev_patch::impersonated(hash) {
@@ -566,7 +566,7 @@ fn versioned_sidecar(raw: &[u8]) -> Result<Option<(u8, Sidecar)>, TxError> {
     )))
 }
 
-/// geth `BlobTxSidecar.ToV1` (#2649): a version-0 network wrapper (one blob proof per blob) as
+/// geth `BlobTxSidecar.ToV1`: a version-0 network wrapper (one blob proof per blob) as
 /// the version-1 wrapper `0x03 || rlp([tx_payload, 1, blobs, commitments, cell_proofs])`. `None`
 /// when `raw` is not a version-0 wrapper. The cell proofs are computed, not checked against the
 /// commitments: [`check_sidecar`] on the result does that.
@@ -599,7 +599,7 @@ pub fn upcast_sidecar(raw: &[u8]) -> Result<Option<Vec<u8>>, TxError> {
     Ok(Some(out))
 }
 
-/// Pool ingress rules for the sidecar of a type-3 transaction (#1500, geth
+/// Pool ingress rules for the sidecar of a type-3 transaction (geth
 /// `txpool.ValidateTransaction` blob part), Ethereum rules only. The network wrapper must be
 /// present: version 0 with one proof per blob before Osaka, version 1 with
 /// `CELLS_PER_EXT_BLOB` cell proofs per blob from Osaka (`osaka` is read at the pool head's
@@ -669,7 +669,7 @@ pub fn check_sidecar(raw: &[u8], osaka: bool, kzg: bool) -> Result<(), TxError> 
 /// geth `handleTransactions` sidecar checks (`eth/handler_eth.go`). A type-3 delivery
 /// must carry a sidecar whose commitments match `blob_versioned_hashes`. On eth/72 the
 /// blob payload itself must be empty (cells are fetched separately). Missing or
-/// mismatched sidecars are a disconnect (#1424).
+/// mismatched sidecars are a disconnect.
 pub fn check_blob_delivery(raw: &[u8], eth_version: u64) -> Result<(), TxError> {
     if raw.first().copied().is_none_or(|t| !is_blob_type(t)) {
         return Ok(());
@@ -709,7 +709,7 @@ pub fn check_blob_delivery(raw: &[u8], eth_version: u64) -> Result<(), TxError> 
 }
 
 /// The blob hashes of a payload's transactions, in order, for the engine's
-/// `expectedBlobVersionedHashes` check (#2354). Only a type-3 transaction carries blob hashes, so
+/// `expectedBlobVersionedHashes` check. Only a type-3 transaction carries blob hashes, so
 /// only those are decoded (sender included, as [`decode`] does); a transaction of any other type
 /// adds none and is not decoded, which skips one serial signature recovery per transaction. A
 /// type-3 transaction that does not decode adds none, as before.
@@ -746,7 +746,7 @@ pub fn decode_at(
     match raw.first() {
         Some(0xc0..) => legacy(raw, chain_id, sender, homestead),
         Some(1) => {
-            // #2657: no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
+            // no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
             let t = alloy_rlp::decode_exact::<T1>(&raw[1..]).map_err(rlp)?;
             check_chain(t.chain_id, chain_id)?;
             let hash = typed_hash(
@@ -781,7 +781,7 @@ pub fn decode_at(
             })
         }
         Some(2) => {
-            // #2657: no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
+            // no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
             let t = alloy_rlp::decode_exact::<T2>(&raw[1..]).map_err(rlp)?;
             check_chain(t.chain_id, chain_id)?;
             let hash = typed_hash(
@@ -862,7 +862,7 @@ pub fn decode_at(
             })
         }
         Some(4) => {
-            // #2657: no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
+            // no bytes may follow the payload (geth `rlp.DecodeBytes`, `tx_dynamic_fee.go:124`)
             let t = alloy_rlp::decode_exact::<T4>(&raw[1..]).map_err(rlp)?;
             check_chain(t.chain_id, chain_id)?;
             if matches!(t.to, TxKind::Create) {
@@ -927,7 +927,7 @@ pub fn decode_at(
     }
 }
 
-/// The EIP-155 signing hash of a legacy transaction (`--dev` impersonation, #2270); `None` for
+/// The EIP-155 signing hash of a legacy transaction (`--dev` impersonation); `None` for
 /// any other encoding or a pre-EIP-155 `v`.
 pub fn legacy_sighash(raw: &[u8]) -> Option<B256> {
     let mut buf = raw;
@@ -1105,7 +1105,7 @@ mod consensus_tests {
     }
 
     /// A signed type-3 transaction carrying `hashes`, signed by a fixed test key.
-    /// #2657: a typed transaction with bytes after its RLP payload is refused, as geth refuses
+    /// a typed transaction with bytes after its RLP payload is refused, as geth refuses
     /// it (`rlp.DecodeBytes`); before, a type-2 transaction with 4 extra bytes decoded to the same
     /// sender, so a block carrying one split from geth.
     #[test]
@@ -1228,7 +1228,7 @@ mod consensus_tests {
         raw
     }
 
-    /// #2354: the engine's blob-hash list equals decoding every transaction, without decoding the
+    /// the engine's blob-hash list equals decoding every transaction, without decoding the
     /// non-blob ones: they add nothing either way, and a broken blob transaction adds nothing.
     #[test]
     fn payload_blob_hashes_match_a_full_decode() {

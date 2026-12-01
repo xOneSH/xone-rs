@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-adopt.sh (#694): bring an existing, hand-made xone installation under the managed helpers
+# xone-adopt.sh: bring an existing, hand-made xone installation under the managed helpers
 # without re-initialising anything.
 #
 #   ops/xone-adopt.sh DATADIR --instance NAME            # inventory and plan; changes nothing

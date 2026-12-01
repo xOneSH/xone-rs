@@ -1,6 +1,6 @@
 # ADR-005: Storage and cross-store publication
 
-Status: proposed (Gate A design review). Gate B must prove it. Issue: XDCIndia/xOne#11 (XA-06). Plan: issue #1 ADR-005 line and Revision 1 section 4.
+Status: proposed (Gate A design review). Gate B must prove it. Issue: crash-safe storage publication and recovery. Plan: the rebuild plan ADR-005 line and Revision 1 section 4.
 Code: `crates/xone-db/` (traits, manifest bytes, pure `reconcile`, `mdbx`, `segments`, `fault`), `crates/xone-sync/src/mdbx/` (`MdbxStore`). Fault plan: `tests/fault/PLAN.md`. Gate B implementation notes: section 15.
 
 ## 0. How to read the sources
@@ -24,19 +24,19 @@ No primary source for ext4 or xfs ordering guarantees was gathered. Section 3 th
 | MDBX env `datadir/chain.mdbx` | state, changesets, canonical index, segment index, consensus tables, `Meta` | The head and the generation |
 | Static files `datadir/static/{headers,bodies,receipts}/` | one frame per block per segment | None. Valid only up to the committed manifest |
 | Journal `datadir/journal/intent` | the block being imported, or the unwind target | None. An input log, never a state log |
-| Safety record (XA-07) | highest voted rounds | Out of scope. Separate store. Interface in section 11 |
+| Safety record | highest voted rounds | Out of scope. Separate store. Interface in section 11 |
 
 MDBX tables (names are the contract; consensus tables are owned by the consensus items and named provisionally):
 
 - `Meta`: bytes to bytes. Keys `gen` (u64 LE) and `manifest` (257 bytes, section 6.3). Both are written in every commit transaction.
 - `CanonicalHeaders` (u64 BE to B256), `HeaderNumbers` (B256 to u64 BE).
 - `SegIdx`: key `segment u8 || block u64 BE`, value frame start offset u64 LE. It serves reads by number and gives the cut offset for unwind.
-- State (amended 2026-11-12, schema 2, issue #134): `HashedAccounts` (key `keccak(address)` to account RLP, wide balance included), `HashedStorages` (key `keccak(address) || keccak(slot)` to 32 bytes), `Bytecodes`. This is geth's snapshot-layer keying. Execution hashes the address or slot on access; the state root is unchanged. `Preimages` (hash to the address or slot) is optional: execution and installs fill it, only the display of an address (export, dump) and xpre/1 read it. `PlainAccountState` and `PlainStorageState` are schema 1 only: they are read and emptied by the migration and never written.
+- State (amended 2026-11-12, schema 2): `HashedAccounts` (key `keccak(address)` to account RLP, wide balance included), `HashedStorages` (key `keccak(address) || keccak(slot)` to 32 bytes), `Bytecodes`. This is geth's snapshot-layer keying. Execution hashes the address or slot on access; the state root is unchanged. `Preimages` (hash to the address or slot) is optional: execution and installs fill it, only the display of an address (export, dump) and xpre/1 read it. `PlainAccountState` and `PlainStorageState` are schema 1 only: they are read and emptied by the migration and never written.
 - Changesets: `AccountChangeSets` (key `block u64 BE || keccak(address)`, value the full prior account record), `StorageChangeSets` (key `block || keccak(address) || keccak(slot)`, value prior value).
 - `Meta` key `schema` (u64 LE): absent is schema 1. A build that finds schema 1 migrates in one MDBX transaction (hash every plain key from the row's own address, re-key the changesets, empty the plain tables, write `schema = 2`): all or nothing, and the state root is checked at load as on every start. A build that finds a schema above its own refuses to open.
 - Consensus: `ConsensusEpoch`, `ConsensusSnapshot`, and any table the consensus items add.
 
-**Unwind rule (invariant for every table):** a table is either keyed with the block number first, so unwind deletes keys above `n`, or it has a changeset that stores the whole prior record. Changesets store whole records, never deltas, so a nonce and a balance cannot be reverted separately. This is the lesson of the reth-xdc sign-tx nonce report in issue #11 (reported, not found in source, unverified).
+**Unwind rule (invariant for every table):** a table is either keyed with the block number first, so unwind deletes keys above `n`, or it has a changeset that stores the whole prior record. Changesets store whole records, never deltas, so a nonce and a balance cannot be reverted separately. This is the lesson of the reth-xdc sign-tx nonce report in the crash-safe storage publication and recovery issue (reported, not found in source, unverified).
 
 Segment files: `static/<segment>/<first_block as 10 digits>.seg`, `BLOCKS_PER_FILE = 100_000` [D] (reth default 500_000: `static-file/types/src/lib.rs:35`). The active file of a segment is the one whose range holds `manifest.entry.last_block`.
 
@@ -86,7 +86,7 @@ Facts used from the sources:
 
 ## 4. MDBX sync mode: `SyncMode::Durable` (`MDBX_SYNC_DURABLE`)
 
-Decision [D]: open the environment with `Durable`. WRITEMAP is on since #2051 (open question 3).
+Decision [D]: open the environment with `Durable`. WRITEMAP is on since the batched sync commits issue (open question 3).
 
 Why:
 
@@ -117,7 +117,7 @@ Rules:
 - No frame is read by any reader beyond the manifest `len`. Staging needs no rename because visibility is the manifest, which is inside the MDBX commit [D]. This replaces the "rename or visible-length update" alternative of Revision 1 section 4 item 3 with the visible-length variant.
 - **Durable publication marker** [D]: it is the `Meta[manifest]` record committed at S6, magic `XMF1`, whose `generation` equals `Meta[gen]`. There is no second marker. A second marker would need its own cross-store ordering. The head is served only after S6 returns.
 
-- **Pipelined import (#247):** the import thread may execute block N+1 on a snapshot of the published head plus N's uncommitted diff, while a single commit thread runs S1–S7 for N. The hand-off holds at most one block. A head is still published only after its MDBX commit (S6) returns; a commit failure stops the import. The commit share of a live node is not invented here and remains to be measured.
+- **Pipelined import:** the import thread may execute block N+1 on a snapshot of the published head plus N's uncommitted diff, while a single commit thread runs S1–S7 for N. The hand-off holds at most one block. A head is still published only after its MDBX commit (S6) returns; a commit failure stops the import. The commit share of a live node is not invented here and remains to be measured.
 - **Idempotent publication**: S7 reads nothing new. After a restart, section 7 rebuilds the visible lengths and head from `Meta[manifest]`, then deletes any `journal/intent` whose generation is `<=` the committed one. Running S7 twice, or after a crash at K17-K19, gives the same state.
 - Journal replay: if `journal/intent` has generation `g+1` where `g` is the committed generation, the importer may re-execute the stored block through the normal import path. The journal's effects are never applied directly.
 - The journal is deleted last so that a crash after S6 and before S7 leaves a journal with generation `<= g`, which is deleted without replay.
@@ -161,7 +161,7 @@ off  len  field
 
 `"XJN1" | kind u8 (1 commit, 2 unwind) | generation u64 | block_number u64 | block_hash 32 | payload_len u32 | payload | crc32c u32`. For `commit` the payload is the block RLP. For `unwind` the payload is empty and `block_number` is the target.
 
-### 6.5 Frozen chunk (zstd, #194)
+### 6.5 Frozen chunk (zstd)
 
 A chunk whose last block is below the committed floor (spec/retention.md row 12) is rewritten once as XSEG version 2: header flag `zstd`, a per-segment dictionary in the chunk header, and per-frame zstd. The v2 sidecar is verified byte-for-byte against the v1 frames, then a single MDBX transaction writes the new `SegIdx` offsets and a `frozen_xseg` Meta row. The v1 file is unlinked only after that commit. A crash leaves either the v1 or the v2 file authoritative (the Meta row decides). Version-1 and version-2 chunks are readable side by side; no migration is forced. `xone db compact-history` freezes existing closed chunks offline. Kill points: `K-freeze-1` (before sidecar rename), `K-freeze-2` (after rename, before MDBX), `K-freeze-3` (before MDBX write), `K-freeze-4` (after commit, before unlinking v1).
 
@@ -271,7 +271,7 @@ Readers stop seeing pruned blocks at PR2 (visibility is the manifest). A crash a
 
 The reth hazard (MDBX rolling back below pruned data) cannot occur: the commit of P-1 is durable before any unlink, by `Durable` (section 4).
 
-## 11. Interface to XA-07 (signer safety)
+## 11. Interface to signer safety
 
 - `BlockWriter::durability() -> Durability`. The signer checks `may_sign()` before every signature. Any `Degraded` state means no signing. Reconciliation at start is `Degraded(Reconciling)`.
 - A signature may refer only to a head of a published generation (section 2).
@@ -284,19 +284,19 @@ The reth hazard (MDBX rolling back below pruned data) cannot occur: the commit o
 - **Older datadir (future)**: refuse with a migration-required error; `xone db migrate` runs offline as expand-and-contract: write new structures next to old, verify, switch by one MDBX commit that writes the new manifest, then remove old structures. It is resumable because the manifest is written last.
 - **Newer datadir (downgrade)**: always refuse. No in-place downgrade exists. The way back is a backup taken before migration (both stores copied together while the node is stopped).
 - Test: a manifest with version 0 and 2 and a segment header with a wrong version produce a refusal and no file change (Gate B).
-- **Retention windows (XA-09, issue #14).** The first retained block of each segment is `first_block` in the manifest (section 6.3), so the manifest already records how much history a datadir holds. How much a rule needs is derived from the chain spec, not fixed: `Retention::derive` in `xone-sync` and `spec/retention.md` (Apothem: 4,500 headers, 1,799 bodies, 3,149 blocks of gap snapshots; mainnet today 1,800, 1,799, 3,149). An importer compares `first_block` with the floors it derives for the anchor and refuses a datadir that holds less (`Missing::UnsupportedHistory`); one that holds more is accepted. Rule: **retention can only grow without migration**. A new fork row or a longer `limitPenaltyEpoch` makes the derived window larger, older datadirs are refused where they fall short, and no format change is needed. **Shrinking needs a version bump**: a binary that keeps less than the manifest's meaning in an older version would make an older binary fail at its first reward block, not at open, so the manifest version increases and the older binary refuses with `FormatVersion` (D5). The anchor that binds a snapshot to its chain, checkpoint and validators is `spec/bootstrap-anchor.md`; it has its own `version` field with the same refusal rule.
+- **Retention windows.** The first retained block of each segment is `first_block` in the manifest (section 6.3), so the manifest already records how much history a datadir holds. How much a rule needs is derived from the chain spec, not fixed: `Retention::derive` in `xone-sync` and `spec/retention.md` (Apothem: 4,500 headers, 1,799 bodies, 3,149 blocks of gap snapshots; mainnet today 1,800, 1,799, 3,149). An importer compares `first_block` with the floors it derives for the anchor and refuses a datadir that holds less (`Missing::UnsupportedHistory`); one that holds more is accepted. Rule: **retention can only grow without migration**. A new fork row or a longer `limitPenaltyEpoch` makes the derived window larger, older datadirs are refused where they fall short, and no format change is needed. **Shrinking needs a version bump**: a binary that keeps less than the manifest's meaning in an older version would make an older binary fail at its first reward block, not at open, so the manifest version increases and the older binary refuses with `FormatVersion` (D5). The anchor that binds a snapshot to its chain, checkpoint and validators is `spec/bootstrap-anchor.md`; it has its own `version` field with the same refusal rule.
 
 ## 13. Open questions for the owner
 
 1. **Filesystem and device model.** The issue lists this as an owner question. Is section 3 accepted? Which two filesystems are the gate (proposal: ext4 and xfs, default mount options, recorded per run)? Is N7 (atomic rename) acceptable as tested, not sourced?
 2. **Sync mode.** Accept `Durable` with about 8 fsyncs per block (section 4)? The alternative is `SafeNoSync` with a sync period and a design in which the head is not served until a steady commit; that is a different protocol.
-3. **WRITEMAP.** On since #2051, as reth [R mdbx/mod.rs:463]. Measured on net 2040 blocks 1..20000 (`xone bench sync`, ABBA runs): 123/127 -> 146/156 blocks/s, store commit 86 s -> 64-67 s, same head. The header warns of silent corruption by stray writes [M 1139-1143]; our crates `forbid(unsafe_code)`, so only FFI code could write stray.
+3. **WRITEMAP.** On since the batched sync commits issue, as reth [R mdbx/mod.rs:463]. Measured on net 2040 blocks 1..20000 (`xone bench sync`, ABBA runs): 123/127 -> 146/156 blocks/s, store commit 86 s -> 64-67 s, same head. The header warns of silent corruption by stray writes [M 1139-1143]; our crates `forbid(unsafe_code)`, so only FFI code could write stray.
 4. **MDBX ahead of segments.** Proposal: refuse and require restore or resync. The alternative (unwind MDBX to the last segment block) cannot rebuild lost headers and bodies. Confirm refusal.
 5. **Unwind bound.** Value of `MAX_ATOMIC_UNWIND` and what an operator `SetHead` beyond it does.
 6. **Bulk replay.** One generation per block costs about 8 fsyncs. Is a batched generation (k blocks, one manifest) allowed during replay? Reconcile is unchanged; the unwind granularity and kill-point set grow.
 7. **Same-boot fsync-failure guard.** Accept the `FSYNC_FAILED` marker with boot id (best effort)? Should the start-up scan after a failed sync read with `O_DIRECT` or `posix_fadvise(DONTNEED)`? Neither is sourced.
 8. **Constants.** `BLOCKS_PER_FILE = 100_000`, quarantine threshold 128, free-space reserve, CRC-32C and keccak256 choice (section 6.2).
-9. **Path.** Issue #11 lists `docs/adr/ADR-005.md` as the allowed path; this file is `docs/adr/ADR-005-storage-and-publication.md` as instructed. Rename if the ADR index wants the short name.
+9. **Path.** the crash-safe storage publication and recovery issue lists `docs/adr/ADR-005.md` as the allowed path; this file is `docs/adr/ADR-005-storage-and-publication.md` as instructed. Rename if the ADR index wants the short name.
 10. **Reth pin.** The local checkout is reth 2.9.0 (XDC fork). Revision 1 asks for the `v2.10.1` Storage V2 text before any claim about reth's current storage. Section 7's reth lines describe this checkout only.
 11. **State changeset in `commit_block`.** The trait has no state-diff parameter yet; it arrives with the executor crate.
 
@@ -310,11 +310,11 @@ The reth hazard (MDBX rolling back below pruned data) cannot occur: the commit o
 6. The release-tree check shows no fault-injection code in shipped artifacts.
 7. Open questions 1 and 2 answered by the owner.
 
-## 15. Gate B implementation notes (XA-06)
+## 15. Gate B implementation notes
 
 What the code does where this ADR left a choice. None changes the commit order, the manifest or the decision table.
 
-- **Crate**: `libmdbx` 0.6.6 with `mdbx-sys` 13.11.0 (libmdbx C 0.13.11), pinned `=0.6.6`. `reth-libmdbx` is not on crates.io. `SyncMode::Durable`, WRITEMAP on (`Database<WriteMap>`, #2051). The crate and its build dependency `bindgen` (needs libclang) are the only `unsafe`/FFI additions; `docs/assurance/unsafe-ffi-audit-2026-11-11.md` lists them. Our crates keep `forbid(unsafe_code)`.
+- **Crate**: `libmdbx` 0.6.6 with `mdbx-sys` 13.11.0 (libmdbx C 0.13.11), pinned `=0.6.6`. `reth-libmdbx` is not on crates.io. `SyncMode::Durable`, WRITEMAP on (`Database<WriteMap>`). The crate and its build dependency `bindgen` (needs libclang) are the only `unsafe`/FFI additions; `docs/assurance/unsafe-ffi-audit-2026-11-11.md` lists them. Our crates keep `forbid(unsafe_code)`.
 - **Where the code lives**: the `Store` trait is in `xone-sync` (rank 6), above `xone-db` (rank 5), so `MdbxStore` is `xone_sync::mdbx`; the environment, the tables, the segment writer and scanner and the fault disk are `xone_db::{mdbx, segments, fault}`.
 - **Tables** (`xone_db::mdbx::T`): `Meta`, `CanonicalHeaders`, `HeaderNumbers`, `SegIdx`, `PlainAccountState`, `PlainStorageState`, `Bytecodes`, `HashedAccounts`, `HashedStorages`, `Preimages`, `AccountChangeSets`, `StorageChangeSets`, `BlockDiffs`, `Aux`, `SideBlocks`, `Stateless`, `ConsensusEpoch`, `ConsensusSnapshot`, `Stages`, `StagedHeaders`, `StagedBodies`, `TxLookup`. Added to section 1: `TxLookup` (transaction hash to `block u64 BE || index u32 BE`, written in each block's commit transaction, deleted with the block by an unwind; `Meta[history]` marks a datadir whose every block wrote it), the node's rows in `ConsensusEpoch` (a V2 epoch switch: hash, round, epoch) and `ConsensusSnapshot` (a V2 gap pool: the candidates), both block-keyed, `BlockDiffs` (the new values of each block inside the retained window, kept so that an unwind with `Unwound::Keep` and a reorg can re-adopt a block), `Aux` (`Record::aux`, kept for every canonical block: executors restore their context from it), the hashed tables and `Preimages` (snap serves and heals by hashed key). The committed V2 block is `Meta[committed]`. The safety record is `MdbxSafety` in its own environment (`safety.mdbx`, ADR-010).
 - **Chunk files** are named by the chunk-aligned first block (`block / BLOCKS_PER_FILE * BLOCKS_PER_FILE`); the segment header repeats it. The first file of a datadir that starts at an anchor holds its first frame at offset 20. Unwind computes the new `len` as `SegIdx[n].start + frame length` (equal to `SegIdx[n+1].start` inside a chunk, and correct across a chunk boundary).
@@ -324,9 +324,9 @@ What the code does where this ADR left a choice. None changes the commit order, 
 - **Failure policy**: ENOSPC on a write or truncate with a clean cleanup is `Degraded(NoSpace)` and the next write retries; every failed sync or MDBX commit, EIO, a failed cleanup and any failure after the commit returned is fail-stop with `FSYNC_FAILED` holding the boot id. `Reconciling` holds from open until `repair` (or the anchor commit) finishes.
 - **Format version**: a segment header of another version is reported to `reconcile` as `ManifestState::Invalid(Version(v))`, so it refuses as `FormatVersion(v)` with no file change.
 - **Pruning** (`prune_to`) requires the floor to be chunk aligned and not above the oldest openable block, so a pruned block never has a state or a changeset that is still served.
-- **Measured** (Apothem blocks 0 to 1,800 through the node on this host): see the report of the XA-06 Gate B run attached to issue #11; fsync calls per block are counted with `strace -f -c`.
+- **Measured** (Apothem blocks 0 to 1,800 through the node on this host): see the report of the Gate B run attached to the crash-safe storage publication and recovery issue; fsync calls per block are counted with `strace -f -c`.
 
-## 16. Amendment 2026-11-12: the state window is 4,096 blocks (XB-17)
+## 16. Amendment 2026-11-12: the state window is 4,096 blocks
 
 The node keeps the state of the last `RETENTION` canonical blocks openable (`xone_node::services::core::RETENTION`,
 the `retention` of `MdbxStore`: changesets in `AccountChangeSets` and `StorageChangeSets`, and the in-memory read
@@ -346,7 +346,7 @@ inside the window and replay), the atomic unwind of section 8 (`retained_first <
 migration: a datadir written with 1,024 opens with its 1,024 changesets and grows to 4,096. Cost: the changesets of
 3,072 more blocks in MDBX and in memory (on net2040, a few MB; on mainnet, where a block touches more accounts, the
 measured figure goes in `docs/ops/net2040-sync-modes.md` when one is taken). Evidence: the MDBX kill matrix
-(`tests/fault`) and the node tests pass with 4,096 (`docs/ops/net2040-sync-modes.md`, gates of XB-17).
+(`tests/fault`) and the node tests pass with 4,096 (`docs/ops/net2040-sync-modes.md`, sync-mode gates).
 
 ## Owner acceptance record
 

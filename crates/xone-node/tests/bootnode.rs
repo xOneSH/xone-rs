@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! devp2p tooling (issue #178): two discv4 nodes that know only an xOne bootnode find each other
+//! devp2p tooling: two discv4 nodes that know only an xOne bootnode find each other
 //! through it, and the key tools round-trip.
 
 use std::{

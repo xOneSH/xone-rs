@@ -126,8 +126,8 @@ func dec(n *big.Int) any {
 // globalRow is the block geth uses for a row the mainnet params leave nil: the per-chain global
 // its predicate falls back to (xdcTIPBlock in params/config.go, consensus/XDPoS constants), set by
 // CopyXDCConstants as eth/backend.go does at start-up. Merge and Shanghai have no global: XDC
-// schedules them with London (params/config.go, mainnet comment). #1467 restored these rows by
-// hand, so `-check` failed on every run (#2115).
+// schedules them with London (params/config.go, mainnet comment). The mainnet fork-row fix restored these rows by
+// hand, so `-check` failed on every run.
 func globalRow(cfg *params.ChainConfig, key string) *big.Int {
 	common.CopyXDCConstants(0)
 	common.CopyXDCConstants(cfg.ChainID.Uint64())

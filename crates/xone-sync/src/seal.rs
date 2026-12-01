@@ -1,4 +1,4 @@
-//! Seal and quorum-certificate checks on a run of headers from one trusted anchor (#2613).
+//! Seal and quorum-certificate checks on a run of headers from one trusted anchor.
 //!
 //! `xone verify stateless` executes blocks it fetched. Without this check a chain of headers that
 //! links by parent hash but was never signed by the validators would pass. [`SealChain`] follows

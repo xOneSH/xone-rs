@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--state.disk` (issue #145, part 1): a node on the disk flat state imports the committed Apothem
+//! `--state.disk` (part 1): a node on the disk flat state imports the committed Apothem
 //! vector blocks, restarts from a checkpoint that carries no state rows, and reopens the durable
-//! head without EVM replay of the blocks above it (#509). A datadir of the memory state opens on the disk state too.
+//! head without EVM replay of the blocks above it. A datadir of the memory state opens on the disk state too.
 
 mod common;
 
@@ -77,7 +77,7 @@ fn disk_state_follows_and_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2729: `eth_getProof` on `--state.disk` serves every block of the state window, not only the
+/// `eth_getProof` on `--state.disk` serves every block of the state window, not only the
 /// head. The proof of a block below the head hashes to that block's state root and proves what the
 /// state read at that block holds. The net2040 blocks change balances and the 0x88 storage.
 #[test]
@@ -177,7 +177,7 @@ fn a_memory_datadir_opens_on_the_disk_state() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1511: the parallel parent prewarm changes no state root. The same blocks on the disk state,
+/// the parallel parent prewarm changes no state root. The same blocks on the disk state,
 /// once on the serial path and once with every cold key warmed on threads, give the header's
 /// root after every block.
 #[test]
@@ -206,7 +206,7 @@ fn the_parallel_prewarm_gives_the_serial_state_roots() {
     assert_eq!(roots[0], roots[1]);
 }
 
-/// XOR-INT-34: the blocks above the checkpoint that a disk-state reopen rebuilds from the store keep
+/// the blocks above the checkpoint that a disk-state reopen rebuilds from the store keep
 /// their sign transactions. A V1 reward counts them; a tail without them paid the whole epoch less
 /// the signatures of those blocks (mainnet block 50,797,800).
 #[test]

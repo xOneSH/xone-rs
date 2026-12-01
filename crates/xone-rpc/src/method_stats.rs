@@ -1,4 +1,4 @@
-//! Per-method RPC latency and outcome counts (#473), shared by the node's transports and read
+//! Per-method RPC latency and outcome counts, shared by the node's transports and read
 //! by its metrics.
 //!
 //! Only methods the registry serves get a row, so the label set is bounded by the registered
@@ -49,9 +49,9 @@ pub enum Outcome {
 pub struct MethodStats {
     by_method: Mutex<BTreeMap<String, Stat>>,
     unknown: AtomicU64,
-    /// #2553: handlers running now, by cost class C0..C3.
+    /// handlers running now, by cost class C0..C3.
     in_flight: [AtomicU64; 4],
-    /// #2553: HTTP requests waiting for an in-flight slot now.
+    /// HTTP requests waiting for an in-flight slot now.
     http_waiting: AtomicU64,
 }
 
@@ -156,7 +156,7 @@ mod tests {
 mod live_tests {
     use super::*;
 
-    /// #2553: the gauges count what is live and return to zero when the guards drop, including
+    /// the gauges count what is live and return to zero when the guards drop, including
     /// on unwind.
     #[test]
     fn in_flight_and_waiting_return_to_zero() {

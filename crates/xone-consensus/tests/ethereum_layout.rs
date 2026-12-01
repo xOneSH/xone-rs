@@ -3,7 +3,7 @@
     clippy::expect_used,
     reason = "test code: a panic is the failure signal"
 )]
-//! #1566: a header that decodes in the Ethereum layout (short `extraData`, empty validators, validator
+//! a header that decodes in the Ethereum layout (short `extraData`, empty validators, validator
 //! and penalties) is refused on a chain with XDC rules instead of skipping the XDPoS seal checks.
 
 use xone_consensus::verify::{Context, HeaderError, HeaderVerifier};

@@ -412,7 +412,7 @@ pub fn fetch_case(
         execution_gas: None,
         state_gas: None,
     };
-    // The sender of a TRC21 token-fee transaction pays no gas from its balance; XB-08 owns that path.
+    // The sender of a TRC21 token-fee transaction pays no gas from its balance; the special-transaction vectors own that path.
     let from = case.tx.from.to_lowercase();
     let pre_b = case
         .pre
@@ -430,7 +430,7 @@ pub fn fetch_case(
         && u256(&case.tx.gas_price) > U256::ZERO
     {
         return Ok(Err(
-            "TRC21 token-fee tx (sender pays no gas): fee path is XB-08".into(),
+            "TRC21 token-fee tx (sender pays no gas): fee path is in the special-transaction vectors".into(),
         ));
     }
     if let Some(to) = case.tx.to.as_ref().filter(|t| !is_special(t)) {

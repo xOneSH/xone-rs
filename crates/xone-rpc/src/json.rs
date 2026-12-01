@@ -17,7 +17,7 @@ pub fn qu(n: U256) -> Value {
     Value::String(format!("{n:#x}"))
 }
 
-/// A nonnegative balance as a minimal hex quantity, including values above 2^256 (#271).
+/// A nonnegative balance as a minimal hex quantity, including values above 2^256.
 pub fn wide_q(b: &WideBalance) -> Value {
     let hex = alloy_primitives::hex::encode(b.to_be_bytes());
     let digits = hex.trim_start_matches('0');
@@ -60,7 +60,7 @@ pub fn header_json(h: &Header, hash: B256) -> Map<String, Value> {
     put("timestamp", q(h.timestamp));
     put("transactionsRoot", h256(h.tx_root));
     put("receiptsRoot", h256(h.receipt_root));
-    // Hive / Ethereum fixtures have no XDPoS fields (#1365, #1367).
+    // Hive / Ethereum fixtures have no XDPoS fields.
     if !h.ethereum_layout {
         put("validators", hex(&h.validators));
         put("validator", hex(&h.validator));
@@ -128,7 +128,7 @@ pub fn block_json(
     spec: &xone_chainspec::ChainSpec,
 ) -> Result<Value, RpcError> {
     let mut m = header_json(&b.header, b.hash);
-    // geth-XDC (v1.17.x) leaves `totalDifficulty` out of every block object (live mainnet, #2728);
+    // geth-XDC (v1.17.x) leaves `totalDifficulty` out of every block object (live mainnet);
     // `b.td` stays for GraphQL, which has the field in its schema.
     m.insert(
         "size".into(),
@@ -277,7 +277,7 @@ pub fn next_excess_blob_gas(excess: u64, used: u64, base_fee: u64, p: &BlobParam
     total - target
 }
 
-/// The bounded EIP-4844 `fake_exponential` of the executor (#1964), capped to u64.
+/// The bounded EIP-4844 `fake_exponential` of the executor, capped to u64.
 fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> u64 {
     u64::try_from(xone_evm::spec::fake_exponential(
         factor,
@@ -615,15 +615,27 @@ pub fn bigint(v: U256) -> Value {
 
 /// `serde_json::to_vec` plus the [`bigint`] rewrite.
 pub fn render(v: &Value) -> Vec<u8> {
-    let raw = serde_json::to_vec(v).unwrap_or_else(|_| b"null".to_vec());
+    unmark(serde_json::to_vec(v).unwrap_or_else(|_| b"null".to_vec()))
+}
+
+/// Rewrites each `"\u0001<digits>"` of encoded JSON (a [`bigint`] mark) to the bare digits. A
+/// string whose `\u0001` is not followed by digits up to the closing quote is left as it is.
+/// ponytail: a string that is exactly `\u0001` plus digits is also rewritten; the marker cannot
+/// be told from it in encoded text.
+pub fn unmark(raw: Vec<u8>) -> Vec<u8> {
     const MARK: &[u8] = b"\"\\u0001";
+    if !raw.windows(MARK.len()).any(|w| w == MARK) {
+        return raw;
+    }
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(MARK) {
-            if let Some(end) = raw[i + MARK.len()..].iter().position(|b| *b == b'"') {
-                out.extend_from_slice(&raw[i + MARK.len()..i + MARK.len() + end]);
-                i += MARK.len() + end + 1;
+            let rest = &raw[i + MARK.len()..];
+            let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            if n > 0 && rest.get(n) == Some(&b'"') {
+                out.extend_from_slice(&rest[..n]);
+                i += MARK.len() + n + 1;
                 continue;
             }
         }
@@ -633,11 +645,242 @@ pub fn render(v: &Value) -> Vec<u8> {
     out
 }
 
+/// `--rpc.xdc-prefix` (geth-XDC `--enable-xdc-prefix`): the Engine API and the relay/bundle
+/// namespaces keep `0x`.
+pub fn xdc_prefix_applies(method: &str) -> bool {
+    !["engine_", "flashbots_", "mev_"]
+        .iter()
+        .any(|p| method.starts_with(p))
+}
+
+/// Object keys whose string values are 20-byte addresses in the result types, matched without
+/// case (geth-XDC's `XDPoS_*` structs have no json tags: `Masternodes`, `CurrentSigners`, ...). A
+/// key outside this list is never touched, so hashes, topics and data stay `0x`. geth-XDC rewrites
+/// by Go type (`common.Address.MarshalText`, `common/types.go:342`, off `common.Enable0xPrefix`,
+/// cleared by `--enable-xdc-prefix` in `cmd/XDC/config.go:160`), never `[]byte` or hex strings.
+/// ponytail: key-name based, not typed (results are `serde_json::Value`).
+const ADDRESS_KEYS: &[&str] = &[
+    "from",
+    "to",
+    "miner",
+    "address",
+    "contractAddress",
+    "coinbase",
+    "author",
+    "feeRecipient",
+    "signer",
+    "owner",
+    "validator",
+    "masternodes",
+    "penalty",
+    "standbynodes",
+    "protectornodes",
+    "observernodes",
+    "candidates",
+    "signers",
+    "currentSigners",
+    "missingSigners",
+    "XDCValidatorAddress",
+    "RelayerRegistrationAddress",
+    "XDCXListingAddress",
+    "XDCZAddress",
+    "LendingAddress",
+];
+
+/// How the object KEYS of a result are written. `Lower` is a `map[common.Address]T` (the keys go
+/// through `MarshalText`; also the reward files, written under the same flag); `Checksum` is a key
+/// geth builds with `Address.Hex()` (`txpool_content`, `api.go:208`), which is `xdc` + EIP-55.
+#[derive(Clone, Copy, PartialEq)]
+enum Keys {
+    Keep,
+    Lower,
+    Checksum,
+}
+
+fn key_mode(method: &str) -> Keys {
+    match method {
+        "txpool_content" | "txpool_inspect" => Keys::Checksum,
+        "eth_getRewardByHash"
+        | "eth_getStorageValues"
+        | "XDPoS_getSigningTxCountByEpoch"
+        | "XDPoS_getRewardByAccount" => Keys::Lower,
+        // prestate and diff tracers: `map[common.Address]*account`
+        m if m.starts_with("debug_trace") => Keys::Lower,
+        _ => Keys::Keep,
+    }
+}
+
+fn is_hex_address(s: &str) -> bool {
+    s.len() == 42 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn xdc_form(s: &str, how: Keys) -> String {
+    match (how, s.parse::<alloy_primitives::Address>()) {
+        (Keys::Checksum, Ok(a)) => format!("xdc{}", &a.to_checksum(None)[2..]),
+        _ => format!("xdc{}", &s[2..]),
+    }
+}
+
+/// Rewrites the address values in a result to `xdc` + 40 hex digits.
+pub fn xdc_prefix_result(method: &str, v: &mut Value) {
+    // results that are an address or a list of them, with no key to go by
+    let key = match method {
+        "eth_coinbase"
+        | "eth_accounts"
+        | "personal_listAccounts"
+        | "eth_getOwnerByCoinbase"
+        | "eth_getBlockSignersByHash"
+        | "eth_getBlockSignersByNumber"
+        | "XDPoS_getSigners"
+        | "XDPoS_getSignersAtHash" => "address",
+        _ => "",
+    };
+    xdc_prefix(v, key, key_mode(method));
+}
+
+fn xdc_prefix(v: &mut Value, key: &str, keys: Keys) {
+    match v {
+        Value::String(s) => {
+            if ADDRESS_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) && is_hex_address(s) {
+                s.replace_range(..2, "xdc");
+            } else if keys == Keys::Checksum
+                && s.len() > 42
+                && is_hex_address(&s[..42])
+                && s[42..].starts_with(':')
+            {
+                // `txpool_inspect` lines start with the `to` address, `%s` of a `*common.Address`
+                *s = format!("{}{}", xdc_form(&s[..42], keys), &s[42..]);
+            }
+        }
+        // a list keeps the key of the field that holds it
+        Value::Array(a) => a.iter_mut().for_each(|x| xdc_prefix(x, key, keys)),
+        Value::Object(m) => {
+            if keys != Keys::Keep && m.keys().any(|k| is_hex_address(k)) {
+                *m = std::mem::take(m)
+                    .into_iter()
+                    .map(|(k, x)| {
+                        (
+                            if is_hex_address(&k) {
+                                xdc_form(&k, keys)
+                            } else {
+                                k
+                            },
+                            x,
+                        )
+                    })
+                    .collect();
+            }
+            m.iter_mut().for_each(|(k, x)| xdc_prefix(x, k, keys));
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod xdc_prefix_tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "0x00000000000000000000000000000000000000ab";
+    const H: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn rewrites_addresses_only() {
+        let mut v = json!({
+            "miner": A, "hash": H, "extraData": A, "transactions": [{"from": A, "to": A, "input": A, "hash": H}],
+            "logs": [{"address": A, "topics": [H, A], "data": A}],
+            "masternodes": [A], "to2": null
+        });
+        xdc_prefix_result("eth_getBlockByNumber", &mut v);
+        let x = A.replacen("0x", "xdc", 1);
+        assert_eq!(v["miner"], x);
+        assert_eq!(v["transactions"][0]["from"], x);
+        assert_eq!(v["transactions"][0]["to"], x);
+        assert_eq!(v["logs"][0]["address"], x);
+        assert_eq!(v["masternodes"][0], x);
+        // not addresses, or not under an address key
+        assert_eq!(v["hash"], H);
+        assert_eq!(v["transactions"][0]["hash"], H);
+        assert_eq!(v["logs"][0]["topics"], json!([H, A]));
+        assert_eq!(v["logs"][0]["data"], A);
+        assert_eq!(v["extraData"], A);
+        assert_eq!(v["transactions"][0]["input"], A);
+        let mut c = json!(A);
+        xdc_prefix_result("eth_coinbase", &mut c);
+        assert_eq!(c, x);
+        assert!(!xdc_prefix_applies("engine_newPayloadV3"));
+        assert!(!xdc_prefix_applies("flashbots_validateBuilderSubmissionV3"));
+        assert!(xdc_prefix_applies("eth_getLogs"));
+    }
+
+    // Vectors in the shape of geth-XDC's own types with `common.Enable0xPrefix` off: every
+    // `common.Address` (value or map key) is `xdc` + lowercase hex (`common/types.go:342`,
+    // `hexutil.Bytes.MarshalXDCText`); hashes, topics, `[]byte` and numbers stay as they are.
+    const B: &str = "0x00000000000000000000000000000000000000cd";
+    fn x(a: &str) -> String {
+        a.replacen("0x", "xdc", 1)
+    }
+
+    #[test]
+    fn geth_shapes() {
+        // marshalReceipt (`api.go:1987`): from, to, contractAddress, logs[].address
+        let mut r = json!({"from": A, "to": null, "contractAddress": B, "transactionHash": H,
+            "logs": [{"address": B, "topics": [H], "data": "0x", "blockHash": H}], "status": "0x1"});
+        xdc_prefix_result("eth_getTransactionReceipt", &mut r);
+        assert_eq!(r["from"], x(A));
+        assert!(r["to"].is_null());
+        assert_eq!(r["contractAddress"], x(B));
+        assert_eq!(r["logs"][0]["address"], x(B));
+        assert_eq!(r["logs"][0]["topics"], json!([H]));
+        // txpool_content: keys are `account.Hex()` (`api.go:208`), `xdc` + EIP-55
+        let mut t = json!({"pending": {A: {"0": {"from": A, "to": B, "hash": H}}}, "queued": {}});
+        xdc_prefix_result("txpool_content", &mut t);
+        let key = format!(
+            "xdc{}",
+            &A.parse::<alloy_primitives::Address>()
+                .unwrap()
+                .to_checksum(None)[2..]
+        );
+        assert_eq!(t["pending"][&key]["0"]["from"], x(A));
+        assert_eq!(t["pending"][&key]["0"]["to"], x(B));
+        assert_eq!(t["pending"][&key]["0"]["hash"], H);
+        // eth_getRewardByHash: signer and holder keys, amounts untouched
+        let mut w = json!({"rewards": {A: {B: "5"}}, "signers": {A: {"reward": "1"}}});
+        xdc_prefix_result("eth_getRewardByHash", &mut w);
+        assert_eq!(
+            w,
+            json!({"rewards": {x(A): {x(B): "5"}}, "signers": {x(A): {"reward": "1"}}})
+        );
+        // XDPoS_getMasternodesByNumber (`MasternodesStatus`, no json tags) and
+        // XDPoS_getSigningTxCountByEpoch (`map[common.Address]uint64`)
+        let mut m = json!({"Number": 9, "Masternodes": [A, B], "Penalty": [], "Standbynodes": [A],
+            "Round": 3});
+        xdc_prefix_result("XDPoS_getMasternodesByNumber", &mut m);
+        assert_eq!(m["Masternodes"], json!([x(A), x(B)]));
+        assert_eq!(m["Standbynodes"], json!([x(A)]));
+        let mut c = json!({A: 7});
+        xdc_prefix_result("XDPoS_getSigningTxCountByEpoch", &mut c);
+        assert_eq!(c, json!({x(A): 7}));
+        let mut s = json!([A, B]);
+        xdc_prefix_result("XDPoS_getSigners", &mut s);
+        assert_eq!(s, json!([x(A), x(B)]));
+        // eth_getProof `address`; a storage proof key is a hash and stays
+        let mut p = json!({"address": A, "storageProof": [{"key": H, "value": "0x1"}]});
+        xdc_prefix_result("eth_getProof", &mut p);
+        assert_eq!(p["address"], x(A));
+        assert_eq!(p["storageProof"][0]["key"], H);
+        // a pushed log (`eth_subscribe`)
+        let mut l = json!({"address": A, "topics": [H], "removed": false});
+        xdc_prefix_result("eth_subscribe", &mut l);
+        assert_eq!(l["address"], x(A));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #2728: geth-XDC leaves `totalDifficulty` out of block objects, whatever the node stores.
+    /// geth-XDC leaves `totalDifficulty` out of block objects, whatever the node stores.
     #[test]
     fn block_json_has_no_total_difficulty() {
         let header = xone_primitives::Header::default();
@@ -656,7 +899,7 @@ mod tests {
         }
     }
 
-    /// #2718: the blob fee uses the update fraction of the fork active at the block time.
+    /// the blob fee uses the update fraction of the fork active at the block time.
     #[test]
     fn blob_fee_uses_the_fork_update_fraction() {
         let spec = xone_chainspec::EthereumNetwork::Mainnet.spec().unwrap();
@@ -668,7 +911,7 @@ mod tests {
         assert_eq!(loc_blob_fee(&spec, prague, None), None);
     }
 
-    /// #1503: geth `CalcExcessBlobGas` and `CalcBlobFee`, Cancun and with EIP-7918 (Osaka).
+    /// geth `CalcExcessBlobGas` and `CalcBlobFee`, Cancun and with EIP-7918 (Osaka).
     #[test]
     fn blob_excess_fee_and_ratio_follow_geth() {
         let blob = BLOB_GAS_PER_BLOB;

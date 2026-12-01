@@ -4,7 +4,7 @@
     clippy::as_conversions,
     clippy::disallowed_methods
 )]
-//! The trie rows of `--state.disk` (issue #145, part 2): written in the block's own transaction with
+//! The trie rows of `--state.disk` (part 2): written in the block's own transaction with
 //! the `trieroot` marker, equal after an unwind to what a rebuild from the flat tables gives, used as
 //! they are on a restart when the marker is the head's root, and rebuilt (and checked against the
 //! head header) when the marker is missing or wrong or a row is damaged.

@@ -1,4 +1,4 @@
-//! `xone invariants` (#2595): checks the rules of the XDC system contracts at one block, through
+//! `xone invariants`: checks the rules of the XDC system contracts at one block, through
 //! view calls over a node's RPC (`eth_call` / `eth_getBalance` / `eth_getCode` with an EIP-1898
 //! block hash). Each rule has an ID and the contract source it comes from; each is reported as
 //! pass or fail with the values read. Exit 1 when one fails, 2 when the node cannot be read.
@@ -511,7 +511,7 @@ mod tests {
         );
     }
 
-    /// #2595: XDPoSChain wipes 0x89 at TIPSigning (3,000,000 on mainnet and Apothem, 1,800 on net2040), so from
+    /// XDPoSChain wipes 0x89 at TIPSigning (3,000,000 on mainnet and Apothem, 1,800 on net2040), so from
     /// then on the rule is that it has no code; before it, and on a chain without a spec, it has code.
     #[test]
     fn block_signer_code_follows_tip_signing() {

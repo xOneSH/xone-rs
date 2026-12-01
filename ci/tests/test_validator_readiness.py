@@ -1,4 +1,4 @@
-"""#626: ops/xone-validator-readiness.py verdicts; it only sends read-only RPC methods."""
+"""ops/xone-validator-readiness.py verdicts; it only sends read-only RPC methods."""
 import argparse
 import importlib.util
 import json

@@ -377,7 +377,7 @@ pub fn account_and_storage_proofs(
         .map(|slot| {
             let hs = keccak256(slot);
             let value = slot_leaves.get(&hs).copied().unwrap_or(U256::ZERO);
-            // a key asked twice (or in two encodings) gets the same proof each time (#1968)
+            // a key asked twice (or in two encodings) gets the same proof each time
             let proof = proofs.get(&hs).cloned().unwrap_or_else(Vec::new);
             (*slot, value, proof)
         })
@@ -576,7 +576,7 @@ mod proof_tests {
 
     #[test]
     fn a_duplicate_key_gets_its_proof_each_time() {
-        // execution-apis `get-storage-proof-duplicate-keys` / `-key-two-encodings` (#1968)
+        // execution-apis `get-storage-proof-duplicate-keys` / `-key-two-encodings`
         let a = Address::repeat_byte(7);
         let (s1, s2) = (B256::from(U256::from(1)), B256::from(U256::from(2)));
         let ha = keccak256(a);

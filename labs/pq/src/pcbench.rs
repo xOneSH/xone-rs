@@ -1,4 +1,4 @@
-//! `--precompiles <n>`: time per call of the lab PQ precompiles (#2979) against ECRECOVER, on the
+//! `--precompiles <n>`: time per call of the lab PQ precompiles against ECRECOVER, on the
 //! inputs a contract would pass. One JSON line per case: median and p99 ns over `n` calls, the EIP
 //! gas, and the gas rate (Mgas/s) that gas buys at the measured median. ECRECOVER at 3000 gas is the
 //! reference rate the EIP gas tables are sized against.
@@ -78,7 +78,7 @@ pub fn bench(n: usize) {
         }),
     );
 
-    // libsecp256k1, the backend of the shipping EVM's 0x01 (crates/xone-evm, #2598).
+    // libsecp256k1, the backend of the shipping EVM's 0x01 (crates/xone-evm).
     {
         use secp256k1::ecdsa::{RecoverableSignature, RecoveryId as Rid};
         use secp256k1::{Message, Secp256k1, SecretKey};

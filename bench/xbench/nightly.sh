@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly xbench run (#3027), started by ops/bench/xbench-nightly.timer or by hand:
+# Nightly xbench run, started by ops/bench/xbench-nightly.timer or by hand:
 #   XONE_BIN=/usr/local/bin/xone bench/xbench/nightly.sh [--dry-run]
 # One run at a time (flock). Results stay on this host; nothing is published.
 set -euo pipefail

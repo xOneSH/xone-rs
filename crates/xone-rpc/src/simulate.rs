@@ -1,4 +1,4 @@
-//! `eth_simulateV1`, `eth_callMany` and `eth_callBundle` (issue #159, #1365).
+//! `eth_simulateV1`, `eth_callMany` and `eth_callBundle`.
 //! Simulation never writes the stored state.
 
 use crate::{
@@ -575,7 +575,7 @@ fn map_exec(e: RpcError) -> RpcError {
     }
 }
 
-/// `gas` clamped to `--rpc.gascap` (0: no cap), as `call_args::parse` does (#1601).
+/// `gas` clamped to `--rpc.gascap` (0: no cap), as `call_args::parse` does.
 fn capped_gas(gas: u64, cap: u64) -> u64 {
     if cap == 0 {
         gas
@@ -695,7 +695,7 @@ fn run_v1_with(c: &Ctx, hash: B256, mut req: SimRequest, traced: bool) -> Result
     Ok((json, sim))
 }
 
-/// `debug_simulateV1` and `trace_simulateV1` (Nethermind, #2235): the blocks of `eth_simulateV1`
+/// `debug_simulateV1` and `trace_simulateV1` (Nethermind): the blocks of `eth_simulateV1`
 /// and, for the traced pass, each block's calls with the header the simulation built.
 pub(crate) struct Traced {
     pub blocks: Vec<Value>,
@@ -781,7 +781,7 @@ pub fn register(r: &mut Registry) {
                     let obj = t.as_object().ok_or_else(|| {
                         RpcError::invalid_params("invalid transaction: expected object")
                     })?;
-                    // the node's chain id and --rpc.gascap, as eth_call and eth_simulateV1 (#1601)
+                    // the node's chain id and --rpc.gascap, as eth_call and eth_simulateV1
                     calls.push(call_args::parse(
                         obj,
                         c.limits.call_gas_cap,
@@ -857,7 +857,7 @@ pub fn register(r: &mut Registry) {
 mod gas_cap_tests {
     use super::capped_gas;
 
-    /// #1601: eth_callBundle gas follows --rpc.gascap; 0 is no cap.
+    /// eth_callBundle gas follows --rpc.gascap; 0 is no cap.
     #[test]
     fn bundle_gas_is_clamped_to_the_rpc_gas_cap() {
         assert_eq!(capped_gas(50_000_000, 10_000_000), 10_000_000);

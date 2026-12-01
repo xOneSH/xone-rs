@@ -1,5 +1,5 @@
 #!/bin/bash -eu
-# OSS-Fuzz / ClusterFuzzLite build (GAP-1261, #2970): every cargo-fuzz target in fuzz/Cargo.toml,
+# OSS-Fuzz / ClusterFuzzLite build: every cargo-fuzz target in fuzz/Cargo.toml,
 # with its seed corpus and dictionary, into $OUT. Runs in base-builder-rust ($SRC/xoners holds the
 # repository); locally: OUT=<dir> SRC=<parent of the checkout> fuzz/oss-fuzz/build.sh
 set -euo pipefail

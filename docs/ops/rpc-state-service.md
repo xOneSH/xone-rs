@@ -1,4 +1,4 @@
-# Read-only RPC worker and pinned state service (#540)
+# Read-only RPC worker and pinned state service
 
 The node remains the only chain writer (ADR-005). Signer isolation
 (ADR-010) is unchanged: this service never signs and never publishes a

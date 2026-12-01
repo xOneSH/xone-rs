@@ -1,4 +1,4 @@
-//! #2382: `xone download-erae` and `import-erae --remote-url` against a local mirror: two files
+//! `xone download-erae` and `import-erae --remote-url` against a local mirror: two files
 //! verified, a wrong checksum refused, an interrupted download resumed, a noproofs fixture
 //! imported, and a proofs-profile file refused.
 

@@ -1,4 +1,4 @@
-//! Guided first-follower setup (#616): collect network, role, install method, datadir and
+//! Guided first-follower setup: collect network, role, install method, datadir and
 //! endpoints, render a config and the exact next commands, and write them only after the
 //! operator confirms.
 //!
@@ -23,7 +23,7 @@ use crate::config::{Config, Profile};
 pub const WORKSPACE_VERSION: u32 = 1;
 pub const WORKSPACE_FORMAT: &str = "xone-setup";
 
-/// Operator-guidance language (#733). Command names, error text and JSON keys stay English.
+/// Operator-guidance language. Command names, error text and JSON keys stay English.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Lang {
     #[default]
@@ -208,7 +208,7 @@ pub struct Answers {
     pub workspace: PathBuf,
     pub lang: Lang,
     /// `--accept-unqualified`: plan a follower on a network the support matrix marks
-    /// `not-qualified` (mainnet today). Off by default (#1164).
+    /// `not-qualified` (mainnet today). Off by default.
     pub accept_unqualified: bool,
 }
 
@@ -232,7 +232,7 @@ pub struct WorkspaceMeta {
     pub install: String,
     pub datadir: String,
     pub config: String,
-    /// Chosen guidance language (`en`, `hi`, `mr`). Absent on workspaces from before #733.
+    /// Chosen guidance language (`en`, `hi`, `mr`). Absent on workspaces from before localized guidance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
 }
@@ -304,7 +304,7 @@ pub fn follow_status(network: Network) -> &'static str {
     }
 }
 
-/// Stable event/script key when setup refuses an unqualified network (#1164).
+/// Stable event/script key when setup refuses an unqualified network.
 pub const UNQUALIFIED_NETWORK: &str = "setup.unqualified_network";
 
 /// Refuses a `not-qualified` follow network unless `--accept-unqualified` is set.
@@ -407,7 +407,7 @@ fn looks_like_secret(toml: &str) -> bool {
             "ethstats",
             "keystore",
         ];
-        // the key itself, not a prefix: `ethstats_allow_plaintext = false` holds no secret (#1572)
+        // the key itself, not a prefix: `ethstats_allow_plaintext = false` holds no secret
         l.split_once('=')
             .is_some_and(|(key, _)| keys.contains(&key.trim()))
     })
@@ -429,7 +429,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// Apply the plan: write the config and workspace metadata atomically. The new config is
-/// written to a staging file and checked there first (#1608): a plan that does not load, does
+/// written to a staging file and checked there first: a plan that does not load, does
 /// not validate or enables mining leaves the previous `config.toml` and `setup-v1.json` as they
 /// were. A failed metadata write puts the previous config back.
 pub fn apply(plan: &Plan) -> Result<PathBuf, String> {
@@ -613,7 +613,7 @@ pub fn run(
     run_with_events(prompt, pref, apply_mode, out, None)
 }
 
-/// Like [`run`], also writing versioned JSON-lines progress events (#706) to
+/// Like [`run`], also writing versioned JSON-lines progress events to
 /// `events` when it is set. Human preview stays on `out`.
 pub fn run_with_events(
     prompt: &mut dyn Prompt,
@@ -855,7 +855,7 @@ mod tests {
         fs::remove_dir_all(&ws).ok();
     }
 
-    /// #1608: a plan that fails its check, and a failed metadata write, leave the previous files.
+    /// a plan that fails its check, and a failed metadata write, leave the previous files.
     #[test]
     fn a_failed_apply_keeps_the_previous_files() {
         let ws = tmp();

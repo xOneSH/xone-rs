@@ -239,7 +239,7 @@ fn moved_pivot_is_healed_to_the_new_root() {
     assert!(healed_any);
 }
 
-/// #1496: the pivot moves 100 times, each time while the download is cut short (a peer that stops
+/// the pivot moves 100 times, each time while the download is cut short (a peer that stops
 /// answering after a few requests). The run after the last move finishes with exactly the last
 /// state.
 #[test]
@@ -554,7 +554,7 @@ fn a_range_without_its_proof_is_never_accepted() {
         }
         m => m,
     });
-    // since #1267 several independent ranges are in flight: the first answer handled can be a range that starts
+    // several independent ranges are in flight: the first answer handled can be a range that starts
     // above the origin of the trie, which is refused as `NoProof`; one that starts at the origin hashes to
     // something else, `Mismatch`. Both are the typed refusal of a range without its proof.
     assert!(
@@ -1019,7 +1019,7 @@ fn an_embedded_leaf_beside_the_range_is_part_of_its_parent() {
 }
 
 /// A source over a loopback server that breaks shard 1 of the first several-shard exchange and
-/// counts the reports (#1628).
+/// counts the reports.
 struct OneBadShard {
     inner: Loopback,
     broke: bool,
@@ -1050,7 +1050,7 @@ impl PeerSource for OneBadShard {
     }
 }
 
-/// #1628: one bad shard among good ones is reported once, for that shard, and the sync completes.
+/// one bad shard among good ones is reported once, for that shard, and the sync completes.
 #[test]
 fn a_bad_shard_among_good_ones_is_reported_to_its_peer() {
     let (flat, codes) = flat_state(1_500);
@@ -1069,7 +1069,7 @@ fn a_bad_shard_among_good_ones_is_reported_to_its_peer() {
     assert_eq!(store.progress.verified, Some(want));
 }
 
-/// A store whose `fail_at`th account-range commit fails (#1628; 0 never), and which counts the code hashes asked about.
+/// A store whose `fail_at`th account-range commit fails (0 never), and which counts the code hashes asked about.
 struct FailingStore {
     inner: StateStore,
     commits: usize,
@@ -1156,7 +1156,7 @@ impl Backend for FailingStore {
     }
 }
 
-/// #1628: a store fault in one shard ends the sync even though another shard was committed.
+/// a store fault in one shard ends the sync even though another shard was committed.
 #[test]
 fn a_store_fault_in_any_shard_ends_the_sync() {
     let (flat, codes) = flat_state(1_500);
@@ -1172,7 +1172,7 @@ fn a_store_fault_in_any_shard_ends_the_sync() {
     assert_eq!(store.commits, 2, "nothing is committed after the fault");
 }
 
-/// #1496: the code phase asks the store about the chunk it requested, not about every missing code each time: a
+/// the code phase asks the store about the chunk it requested, not about every missing code each time: a
 /// Hoodi sync with millions of codes sat in it for hours.
 #[test]
 fn the_code_phase_looks_up_each_code_a_bounded_number_of_times() {
@@ -1199,7 +1199,7 @@ fn the_code_phase_looks_up_each_code_a_bounded_number_of_times() {
     );
 }
 
-// ---- snap/2 catch-up (#2081)
+// ---- snap/2 catch-up
 
 mod access {
     use super::*;

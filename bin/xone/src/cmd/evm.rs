@@ -1,4 +1,4 @@
-//! `xone evm t8n` (GAP-0057, part 1): geth's state transition tool on the xOneRS executor.
+//! `xone evm t8n` (part 1): geth's state transition tool on the xOneRS executor.
 //!
 //! Inputs and outputs are the files of geth `cmd/evm/internal/t8ntool` at the pin: `alloc.json`
 //! (`types.GenesisAlloc`), `env.json` (`stEnv`), `txs.rlp` (a JSON string holding the RLP list of
@@ -14,7 +14,7 @@
 //! part at Istanbul: XDC keeps 68 gas per non-zero calldata byte until Prague, and takes EIP-2929
 //! from `Eip1559Block` instead of Berlin. Pass `--state.eth` to run Istanbul and later under
 //! Ethereum rules (EIP-2028 at Istanbul, EIP-2929 at Berlin, no XDCx precompiles) so official EEST
-//! fixtures can run (#10). Without `--state.eth`, `statetest` and `blocktest` skip those forks.
+//! fixtures can run. Without `--state.eth`, `statetest` and `blocktest` skip those forks.
 //!
 //! ponytail: `txs.rlp` only (no unsigned `txs.json` with `secretKey`), `--state.reward` -1 or 0
 //! only, no tracing, and a rejected transaction's error text is xOne's, not geth's.
@@ -61,7 +61,7 @@ const LADDER: &[(&str, &[&str])] = &[
     ("Byzantium", &["byzantiumBlock"]),
     ("Constantinople", &["constantinopleBlock"]),
     ("ConstantinopleFix", &["petersburgBlock"]),
-    // Ethereum-rules mode (`--state.eth`) runs these; without it they stay skipped (#10 / #230).
+    // Ethereum-rules mode (`--state.eth`) runs these; without it they stay skipped.
     ("Istanbul", &["istanbulBlock"]),
     ("Berlin", &["berlinBlock"]),
     ("London", &["londonBlock", "eip1559Block"]),
@@ -155,7 +155,7 @@ fn t8n(m: &ArgMatches) -> Result<(), Fail> {
     if !matches!(arg(m, "state.reward", "0"), "0" | "-1") {
         return Err(Fail(
             ERR_CONFIG,
-            "--state.reward: only 0 and -1 in this build (#230)".into(),
+            "--state.reward: only 0 and -1 in this build".into(),
         ));
     }
     let alloc: BTreeMap<Address, PreAccount> =
@@ -167,7 +167,7 @@ fn t8n(m: &ArgMatches) -> Result<(), Fail> {
     if !txs_path.ends_with(".rlp") {
         return Err(Fail(
             ERR_CONFIG,
-            "--input.txs: only a .rlp file in this build (#230)".into(),
+            "--input.txs: only a .rlp file in this build".into(),
         ));
     }
     let txs = rlp_txs(&json(txs_path)?)?;
@@ -192,7 +192,7 @@ fn spec(fork: &str, chain_id: u64, eth: bool) -> Result<xone_chainspec::ChainSpe
 }
 
 /// [`spec`], plus the ladder rows after `fork` up to `later` (an index of [`LADDER`]) at block
-/// `at`: an ethereum/tests transition network such as `EIP158ToByzantiumAt5` (#2668).
+/// `at`: an ethereum/tests transition network such as `EIP158ToByzantiumAt5`.
 fn spec_with(
     fork: &str,
     chain_id: u64,
@@ -261,7 +261,7 @@ fn spec_with(
 /// The time of the second fork of an EEST transition network (`CancunToPragueAtTime15k`).
 const TRANSITION_TIME: u64 = 15_000;
 
-/// An EEST network name that is not a ladder fork (#2630, #2667): the ladder fork it builds on and
+/// An EEST network name that is not a ladder fork: the ladder fork it builds on and
 /// the time forks it adds at time 0, as `eip7910` schedule names. `BPO1`..`BPO5` are Osaka with
 /// blob-parameter-only forks (EIP-7892); `AmsterdamBPOIncrease` is Amsterdam with one more.
 fn network_base(name: &str) -> Option<(&'static str, Vec<String>)> {
@@ -273,7 +273,7 @@ fn network_base(name: &str) -> Option<(&'static str, Vec<String>)> {
             .contains(&k)
             .then(|| ("Osaka", (1..=k).map(|i| format!("bpo{i}")).collect()));
     }
-    // Bogota (#2977) is Amsterdam plus the `bogota` time fork.
+    // Bogota is Amsterdam plus the `bogota` time fork.
     if name == "Bogota" {
         return Some(("Amsterdam", vec!["bogota".into()]));
     }
@@ -362,7 +362,7 @@ fn network_spec(
 
 /// An ethereum/tests transition network at a block, `XToYAtN` (`FrontierToHomesteadAt5`,
 /// `EIP158ToByzantiumAt5`, `BerlinToLondonAt5`): the ladder up to `X` at block 0 and the rows after
-/// it up to `Y` at block `N`, as geth `tests/init.go` defines them (#2668). `Ok(None)` when the name
+/// it up to `Y` at block `N`, as geth `tests/init.go` defines them. `Ok(None)` when the name
 /// is not one, or `Y` is not a later block fork of the ladder (the DAO fork, a merge by difficulty).
 fn block_transition(
     network: &str,
@@ -408,7 +408,7 @@ fn block_transition(
 /// `XToParisAtDiffN` (ethereum/tests `bcArrowGlacierToParis`): the merge comes when the parent's
 /// total difficulty reaches `N` (hex). The fixture's chain is fixed, so the TD of each valid block
 /// is known up front and the switch is the block number it crosses at, as long as every branch
-/// crosses at the same height (#2668). `Ok(None)` when the name is not one or the branches differ.
+/// crosses at the same height. `Ok(None)` when the name is not one or the branches differ.
 fn merge_at_difficulty(
     network: &str,
     t: &Value,
@@ -842,7 +842,7 @@ struct Applied {
 /// Apply a block's `txs` on `alloc` in `env`, as block import does: a failing transaction fails
 /// the block (geth `blocktest` imports through `InsertChain`). The block's EIP-4895
 /// withdrawals (RLP items) are credited after the transactions; its `uncles` take their
-/// pre-Merge rewards (#2668).
+/// pre-Merge rewards.
 fn apply_with_withdrawals(
     spec: &xone_chainspec::ChainSpec,
     alloc: &BTreeMap<Address, PreAccount>,
@@ -889,7 +889,7 @@ fn apply_with_withdrawals(
         match execute_unsealed(spec, &pre, &header, env.coinbase, &body, &parent, &pre) {
             Ok(o) => {
                 let mut post: BTreeMap<Address, PreAccount> = alloc.clone();
-                // #1965: a destroyed then recreated account starts with no storage, as the
+                // a destroyed then recreated account starts with no storage, as the
                 // block's own root has it; the old incarnation's slots must not carry over
                 for a in &o.diff.wiped {
                     if let Some(e) = post.get_mut(a) {
@@ -973,7 +973,7 @@ fn env_headers(env: &StEnv) -> (Header, Header) {
     (header, parent)
 }
 
-/// EIP-3155 lines of one transaction on `alloc` (#2666): one JSON object per opcode
+/// EIP-3155 lines of one transaction on `alloc`: one JSON object per opcode
 /// (`pc`, `op`, `gas`, `gasCost`, `memSize`, `stack`, `depth`, `refund`, `opName`, `error`), then
 /// the summary `{"output","gasUsed","error"?}`. goevmlab compares these between clients.
 fn trace_3155(
@@ -1517,7 +1517,7 @@ mod tests {
         assert_eq!(spec("Nope", 51, false).err().map(|f| f.0), Some(ERR_CONFIG));
     }
 
-    /// #2977: Bogota is Amsterdam plus the `bogota` time fork at 0.
+    /// Bogota is Amsterdam plus the `bogota` time fork at 0.
     #[test]
     fn bogota_network_is_amsterdam_with_bogota_at_zero() {
         assert_eq!(
@@ -1531,7 +1531,7 @@ mod tests {
         assert!(!cs.is_bogota_at(0, u64::MAX));
     }
 
-    /// GAP-1312: `statetest` runs a network built on a ladder fork, as `blocktest` does. The
+    /// `statetest` runs a network built on a ladder fork, as `blocktest` does. The
     /// vector is `tests-bogota-devnet@v2.0.0` `state_tests/for_bogota/bogota/eip8141_frame_transactions/
     /// target_resolution/verify_frame_target_inside_the_precompile_gap.json` (a type 0x06 frame
     /// transaction); it was skipped as `unsupported fork Bogota`.
@@ -1588,7 +1588,7 @@ mod tests {
         assert!(!ok && rows.is_empty(), "nothing ran");
     }
 
-    /// `statetest --json` (#2666): a call into `0xaa` (`PUSH1 7 PUSH1 0 SSTORE PUSH1 1 PUSH1 0 PUSH1 0
+    /// `statetest --json`: a call into `0xaa` (`PUSH1 7 PUSH1 0 SSTORE PUSH1 1 PUSH1 0 PUSH1 0
     /// LOG1 STOP`) prints one EIP-3155 object per opcode with geth's field names, then the summary
     /// and the state root.
     #[test]

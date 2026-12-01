@@ -1,4 +1,4 @@
-# Follower quickstart (#618). One xone follower, one named volume, explicit network.
+# Follower quickstart. One xone follower, one named volume, explicit network.
 #   cp ops/compose/follower.env.sample ops/compose/.env && edit XONE_IMAGE and NETWORK
 #   docker compose -f ops/compose/follower.yml --env-file ops/compose/.env up -d
 # `down` keeps the volume (chain data, nodekey, jwt.hex). Only `down -v` deletes it.
@@ -26,7 +26,7 @@ services:
       - "${P2P_PORT:-30303}:30303/tcp"
       - "${P2P_PORT:-30303}:30303/udp"
       - "127.0.0.1:${HTTP_PORT:-8545}:8545/tcp"
-    # #679: bounded container logs, 3 x 10 MB by default.
+    # bounded container logs, 3 x 10 MB by default.
     logging:
       driver: json-file
       options:

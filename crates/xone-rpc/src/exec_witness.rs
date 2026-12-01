@@ -1,4 +1,4 @@
-//! `debug_executionWitness` and `debug_executionWitnessByBlockHash` (#1507): the geth/reth
+//! `debug_executionWitness` and `debug_executionWitnessByBlockHash`: the geth/reth
 //! `ExecutionWitness` shape `{state, codes, keys, headers}` of one block. The node re-executes the
 //! block on its parent state ([`xone_executor::export_witness`]); this module turns the touched
 //! accounts, slots and codes plus the parent-state proofs into the JSON-RPC answer.
@@ -24,7 +24,7 @@ pub struct ExecutionWitness {
     pub keys: Vec<Bytes>,
     /// RLP headers from the parent back to the lowest ancestor the block read (BLOCKHASH).
     pub headers: Vec<Bytes>,
-    /// XDC chains only: the XDPoS inputs the geth fields cannot hold (#2612). `None` under
+    /// XDC chains only: the XDPoS inputs the geth fields cannot hold. `None` under
     /// Ethereum rules, so the geth answer stays byte-identical there.
     pub xdpos: Option<XdposInputs>,
 }
@@ -88,7 +88,7 @@ pub fn to_json(w: &ExecutionWitness) -> Value {
 }
 
 /// The inverse of [`to_json`]: reads the answer back, `xdpos` included. A malformed answer is an
-/// error, never a partly filled witness (#2614: a stored witness that does not decode is made again).
+/// error, never a partly filled witness (a stored witness that does not decode is made again).
 pub fn from_json(v: &Value) -> Result<ExecutionWitness, String> {
     let list = |k: &str| -> Result<Vec<Bytes>, String> {
         v.get(k)

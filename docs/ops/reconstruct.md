@@ -1,6 +1,6 @@
 # Historical state reconstruction (`xone db reconstruct`)
 
-Issue #1200. Rebuilds a historical-state frontier from a complete retained block history.
+Issue: historical state reconstruction. Rebuilds a historical-state frontier from a complete retained block history.
 
 The node must be stopped: the command takes the datadir lock.
 

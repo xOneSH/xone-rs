@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-env-migrate.sh (#637): bring a launcher env file (/etc/xone/<net>.env, compose .env) up to
+# xone-env-migrate.sh: bring a launcher env file (/etc/xone/<net>.env, compose .env) up to
 # the current names without losing comments or local settings.
 #
 #   ops/xone-env-migrate.sh FILE            # report only

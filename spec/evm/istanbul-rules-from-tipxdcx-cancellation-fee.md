@@ -11,4 +11,4 @@
 
 **Rust.** `ChainSpec::is_istanbul` feeds `xone_evm::spec::rules`, which returns `SpecId::ISTANBUL` from that block (`PETERSBURG` or `BYZANTIUM` before it). Regression cases `shr-35.4M` and `sload-58.8M` replay real apothem transactions that fail if the switch reads the row instead.
 
-**Legacy.** xOneGo gated Istanbul on the row and executed about 38 million apothem blocks with the wrong table (issue 26).
+**Legacy.** xOneGo gated Istanbul on the row and executed about 38 million apothem blocks with the wrong table.

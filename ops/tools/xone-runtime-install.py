@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the container runtime on a supported host, only when asked (#632).
+"""Install the container runtime on a supported host, only when asked.
 
   xone-runtime-install.py                 plan: what is installed, what would run, why
   xone-runtime-install.py --yes           run the planned commands (needs root)

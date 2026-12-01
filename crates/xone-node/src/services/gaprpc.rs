@@ -8,7 +8,7 @@
 //! verified: the account against the state root of the header of `G`, which the node holds and has
 //! linked, each slot against the storage root of that account (`xone_snap::rpcproof`). A forged field
 //! or node fails; a source that withholds fails the sync with a typed error, never an empty pool.
-//! At most 4 requests a second; the requests of one round go in one JSON-RPC batch (GAP-1221).
+//! At most 4 requests a second; the requests of one round go in one JSON-RPC batch.
 
 use std::{
     cell::RefCell,
@@ -28,7 +28,7 @@ use crate::observe::wire;
 
 /// Slots per request: geth has no cap, public gateways often do.
 const BATCH: usize = 64;
-/// #1897: the largest JSON-RPC answer read from the gap-fill endpoint. The largest answers are blocks with
+/// the largest JSON-RPC answer read from the gap-fill endpoint. The largest answers are blocks with
 /// their transactions and receipts; 256 MiB is far above any of them.
 const MAX_ANSWER: u64 = 256 << 20;
 /// A request every 250 ms at most.
@@ -148,7 +148,7 @@ pub enum Probe {
     Other(String),
 }
 
-/// #2868: `eth_blockNumber`, then the 0x88 account proof `depth` blocks below that head, when
+/// `eth_blockNumber`, then the 0x88 account proof `depth` blocks below that head, when
 /// `needed(head)`. `Ok(None)` when not needed, `Ok(Some((head, number)))` when the node holds it.
 pub fn probe_state(
     url: &str,
@@ -305,7 +305,7 @@ impl Rpc {
 /// of an Ethereum snap sync. Trusted as the operator's own consensus client; the state downloaded
 /// for it is still checked against the header's state root.
 ///
-/// #1496: the blinded block first. A checkpoint-synced Lighthouse keeps its blocks blinded and
+/// the blinded block first. A checkpoint-synced Lighthouse keeps its blocks blinded and
 /// rebuilds the full one from the execution client, which is the node still downloading: on the
 /// box Hoodi run the full-block endpoint answered 500 and the sync stopped.
 pub fn beacon_finalized(url: &str) -> Result<(u64, B256), String> {
@@ -318,7 +318,7 @@ pub fn beacon_finalized(url: &str) -> Result<(u64, B256), String> {
 }
 
 /// The finalized execution block of `--snap.beacon`: its number and hash, or under Gloas only the
-/// hash when the envelope is missing (GAP-1278, #3007).
+/// hash when the envelope is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finalized {
     /// Number and hash.
@@ -390,7 +390,7 @@ fn bid_parent(v: &Value) -> Result<B256, String> {
 /// `GET /eth/v1/beacon/execution_payload_envelopes/{id}` (Gloas): the parent of
 /// `data.message.payload`.
 ///
-/// GAP-1278 (#3007): the finalized beacon state is the block state, before its envelope. Its latest
+/// the finalized beacon state is the block state, before its envelope. Its latest
 /// execution block is the bid's parent, and a checkpoint-synced consensus client anchored there
 /// sends that block as the head. A pivot at the envelope's own block is one block above it, so
 /// `forkchoiceUpdated` to the parent finds no state, and the node stays there while finality
@@ -411,7 +411,7 @@ fn envelope_finalized(v: &Value) -> Result<(u64, B256), String> {
 }
 
 /// The member `path` of `v`, one key at a time: the error names the first key that is missing, so a
-/// response without `message` is not reported as a payload without a block number (#2189).
+/// response without `message` is not reported as a payload without a block number.
 fn descend<'a>(v: &'a Value, path: &[&str]) -> Result<&'a Value, String> {
     let mut at = v;
     let mut seen = String::new();
@@ -449,7 +449,7 @@ pub(crate) fn beacon_get(url: &str, path: &str) -> Result<Value, String> {
     beacon_get_with(url, path, &[])
 }
 
-/// [`beacon_get`] with extra `Name: value` request headers (#2556: an API key of a hosted beacon
+/// [`beacon_get`] with extra `Name: value` request headers (an API key of a hosted beacon
 /// API). A header with a control character or without a name is refused; errors never echo it.
 pub(crate) fn beacon_get_with(url: &str, path: &str, headers: &[String]) -> Result<Value, String> {
     let mut extra = String::new();
@@ -475,7 +475,7 @@ pub(crate) fn beacon_get_with(url: &str, path: &str, headers: &[String]) -> Resu
     http_json(&read_answer(&mut s, MAX_ANSWER)?)
 }
 
-/// An HTTP answer read up to `max` bytes (#1897; the beacon read had no cap). A TLS peer that closes without
+/// An HTTP answer read up to `max` bytes (the beacon read had no cap). A TLS peer that closes without
 /// close_notify ends the read with an error after the body, so an error with bytes read is not a failure.
 pub(crate) fn read_answer(r: &mut impl Read, max: u64) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(host_of("rpc.example:80/x"), "rpc.example:80");
     }
 
-    /// #2868: a pruned node answers "historical state ... is not available" one epoch back.
+    /// a pruned node answers "historical state ... is not available" one epoch back.
     #[test]
     fn a_pruned_gap_rpc_is_found_before_the_sync() {
         let mut call = |m: &str, p: Value| -> Result<Value, String> {
@@ -786,7 +786,7 @@ mod tests {
         let got = pool(&mut f, root, 100).unwrap();
         assert_eq!(got, want);
         assert!(f.calls >= 3, "length, entries, caps are separate rounds");
-        // GAP-1221: a round is one batch, however many chunks it has
+        // a round is one batch, however many chunks it has
         let (mut f, root, want) = fake(150, false);
         f.batched = true;
         assert_eq!(pool(&mut f, root, 100).unwrap(), want);
@@ -840,7 +840,7 @@ mod tests {
             "0x6d4fb4f4c7159eeff0ff081e586948d640393f0512028dca3e63831f25fee49e"
         );
         assert!(finalized_of(&json!({"data":{}}), "execution_payload").is_err());
-        // #1496: the blinded block of a checkpoint-synced Lighthouse names the same fields
+        // the blinded block of a checkpoint-synced Lighthouse names the same fields
         let b = json!({"data":{"message":{"body":{"execution_payload_header":{
             "block_number":"4038708",
             "block_hash":"0x796a5082e2e3d3edef96f17f3af96215df302a695ea55be0b019cecac6cfad24"}}}}});
@@ -851,7 +851,7 @@ mod tests {
         assert!(finalized_of(&b, "execution_payload").is_err());
     }
 
-    /// #2189: the error names the first missing part of the response, not the block number of a payload that
+    /// the error names the first missing part of the response, not the block number of a payload that
     /// is not there; a wrong value names its field.
     #[test]
     fn a_malformed_beacon_answer_names_the_part_that_is_missing() {
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn a_missing_gloas_envelope_falls_back_to_the_bid_parent() {
-        // GAP-1278 step 3: a checkpoint-anchored consensus client has no envelope for the anchor
+        // Step 3: a checkpoint-anchored consensus client has no envelope for the anchor
         let at = "data.message.body.signed_execution_payload_bid.message";
         let bid = |p: serde_json::Value| {
             json!({"version":"gloas","data":{"message":{"body":{
@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn a_gloas_envelope_pivots_at_the_parent_the_finalized_state_commits_to() {
-        // GAP-1278: the pivot is the payload's parent, the block the finalized state commits to
+        // the pivot is the payload's parent, the block the finalized state commits to
         let v = json!({"version":"gloas","data":{"message":{"payload":{
             "block_number":"10966018",
             "parent_hash":"0x6ce73f850f85aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

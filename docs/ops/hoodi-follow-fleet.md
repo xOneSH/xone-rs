@@ -24,9 +24,9 @@ Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution stat
 | Time (UTC) | Event |
 | --- | --- |
 | 10:11 | Lighthouse started, checkpoint sync from ethpandaops. |
-| 10:29 | xOneRS `a2893e8d` (#1484) started, `--syncmode full`. Lighthouse `el_offline: false` within a minute. |
-| 10:30–11:50 | Full mode: Hoodi is ~4.03M blocks at 16–58 Mgas each, so a full sync is days. The engine-sync header walk restarted on every new forkchoice head and never passed ~55,000 headers (#1489). Peers were dropped for Osaka version-1 blob sidecars (#1488). |
-| ≈11:50 | Switched to `--syncmode snap --snap.beacon http://127.0.0.1:5052` (#1487), empty datadir. Pivot 4,027,175. |
+| 10:29 | xOneRS the EIP-7840 blob schedule branch build started, `--syncmode full`. Lighthouse `el_offline: false` within a minute. |
+| 10:30–11:50 | Full mode: Hoodi is ~4.03M blocks at 16–58 Mgas each, so a full sync is days. The engine-sync header walk restarted on every new forkchoice head and never passed ~55,000 headers. Peers were dropped for Osaka version-1 blob sidecars. |
+| ≈11:50 | Switched to `--syncmode snap --snap.beacon http://127.0.0.1:5052`, empty datadir. Pivot 4,027,175. |
 | ≈11:50–12:20 | Accounts downloaded (≈44.7M held). During snap the EL serves no authrpc, so Lighthouse went `el_offline: true`, stopped importing, and its finalized block stayed at 4,027,175: 64 pivot moves to the same root, then exit (fix: SYNCING authrpc during snap). |
 | ≈12:25 | Restarted with `--snap.beacon https://checkpoint-sync.hoodi.ethpandaops.io` (same provider Lighthouse trusts). Pivot 4,027,235. Download resumed from the stored cursors, then phase `reconcile`. |
 | 12:30 | **Incident**: the EL reached 27.7 GB RSS in `reconcile` and caused a global OOM (see below). EL stopped. |
@@ -35,7 +35,7 @@ Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution stat
 
 - Killed: `xone-c41d6a06` (27.7 GB anon RSS) and the nethermind processes of two net2040 hot standbys (`oom_score_adj` 800). systemd restarted both at 12:30:41Z (`NRestarts=1`). The active signer was not touched.
 - Root cause: after a pivot move, `xone-snap` `Syncer::reconcile` → `heal_loop` → `walk_state` builds the whole account trie in memory. On Hoodi (more than 44.7M accounts) that does not fit. Every Hoodi snap needs pivot moves: the finalized pivot is ~70 blocks behind the head and snap/1 peers serve the last 128 blocks.
-- Containment: every Hoodi process on a seat host runs with `MemoryMax` (EL 16G, Lighthouse 8G), `MemorySwapMax=0`, `OOMScoreAdjust=1000`. The EL stays stopped until the reconcile/heal is disk-backed and bounded (PR linked from #140).
+- Containment: every Hoodi process on a seat host runs with `MemoryMax` (EL 16G, Lighthouse 8G), `MemorySwapMax=0`, `OOMScoreAdjust=1000`. The EL stays stopped until the reconcile/heal is disk-backed and bounded (PR linked from the net2040 all-client tracker).
 
 ## Samples
 
@@ -50,7 +50,7 @@ Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution stat
 
 | PR | What |
 | --- | --- |
-| #1484 (merged) | Blob fee fraction and blob cap from the EIP-7840 schedule (BPO forks); workspace gate repair. |
-| #1487 | Snap sync under Ethereum rules, pivot from the consensus client's finalized block (`--snap.beacon`). |
-| #1490 | Osaka version-1 blob sidecars verified by their cell proofs (peers no longer dropped). |
-| #1491 | Engine-sync keeps its header walk across forkchoice heads. |
+| EIP-7840 blob schedule (merged) | Blob fee fraction and blob cap from the EIP-7840 schedule (BPO forks); workspace gate repair. |
+| Ethereum snap sync | Snap sync under Ethereum rules, pivot from the consensus client's finalized block (`--snap.beacon`). |
+| Blob sidecar cell proofs | Osaka version-1 blob sidecars verified by their cell proofs (peers no longer dropped). |
+| Engine-sync header walk | Engine-sync keeps its header walk across forkchoice heads. |

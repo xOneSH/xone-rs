@@ -42,7 +42,7 @@ pub struct Record {
     pub aux: Bytes,
 }
 
-/// The stages of the sync pipeline (XB-14), in order. A stage checkpoint is the last block the
+/// The stages of the sync pipeline, in order. A stage checkpoint is the last block the
 /// stage has finished; every stage starts at its checkpoint plus one. `Execution` is the head: it
 /// is written by `commit_block` in the same transaction as the block (S5), so it cannot disagree
 /// with it. The other four are written by their own store call, in one transaction with the rows
@@ -302,7 +302,7 @@ pub trait Store {
     fn record(&self, hash: B256) -> Option<Record>;
     /// A block stored without state (parent state not available).
     fn stateless(&self, hash: B256) -> Option<Block>;
-    /// The ommers of a stored block, or `None` when its body is not stored (#2881).
+    /// The ommers of a stored block, or `None` when its body is not stored.
     fn uncles(&self, hash: B256) -> Option<Vec<Header>> {
         self.record(hash)
             .map(|r| r.block.body.uncles)
@@ -311,12 +311,12 @@ pub trait Store {
     /// Post-state of `hash`, canonical inside the retained window or on a side branch.
     fn state_at(&self, hash: B256) -> Result<Box<dyn StateRead + '_>, Missing>;
     /// An owned view of the post-state of `hash`, for executing the next block while this one
-    /// commits (#247). The default copies every row; stores that can pin a snapshot override it.
+    /// commits. The default copies every row; stores that can pin a snapshot override it.
     fn snapshot_state(&self, hash: B256) -> Result<Box<dyn StateRead + Send>, Missing> {
         let rows = self.state_rows(hash)?;
         Ok(Box::new(HashedMapState::from_rows(rows)))
     }
-    /// #2051: the state of `base` with `diff` over it, a block whose commit is in flight; `None` when this
+    /// the state of `base` with `diff` over it, a block whose commit is in flight; `None` when this
     /// store cannot give it without copying rows. The view's `root_with_side` roots a child block.
     fn state_with<'a>(
         &'a self,
@@ -325,7 +325,7 @@ pub trait Store {
     ) -> Option<Box<dyn StateRead + 'a>> {
         None
     }
-    /// #2051: [`Self::commit_block`] through the lock that holds the store. The default holds the write
+    /// [`Self::commit_block`] through the lock that holds the store. The default holds the write
     /// lock throughout; a store may build the block's rows under a read lock, so that the next block
     /// can read the head state meanwhile. A store that does takes no other write between its calls:
     /// the caller lets no writer in until it returns.
@@ -345,7 +345,7 @@ pub trait Store {
     fn committed(&self) -> Option<Link>;
     fn stateless_children(&self, parent: B256) -> usize;
     /// Hashes of the side blocks held at `number`, executed (`true`) or stored without state
-    /// (`false`), in hash order (`debug_getChainLevel`, #2281). Default: none.
+    /// (`false`), in hash order (`debug_getChainLevel`). Default: none.
     fn side_hashes_at(&self, number: u64) -> Vec<(B256, bool)> {
         let _ = number;
         Vec::new()
@@ -357,38 +357,38 @@ pub trait Store {
     }
     fn durability(&self) -> Durability;
     /// The first canonical block a crash may lose because its commit was deferred (group commit),
-    /// `None` when every committed block is durable (#2356).
+    /// `None` when every committed block is durable.
     fn first_volatile(&self) -> Option<u64> {
         None
     }
     /// Makes every committed block durable (syncs a deferred group). A store without deferred
-    /// commits does nothing (#2356).
+    /// commits does nothing.
     fn make_steady(&mut self) -> Result<(), StoreError> {
         Ok(())
     }
-    /// Flushes deferred commits and forces every subsequent commit to fsync (`#2300`).
+    /// Flushes deferred commits and forces every subsequent commit to fsync (hot-standby signing switch).
     fn set_durable(&mut self) -> Result<(), StoreError> {
         self.make_steady()
     }
     /// Failed reads of the flat state since the store opened, never decreasing. A reader compares
     /// it before and after its reads: a change means an answer may be a default, not the stored
-    /// value (#460). A store whose reads cannot fail keeps the default 0.
+    /// value. A store whose reads cannot fail keeps the default 0.
     fn state_read_failures(&self) -> u64 {
         0
     }
-    /// The MDBX read transactions this process holds (#508); `None` for a store without MDBX.
+    /// The MDBX read transactions this process holds; `None` for a store without MDBX.
     /// Reading it logs, once each, the readers open longer than `xone_db::mdbx::LONG_READER`.
     fn readers(&self) -> Option<xone_db::mdbx::ReaderStats> {
         None
     }
-    /// Per-table `(name, entries, bytes)` of the chain database (#474), from the tables' B-tree
+    /// Per-table `(name, entries, bytes)` of the chain database, from the tables' B-tree
     /// headers in one read transaction: no row is scanned. `None` for a store without MDBX.
     fn table_stats(&self) -> Option<Vec<(&'static str, u64, u64)>> {
         None
     }
     /// Candidate blocks in the covered overlap of `[from, to]` for a log filter, plus the
     /// inclusive coverage range. `None` means the index has no usable coverage: the caller
-    /// must scan retained blocks and must not treat this as "no matches" (#333).
+    /// must scan retained blocks and must not treat this as "no matches".
     fn log_index_hint(
         &self,
         _from: u64,
@@ -400,17 +400,17 @@ pub trait Store {
     }
 
     // ---- writes
-    /// #274: records `td` as the total difficulty of canonical block `n` (`hash`) when the store
+    /// records `td` as the total difficulty of canonical block `n` (`hash`) when the store
     /// holds none for it, so the index continues from there with each commit. The caller passes
     /// only an exact value. A store without the index ignores it.
     fn seed_td(&mut self, _n: u64, _hash: B256, _td: U256) -> Result<(), StoreError> {
         Ok(())
     }
     /// Queues per-transaction state diffs to be written with the next [`Self::commit_block`]
-    /// of block `number` (#547). No-op when the feature is off or the store does not keep them.
+    /// of block `number`. No-op when the feature is off or the store does not keep them.
     fn queue_tx_state(&mut self, _number: u64, _diffs: Vec<StateDiff>) {}
     /// Queues the raw block access list of block `number` (`hash`) to be written with the next
-    /// [`Self::commit_block`] of that block (#2080). Only a store that keeps them acts on it.
+    /// [`Self::commit_block`] of that block. Only a store that keeps them acts on it.
     fn queue_bal(&mut self, _number: u64, _hash: B256, _raw: Bytes) {}
     /// The block access list stored with block `number` (`hash`), if any.
     fn bal(&self, _number: u64, _hash: B256) -> Result<Option<Bytes>, StoreError> {
@@ -431,20 +431,20 @@ pub trait Store {
     /// Stores a block whose parent state is not available.
     fn put_stateless(&mut self, block: &Block) -> Result<(), StoreError>;
     /// Deletes every non-canonical block (with or without state) numbered `below` or lower, from
-    /// memory and disk in one transaction (#2712); returns how many. Default: none held.
+    /// memory and disk in one transaction; returns how many. Default: none held.
     fn prune_side(&mut self, below: u64) -> Result<usize, StoreError> {
         let _ = below;
         Ok(0)
     }
-    /// Side blocks held, with or without state (#2712). Default: none.
+    /// Side blocks held, with or without state. Default: none.
     fn side_count(&self) -> usize {
         0
     }
-    /// The consensus client's `(safe, finalized)` block hashes, as last written (#2713).
+    /// The consensus client's `(safe, finalized)` block hashes, as last written.
     fn engine_tags(&self) -> (Option<B256>, Option<B256>) {
         (None, None)
     }
-    /// Writes the `(safe, finalized)` hashes in one transaction, like the other `Meta` rows (#2713).
+    /// Writes the `(safe, finalized)` hashes in one transaction, like the other `Meta` rows.
     fn put_engine_tags(
         &mut self,
         safe: Option<B256>,
@@ -454,7 +454,7 @@ pub trait Store {
         Ok(())
     }
 
-    // ---- staged sync (XB-14). Each write is one MDBX transaction (S5, S6: kill points K14 and K16):
+    // ---- staged sync. Each write is one MDBX transaction (S5, S6: kill points K14 and K16):
     // the rows and the stage checkpoint appear together or not at all.
     /// The last block `stage` has finished; the head for `Execution`. 0 before the first.
     fn checkpoint(&self, stage: Stage) -> u64;
@@ -473,10 +473,10 @@ pub trait Store {
     /// Reorg: deletes the staged rows above `number` and cuts every checkpoint but `Execution` to it.
     fn unwind_stages(&mut self, number: u64) -> Result<(), StoreError>;
 
-    // ---- bootstrap (XB-18)
+    // ---- bootstrap
     /// The plain state after the canonical block `hash`, inside the retained state window.
     fn state_rows(&self, hash: B256) -> Result<StateRows, Missing>;
-    /// Merkle root of the state after canonical `hash`, without building a `MemFlat` (#517).
+    /// Merkle root of the state after canonical `hash`, without building a `MemFlat`.
     fn state_root_of_block(&self, hash: B256) -> Result<B256, Missing> {
         let mut rows = self.state_rows(hash)?;
         rows.accounts.sort_unstable_by_key(|(h, _)| *h);
@@ -512,7 +512,7 @@ pub trait Store {
         }
         Ok(())
     }
-    /// A snap/1 view of canonical `hash` that can be used after the chain lock is dropped (#285).
+    /// A snap/1 view of canonical `hash` that can be used after the chain lock is dropped.
     /// The default is no view (the node answers empty).
     fn snap_block(&self, hash: B256) -> Result<(u64, B256), Missing> {
         Err(Missing::Block(hash))
@@ -535,7 +535,7 @@ pub trait Store {
     fn prune(&mut self, headers_from: u64, records_from: u64) -> Result<(), StoreError> {
         self.prune_parts(headers_from, records_from, records_from)
     }
-    /// Like [`Store::prune`], with independent body and receipt floors (#177).
+    /// Like [`Store::prune`], with independent body and receipt floors.
     /// `headers_from` must be at most both record floors, and no floor may exceed the head.
     fn prune_parts(
         &mut self,
@@ -543,33 +543,48 @@ pub trait Store {
         bodies_from: u64,
         receipts_from: u64,
     ) -> Result<(), StoreError>;
-    /// #2622: bound each [`Store::prune_parts`] call to `rows` deleted index rows and a time;
+    /// bound each [`Store::prune_parts`] call to `rows` deleted index rows and a time;
     /// a call that stops early keeps its progress and leaves the floors where they were, the next
     /// call goes on. `None`: one call does it all. A store that deletes in one step ignores it.
     fn set_prune_budget(&mut self, _limit: Option<(usize, std::time::Duration)>) {}
-    /// Builds the `TxLookup` and log index rows of up to `max` blocks whose rows an archive catch-up left out
-    /// (#2054); the number of blocks done, 0 when none is left.
+    /// Builds the `TxLookup` and log index rows of up to `max` blocks whose rows an archive catch-up left out;
+    /// the number of blocks done, 0 when none is left.
     fn build_deferred_index(&mut self, max: usize) -> Result<usize, StoreError> {
         let _ = max;
         Ok(0)
     }
 
-    /// Rewrite closed chunks whose last block is below `floor` as zstd XSEG v2 (#194).
+    /// Rewrite closed chunks whose last block is below `floor` as zstd XSEG v2.
     fn freeze_below(&mut self, floor: u64) -> Result<usize, StoreError> {
         let _ = floor;
         Ok(0)
     }
 
-    /// Address-selective receipt retention (#515). Empty addresses: no selection, the receipt
+    /// Address-selective receipt retention. Empty addresses: no selection, the receipt
     /// floor is exclusive as before.
     fn receipt_keep(&self) -> crate::bootstrap::retention::ReceiptKeep {
         crate::bootstrap::retention::ReceiptKeep::default()
     }
 
-    /// Persist the operator's kept-log addresses (floors are filled at prune).
-    fn set_retain_logs(&mut self, _addrs: std::collections::BTreeSet<alloy_primitives::Address>) {}
+    /// The stashed receipts of canonical block `n` (`--history.retain-logs`), ascending by
+    /// transaction index. `None` when a row is in the old format (a bare receipt) and its
+    /// transaction hash and log offset can no longer be rebuilt.
+    fn selective_receipts(&self, n: u64) -> Option<Vec<SelectiveReceipt>> {
+        let _ = n;
+        None
+    }
 
-    /// Write verified history below the current manifest `first_block` (#196).
+    /// Persist the operator's kept-log addresses (floors are filled at prune).
+    fn set_retain_logs(
+        &mut self,
+        _rules: Vec<(
+            alloy_primitives::Address,
+            crate::bootstrap::retention::Window,
+        )>,
+    ) {
+    }
+
+    /// Write verified history below the current manifest `first_block`.
     /// `headers` are ascending and must end at the current header floor minus one.
     /// Bodies and receipts may be shorter (a class not being backfilled); each
     /// present item is the body or receipts of the header at the same index when
@@ -629,4 +644,17 @@ impl StateRead for HashedMapState {
             .copied()
             .unwrap_or(U256::ZERO)
     }
+}
+
+/// One receipt stashed by `--history.retain-logs`, with what the pruned body and the other
+/// receipts of its block would have given: enough to serve its logs as before the prune.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectiveReceipt {
+    pub block: alloy_primitives::B256,
+    pub tx_index: u64,
+    pub tx_hash: alloy_primitives::B256,
+    /// Logs in the receipts before this one in its block (the block-wide `logIndex` base).
+    pub log_offset: u64,
+    /// Consensus encoding of the receipt.
+    pub receipt: alloy_primitives::Bytes,
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pq-lab"
-description = "Post-quantum signature cost lab (XA-13). Research only: no shipping crate depends on this."
+description = "Post-quantum signature cost lab. Research only: no shipping crate depends on this."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,12 +11,12 @@ publish.workspace = true
 # only meaningful for the version that produced it.
 [dependencies]
 k256.workspace = true
-secp256k1.workspace = true # libsecp256k1, the shipping EVM ECRECOVER backend (#2979 reference row)
+secp256k1.workspace = true # libsecp256k1, the shipping EVM ECRECOVER backend (the reference row of the PQ verify measurements)
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "getrandom"] }
 fips204 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192f"] }
 fips203 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-kem-768"] }
 sha2.workspace = true
-sha3 = { version = "=0.10.9", default-features = false } # SHAKE256 for the Falcon lab precompile (#2979)
+sha3 = { version = "=0.10.9", default-features = false } # SHAKE256 for the Falcon lab precompile
 alloy-primitives.workspace = true
 xone-primitives.workspace = true

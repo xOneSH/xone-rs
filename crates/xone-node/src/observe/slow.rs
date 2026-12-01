@@ -48,7 +48,7 @@ fn unix_ms(t: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The line logged when a peer first announces or delivers a block (#1015). Written only when
+/// The line logged when a peer first announces or delivers a block. Written only when
 /// `--debug.logslowblock` is set (any threshold, so the same switch that turns the phase lines on),
 /// and only for the highest block of an announcement, so the log stays bounded. `mono` counts from
 /// the start of the chain service; `unix_ms` is the wall clock. The same `hash` appears in the
@@ -100,7 +100,7 @@ pub fn line(number: u64, hash: &str, gas_used: u64, tx_count: usize, p: &Phases)
             "total_ms": ms(p.total),
         },
         "throughput": {"mgas_per_sec": mgas},
-        // the wall clock when the import ended: the head moved at about this time (#1015)
+        // the wall clock when the import ended: the head moved at about this time
         "end_unix_ms": unix_ms(SystemTime::now()),
     })
     .to_string()

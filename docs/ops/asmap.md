@@ -2,9 +2,9 @@
 
 `--p2p.asmap <file>` loads a Bitcoin Core asmap file. The file maps an IP prefix to the autonomous system (AS) that announces it. With a map loaded:
 
-- `--p2p.inbound-per-prefix` counts ordinary inbound peers per AS, not per /24 or /48 (#2312).
-- `--p2p.outbound-per-group` counts the peers this node dials per AS (#2334).
-- `admin_peers` shows `network.asn`, and `xone_peers_by_asn` counts peers per AS (#2335, see [monitoring](monitoring.md)).
+- `--p2p.inbound-per-prefix` counts ordinary inbound peers per AS, not per /24 or /48.
+- `--p2p.outbound-per-group` counts the peers this node dials per AS.
+- `admin_peers` shows `network.asn`, and `xone_peers_by_asn` counts peers per AS (see [monitoring](monitoring.md)).
 
 An address that the map does not cover keeps its /24 or /48 prefix. The map is read once at start.
 

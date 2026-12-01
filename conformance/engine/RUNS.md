@@ -1,11 +1,11 @@
 # Engine API runs
 
-## 2026-11-29, rebased onto main (5dd14d04)
+## 2026-11-29, rebased onto main of that day
 
 The 2026-11-27 change is rebased onto current main. The README Engine API
 section was already corrected there (V1–V5, Bogota V6); this change keeps
 that text and only adds the tests. After the rebase,
-`engine_getClientVersionV1` is asserted as `name: "xone"` (GAP-1289, #3035).
+`engine_getClientVersionV1` is asserted as `name: "xone"`.
 
 Hive and Kurtosis were not started. Debug build, `cargo test --locked`,
 `CARGO_BUILD_JOBS=4`:

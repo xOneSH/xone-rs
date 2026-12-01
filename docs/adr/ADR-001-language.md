@@ -1,6 +1,6 @@
 # ADR-001: Language of the core
 
-* Status: **Proposed.** Recorded after the fact from plan #1 (B4, R1 to R5, Revision 1); issue #587. The code already follows it.
+* Status: **Proposed.** Recorded after the fact from the rebuild plan (B4, R1 to R5, Revision 1); the ADR record and acceptance issue. The code already follows it.
 * Date: 2026-11-14
 * Follows: `Cargo.toml:3` (Rust workspace), `rust-toolchain.toml`.
 

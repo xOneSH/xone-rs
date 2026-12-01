@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Before and after measurement of a running xone node, one command (#259, #200).
+# Before and after measurement of a running xone node, one command.
 #
 #   ops/bench/measure-node.sh <datadir> <rpc-url> <minutes> [--pid PID] [--log FILE] [--out DIR] [--samples N] [--with-host]
 #

@@ -1,6 +1,6 @@
 name: soak
 
-# Nightly dev-network soak with tx-fuzz transactions (#2672): ci/soak.sh, also run locally. The
+# Nightly dev-network soak with tx-fuzz transactions: ci/soak.sh, also run locally. The
 # node must stay live and every block it made must re-execute with the same gas and receipts.
 on:
   schedule:

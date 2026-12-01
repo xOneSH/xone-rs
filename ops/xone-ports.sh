@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-ports.sh (#642): a collision-free port plan for several xone instances on one host.
+# xone-ports.sh: a collision-free port plan for several xone instances on one host.
 #
 #   ops/xone-ports.sh plan <instance> [--replace]   reserve a slot (or show the existing one)
 #   ops/xone-ports.sh env <instance>                the run-xone.sh lines for /etc/xone/<instance>.env

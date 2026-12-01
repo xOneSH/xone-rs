@@ -6,8 +6,8 @@
 //! (`tracers/native/call.go`, `prestate.go`, `4byte.go`, `noop.go`, `mux.go`). Class C3.
 //! With `--features js-tracer`, a geth JS tracer object (or the bundled `opcountTracer`) is also
 //! accepted on canonical traces, raw-block `debug_traceBlock` / `debug_traceBadBlock`,
-//! `debug_traceSequence`, and as a sub-tracer inside `muxTracer` (refs #170). `debug_traceSequence`
-//! takes every tracer, `muxTracer` included (it re-runs the sequence once per sub-tracer, #1473).
+//! `debug_traceSequence`, and as a sub-tracer inside `muxTracer`. `debug_traceSequence`
+//! takes every tracer, `muxTracer` included (it re-runs the sequence once per sub-tracer).
 
 use crate::{
     api::{CallFrame, CallLog, CallRequest, PreAccount, TraceOut, Tracer},
@@ -26,7 +26,7 @@ use xone_state::{propose, Proposal, StateDiff, StateRead};
 use xone_sync::bootstrap::retention::Class;
 
 pub fn register(r: &mut Registry) {
-    // #2037: geth `MemStats` shape (`crate::memstats`)
+    // geth `MemStats` shape (`crate::memstats`)
     r.add("debug_memStats", Cost::C0, |_, _| crate::memstats::sample());
     r.add("debug_getRawHeader", Cost::C1, |c, p| {
         Ok(header_of(c, p.block_ref(0)?)?.map_or(Value::Null, |h| hex(&header_rlp(&h))))
@@ -86,7 +86,7 @@ pub fn register(r: &mut Registry) {
     r.add("debug_traceCall", Cost::C3, trace_call);
     r.add("debug_traceSequence", Cost::C3, trace_sequence);
     r.add("debug_traceCallMany", Cost::C3, trace_sequence);
-    // Nethermind (#2235): the `eth_simulateV1` blocks with each call's trace in place of `calls`
+    // Nethermind: the `eth_simulateV1` blocks with each call's trace in place of `calls`
     r.add("debug_simulateV1", Cost::C3, |c, p| {
         let t = tracer(p, 2)?;
         let input = crate::simulate::traced_input(c, p)?;
@@ -111,7 +111,7 @@ pub fn register(r: &mut Registry) {
         trace_block(c, p, BlockRef::Hash(p.hash(0)?))
     });
     r.add("debug_getBadBlocks", Cost::C1, bad_blocks);
-    // Nethermind, geth, Besu database and maintenance methods (#2281)
+    // Nethermind, geth, Besu database and maintenance methods
     crate::db_maint::register_debug(r);
     r.add("debug_setHead", Cost::C0, set_head);
     r.add("debug_chaindbProperty", Cost::C1, chaindb_property);
@@ -170,6 +170,9 @@ pub fn register(r: &mut Registry) {
     r.add("debug_executionWitness", Cost::C3, |c, p| {
         crate::exec_witness::serve(c, p.block_ref(0)?, "debug_executionWitness")
     });
+    r.add("debug_getStatelessInput", Cost::C3, |c, p| {
+        crate::stateless_input::serve(c, p.block_ref(0)?)
+    });
     r.add("debug_executionWitnessByBlockHash", Cost::C3, |c, p| {
         crate::exec_witness::serve(
             c,
@@ -186,7 +189,7 @@ pub fn register(r: &mut Registry) {
     crate::debug_compat::register(r);
 }
 
-/// Effective XDC fork rows and consensus settings (#1114).
+/// Effective XDC fork rows and consensus settings.
 fn chain_config(c: &Ctx, _: &Params) -> R {
     use xone_chainspec::ForkBlock;
     let s = c.be.chain.spec();
@@ -295,7 +298,7 @@ pub(crate) fn set_head(c: &Ctx, p: &Params) -> R {
 /// geth `DebugAPI.ChaindbProperty`: store table stats. The property name is accepted and
 /// ignored: this node has one MDBX environment, not leveldb.
 ///
-/// #1209: a single lookup key names both the MDBX table and the row. The form is
+/// a single lookup key names both the MDBX table and the row. The form is
 /// `<table>/<hex>` (for example `CanonicalHeaders/0x0000000000000001`). Table names are
 /// `xone_db::mdbx::T::name`. The method does not scan every table: a key without `/`, or an
 /// unknown table name, is invalid.
@@ -326,7 +329,7 @@ fn chaindb_property(c: &Ctx, p: &Params) -> R {
     )?))
 }
 
-/// `debug_codeByHash(codeHash, block?)` (#794; reth `debug_codeByHash`): bytecode from the
+/// `debug_codeByHash(codeHash, block?)` (reth `debug_codeByHash`): bytecode from the
 /// content-addressed code store, so code shared by many contracts is read once and no address is
 /// resolved. `block` (default `latest`) must still have its state retained, else the usual
 /// missing-history error. The empty-code hash gives `0x`; an unknown hash `null`; stored bytes
@@ -352,7 +355,7 @@ fn code_by_hash(c: &Ctx, p: &Params) -> R {
 /// geth `DebugAPI.GetRawReceipts`: `Receipt.MarshalBinary` of each receipt of the block, `null`
 /// for an unknown block, `[]` when the block has no stored receipts (geth `GetReceipts` gives nil).
 /// geth `DebugAPI.Preimage`: the stored preimage of a keccak hash, or "unknown preimage".
-/// Bytes that do not hash to the key are refused as corrupt rather than served (#1170).
+/// Bytes that do not hash to the key are refused as corrupt rather than served.
 fn preimage(c: &Ctx, p: &Params) -> R {
     let h = p.hash(0)?;
     match c.be.state.preimage(h) {
@@ -374,7 +377,7 @@ fn raw_receipts(c: &Ctx, p: &Params) -> R {
     Ok(Value::Array(raw.iter().map(|r| hex(r)).collect()))
 }
 
-/// `debug_getRawBlockAccessList` (execution-apis `debug/getters.yaml`, #2085): the RLP of the
+/// `debug_getRawBlockAccessList` (execution-apis `debug/getters.yaml`): the RLP of the
 /// EIP-7928 list of the block, `0xc0` for a block without state accesses. An unknown block and a
 /// block before Amsterdam are `-32001 Resource not found`; a block whose body or parent state
 /// is pruned is `4444 Pruned history unavailable`. The list is recomputed and checked against
@@ -409,7 +412,7 @@ fn raw_block_access_list(c: &Ctx, p: &Params) -> R {
     }
 }
 
-/// `debug_getRawTransactions` (#1092; reth `debug_getRawTransactions`): every transaction
+/// `debug_getRawTransactions` (reth `debug_getRawTransactions`): every transaction
 /// of the block as the body stores it (legacy RLP or type byte plus payload), in block order,
 /// hex-encoded. `null` for an unknown block; `[]` for a known empty block. The bytes are not
 /// decoded or re-encoded.
@@ -467,11 +470,11 @@ fn dump_block(c: &Ctx, p: &Params) -> R {
     Ok(account_page_json(&page, false, false))
 }
 
-/// Upper bound on `debug_printBlock` text (#1210). Enough for a header and a long hash list;
+/// Upper bound on `debug_printBlock` text. Enough for a header and a long hash list;
 /// raw transaction payloads are never included.
 const PRINT_BLOCK_MAX: usize = 256 * 1024;
 
-/// Human-readable block text (#1210). Reuses the typed block fetch; lists transaction hashes,
+/// Human-readable block text. Reuses the typed block fetch; lists transaction hashes,
 /// not payloads or secrets.
 fn print_block(c: &Ctx, p: &Params) -> R {
     let Some(b) = block_of(c, p.block_ref(0)?)? else {
@@ -558,7 +561,7 @@ fn format_block(b: &crate::api::BlockView) -> String {
 /// geth `DebugAPI.StorageRangeAt`. This slice reads post-block state (the `txIndex` is accepted
 /// and ignored until mid-block replay lands).
 ///
-/// Account after transaction `txIndex` of `block` (#1113). Inclusive, 0-based.
+/// Account after transaction `txIndex` of `block`. Inclusive, 0-based.
 fn account_at(c: &Ctx, p: &Params) -> R {
     let block = hash_of(c, p.block_ref(0)?)?;
     let tx_index = u64_arg(p, 1)?;
@@ -917,7 +920,7 @@ fn choice(
                 .unwrap_or_else(Vec::new);
             Ok(Choice::Mux(subs))
         }
-        // Unknown names: with `js-tracer`, a bundled JS tracer or a JS object is accepted (#170).
+        // Unknown names: with `js-tracer`, a bundled JS tracer or a JS object is accepted.
         other => {
             #[cfg(feature = "js-tracer")]
             {
@@ -1092,7 +1095,7 @@ fn run_js_call(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice)
 }
 
 /// The traces of `t` from `src`, which runs one native tracer on the transactions in question
-/// and hands each result to a sink (#501).
+/// and hands each result to a sink.
 type Source<'a> =
     dyn Fn(&Tracer, &mut dyn FnMut(TraceOut) -> Result<(), RpcError>) -> Result<(), RpcError> + 'a;
 
@@ -1280,7 +1283,7 @@ fn trace_call(c: &Ctx, p: &Params) -> R {
     call_choice(c, h, number, &req, &t)
 }
 
-/// Sequential calls and signed transactions on a throw-away overlay (#1112).
+/// Sequential calls and signed transactions on a throw-away overlay.
 /// Each item is `{ "call": { ... } }`, a bare call object, or `{ "tx": "0x..." }`.
 /// The canonical chain is not written.
 fn trace_sequence(c: &Ctx, p: &Params) -> R {
@@ -1296,7 +1299,7 @@ fn trace_sequence(c: &Ctx, p: &Params) -> R {
 
 /// One tracer over the whole sequence, one result per item. `muxTracer` re-runs the sequence
 /// on a fresh overlay for each sub-tracer and keys the results by name per item, as
-/// `debug_traceCall` and `debug_traceTransaction` do (#1473).
+/// `debug_traceCall` and `debug_traceTransaction` do.
 fn seq_run(
     c: &Ctx,
     number: u64,
@@ -1516,7 +1519,7 @@ pub(crate) fn trace_tx(c: &Ctx, p: &Params) -> R {
         c.be.chain
             .block(bh)
             .ok_or_else(|| RpcError::server("block not found"))?;
-    // #1176: parent state may be reconstructed from a retained ancestor (`reexec`).
+    // parent state may be reconstructed from a retained ancestor (`reexec`).
     let mut out = run(
         c,
         bh,
@@ -1797,7 +1800,7 @@ fn struct_json(r: &xone_executor::trace::StructResult, limit: usize) -> Value {
     })
 }
 
-/// Reth `trace_transactionOpcodeGas`/`trace_blockOpcodeGas` (#2236): the `opcodeSummaryTracer`
+/// Reth `trace_transactionOpcodeGas`/`trace_blockOpcodeGas`: the `opcodeSummaryTracer`
 /// run of the block's transactions (all, or the one at `index`) as
 /// `[{transactionHash, opcodeGas: [{opcode, count, gasUsed}]}]`, opcodes by name.
 pub(crate) fn opcode_gas(
@@ -1831,7 +1834,7 @@ pub(crate) fn opcode_gas(
     Ok(out)
 }
 
-/// `opcodeSummaryTracer` (#796): `{gas, failed, steps, opcodes: {NAME: {count, gasCost}}}`.
+/// `opcodeSummaryTracer`: `{gas, failed, steps, opcodes: {NAME: {count, gasCost}}}`.
 fn opcodes_json(r: &xone_executor::trace::OpcodeSummary) -> Value {
     let ops: Map<String, Value> = r
         .ops
@@ -1910,7 +1913,7 @@ fn erc7562_json(f: &xone_executor::erc7562::Erc7562Frame) -> Value {
     Value::Object(m)
 }
 
-/// `consoleTracer` (#734): `{messages: [{depth, signature, args, text} | {depth, signature,
+/// `consoleTracer`: `{messages: [{depth, signature, args, text} | {depth, signature,
 /// raw}], dropped}`; `text` joins the arguments with spaces, as the Hardhat console prints them.
 fn console_json(r: &xone_executor::console::ConsoleTrace) -> Value {
     let msgs: Vec<Value> = r
@@ -2152,7 +2155,7 @@ fn intermediate_roots(c: &Ctx, p: &Params) -> R {
     Ok(Value::Array(roots.into_iter().map(h256).collect()))
 }
 
-/// `debug_stateRootWithUpdates(delta, block?)` (#795): the post-state root and hashed trie
+/// `debug_stateRootWithUpdates(delta, block?)`: the post-state root and hashed trie
 /// updates of `delta` on the state of `block` (default `latest`), without committing them.
 /// A historical view that cannot compute a root is refused with a clear error.
 fn state_root_with_updates(c: &Ctx, p: &Params) -> R {

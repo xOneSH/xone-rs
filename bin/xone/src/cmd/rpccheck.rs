@@ -1,4 +1,4 @@
-//! `xone rpc check` (issue #621): one read-only pass over an RPC endpoint before an application uses it.
+//! `xone rpc check`: one read-only pass over an RPC endpoint before an application uses it.
 //! It reads the chain id, the client version and the module list, and probes each required method with
 //! no parameters (`-32601` is "method not found"; any other answer, including invalid params, means the
 //! method exists). Nothing is sent that changes state. Credentials in the URL (`user:pass@`) are not sent

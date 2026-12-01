@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Switch or clear a running node's validator signing identity over local IPC without a restart (#2300).
+Switch or clear a running node's validator signing identity over local IPC without a restart.
 
 Usage: xone signer <COMMAND>
 

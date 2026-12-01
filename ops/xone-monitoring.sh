@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-monitoring.sh (#722): turn the optional monitoring stack (ops/grafana) on or off without
+# xone-monitoring.sh: turn the optional monitoring stack (ops/grafana) on or off without
 # touching the node.
 #
 #   ops/xone-monitoring.sh plan               # ports, disk budget and state; changes nothing

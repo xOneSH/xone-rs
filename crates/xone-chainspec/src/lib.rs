@@ -7,6 +7,7 @@
 pub mod dao;
 mod denylist;
 pub mod eip7910;
+pub mod ephemery;
 mod ethereum;
 mod forkid;
 mod genesis;
@@ -466,7 +467,7 @@ pub struct XdposConfig {
     /// 0 when geth leaves it unset.
     pub max_masternodes_v2: u64,
     pub v2: Option<V2>,
-    /// Official XDC-Subnet when `config.XDPoS.networkName` is a non-empty string (#2376).
+    /// Official XDC-Subnet when `config.XDPoS.networkName` is a non-empty string.
     /// Always false on the built-in networks and on any genesis with chain id 50 or 51.
     pub subnet: bool,
     /// Official `XDPoS.networkName`. Empty when this is not a subnet.
@@ -489,7 +490,7 @@ impl XdposConfig {
         }
     }
 
-    /// The XDPoS parameters every consensus path divides by or compares with (#1577): `epoch > 0`,
+    /// The XDPoS parameters every consensus path divides by or compares with: `epoch > 0`,
     /// `gap <= epoch`, and an epoch-aligned V2 switch block (geth `New` panics otherwise,
     /// `consensus/XDPoS/xdpos.go:502-505`). Run when an XDC genesis or fork table is loaded.
     pub fn validate(&self) -> Result<(), Error> {
@@ -608,7 +609,7 @@ mod tests {
         );
     }
 
-    /// #118: the ADR-010 window on every built-in network, never 0; mainnet and Apothem keep 120 s.
+    /// the ADR-010 window on every built-in network, never 0; mainnet and Apothem keep 120 s.
     #[test]
     fn the_quiet_window_is_the_adr_010_window_of_every_network() {
         let w = |n: Network| n.spec().quiet_window();
@@ -737,7 +738,7 @@ mod tests {
         load(net, &v.to_string())
     }
 
-    /// #997: Gap G2 network constants, applied after the generated table is loaded.
+    /// Gap G2 network constants, applied after the generated table is loaded.
     #[test]
     fn network_constants_fill_gap_g2_on_mainnet_and_apothem() {
         let main = Network::Mainnet.spec();

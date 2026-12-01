@@ -1,4 +1,4 @@
-//! XB-08 against the Apothem archive: sign-transaction receipts and the receipts root, the
+//! Special transactions against the Apothem archive: sign-transaction receipts and the receipts root, the
 //! `TIPSigning` block, fee recipients, the fixed base fee and its negative vectors. Every expected
 //! value is read from `conformance/vectors/special/` (written by `xone-sweep special`) or from
 //! `conformance/vectors/special/base_fee_negative.jsonl`. A `mutant_*` test runs the same check under one wrong
@@ -410,7 +410,7 @@ fn mutant_fee_to_coinbase_after_tiptrc21fee_is_detected() {
     assert!(check_fees(&m).is_err());
 }
 
-/// Named mutant: the base fee is burned after `TIPTRC21Fee` (xOneGo#672): the owner gets
+/// Named mutant: the base fee is burned after `TIPTRC21Fee`: the owner gets
 /// `gasPrice - baseFee`.
 #[test]
 fn mutant_base_fee_burned_is_detected() {
@@ -500,8 +500,7 @@ fn owner_rule_is_strictly_after_tiptrc21fee() {
     check_tiptrc21fee_boundary(false).unwrap();
 }
 
-/// Named mutant: the owner rule starts at `TIPTRC21Fee` (`>=`) instead of after it (`>`)
-/// (xOneGo#615).
+/// Named mutant: the owner rule starts at `TIPTRC21Fee` (`>=`) instead of after it (`>`).
 #[test]
 fn mutant_tiptrc21fee_ge_instead_of_gt_is_detected() {
     assert!(check_tiptrc21fee_boundary(true).is_err());

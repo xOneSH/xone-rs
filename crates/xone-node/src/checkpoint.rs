@@ -1,4 +1,4 @@
-//! Discover and compare checkpoint providers before fallback synchronization (#1201).
+//! Discover and compare checkpoint providers before fallback synchronization.
 //!
 //! The operator supplies an allowlist of HTTPS (or loopback HTTP) providers. A checkpoint
 //! is accepted only when it matches an explicit pin or a quorum of signed manifests agree
@@ -260,7 +260,7 @@ pub fn fetch_reply(url: &str, token: Option<&str>) -> Result<Reply, Error> {
     parse_http_reply(&read_reply(&mut s)?)
 }
 
-/// Largest checkpoint manifest reply read (#1882): a server that keeps sending is refused.
+/// Largest checkpoint manifest reply read: a server that keeps sending is refused.
 const MAX_REPLY: u64 = 64 * 1024 * 1024;
 
 fn read_reply(r: &mut impl Read) -> Result<Vec<u8>, Error> {
@@ -303,7 +303,7 @@ mod tests {
     use super::*;
     use crate::snapshot_serve::{canonical, sign, VERSION};
 
-    /// #1882: the reply read stops above MAX_REPLY bytes.
+    /// the reply read stops above MAX_REPLY bytes.
     #[test]
     fn a_reply_above_the_cap_is_refused() {
         let mut big = std::io::repeat(b'x');

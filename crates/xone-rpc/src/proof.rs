@@ -3,7 +3,7 @@
 //! (`internal/ethapi/api_xdc.go:469`) answers with the nodes of each proof as parallel hash and
 //! value lists.
 //!
-//! `eth_getAccountWithProof` / `xdc_getAccountWithProof` (#1194) return account values together
+//! `eth_getAccountWithProof` / `xdc_getAccountWithProof` return account values together
 //! with those proofs, from one pinned state view.
 
 use crate::graphql::OrDefault;
@@ -20,7 +20,7 @@ use crate::{
     types::{Params, RpcError, R},
 };
 
-/// Cap on account-proof plus storage-proof nodes in one answer (#1194).
+/// Cap on account-proof plus storage-proof nodes in one answer.
 pub const MAX_ACCOUNT_PROOF_NODES: usize = 128;
 
 /// `eth_getAccountWithProof`: address, storage keys, optional block, optional includeCode.
@@ -119,7 +119,7 @@ pub fn prove(items: &[Bytes], index: usize) -> (B256, Vec<(B256, Bytes)>) {
     (root, proof)
 }
 
-/// Inclusion proof of transaction and receipt `index` in a block (#1195).
+/// Inclusion proof of transaction and receipt `index` in a block.
 /// Refuses a partial or mismatched trie rather than return an unverifiable proof.
 #[allow(
     clippy::too_many_arguments,
@@ -166,7 +166,7 @@ pub fn receipt_inclusion_proof(
     }))
 }
 
-/// Attach a receipt inclusion proof to each distinct receipt referenced by `logs` (#1195).
+/// Attach a receipt inclusion proof to each distinct receipt referenced by `logs`.
 pub fn logs_with_attached_proofs(c: &Ctx, logs: Value) -> R {
     let arr = logs.as_array().ok_or_else(proof_unavailable)?;
     let mut proofs = Vec::new();

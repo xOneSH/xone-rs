@@ -1,4 +1,4 @@
-//! #2306 `--rpc.txforward <url>`: a transaction sent with `eth_sendRawTransaction` is also sent to
+//! `--rpc.txforward <url>`: a transaction sent with `eth_sendRawTransaction` is also sent to
 //! a trusted upstream endpoint, as op-geth `--rollup.sequencerhttp` and Nitro
 //! `--execution.forwarding-target`. The local pool validates it first: a transaction the node
 //! refuses is never forwarded. The upstream answer (its hash or its error) goes to the client. A

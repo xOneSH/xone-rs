@@ -1,4 +1,4 @@
-//! RFC 7692 `permessage-deflate` WebSocket compression behind `--ws.compression` (#2317).
+//! RFC 7692 `permessage-deflate` WebSocket compression behind `--ws.compression`.
 //!
 //! Only negotiates `server_no_context_takeover; client_no_context_takeover`, so idle connections
 //! carry zero compression state and active decompression is strictly bounded by `max_bytes`.
@@ -19,7 +19,7 @@ fn apply_mask(buf: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-/// Minimum outbound message size before compression is attempted (RFC 7692 / #2317: > 1 KiB).
+/// Minimum outbound message size before compression is attempted (RFC 7692: > 1 KiB).
 pub(crate) const MIN_COMPRESS_BYTES: usize = 1024;
 const TRAILER: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 

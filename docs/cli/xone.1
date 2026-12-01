@@ -4,7 +4,7 @@
 .SH NAME
 xone \- XDC xOneRS execution client
 .SH SYNOPSIS
-\fBxone\fR [\fB\-\-datadir\fR] [\fB\-\-datadir.ancient\fR] [\fB\-\-datadir.staging\fR] [\fB\-\-networkid\fR] [\fB\-\-syncmode\fR] [\fB\-\-synctarget\fR] [\fB\-\-exitwhensynced\fR] [\fB\-\-halt.block\fR] [\fB\-\-halt.time\fR] [\fB\-\-snap.pins\fR] [\fB\-\-snap.gap\-rpc\fR] [\fB\-\-snap.beacon\fR] [\fB\-\-era.path\fR] [\fB\-\-era.url\fR] [\fB\-\-beacon.light\fR] [\fB\-\-beacon.checkpoint\fR] [\fB\-\-beacon.light.head\fR] [\fB\-\-beacon.api.header\fR] [\fB\-\-light\fR] [\fB\-\-light.checkpoint\fR] [\fB\-\-light.upstream\fR] [\fB\-\-state.disk\fR] [\fB\-\-sync.overlap\fR] [\fB\-\-gcmode\fR] [\fB\-\-minimal\fR] [\fB\-\-cache\fR] [\fB\-\-cache.nocap\fR] [\fB\-\-witness.precompute\fR] [\fB\-\-witness.keep\fR] [\fB\-\-cache.prewarm\-pool\fR] [\fB\-\-cpu\-cores\fR] [\fB\-\-db.max\-size\fR] [\fB\-\-db.growth\-step\fR] [\fB\-\-db.page\-size\fR] [\fB\-\-db.readahead\fR] [\fB\-\-db.segment\-readers\fR] [\fB\-\-prune\fR] [\fB\-\-history.transactions\fR] [\fB\-\-history.pre\-merge\fR] [\fB\-\-history.chain\fR] [\fB\-\-state.scheme\fR] [\fB\-\-history.bodies\fR] [\fB\-\-history.receipts\fR] [\fB\-\-history.logs\fR] [\fB\-\-history.bodies\-from\fR] [\fB\-\-history.receipts\-from\fR] [\fB\-\-history.retain\-logs\fR] [\fB\-\-snapshot.chunk\-bytes\fR] [\fB\-\-history.state\fR] [\fB\-\-history.tx\-state\fR] [\fB\-\-ots.index\fR] [\fB\-\-ots.index.frames\fR] [\fB\-\-trace.store\fR] [\fB\-\-trace.store.blocks\fR] [\fB\-\-trace.store.types\fR] [\fB\-\-history.serve\fR] [\fB\-\-history.serve\-pin\fR] [\fB\-\-snapshot.serve\fR] [\fB\-\-snapshot.serve\-file\fR] [\fB\-\-snapshot.serve\-token\-file\fR] [\fB\-\-snapshot.serve\-max\fR] [\fB\-\-snapshot.serve\-chain\-id\fR] [\fB\-\-snapshot.serve\-anchor\fR] [\fB\-\-snapshot.serve\-state\-root\fR] [\fB\-\-snapshot.serve\-pins\fR] [\fB\-\-snapshot.fallback\-providers\fR] [\fB\-\-snapshot.checkpoint\fR] [\fB\-\-snapshot.checkpoint\-quorum\fR] [\fB\-\-snapshot.discover\fR] [\fB\-\-history.preimages\fR] [\fB\-\-port\fR] [\fB\-\-discovery.port\fR] [\fB\-\-maxpeers\fR] [\fB\-\-nodiscover\fR] [\fB\-\-discovery.v4.standard\fR] [\fB\-\-discovery.v5\fR] [\fB\-\-discovery.v4\fR] [\fB\-\-snap.offer2\fR] [\fB\-\-snap.v2\fR] [\fB\-\-p2p.addr\fR] [\fB\-\-p2p.maxupload\fR] [\fB\-\-p2p.asmap\fR] [\fB\-\-p2p.proxy\fR] [\fB\-\-p2p.onlynet\fR] [\fB\-\-p2p.inbound\-per\-prefix\fR] [\fB\-\-p2p.outbound\-per\-group\fR] [\fB\-\-netrestrict\fR] [\fB\-\-peers.file\fR] [\fB\-\-p2p.nodrop\fR] [\fB\-\-peers.nopersist\fR] [\fB\-\-permissions.nodes\fR] [\fB\-\-permissions.accounts\fR] [\fB\-\-nat\fR] [\fB\-\-bootnodes\fR] [\fB\-\-discovery.dns\fR] [\fB\-\-eth.requiredblocks\fR] [\fB\-\-identity\fR] [\fB\-\-http\fR] [\fB\-\-graphql\fR] [\fB\-\-exec.parallel\fR] [\fB\-\-vmtrace\fR] [\fB\-\-vmtrace.jsonconfig\fR] [\fB\-\-debug.rpc\-consensus\-url\fR] [\fB\-\-snapshot.interval\fR] [\fB\-\-snapshot.dir\fR] [\fB\-\-snapshot.keep\fR] [\fB\-\-snapshot.background\-verify\fR] [\fB\-\-db.autocompact\fR] [\fB\-\-db.autocompact.interval\fR] [\fB\-\-rpc.state\-service\fR] [\fB\-\-rpc.state\-token\fR] [\fB\-\-http.addr\fR] [\fB\-\-http.port\fR] [\fB\-\-http.api\fR] [\fB\-\-http.corsdomain\fR] [\fB\-\-http.vhosts\fR] [\fB\-\-http.tls.cert\fR] [\fB\-\-http.tls.key\fR] [\fB\-\-http.tls.clientca\fR] [\fB\-\-ws\fR] [\fB\-\-ws.addr\fR] [\fB\-\-ws.port\fR] [\fB\-\-ws.api\fR] [\fB\-\-ws.origins\fR] [\fB\-\-ws.tls.cert\fR] [\fB\-\-ws.tls.key\fR] [\fB\-\-ws.tls.clientca\fR] [\fB\-\-http.rpcprefix\fR] [\fB\-\-ws.rpcprefix\fR] [\fB\-\-ws.compression\fR] [\fB\-\-rpc.jwtsecret\fR] [\fB\-\-rpc.historical\fR] [\fB\-\-rpc.txforward\fR] [\fB\-\-rpc.txforward.local\fR] [\fB\-\-rpc.acl\fR] [\fB\-\-authrpc.addr\fR] [\fB\-\-authrpc.port\fR] [\fB\-\-authrpc.vhosts\fR] [\fB\-\-authrpc.jwtsecret\fR] [\fB\-\-ipcdisable\fR] [\fB\-\-ipcpath\fR] [\fB\-\-ipc.api\fR] [\fB\-\-pidfile\fR] [\fB\-\-mine\fR] [\fB\-\-miner.etherbase\fR] [\fB\-\-unlock\fR] [\fB\-\-password\fR] [\fB\-\-keystore\fR] [\fB\-\-signer.remote\fR] [\fB\-\-signer.address\fR] [\fB\-\-signer.timeout\fR] [\fB\-\-signer.retries\fR] [\fB\-\-signer.tls\-ca\fR] [\fB\-\-signer.tls\-cert\fR] [\fB\-\-signer.tls\-key\fR] [\fB\-\-signer.tls\-key\-password\fR] [\fB\-\-signer.allow\-http\fR] [\fB\-\-miner.quietwindow\fR] [\fB\-\-miner.handover\fR] [\fB\-\-miner.gaslimit\fR] [\fB\-\-miner.gasfloor\fR] [\fB\-\-builder.extradata\fR] [\fB\-\-ethstats\fR] [\fB\-\-ethstats.allow\-plaintext\fR] [\fB\-\-verbosity\fR] [\fB\-\-log.format\fR] [\fB\-\-log.file\fR] [\fB\-\-log.file.max\-size\fR] [\fB\-\-log.file.max\-files\fR] [\fB\-\-log.file.compress\fR] [\fB\-\-log.stdout.verbosity\fR] [\fB\-\-log.stdout.vmodule\fR] [\fB\-\-log.vmodule\fR] [\fB\-\-debug.logslowblock\fR] [\fB\-\-tracing.otlp\fR] [\fB\-\-logs.otlp\fR] [\fB\-\-logs.otlp.filter\fR] [\fB\-\-tracing.otlp.queue\fR] [\fB\-\-override.genesis\fR] [\fB\-\-chainspec\fR] [\fB\-\-shadow\-replay\fR] [\fB\-\-shadow\-replay.expect\fR] [\fB\-\-chainspec.update\fR] [\fB\-\-xdcmainnet\fR] [\fB\-\-apothem\fR] [\fB\-\-xdcdevnet\fR] [\fB\-\-net2040\fR] [\fB\-\-network\fR] [\fB\-\-chain\fR] [\fB\-\-config\fR] [\fB\-\-metrics\fR] [\fB\-\-metrics.addr\fR] [\fB\-\-metrics.port\fR] [\fB\-\-metrics.compat\fR] [\fB\-\-metrics.readyz.maxheadage\fR] [\fB\-\-dev\fR] [\fB\-\-dev.fork\fR] [\fB\-\-dev.fork\-block\fR] [\fB\-\-dev.fork\-tx\fR] [\fB\-\-dev.fork\-tx\-after\fR] [\fB\-\-dev.fork\-cache\fR] [\fB\-\-dev.period\fR] [\fB\-\-dev.accounts\fR] [\fB\-\-dev.mnemonic\fR] [\fB\-\-dev.seed\fR] [\fB\-\-dev.alloc\fR] [\fB\-\-dev.connection\-file\fR] [\fB\-\-dev.order\fR] [\fB\-\-dev.hardfork\fR] [\fB\-\-dev.balance\fR] [\fB\-\-dev.explorer\fR] [\fB\-\-dev.explorer.addr\fR] [\fB\-\-dev.explorer.port\fR] [\fB\-\-metrics.push.url\fR] [\fB\-\-metrics.push.job\fR] [\fB\-\-metrics.push.interval\fR] [\fB\-\-metrics.influxdb.endpoint\fR] [\fB\-\-metrics.influxdb.database\fR] [\fB\-\-metrics.influxdb.username\fR] [\fB\-\-metrics.influxdb.password\fR] [\fB\-\-metrics.influxdb.tags\fR] [\fB\-\-metrics.influxdbv2\fR] [\fB\-\-metrics.influxdb.token\fR] [\fB\-\-metrics.influxdb.organization\fR] [\fB\-\-metrics.influxdb.bucket\fR] [\fB\-\-kafka.brokers\fR] [\fB\-\-kafka.topic\fR] [\fB\-\-kafka.checkpoint\fR] [\fB\-\-rpc.record\fR] [\fB\-\-pprof\fR] [\fB\-\-pprof.addr\fR] [\fB\-\-pprof.port\fR] [\fB\-\-pprof.push.url\fR] [\fB\-\-pprof.push.interval\fR] [\fB\-\-mcp\fR] [\fB\-\-mcp.addr\fR] [\fB\-\-mcp.port\fR] [\fB\-\-rpc.gascap\fR] [\fB\-\-rpc.txfeecap\fR] [\fB\-\-rpc.rangelimit\fR] [\fB\-\-rpc.logs.maxresults\fR] [\fB\-\-gpo.blocks\fR] [\fB\-\-gpo.percentile\fR] [\fB\-\-gpo.maxprice\fR] [\fB\-\-gpo.ignoreprice\fR] [\fB\-\-rpc.bucket.burst\fR] [\fB\-\-rpc.bucket.rate\fR] [\fB\-\-rpc.class.concurrency\fR] [\fB\-\-rpc.allow\-unprotected\-txs\fR] [\fB\-\-rpc.slow\fR] [\fB\-\-rpc.evmtimeout\fR] [\fB\-\-rpc.batch\-request\-limit\fR] [\fB\-\-rpc.batch\-response\-max\-size\fR] [\fB\-\-txpool.pricelimit\fR] [\fB\-\-txpool.pricebump\fR] [\fB\-\-txpool.accountslots\fR] [\fB\-\-txpool.globalslots\fR] [\fB\-\-txpool.accountqueue\fR] [\fB\-\-txpool.globalqueue\fR] [\fB\-\-txpool.lifetime\fR] [\fB\-\-txpool.filter\fR] [\fB\-\-txpool.locals\fR] [\fB\-\-txpool.priority\-senders\fR] [\fB\-\-txpool.nolocals\fR] [\fB\-\-txpool.journal\fR] [\fB\-\-blobpool.datacap\fR] [\fB\-\-blobpool.maxperaccount\fR] [\fB\-\-txpool.rejournal\fR] [\fB\-\-txpool.ingress\fR] [\fB\-\-txpool.gossip\fR] [\fB\-\-txpool.gossip.mode\fR] [\fB\-\-txpool.nolocalgossip\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
+\fBxone\fR [\fB\-\-datadir\fR] [\fB\-\-datadir.ancient\fR] [\fB\-\-datadir.staging\fR] [\fB\-\-networkid\fR] [\fB\-\-syncmode\fR] [\fB\-\-synctarget\fR] [\fB\-\-exitwhensynced\fR] [\fB\-\-halt.block\fR] [\fB\-\-halt.time\fR] [\fB\-\-snap.pins\fR] [\fB\-\-snap.gap\-rpc\fR] [\fB\-\-snap.beacon\fR] [\fB\-\-era.path\fR] [\fB\-\-era.url\fR] [\fB\-\-beacon.light\fR] [\fB\-\-beacon.checkpoint\fR] [\fB\-\-beacon.light.head\fR] [\fB\-\-beacon.api.header\fR] [\fB\-\-light\fR] [\fB\-\-light.checkpoint\fR] [\fB\-\-light.upstream\fR] [\fB\-\-state.disk\fR] [\fB\-\-sync.overlap\fR] [\fB\-\-gcmode\fR] [\fB\-\-minimal\fR] [\fB\-\-cache\fR] [\fB\-\-cache.nocap\fR] [\fB\-\-witness.precompute\fR] [\fB\-\-witness.keep\fR] [\fB\-\-cache.prewarm\-pool\fR] [\fB\-\-cpu\-cores\fR] [\fB\-\-db.max\-size\fR] [\fB\-\-db.growth\-step\fR] [\fB\-\-db.page\-size\fR] [\fB\-\-db.readahead\fR] [\fB\-\-db.segment\-readers\fR] [\fB\-\-prune\fR] [\fB\-\-history.transactions\fR] [\fB\-\-history.pre\-merge\fR] [\fB\-\-history.chain\fR] [\fB\-\-state.scheme\fR] [\fB\-\-history.bodies\fR] [\fB\-\-history.receipts\fR] [\fB\-\-history.logs\fR] [\fB\-\-history.bodies\-from\fR] [\fB\-\-history.epoch\-backfill\fR] [\fB\-\-history.receipts\-from\fR] [\fB\-\-history.retain\-logs\fR] [\fB\-\-snapshot.chunk\-bytes\fR] [\fB\-\-history.state\fR] [\fB\-\-history.tx\-state\fR] [\fB\-\-store\-reward\fR] [\fB\-\-ots.index\fR] [\fB\-\-ots.index.frames\fR] [\fB\-\-trace.store\fR] [\fB\-\-trace.store.blocks\fR] [\fB\-\-trace.store.types\fR] [\fB\-\-history.serve\fR] [\fB\-\-history.serve\-pin\fR] [\fB\-\-snapshot.serve\fR] [\fB\-\-snapshot.serve\-file\fR] [\fB\-\-snapshot.serve\-token\-file\fR] [\fB\-\-snapshot.serve\-max\fR] [\fB\-\-snapshot.serve\-chain\-id\fR] [\fB\-\-snapshot.serve\-anchor\fR] [\fB\-\-snapshot.serve\-state\-root\fR] [\fB\-\-snapshot.serve\-pins\fR] [\fB\-\-snapshot.fallback\-providers\fR] [\fB\-\-snapshot.checkpoint\fR] [\fB\-\-snapshot.checkpoint\-quorum\fR] [\fB\-\-snapshot.discover\fR] [\fB\-\-history.preimages\fR] [\fB\-\-port\fR] [\fB\-\-discovery.port\fR] [\fB\-\-maxpeers\fR] [\fB\-\-nodiscover\fR] [\fB\-\-discovery.v4.standard\fR] [\fB\-\-discovery.v5\fR] [\fB\-\-discovery.v4\fR] [\fB\-\-snap.offer2\fR] [\fB\-\-snap.v2\fR] [\fB\-\-p2p.addr\fR] [\fB\-\-p2p.maxupload\fR] [\fB\-\-p2p.asmap\fR] [\fB\-\-p2p.proxy\fR] [\fB\-\-p2p.onlynet\fR] [\fB\-\-p2p.inbound\-per\-prefix\fR] [\fB\-\-p2p.outbound\-per\-group\fR] [\fB\-\-netrestrict\fR] [\fB\-\-peers.file\fR] [\fB\-\-p2p.nodrop\fR] [\fB\-\-peers.nopersist\fR] [\fB\-\-permissions.nodes\fR] [\fB\-\-builder.disallow\fR] [\fB\-\-permissions.accounts\fR] [\fB\-\-nat\fR] [\fB\-\-bootnodes\fR] [\fB\-\-discovery.dns\fR] [\fB\-\-eth.requiredblocks\fR] [\fB\-\-identity\fR] [\fB\-\-http\fR] [\fB\-\-graphql\fR] [\fB\-\-exec.parallel\fR] [\fB\-\-vmtrace\fR] [\fB\-\-vmtrace.jsonconfig\fR] [\fB\-\-debug.rpc\-consensus\-url\fR] [\fB\-\-snapshot.interval\fR] [\fB\-\-snapshot.dir\fR] [\fB\-\-snapshot.keep\fR] [\fB\-\-snapshot.background\-verify\fR] [\fB\-\-db.autocompact\fR] [\fB\-\-prune.trigger.free\-space\fR] [\fB\-\-prune.trigger.cooldown\fR] [\fB\-\-db.autocompact.interval\fR] [\fB\-\-rpc.state\-service\fR] [\fB\-\-rpc.state\-token\fR] [\fB\-\-http.addr\fR] [\fB\-\-http.port\fR] [\fB\-\-http.api\fR] [\fB\-\-http.corsdomain\fR] [\fB\-\-http.vhosts\fR] [\fB\-\-http.tls.cert\fR] [\fB\-\-http.tls.key\fR] [\fB\-\-http.tls.clientca\fR] [\fB\-\-ws\fR] [\fB\-\-ws.addr\fR] [\fB\-\-ws.port\fR] [\fB\-\-ws.api\fR] [\fB\-\-ws.origins\fR] [\fB\-\-ws.tls.cert\fR] [\fB\-\-ws.tls.key\fR] [\fB\-\-ws.tls.clientca\fR] [\fB\-\-http.rpcprefix\fR] [\fB\-\-ws.rpcprefix\fR] [\fB\-\-ws.compression\fR] [\fB\-\-rpc.jwtsecret\fR] [\fB\-\-rpc.historical\fR] [\fB\-\-rpc.txforward\fR] [\fB\-\-rpc.txforward.local\fR] [\fB\-\-rpc.acl\fR] [\fB\-\-authrpc.addr\fR] [\fB\-\-authrpc.port\fR] [\fB\-\-authrpc.vhosts\fR] [\fB\-\-authrpc.jwtsecret\fR] [\fB\-\-authrpc.ipc\fR] [\fB\-\-authrpc.ipcpath\fR] [\fB\-\-ipcdisable\fR] [\fB\-\-ipcpath\fR] [\fB\-\-ipc.api\fR] [\fB\-\-pidfile\fR] [\fB\-\-mine\fR] [\fB\-\-mine.shadow\fR] [\fB\-\-miner.etherbase\fR] [\fB\-\-unlock\fR] [\fB\-\-password\fR] [\fB\-\-keystore\fR] [\fB\-\-signer.remote\fR] [\fB\-\-signer.address\fR] [\fB\-\-signer.timeout\fR] [\fB\-\-signer.retries\fR] [\fB\-\-signer.tls\-ca\fR] [\fB\-\-signer.tls\-cert\fR] [\fB\-\-signer.tls\-key\fR] [\fB\-\-signer.tls\-key\-password\fR] [\fB\-\-signer.allow\-http\fR] [\fB\-\-miner.quietwindow\fR] [\fB\-\-miner.handover\fR] [\fB\-\-miner.gaslimit\fR] [\fB\-\-miner.gasfloor\fR] [\fB\-\-builder.extradata\fR] [\fB\-\-ethstats\fR] [\fB\-\-ethstats.allow\-plaintext\fR] [\fB\-\-verbosity\fR] [\fB\-\-log.format\fR] [\fB\-\-log.file\fR] [\fB\-\-log.file.max\-size\fR] [\fB\-\-log.file.max\-files\fR] [\fB\-\-log.file.compress\fR] [\fB\-\-log.journald\fR] [\fB\-\-log.journald.filter\fR] [\fB\-\-log.stdout.verbosity\fR] [\fB\-\-log.stdout.vmodule\fR] [\fB\-\-log.vmodule\fR] [\fB\-\-debug.logslowblock\fR] [\fB\-\-tracing.otlp\fR] [\fB\-\-logs.otlp\fR] [\fB\-\-logs.otlp.filter\fR] [\fB\-\-tracing.otlp.queue\fR] [\fB\-\-override.genesis\fR] [\fB\-\-chainspec\fR] [\fB\-\-shadow\-replay\fR] [\fB\-\-shadow\-replay.expect\fR] [\fB\-\-chainspec.update\fR] [\fB\-\-xdcmainnet\fR] [\fB\-\-apothem\fR] [\fB\-\-xdcdevnet\fR] [\fB\-\-net2040\fR] [\fB\-\-network\fR] [\fB\-\-chain\fR] [\fB\-\-config\fR] [\fB\-\-metrics\fR] [\fB\-\-metrics.addr\fR] [\fB\-\-metrics.port\fR] [\fB\-\-metrics.compat\fR] [\fB\-\-metrics.categories\fR] [\fB\-\-metrics.readyz.maxheadage\fR] [\fB\-\-dev\fR] [\fB\-\-dev.fork\fR] [\fB\-\-dev.fork\-block\fR] [\fB\-\-dev.fork\-tx\fR] [\fB\-\-dev.fork\-tx\-after\fR] [\fB\-\-dev.fork\-cache\fR] [\fB\-\-dev.period\fR] [\fB\-\-dev.accounts\fR] [\fB\-\-dev.mnemonic\fR] [\fB\-\-dev.seed\fR] [\fB\-\-dev.alloc\fR] [\fB\-\-dev.connection\-file\fR] [\fB\-\-dev.order\fR] [\fB\-\-dev.hardfork\fR] [\fB\-\-dev.balance\fR] [\fB\-\-dev.explorer\fR] [\fB\-\-dev.explorer.addr\fR] [\fB\-\-dev.explorer.port\fR] [\fB\-\-metrics.push.url\fR] [\fB\-\-metrics.push.job\fR] [\fB\-\-metrics.push.interval\fR] [\fB\-\-metrics.influxdb.endpoint\fR] [\fB\-\-metrics.influxdb.database\fR] [\fB\-\-metrics.influxdb.username\fR] [\fB\-\-metrics.influxdb.password\fR] [\fB\-\-metrics.influxdb.tags\fR] [\fB\-\-metrics.influxdbv2\fR] [\fB\-\-metrics.influxdb.token\fR] [\fB\-\-metrics.influxdb.organization\fR] [\fB\-\-metrics.influxdb.bucket\fR] [\fB\-\-kafka.brokers\fR] [\fB\-\-kafka.topic\fR] [\fB\-\-kafka.checkpoint\fR] [\fB\-\-rpc.record\fR] [\fB\-\-pprof\fR] [\fB\-\-pprof.addr\fR] [\fB\-\-pprof.port\fR] [\fB\-\-pprof.push.url\fR] [\fB\-\-pprof.push.interval\fR] [\fB\-\-mcp\fR] [\fB\-\-mcp.addr\fR] [\fB\-\-mcp.port\fR] [\fB\-\-ui\fR] [\fB\-\-ui.addr\fR] [\fB\-\-ui.port\fR] [\fB\-\-ui.allow\-remote\fR] [\fB\-\-ui.vhosts\fR] [\fB\-\-rpc.gascap\fR] [\fB\-\-rpc.txfeecap\fR] [\fB\-\-rpc.rangelimit\fR] [\fB\-\-rpc.logs.maxresults\fR] [\fB\-\-gpo.blocks\fR] [\fB\-\-gpo.percentile\fR] [\fB\-\-gpo.maxprice\fR] [\fB\-\-gpo.ignoreprice\fR] [\fB\-\-rpc.bucket.burst\fR] [\fB\-\-rpc.bucket.rate\fR] [\fB\-\-rpc.class.concurrency\fR] [\fB\-\-rpc.allow\-unprotected\-txs\fR] [\fB\-\-rpc.xdc\-prefix\fR] [\fB\-\-rpc.slow\fR] [\fB\-\-rpc.evmtimeout\fR] [\fB\-\-rpc.batch\-request\-limit\fR] [\fB\-\-rpc.batch\-response\-max\-size\fR] [\fB\-\-txpool.pricelimit\fR] [\fB\-\-txpool.pricebump\fR] [\fB\-\-txpool.accountslots\fR] [\fB\-\-txpool.globalslots\fR] [\fB\-\-txpool.accountqueue\fR] [\fB\-\-txpool.globalqueue\fR] [\fB\-\-txpool.lifetime\fR] [\fB\-\-txpool.filter\fR] [\fB\-\-txpool.locals\fR] [\fB\-\-txpool.priority\-senders\fR] [\fB\-\-txpool.nolocals\fR] [\fB\-\-txpool.censor.detect\fR] [\fB\-\-txpool.censor.addresses\fR] [\fB\-\-txpool.censor.blocks\fR] [\fB\-\-txpool.journal\fR] [\fB\-\-blobpool.datacap\fR] [\fB\-\-blobpool.maxperaccount\fR] [\fB\-\-txpool.rejournal\fR] [\fB\-\-txpool.ingress\fR] [\fB\-\-txpool.gossip\fR] [\fB\-\-txpool.gossip.mode\fR] [\fB\-\-txpool.nolocalgossip\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 XDC xOneRS execution client
 .SH OPTIONS
@@ -13,10 +13,10 @@ XDC xOneRS execution client
 Data directory for the databases and the chain marker.
 .TP
 \fB\-\-datadir.ancient\fR \fI<<path>>\fR
-Directory of the frozen history segments (headers, bodies, receipts), e.g. on a slower disk. Recorded in the datadir; the tree must carry the datadir\*(Aqs identity, a wrong or missing path refuses to start (issue #225).
+Directory of the frozen history segments (headers, bodies, receipts), e.g. on a slower disk. Recorded in the datadir; the tree must carry the datadir\*(Aqs identity, a wrong or missing path refuses to start.
 .TP
 \fB\-\-datadir.staging\fR \fI<<path>>\fR
-Directory for bulk\-download and snapshot\-import staging (issue #520). It may sit on another filesystem; publication into the datadir or \-\-out uses copy\-verify\-rename when a rename would cross devices. A run with the same path resumes an interrupted job. A failure leaves the committed datadir intact.
+Directory for bulk\-download and snapshot\-import staging. It may sit on another filesystem; publication into the datadir or \-\-out uses copy\-verify\-rename when a rename would cross devices. A run with the same path resumes an interrupted job. A failure leaves the committed datadir intact.
 .TP
 \fB\-\-networkid\fR \fI<<n>>\fR
 Network id. Must equal the chain id of the genesis in use.
@@ -46,13 +46,13 @@ For \-\-syncmode snap from geth\-XDC peers: any archive RPC that serves eth_getP
 For \-\-syncmode snap under \-\-chain (Ethereum): the beacon API URL of this node\*(Aqs own consensus client. The pivot is its finalized execution block; the downloaded state is checked against that header\*(Aqs state root. Required for snap sync on an Ethereum chain.
 .TP
 \fB\-\-era.path\fR \fI<<path>>\fR
-Under \-\-chain (Ethereum): a directory of era1 (.era1) or EraE (.ere / .erae) files. The Engine API backfill reads the blocks of each epoch file from it instead of peers; each file is verified as by import\-era / import\-erae, and each block hash must match the walked header. A missing or failing file falls back to peers for that epoch (#2623). Not with \-\-era.url.
+Under \-\-chain (Ethereum): a directory of era1 (.era1) or EraE (.ere / .erae) files. The Engine API backfill reads the blocks of each epoch file from it instead of peers; each file is verified as by import\-era / import\-erae, and each block hash must match the walked header. A missing or failing file falls back to peers for that epoch. Not with \-\-era.url.
 .TP
 \fB\-\-era.url\fR \fI<<path>>\fR
-Under \-\-chain (Ethereum): an era1 or EraE mirror (https, or http on a loopback host) whose index lists the files. The Engine API backfill downloads each epoch file it needs into <datadir>/xone/era\-cache, checks it against the mirror\*(Aqs checksums.txt / checksums_sha256.txt (a file without a checksum is not used), verifies it, reads its blocks instead of asking peers, and deletes it. A missing or failing file falls back to peers for that epoch (#2623). Not with \-\-era.path.
+Under \-\-chain (Ethereum): an era1 or EraE mirror (https, or http on a loopback host) whose index lists the files. The Engine API backfill downloads each epoch file it needs into <datadir>/xone/era\-cache, checks it against the mirror\*(Aqs checksums.txt / checksums_sha256.txt (a file without a checksum is not used), verifies it, reads its blocks instead of asking peers, and deletes it. A missing or failing file falls back to peers for that epoch. Not with \-\-era.path.
 .TP
 \fB\-\-beacon.light\fR \fI<<path>>\fR
-Under \-\-chain (Ethereum): follow the finalized block that the beacon sync committee signs, from a beacon API that serves the light\-client endpoints, with no consensus client. Each update is checked against the sync committee of \-\-beacon.checkpoint (#2087). Several URLs, comma\-separated: the next one is used when one fails or serves a refused update (#2556).
+Under \-\-chain (Ethereum): follow the finalized block that the beacon sync committee signs, from a beacon API that serves the light\-client endpoints, with no consensus client. Each update is checked against the sync committee of \-\-beacon.checkpoint. Several URLs, comma\-separated: the next one is used when one fails or serves a refused update.
 .TP
 \fB\-\-beacon.checkpoint\fR \fI<<path>>\fR
 The trusted finalized beacon block root that \-\-beacon.light starts from.
@@ -85,22 +85,22 @@ State garbage collection mode: full (the state window) or archive (the state of 
 Start from the anchor of an imported snapshot (`xone snapshot import`), keep only the retention window, never sync from genesis or read an archive.
 .TP
 \fB\-\-cache\fR \fI<<n>>\fR
-Megabytes of memory for internal caches. Unset: 4096, or a quarter of the effective memory limit (256 to 4096): cgroup v2 or v1 (parent slices included), else host RAM (#780, #2683). A value above a third of the limit is lowered with a warning; see \-\-cache.nocap. The RPC receipt cache takes 1/128 of it (32 MiB at 4096). With \-\-state.disk, 5 % of it sizes the account and slot caches (the start\-up log states the entry counts; 4096 gives about 200,000 accounts and 1,000,000 slots).
+Megabytes of memory for internal caches. Unset: 4096, or a quarter of the effective memory limit (256 to 4096): cgroup v2 or v1 (parent slices included), else host RAM. A value above a third of the limit is lowered with a warning; see \-\-cache.nocap. The RPC receipt cache takes 1/128 of it (32 MiB at 4096). With \-\-state.disk, 5 % of it sizes the account and slot caches (the start\-up log states the entry counts; 4096 gives about 200,000 accounts and 1,000,000 slots).
 .TP
 \fB\-\-cache.nocap\fR
-Keep an explicit \-\-cache above a third of the effective memory limit instead of lowering it (#2683).
+Keep an explicit \-\-cache above a third of the effective memory limit instead of lowering it.
 .TP
 \fB\-\-witness.precompute\fR \fI<<n>>\fR
-Make the execution witness of each new head right after it is imported, off the RPC threads, and keep the last <n> in memory: debug_executionWitness for those blocks answers from the cache instead of executing again. A reorg drops the witnesses of blocks that left the chain. 0 is off (#2614).
+Make the execution witness of each new head right after it is imported, off the RPC threads, and keep the last <n> in memory: debug_executionWitness for those blocks answers from the cache instead of executing again. A reorg drops the witnesses of blocks that left the chain. 0 is off.
 .TP
 \fB\-\-witness.keep\fR \fI<<n>>\fR
-Keep the execution witness of each new head in the datadir (the Witnesses table of chain.mdbx, added to an older datadir on its first open), the last <n> blocks, so debug_executionWitness still answers from storage after a restart and for blocks the in\-memory cache has dropped. It makes the witnesses as \-\-witness.precompute does (a window of 1 in memory when that flag is 0) and adds the write of each witness to the head\*(Aqs work. A reorg drops the rows of blocks that left the chain. 0 is off (#2614).
+Keep the execution witness of each new head in the datadir (the Witnesses table of chain.mdbx, added to an older datadir on its first open), the last <n> blocks, so debug_executionWitness still answers from storage after a restart and for blocks the in\-memory cache has dropped. It makes the witnesses as \-\-witness.precompute does (a window of 1 in memory when that flag is 0) and adds the write of each witness to the head\*(Aqs work. A reorg drops the rows of blocks that left the chain. 0 is off.
 .TP
 \fB\-\-cache.prewarm\-pool\fR
-Between payloads, read the accounts and slots that the best pending pool transactions name (senders, targets, 7702 delegates, access lists), then run each of them in the EVM on the head state as a call, so the slots their code reads are warm too when the next block arrives. Best tip first. Reads only, never writes state; one background thread, at most 256 transactions and 1 s per head; stops at a new head. Ethereum rules only (#2627).
+Between payloads, read the accounts and slots that the best pending pool transactions name (senders, targets, 7702 delegates, access lists), then run each of them in the EVM on the head state as a call, so the slots their code reads are warm too when the next block arrives. Best tip first. Reads only, never writes state; one background thread, at most 256 transactions and 1 s per head; stops at a new head. Ethereum rules only.
 .TP
 \fB\-\-cpu\-cores\fR \fI<<n>>\fR
-Cap every compute thread pool (sender recovery, parallel execution, state root, trie rebuild, signature checks) at this many cores when xone shares a host with a consensus client or other services (#2697). Unset: available_parallelism (cgroup CPU quota aware).
+Cap every compute thread pool (sender recovery, parallel execution, state root, trie rebuild, signature checks) at this many cores when xone shares a host with a consensus client or other services. Unset: available_parallelism (cgroup CPU quota aware).
 .TP
 \fB\-\-db.max\-size\fR \fI<<size>>\fR
 Largest size the MDBX database may grow to (bytes, or KB/MB/GB/TB, powers of 1024; 16MB..8TB). Must cover an existing database; a full map stops writes with an error naming this flag.
@@ -142,13 +142,16 @@ Recent blocks whose receipts are kept; 0 is the whole chain. Cannot drop below t
 Recent blocks whose logs eth_getLogs may serve; 0 is the whole chain. Disk follows \-\-history.receipts. Cannot drop below the consensus lookback.
 .TP
 \fB\-\-history.bodies\-from\fR \fI<<n>>\fR
-Lowest block whose body should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. #196.
+Lowest block whose body should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. the history backfill after snap sync issue.
+.TP
+\fB\-\-history.epoch\-backfill\fR
+After snap sync, fetch headers below the pivot from peers (verified by parent hash from the first stored header, not stored, no block executed) and write the epoch\-switch rows, so XDPoS_getBlockInfoByEpochNum answers older epochs. XDC V2 networks only. Default off: it costs about 30 million headers (tens of GB) from peers on mainnet. Turn it on for a snap\-synced node that must answer older epochs, as an archive node does; without it those epochs answer 4444.
 .TP
 \fB\-\-history.receipts\-from\fR \fI<<n>>\fR
-Lowest block whose receipts should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. #196.
+Lowest block whose receipts should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. the history backfill after snap sync issue.
 .TP
 \fB\-\-history.retain\-logs\fR \fI<<a,b,..>>\fR
-Comma\-separated contract addresses whose receipts (and logs) are kept after \-\-history.receipts pruning. Queries over the incomplete range that are not limited to these addresses are refused; they are never answered as empty. #515.
+Comma\-separated contract addresses whose receipts (and logs) are kept after \-\-history.receipts pruning. Each may end in :full (default), :distance:N (latest N blocks) or :before:B (blocks from B on). A window is complete from the block the address was added or the window started; older blocks are refused, never answered empty. Queries over the incomplete range that are not limited to these addresses are refused; they are never answered as empty. the selected receipt retention issue.
 .TP
 \fB\-\-snapshot.chunk\-bytes\fR \fI<<size>>\fR
 Rotate a frozen history segment file when appending would exceed this size (bytes, or KB/MB/GB/TB). 0 keeps rotation on the 100,000\-block grid only. A single block larger than the ceiling still gets its own file. Early cuts are recorded in a versioned chunk index.
@@ -158,6 +161,9 @@ Recent blocks whose state is retained for RPC, unwind and snap serving. Default 
 .TP
 \fB\-\-history.tx\-state\fR
 Persist per\-transaction state diffs so mid\-block historical reads (debug_accountAt, debug_storageRangeAt) can use stored boundaries instead of a replay. Default off: no extra rows are written and storage cost is unchanged. A reorg drops the displaced rows.
+.TP
+\fB\-\-store\-reward\fR
+Record the reward breakdown (signers, signed blocks and the amount of each holder) of each paying block, so eth_getRewardByHash answers it. Default off: no row is written and the answer stays {}. Applies to blocks imported after the flag is set; history pruning keeps the rows.
 .TP
 \fB\-\-ots.index\fR
 Optional address\-appearance index (the transaction senders, targets and log emitters of each block), written when a block becomes canonical, so ots_searchTransactionsBefore and ots_searchTransactionsAfter read only the blocks that touch the address instead of walking the chain. Used only while it covers every block from genesis to the head, and on a datadir that already holds blocks a background backfill fills it down to block 1 first; until then the search walks as before. Default off: no side database is opened and no row is written. A reorg drops the displaced block. Internal calls are indexed only with \-\-ots.index.frames.
@@ -181,7 +187,7 @@ Listen address of a read\-only HTTP seed for closed XSEG history chunks (/manife
 Checkpoint `<number>=<0x hash>` bound into the seed manifest. The manifest is data; the importer\*(Aqs \-\-pins file is the authority. Also read from <datadir>/history.pin when this flag is empty.
 .TP
 \fB\-\-snapshot.serve\fR \fI<<string>>\fR
-Listen address of an authenticated snapshot server (#1199). Serves /manifest (signed) and /snapshot (Range/resume). Off when empty. Plaintext is allowed only on loopback; put TLS in front for a public bind.
+Listen address of an authenticated snapshot server. Serves /manifest (signed) and /snapshot (Range/resume). Off when empty. Plaintext is allowed only on loopback; put TLS in front for a public bind.
 .TP
 \fB\-\-snapshot.serve\-file\fR \fI<<path>>\fR
 Finalized snapshot file served by \-\-snapshot.serve.
@@ -205,16 +211,16 @@ State root of the served snapshot, included in the signed manifest.
 Optional extra pins file bound into the signed snapshot manifest.
 .TP
 \fB\-\-snapshot.fallback\-providers\fR \fI<<a,b,..>>\fR
-Allowlist of HTTPS checkpoint providers compared before a fallback snapshot import (#1201). A health response alone cannot select a checkpoint. Plaintext HTTP is only allowed on loopback.
+Allowlist of HTTPS checkpoint providers compared before a fallback snapshot import. A health response alone cannot select a checkpoint. Plaintext HTTP is only allowed on loopback.
 .TP
 \fB\-\-snapshot.checkpoint\fR \fI<<string>>\fR
-Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted (#1201).
+Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted.
 .TP
 \fB\-\-snapshot.checkpoint\-quorum\fR \fI<<n>>\fR
-Minimum agreeing providers required when no pin is set (0, the default, means a majority of the allowlist) (#1201).
+Minimum agreeing providers required when no pin is set (0, the default, means a majority of the allowlist).
 .TP
 \fB\-\-snapshot.discover\fR
-Follow extra provider URLs advertised by the allowlist. Off by default (#1201).
+Follow extra provider URLs advertised by the allowlist. Off by default.
 .TP
 \fB\-\-history.preimages\fR \fI<all|required>\fR
 Which keccak preimages the node stores. all keeps every preimage. required keeps only 20\-byte address preimages, which XDC wide balances need, and skips slot preimages. Existing rows stay until a later compaction.
@@ -282,6 +288,9 @@ Neither read nor write the persistent peer table.
 \fB\-\-permissions.nodes\fR \fI<<path>>\fR
 Node allowlist: a JSON array of enode URLs. When set, any other node is refused in and out, and every static and trusted node must be listed.
 .TP
+\fB\-\-builder.disallow\fR \fI<<path>>\fR
+Builder\-submission disallow list: a JSON array of 0x addresses, read once at start (a malformed file is refused). flashbots_validateBuilderSubmissionV3 to V5 then refuse a block whose fee recipient, transaction sender or transaction recipient is listed, with `block accesses blacklisted address: <address>`.
+.TP
 \fB\-\-permissions.accounts\fR \fI<<path>>\fR
 Account allowlist: a TOML file with accounts\-allowlist = ["0x..."] (Besu\*(Aqs format; a missing file starts empty). When set, the pool admits transactions only from listed senders; XDPoS signing and randomize transactions are exempt and block import is unchanged. The perm namespace edits the file.
 .TP
@@ -307,10 +316,10 @@ Enable the HTTP\-RPC server.
 Serve EIP\-1767 GraphQL at /graphql on the HTTP listener (CORS and vhosts follow \-\-http). Implies HTTP if it is off.
 .TP
 \fB\-\-exec.parallel\fR
-Opt in to deterministic parallel transaction execution with serial fallback (#260). Serial execution stays the default and the correctness oracle. Special transactions, TRC21 fees and traces stay on the serial path. An Amsterdam block runs in parallel only with the verified block access list from newPayload (#2088), each transaction on the state the list gives before it and checked against the list; otherwise it runs serially.
+Opt in to deterministic parallel transaction execution with serial fallback. Serial execution stays the default and the correctness oracle. Special transactions, TRC21 fees and traces stay on the serial path. An Amsterdam block runs in parallel only with the verified block access list from newPayload, each transaction on the state the list gives before it and checked against the list; otherwise it runs serially.
 .TP
 \fB\-\-vmtrace\fR \fI<<name>>\fR
-Built\-in live tracer run on every block this node executes. supply writes one JSON line per block: minted, destroyed, net delta, coinbase delta, base fee total and accounts changed, from raw balance deltas (XDPoS rewards show in the epoch\-switch block). Records go through a bounded queue and are dropped and counted when the writer falls behind; import never waits. firehose (#2665) prints FIRE INIT 3.0 and one FIRE BLOCK line per canonical block (base64 sf.ethereum.type.v2.Block: calls, logs, and the state changes of each transaction on its root call) to stdout for a StreamingFast Firehose reader; it executes each block again on a background thread. An unknown name stops start.
+Built\-in live tracer run on every block this node executes. supply writes one JSON line per block: minted, destroyed, net delta, coinbase delta, base fee total and accounts changed, from raw balance deltas (XDPoS rewards show in the epoch\-switch block). Records go through a bounded queue and are dropped and counted when the writer falls behind; import never waits. firehose prints FIRE INIT 3.0 and one FIRE BLOCK line per canonical block (base64 sf.ethereum.type.v2.Block: calls, logs, and the state changes of each transaction on its root call) to stdout for a StreamingFast Firehose reader; it executes each block again on a background thread. An unknown name stops start.
 .TP
 \fB\-\-vmtrace.jsonconfig\fR \fI<<json>>\fR
 JSON config of \-\-vmtrace. supply: path (default <datadir>/xone/supply.jsonl) and maxSize in bytes (default 256 MiB); at maxSize the file moves to <path>.1. firehose: path writes the lines to that file instead of stdout.
@@ -331,13 +340,19 @@ Scheduled snapshots to keep; after each new one the oldest files of this chain b
 After a snapshot bootstrap, replay history from genesis in the background on a separate store (<datadir>/xone/verify, disk state, as large as the state at the anchor) and check that it reaches the anchor\*(Aqs hash and state root. Blocks come from this node\*(Aqs own history only; when a block below the anchor is missing (the snapshot carries only a window) the pass stops with xone_snapshot_verified \-2. A mismatch logs an ERROR, sets \-1 and fails /readyz (snapshot_verify_failed); the node keeps running. Pauses while the node catches up; resumes after a restart.
 .TP
 \fB\-\-db.autocompact\fR
-Compact chain.mdbx automatically at the next start after prune or finalization, only when the minimum interval has passed (#1202). The live database is never replaced while it is open. The foreground command is xone db compact.
+Compact chain.mdbx automatically at the next start after prune or finalization, only when the minimum interval has passed. The live database is never replaced while it is open. The foreground command is xone db compact.
+.TP
+\fB\-\-prune.trigger.free\-space\fR \fI<<string>>\fR
+Run one bounded prune when free space on the datadir volume falls below this size (a plain number is GiB; 0 is off). The prune keeps every block the history and state windows keep, the floors of the scheduled prune; it never runs on an \-\-gcmode archive node.
+.TP
+\fB\-\-prune.trigger.cooldown\fR \fI<<string>>\fR
+Minimum interval between two prunes started by \-\-prune.trigger.free\-space (seconds or a duration such as 1h).
 .TP
 \fB\-\-db.autocompact.interval\fR \fI<<string>>\fR
 Minimum interval between automatic compactions (seconds or a duration such as 24h).
 .TP
 \fB\-\-rpc.state\-service\fR \fI<<string>>\fR
-Listen address (host:port) or Unix socket path of the authenticated read\-only pinned state service for a separate RPC worker (#540). Empty disables it. The node remains the only chain writer.
+Listen address (host:port) or Unix socket path of the authenticated read\-only pinned state service for a separate RPC worker. Empty disables it. The node remains the only chain writer.
 .TP
 \fB\-\-rpc.state\-token\fR \fI<<string>>\fR
 Shared token required by every client of \-\-rpc.state\-service. When the service is enabled and this flag is empty, a token is written to <datadir>/rpc\-state.token with mode 0600.
@@ -358,7 +373,7 @@ Allowed CORS origins for HTTP\-RPC.
 Allowed virtual hosts for HTTP\-RPC.
 .TP
 \fB\-\-http.tls.cert\fR \fI<<path>>\fR
-PEM certificate for native TLS on the HTTP\-RPC listener (issue #542). Requires \-\-http.tls.key. An invalid certificate or key refuses start; secret material is not logged.
+PEM certificate for native TLS on the HTTP\-RPC listener. Requires \-\-http.tls.key. An invalid certificate or key refuses start; secret material is not logged.
 .TP
 \fB\-\-http.tls.key\fR \fI<<path>>\fR
 PEM private key for \-\-http.tls.cert.
@@ -373,7 +388,7 @@ Enable the WebSocket\-RPC server.
 WebSocket\-RPC listen address.
 .TP
 \fB\-\-ws.port\fR \fI<<n>>\fR
-WebSocket\-RPC listen port. When this address and port equal \-\-http.addr and \-\-http.port, HTTP and WebSocket share one listener with separate namespace, origin, authentication and connection budgets (issue #500).
+WebSocket\-RPC listen port. When this address and port equal \-\-http.addr and \-\-http.port, HTTP and WebSocket share one listener with separate namespace, origin, authentication and connection budgets.
 .TP
 \fB\-\-ws.api\fR \fI<<a,b,..>>\fR
 APIs offered over WebSocket\-RPC.
@@ -382,7 +397,7 @@ APIs offered over WebSocket\-RPC.
 Allowed origins for WebSocket\-RPC.
 .TP
 \fB\-\-ws.tls.cert\fR \fI<<path>>\fR
-PEM certificate for native TLS on the WebSocket\-RPC listener (issue #542). Requires \-\-ws.tls.key. An invalid certificate or key refuses start; secret material is not logged.
+PEM certificate for native TLS on the WebSocket\-RPC listener. Requires \-\-ws.tls.key. An invalid certificate or key refuses start; secret material is not logged.
 .TP
 \fB\-\-ws.tls.key\fR \fI<<path>>\fR
 PEM private key for \-\-ws.tls.cert.
@@ -400,7 +415,7 @@ HTTP path prefix the WebSocket\-RPC upgrade must use; another path gets 404. Mus
 Negotiate RFC 7692 permessage\-deflate compression on WebSocket\-RPC frames above 1 KiB.
 .TP
 \fB\-\-rpc.jwtsecret\fR \fI<<path>>\fR
-JWT secret file (32 bytes hex): HTTP and WebSocket RPC then require an HS256 bearer token. IPC is not affected.
+JWT secret file (32 bytes hex): HTTP and WebSocket RPC then require an HS256 bearer token. IPC is not affected. On Unix the file must be mode 0600 or 0400; a group\- or world\-readable or writable file is refused (run chmod 600 on it).
 .TP
 \fB\-\-rpc.historical\fR \fI<<url>>\fR
 Archive JSON\-RPC endpoint (https, or http on a loopback host) for reads below this node\*(Aqs history or state floor: block, transaction, receipt, log, state and trace reads that the node refuses as missing history are forwarded, and the answer is passed through. Writes and admin calls are never forwarded. At most 8 at a time, 10 s timeout.
@@ -424,7 +439,13 @@ Authenticated RPC listen port: HTTP and WebSocket on the one port, both behind t
 Allowed virtual hosts for authenticated RPC.
 .TP
 \fB\-\-authrpc.jwtsecret\fR \fI<<path>>\fR
-Path of the JWT secret file for authenticated RPC.
+Path of the JWT secret file for authenticated RPC. On Unix the file must be mode 0600 or 0400; a group\- or world\-readable or writable file is refused (run chmod 600 on it). When the node creates a missing authrpc secret, it writes mode 0600.
+.TP
+\fB\-\-authrpc.ipc\fR
+Also serve the Engine API (engine_*, eth_*) on a Unix socket. No JWT: access is the socket file mode 0600, as reth \-\-auth\-ipc, so the consensus client must run as the node\*(Aqs user (or root); do not widen the socket mode. Ethereum networks only (\-\-chain). Off by default.
+.TP
+\fB\-\-authrpc.ipcpath\fR \fI<<path>>\fR
+Engine API IPC socket path. Refused when equal to the regular IPC path. Its directory must be writable only by the node\*(Aqs user: in a shared writable directory another user could replace the socket (the node warns at start).
 .TP
 \fB\-\-ipcdisable\fR
 Disable the IPC server.
@@ -433,13 +454,16 @@ Disable the IPC server.
 IPC socket path.
 .TP
 \fB\-\-ipc.api\fR \fI<<a,b,..>>\fR
-APIs offered over IPC; replaces the default list (#2578). An unknown namespace is a startup error.
+APIs offered over IPC; replaces the default list. An unknown namespace is a startup error.
 .TP
 \fB\-\-pidfile\fR \fI<<path>>\fR
 Write the process id to this file at start and remove it on a clean stop. A leftover file after a crash is left for diagnosis. Refuses a symbolic link or a file owned by a still\-running process.
 .TP
 \fB\-\-mine\fR
 Enable block production (deprecated spelling kept for XDC tooling).
+.TP
+\fB\-\-mine.shadow\fR
+Shadow signing, on any network including XDC mainnet: build and sign each turn\*(Aqs block and vote with the configured key, but never import, broadcast or write them to the real safety record (a separate record lives in <datadir>/xone/safety\-shadow). Counts of on\-time builds, header validity and transaction overlap with the canonical block are exported as xone_mine_shadow_total{event}. Needs \-\-keystore and \-\-password or \-\-signer.remote. Refused together with \-\-mine.
 .TP
 \fB\-\-miner.etherbase\fR \fI<<string>>\fR
 Address that receives block rewards.
@@ -448,13 +472,13 @@ Address that receives block rewards.
 Accounts to unlock, comma\-separated.
 .TP
 \fB\-\-password\fR \fI<<path>>\fR
-File with the account password; the password is never a flag.
+File with the account password (mode 0600); the password is never a flag. Read only with \-\-mine; without it the node warns that the file is unused.
 .TP
 \fB\-\-keystore\fR \fI<<path>>\fR
-Keystore file of the validator key. Block production (\-\-mine) needs it with \-\-password, and is refused on chain id 50 in this build.
+Keystore file of the validator key. Block production (\-\-mine) needs it with \-\-password, and is refused on chain id 50 in this build (\-\-mine.shadow is allowed). Without \-\-mine the key is not loaded and the node warns.
 .TP
 \fB\-\-signer.remote\fR \fI<<string>>\fR
-URL of a remote signer (#1165, #1166). \-\-mine uses this instead of \-\-keystore and \-\-password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non\-loopback URLs must be https:// unless \-\-signer.allow\-http is set. A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.
+URL of a remote signer. \-\-mine uses this instead of \-\-keystore and \-\-password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non\-loopback URLs must be https:// unless \-\-signer.allow\-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.
 .TP
 \fB\-\-signer.address\fR \fI<<string>>\fR
 Validator address the remote signer must hold. Required with \-\-signer.remote. The signature is recovered and must match this address.
@@ -466,10 +490,10 @@ Remote\-signer request deadline in milliseconds (default 2000).
 Extra remote\-signer attempts after the first, used only for a connect failure or HTTP 429/503 (default 2).
 .TP
 \fB\-\-signer.tls\-ca\fR \fI<<path>>\fR
-PEM file of extra CA certificates trusted for an https:// remote signer (#1166). webpki roots are always loaded; this adds a private CA.
+PEM file of CA certificates trusted for an https:// remote signer. When this flag is set, only this file is trusted (the public webpki roots are not loaded). When it is unset, the public roots are used.
 .TP
 \fB\-\-signer.tls\-cert\fR \fI<<path>>\fR
-PEM file of the client certificate presented to the remote signer (mutual TLS, #1166). Requires \-\-signer.tls\-key.
+PEM file of the client certificate presented to the remote signer (mutual TLS). Requires \-\-signer.tls\-key.
 .TP
 \fB\-\-signer.tls\-key\fR \fI<<path>>\fR
 PEM file of the client key for \-\-signer.tls\-cert. Use an unencrypted key with file mode 0600. Encrypted PKCS#8 is refused in this build.
@@ -478,7 +502,7 @@ PEM file of the client key for \-\-signer.tls\-cert. Use an unencrypted key with
 File whose first line is the password for \-\-signer.tls\-key. The password is never a flag, a config value, or a log line.
 .TP
 \fB\-\-signer.allow\-http\fR
-Development\-only: allow a plaintext http:// remote signer on a non\-loopback host. Signing requests then travel unencrypted. Loopback http:// is already allowed.
+Development\-only: allow a plaintext http:// remote signer on a non\-loopback host. Signing requests then travel unencrypted. Loopback http:// is already allowed and does not need this flag. Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).
 .TP
 \fB\-\-miner.quietwindow\fR \fI<<n>>\fR
 ADR\-010 signer quiet window in seconds (`ChainSpec::quiet_window`: 120 on mainnet, Apothem and net2040, 20 on the devnets). Only a larger value is accepted.
@@ -490,10 +514,10 @@ ADR\-010 planned key handover: the first signing wait in seconds, below the quie
 Gas ceiling of the producer (geth Config.GasCeil). On a chain with the DynamicGasLimitBlock row: below the row the block gas limit is this value itself; from the row it steps toward it by at most parent/1024 \- 1 a block. On a chain without the row (mainnet) the flag is not read: the 420000000 plateau rule sets the limit. The range 5000 to 420000000 is an xone check; geth accepts any value.
 .TP
 \fB\-\-miner.gasfloor\fR \fI<<n>>\fR
-Gas\-floor target of the producer (#1186). On a chain with the DynamicGasLimitBlock row: from the row the block gas limit steps toward this value by at most parent/1024 \- 1 a block; below the row the ceiling is still the limit. Must not exceed \-\-miner.gaslimit (default 60000000). On a chain without the row (mainnet) the flag is not read. The range 5000 to 420000000 is an xone check.
+Gas\-floor target of the producer. On a chain with the DynamicGasLimitBlock row: from the row the block gas limit steps toward this value by at most parent/1024 \- 1 a block; below the row the ceiling is still the limit. Must not exceed \-\-miner.gaslimit (default 60000000). On a chain without the row (mainnet) the flag is not read. The range 5000 to 420000000 is an xone check.
 .TP
 \fB\-\-builder.extradata\fR \fI<<string>>\fR
-extraData of the Engine API payloads this node builds for a consensus client (Ethereum rules, #1494), at most 32 bytes. geth \-\-miner.extradata. Pass an empty value for empty extraData (#2643).
+extraData of the Engine API payloads this node builds for a consensus client (Ethereum rules), at most 32 bytes. geth \-\-miner.extradata. Pass an empty value for empty extraData.
 .TP
 \fB\-\-ethstats\fR \fI<<string>>\fR
 Stats server as name:secret@host:port.
@@ -508,7 +532,7 @@ Log level: 0 silent, 1 error, 2 warn, 3 info, 4 debug, 5 detail.
 Log line format. json writes one object per line (t, lvl, target, msg, then the fields); the byte budgets and redaction are the same as text.
 .TP
 \fB\-\-log.file\fR \fI<<string>>\fR
-Write logs to this file instead of stdout. The file is rotated by size, kept with 0600 permissions, and may be gzipped when \-\-log.file.compress is set (#1206).
+Write logs to this file instead of stdout. The file is rotated by size, kept with 0600 permissions, and may be gzipped when \-\-log.file.compress is set.
 .TP
 \fB\-\-log.file.max\-size\fR \fI<<bytes>>\fR
 Rotate the log file when it exceeds this size (bytes, or KB/MB/GB/TB).
@@ -518,6 +542,12 @@ Number of log files to keep, including the current file.
 .TP
 \fB\-\-log.file.compress\fR
 Gzip retired log files as <path>.N.gz.
+.TP
+\fB\-\-log.journald\fR
+Also write log records to the systemd journal, with their level and fields. Without a journal socket the node warns once and keeps its other sinks.
+.TP
+\fB\-\-log.journald.filter\fR \fI<<string>>\fR
+Records sent to the journal: a level, then target=level entries. Only with \-\-log.journald.
 .TP
 \fB\-\-log.stdout.verbosity\fR \fI<<n>>\fR
 With \-\-log.file, also log to stdout at this level (0 off); \-\-verbosity and \-\-log.vmodule then filter the file only.
@@ -574,7 +604,7 @@ XDC net2040 end\-to\-end devnet profile (chain 2040).
 Built\-in XDC network by name: mainnet, apothem, devnet or net2040; same as the profile flags. `\-\-network mainnet` is XDC chain 50, not Ethereum.
 .TP
 \fB\-\-chain\fR \fI<<string>>\fR
-Built\-in Ethereum network: mainnet, sepolia or hoodi. Distinct from \-\-network (XDC). A consensus client drives the node over the Engine API. Mutually exclusive with XDC profile flags.
+Built\-in Ethereum network: mainnet, sepolia or hoodi; or ephemery, which also needs \-\-override.genesis <file> with the released Ephemery genesis.json of the current iteration (refused when expired or from another iteration) and \-\-bootnodes from the release; wipe the datadir at each reset. Distinct from \-\-network (XDC). A consensus client drives the node over the Engine API. Mutually exclusive with XDC profile flags.
 .TP
 \fB\-\-config\fR \fI<<path>>\fR
 TOML config file; flags override it. Not a config key.
@@ -591,6 +621,9 @@ Metrics listen port.
 \fB\-\-metrics.compat\fR \fI<<string>>\fR
 Also serve the metric names other clients\*(Aq dashboards read, from the same values: geth (chain_head_block, chain_head_header, chain_head_receipt, p2p_peers, txpool_pending, txpool_queued) and besu (ethereum_blockchain_height, ethereum_peer_count). Off by default.
 .TP
+\fB\-\-metrics.categories\fR \fI<<string>>\fR
+Serve only these metric categories: chain, sync, p2p, txpool, rpc, db, system. An unknown name is refused at start. Default all.
+.TP
 \fB\-\-metrics.readyz.maxheadage\fR \fI<<n>>\fR
 Seconds after which /readyz reports stale_head. Default 180, above one XDPoS v2 timeoutPeriod (60 s) plus minePeriod, so one timeout round does not mark every node not ready.
 .TP
@@ -598,19 +631,19 @@ Seconds after which /readyz reports stale_head. Default 180, above one XDPoS v2 
 Developer chain: chain id 1337 with one validator whose key is made in memory at start and never written, sealing alone, and a funded developer account (the public test key of the test\-junk mnemonic, printed at start). Implies \-\-mine, \-\-http and \-\-nodiscover; the datadir is a new temp dir unless \-\-datadir names an empty one. Refused with a network flag, \-\-networkid, \-\-override.genesis, \-\-chainspec, \-\-keystore or \-\-password. V1 until block 2700, then V2. \-\-dev.fork pins a remote block for RPC reads and eth_call.
 .TP
 \fB\-\-dev.fork\fR \fI<<string>>\fR
-JSON\-RPC URL of a node whose state is forked into this isolated \-\-dev chain at \-\-dev.fork\-block (#735). The pin is written to <datadir>/dev/fork.json and reused on restart so latest does not move. Only read methods are sent to the source; transactions stay on the local node. Refused without \-\-dev. Credentials in the URL are refused.
+JSON\-RPC URL of a node whose state is forked into this isolated \-\-dev chain at \-\-dev.fork\-block. The pin is written to <datadir>/dev/fork.json and reused on restart so latest does not move. Only read methods are sent to the source; transactions stay on the local node. Refused without \-\-dev. Credentials in the URL are refused.
 .TP
 \fB\-\-dev.fork\-block\fR \fI<latest|<number>>\fR
 Remote block pinned by \-\-dev.fork: latest (default), finalized, earliest, or a quantity. Resolved once and stored; a later start with latest keeps the same block.
 .TP
 \fB\-\-dev.fork\-tx\fR \fI<<hash>>\fR
-Fork at a transaction (#2602): pin the parent of its block, then at start run the block\*(Aqs earlier transactions on the pinned state with the source chain\*(Aqs XDC (or Ethereum) rules and the block\*(Aqs own environment. Each receipt (status, gas, logs) is compared with the source; the first difference stops the start. RPC reads and eth_call then see the state just before the transaction. Block\-end rewards and withdrawals are not applied. Conflicts with \-\-dev.fork\-block; stored in dev/fork.json.
+Fork at a transaction: pin the parent of its block, then at start run the block\*(Aqs earlier transactions on the pinned state with the source chain\*(Aqs XDC (or Ethereum) rules and the block\*(Aqs own environment. Each receipt (status, gas, logs) is compared with the source; the first difference stops the start. RPC reads and eth_call then see the state just before the transaction. Block\-end rewards and withdrawals are not applied. Conflicts with \-\-dev.fork\-block; stored in dev/fork.json.
 .TP
 \fB\-\-dev.fork\-tx\-after\fR
 With \-\-dev.fork\-tx, also run the transaction itself: the state is the one just after it.
 .TP
 \fB\-\-dev.fork\-cache\fR \fI<off|<dir>>\fR
-Proven\-read cache of \-\-dev.fork (#2601): <dir>/fork/<chain id>/<block hash>.json keeps the account, slot and code values already proven at the pin, so a restart or another dev datadir on the same pin sends no proof request for them. Bounded to 256 MiB; a file for another pin is ignored. Unset uses $XDG_CACHE_HOME/xone (else ~/.cache/xone); off keeps reads in memory only.
+Proven\-read cache of \-\-dev.fork: <dir>/fork/<chain id>/<block hash>.json keeps the account, slot and code values already proven at the pin, so a restart or another dev datadir on the same pin sends no proof request for them. Bounded to 256 MiB; a file for another pin is ignored. Unset uses $XDG_CACHE_HOME/xone (else ~/.cache/xone); off keeps reads in memory only.
 .TP
 \fB\-\-dev.period\fR \fI<<n>>\fR
 Seconds between blocks of the \-\-dev chain (1 to 60).
@@ -640,7 +673,7 @@ EVM rules of the \-\-dev chain, active from the first block (Prague and Osaka: b
 Wei per \-\-dev funded account, decimal or 0x hex. Refused without \-\-dev.
 .TP
 \fB\-\-dev.explorer\fR
-Serve a loopback block explorer UI alongside a \-\-dev node (issue #750). A local transfer is shown with its receipt and logs. Restarting the explorer does not reset the chain. Unsupported Otterscan indexing methods are listed at /capabilities. Refused without \-\-dev.
+Serve a loopback block explorer UI alongside a \-\-dev node. A local transfer is shown with its receipt and logs. Restarting the explorer does not reset the chain. Unsupported Otterscan indexing methods are listed at /capabilities. Refused without \-\-dev.
 .TP
 \fB\-\-dev.explorer.addr\fR \fI<<string>>\fR
 Explorer listen address. Loopback by default. Refused without \-\-dev.
@@ -685,7 +718,7 @@ InfluxDB v2 organization.
 InfluxDB v2 bucket.
 .TP
 \fB\-\-kafka.brokers\fR \fI<<string>>\fR
-Comma\-separated Kafka host:port list for the chain\-data exporter (issue #232). Off when empty. Credentials and URL userinfo are refused. Import never waits on the broker.
+Comma\-separated Kafka host:port list for the chain\-data exporter. Off when empty. Credentials and URL userinfo are refused. Import never waits on the broker.
 .TP
 \fB\-\-kafka.topic\fR \fI<<string>>\fR
 Kafka topic the chain\-data exporter writes records to.
@@ -697,7 +730,7 @@ File recording the last acknowledged Kafka export key so a restart is at\-least\
 Record every dispatched RPC request (method, params, transport, time) as JSONL in this directory, rotated at 64 MiB x 4 files. Never records headers, admin_*, personal_*, perm_* or signing calls. Off when empty.
 .TP
 \fB\-\-pprof\fR
-Profiling listener (issue #174): GET /debug/pprof/profile?seconds=N (1 to 300, default 30) samples every thread at 100 Hz and answers profile.proto for `go tool pprof`; one profile at a time. GET /debug/pprof/heap?seconds=N answers the in\-use heap as profile.proto (jemalloc, #2592); the first request turns allocation sampling on and waits N s. Loopback by default; do not expose it. Requires a build with `\-\-features profiling`; the default release binary refuses \-\-pprof.
+Profiling listener: GET /debug/pprof/profile?seconds=N (1 to 300, default 30) samples every thread at 100 Hz and answers profile.proto for `go tool pprof`; one profile at a time. GET /debug/pprof/heap?seconds=N answers the in\-use heap as profile.proto (jemalloc); the first request turns allocation sampling on and waits N s. Loopback by default; do not expose it. Requires a build with `\-\-features profiling`; the default release binary refuses \-\-pprof.
 .TP
 \fB\-\-pprof.addr\fR \fI<<string>>\fR
 Profiling listen address.
@@ -706,19 +739,34 @@ Profiling listen address.
 Profiling listen port.
 .TP
 \fB\-\-pprof.push.url\fR \fI<<string>>\fR
-Continuous profiling (#2592): push a CPU profile of every \-\-pprof.push.interval, and the heap profile once heap sampling is on, to this Pyroscope\-compatible server (POST <url>/ingest, format pprof, name xone{network,role,version}). The Authorization header value comes only from the XONE_PPROF_PUSH_AUTH environment variable. Requires a build with `\-\-features profiling`.
+Continuous profiling: push a CPU profile of every \-\-pprof.push.interval, and the heap profile once heap sampling is on, to this Pyroscope\-compatible server (POST <url>/ingest, format pprof, name xone{network,role,version}). The Authorization header value comes only from the XONE_PPROF_PUSH_AUTH environment variable. Requires a build with `\-\-features profiling`.
 .TP
 \fB\-\-pprof.push.interval\fR \fI<<n>>\fR
 Seconds per pushed profile, 10 to 3600.
 .TP
 \fB\-\-mcp\fR
-Read\-only MCP diagnosis interface on loopback (issue #539): tools can inspect head, blocks, balances (full wide precision), receipts, peers and sync, and cannot submit transactions or access signing keys. Off by default.
+Read\-only MCP diagnosis interface on loopback: tools can inspect head, blocks, balances (full wide precision), receipts, peers and sync, and cannot submit transactions or access signing keys. Off by default.
 .TP
 \fB\-\-mcp.addr\fR \fI<<string>>\fR
 MCP listen address. Loopback by default; do not expose it.
 .TP
 \fB\-\-mcp.port\fR \fI<<n>>\fR
 MCP listen port.
+.TP
+\fB\-\-ui\fR
+Experimental. Serve a read\-only node web page (head, peers, tx pool, gas, sync) on a separate listener. It forwards only an allowlist of read\-only JSON\-RPC methods to the node\*(Aqs own HTTP RPC, so \-\-http must be on. It also shows a tail of the last 2000 log lines, kept in memory (none are kept without \-\-ui); known secret shapes are masked on a best\-effort basis, so do not rely on it to hide every secret. It answers only requests whose Host header is a loopback name or address (see \-\-ui.vhosts). Off by default.
+.TP
+\fB\-\-ui.addr\fR \fI<<string>>\fR
+Node web page listen address. A non\-loopback address is refused unless \-\-ui.allow\-remote is set.
+.TP
+\fB\-\-ui.port\fR \fI<<n>>\fR
+Node web page listen port.
+.TP
+\fB\-\-ui.allow\-remote\fR
+Allow \-\-ui.addr to be a non\-loopback address. The page has no login: any host that reaches it can read node status, the peer list (peer addresses and node ids) and the log tail. With it the page also answers a Host header that is an IP address or a name in \-\-ui.vhosts.
+.TP
+\fB\-\-ui.vhosts\fR \fI<<a,b,..>>\fR
+Host names the node web page answers to besides loopback; needs \-\-ui.allow\-remote. A request with any other Host header, or a /rpc or /ui/api request with an Origin header from another host, gets a 403.
 .TP
 \fB\-\-rpc.gascap\fR \fI<<n>>\fR
 Gas cap of eth_call and eth_estimateGas (0 = no cap). Config: [limits] rpc_gas_cap.
@@ -755,6 +803,9 @@ In\-flight caps for RPC classes C1, C2 and C3. Config: [limits] rpc_class_concur
 .TP
 \fB\-\-rpc.allow\-unprotected\-txs\fR
 Accept legacy transactions signed without a chain ID (no EIP\-155 replay protection) via eth_sendRawTransaction. Config: [limits] rpc_allow_unprotected_txs.
+.TP
+\fB\-\-rpc.xdc\-prefix\fR
+Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config: [limits] rpc_xdc_prefix.
 .TP
 \fB\-\-rpc.slow\fR \fI<<duration>>\fR
 Log each RPC request that runs at least this long (WARN, target xone_rpc::slow) with method, transport, class, milliseconds and outcome; parameters are never logged. 0 is off. Config: [limits] rpc_slow_ms.
@@ -801,11 +852,20 @@ Named senders (oracle feeders, bridges, own services), comma\-separated: their t
 \fB\-\-txpool.nolocals\fR
 No local senders, no tracking of local RPC submissions and no journal. Config: [txpool] nolocals.
 .TP
+\fB\-\-txpool.censor.detect\fR
+Report a pool transaction of a watched address that blocks with room for it leave out: a warning in the log and xone_txpool_censorship_suspected_total. Read\-only; the pool and blocks are not changed. Config: [txpool] censor_detect.
+.TP
+\fB\-\-txpool.censor.addresses\fR \fI<<addr,...>>\fR
+The watched addresses, comma\-separated: a pool transaction from or to one of them is tracked. Needs \-\-txpool.censor.detect. Config: [txpool] censor_addresses.
+.TP
+\fB\-\-txpool.censor.blocks\fR \fI<<n>>\fR
+Blocks with room for the transaction that may leave a watched transaction out before it is reported. A full block is not counted. At least 1. Config: [txpool] censor_blocks.
+.TP
 \fB\-\-txpool.journal\fR \fI<<file>>\fR
 Journal of transactions submitted through the local RPC, in the chain directory; they are added again at start and offered again on each new head until their nonce is spent. Empty: no journal. Config: [txpool] journal.
 .TP
 \fB\-\-blobpool.datacap\fR \fI<<size>>\fR
-Ethereum\-rules networks: sidecar bytes the pool may hold for blob transactions (kept on disk in <datadir>/xone/blobpool and added back after a restart, #1500). A new blob transaction that would go over it is refused, unless it replaces one of the same sender and nonce. Bytes, or a size with a 1024\-based K, M, G or T suffix. 0: no cap.
+Ethereum\-rules networks: sidecar bytes the pool may hold for blob transactions (kept on disk in <datadir>/xone/blobpool and added back after a restart). A new blob transaction that would go over it is refused, unless it replaces one of the same sender and nonce. Bytes, or a size with a 1024\-based K, M, G or T suffix. 0: no cap.
 .TP
 \fB\-\-blobpool.maxperaccount\fR \fI<<n>>\fR
 Ethereum\-rules networks: blob transactions one sender may hold in the pool; a further one is refused (a replacement of the same nonce is not). 0: no limit.
@@ -839,16 +899,16 @@ xone\-version(1)
 Print the version stamp and exit.
 .TP
 xone\-setup(1)
-Guided first\-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables \-\-mine, so mainnet Gate D stays in force. \-\-plain and NO_COLOR emit no cursor controls (#616).
+Guided first\-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables \-\-mine, so mainnet Gate D stays in force. \-\-plain and NO_COLOR emit no cursor controls.
 .TP
 xone\-profile(1)
-Portable setup profiles without secrets or host paths (#638).
+Portable setup profiles without secrets or host paths.
 .TP
 xone\-dumpconfig(1)
 Print the effective config as TOML.
 .TP
 xone\-config\-diff(1)
-Preview a config edit before saving it (#636): validates \-\-to, lists each changed setting with its old and new value (secrets redacted) and what applying it takes. Equivalent TOML is no change. With \-\-save a valid \-\-to replaces \-\-from atomically; an invalid one changes nothing (exit 2).
+Preview a config edit before saving it: validates \-\-to, lists each changed setting with its old and new value (secrets redacted) and what applying it takes. Equivalent TOML is no change. With \-\-save a valid \-\-to replaces \-\-from atomically; an invalid one changes nothing (exit 2).
 .TP
 xone\-license(1)
 Print the project licence, or with \-\-notices the dependencies of this build\*(Aqs lockfile; offline.
@@ -896,7 +956,7 @@ xone\-export\-erae(1)
 Write blocks of the datadir of an Ethereum network (\-\-chain) as EraE noproofs files (.ere), one per 8192 blocks, into a directory, including post\-merge history. Also writes checksums_sha256.txt.
 .TP
 xone\-snapshot(1)
-Export, export\-genesis, import, verify, publish, serve, or compare checkpoint providers for an anchored snapshot (issues #38, #712, #1199, #1201 and #1203).
+Export, export\-genesis, import, verify, publish, serve, manifest, fetch, or compare checkpoint providers for an anchored snapshot.
 .TP
 xone\-account(1)
 Manage keystore accounts: new, import, list, roles, export, verify\-export, delete, update, safety\-export, safety\-import.
@@ -908,43 +968,43 @@ xone\-evm(1)
 EVM tools on the xOneRS executor.
 .TP
 xone\-p2p(1)
-devp2p tools: node keys, enode URLs and a discovery\-only bootnode (issue #178).
+devp2p tools: node keys, enode URLs and a discovery\-only bootnode.
 .TP
 xone\-network(1)
-Private XDPoS network tools (issue #223).
+Private XDPoS network tools.
 .TP
 xone\-sync\-status(1)
-Show a running node\*(Aqs sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing (#659).
+Show a running node\*(Aqs sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing.
 .TP
 xone\-verify(1)
-Verify chain blocks without holding the state (#2613).
+Verify chain blocks without holding the state.
 .TP
 xone\-invariants(1)
-Check the rules of the XDC system contracts (0x88 validator, 0x89 block signer, 0x90 randomize) at one block through view calls over a node\*(Aqs RPC; each rule has an ID and its contract source and is reported pass or fail with the values read. Exit 1 when one fails, 2 when the node cannot be read (#2595).
+Check the rules of the XDC system contracts (0x88 validator, 0x89 block signer, 0x90 randomize) at one block through view calls over a node\*(Aqs RPC; each rule has an ID and its contract source and is reported pass or fail with the values read. Exit 1 when one fails, 2 when the node cannot be read.
 .TP
 xone\-wallet\-info(1)
-Print the wallet_addEthereumChain (EIP\-3085) descriptor of a running node after checking over its RPC that it serves the intended chain; a mismatch exports nothing (exit 2). Credentials, query and fragment never enter the exported URL (#720).
+Print the wallet_addEthereumChain (EIP\-3085) descriptor of a running node after checking over its RPC that it serves the intended chain; a mismatch exports nothing (exit 2). Credentials, query and fragment never enter the exported URL.
 .TP
 xone\-rpc(1)
 Tools for an RPC endpoint.
 .TP
 xone\-attach(1)
-Connect a line REPL to a running node over IPC (default <datadir>/xone.ipc) or \-\-rpc, mapping geth\-console calls such as eth.blockNumber and XDPoS.getMasternodes() to JSON\-RPC. No JavaScript engine: method calls and literals only. \-\-exec runs one command and exits 1 on an RPC error (#180).
+Connect a line REPL to a running node over IPC (default <datadir>/xone.ipc) or \-\-rpc, mapping geth\-console calls such as eth.blockNumber and XDPoS.getMasternodes() to JSON\-RPC. No JavaScript engine: method calls and literals only. \-\-exec runs one command and exits 1 on an RPC error.
 .TP
 xone\-rpcdaemon(1)
-Run a read\-only JSON\-RPC worker in a separate process against the node\*(Aqs authenticated pinned state service (#540). Killing this process does not stop the node. Remote access requires \-\-rpc.state\-token (or <datadir>/rpc\-state.token). Stale view IDs after a reorg are refused.
+Run a read\-only JSON\-RPC worker in a separate process against the node\*(Aqs authenticated pinned state service. Killing this process does not stop the node. Remote access requires \-\-rpc.state\-token (or <datadir>/rpc\-state.token). Stale view IDs after a reorg are refused.
 .TP
 xone\-upgrade(1)
-Stage a signed upgrade binary, switch at a halt height, or roll back (#2313).
+Stage a signed upgrade binary, switch at a halt height, or roll back.
 .TP
 xone\-signer(1)
-Switch or clear a running node\*(Aqs validator signing identity over local IPC without a restart (#2300).
+Switch or clear a running node\*(Aqs validator signing identity over local IPC without a restart.
 .TP
 xone\-exit(1)
-Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch (#2304).
+Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch.
 .TP
 xone\-wait\-ready(1)
-Wait for a running node to be ready (RPC up, right network, not syncing) with a deadline; exit 0 ready, 1 timeout, 2 wrong network (issue #620).
+Wait for a running node to be ready (RPC up, right network, not syncing) with a deadline; exit 0 ready, 1 timeout, 2 wrong network.
 .TP
 xone\-dumpgenesis(1)
 Print the genesis JSON of a built\-in network (geth dumpgenesis).

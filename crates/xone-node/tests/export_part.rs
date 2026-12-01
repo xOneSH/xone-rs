@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! A snapshot export that fails leaves no `<out>.part` behind (the streamed export of #1246 may have written
+//! A snapshot export that fails leaves no `<out>.part` behind (the streamed export from disk-backed state may have written
 //! chunks before it found what is missing).
 
 mod common;

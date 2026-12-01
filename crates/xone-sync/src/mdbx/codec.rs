@@ -38,9 +38,9 @@ pub fn body_rlp(b: &Body) -> Vec<u8> {
     })
 }
 
-/// Storage envelope for compact receipts (#332): magic so an old binary refuses the
+/// Storage envelope for compact receipts: magic so an old binary refuses the
 /// payload instead of decoding it as a consensus RLP list. The frame is still an
-/// XSEG payload; this version is independent of XSEG v2 compression (#194).
+/// XSEG payload; this version is independent of XSEG v2 compression.
 const RECEIPT_MAGIC: &[u8; 4] = b"XRCT";
 const RECEIPT_VERSION: u8 = 1;
 
@@ -341,7 +341,7 @@ pub fn dec_diff(b: &[u8]) -> Option<StateDiff> {
     }
 }
 
-/// Version tag of [`T::TxStateHist`] values (#547).
+/// Version tag of [`T::TxStateHist`] values.
 const TX_STATE_MAGIC: &[u8] = b"TXH1";
 
 /// Encodes one incremental `StateDiff` per transaction of a block.
@@ -594,7 +594,7 @@ mod tests {
         }
     }
 
-    /// Pinned encodings of every public stored codec (#590). A change of bytes fails this test.
+    /// Pinned encodings of every public stored codec. A change of bytes fails this test.
     #[test]
     fn stored_encodings_match_the_pinned_vectors() {
         let block = Block::new(fixture_header(), fixture_body());
@@ -672,7 +672,7 @@ mod tests {
         }
     }
 
-    /// Persisted-format robustness (#850): structured valid records round-trip, and a cut, a changed
+    /// Persisted-format robustness: structured valid records round-trip, and a cut, a changed
     /// byte, trailing bytes or a forged length either fail or give a value that re-encodes to the
     /// same bytes. Nothing panics, and a forged count cannot allocate more than the input holds
     /// (the decoders read item by item and stop at the first short read).

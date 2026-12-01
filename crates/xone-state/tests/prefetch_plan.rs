@@ -1,4 +1,4 @@
-//! The prefetch plan of a root update (#862, #2359).
+//! The prefetch plan of a root update.
 
 use alloy_primitives::{keccak256, B256};
 use xone_state::mpt::{path_keys, plan_prefetch, prefetch_keys};

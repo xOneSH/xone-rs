@@ -440,7 +440,7 @@ impl Source for Extra {
     }
 }
 
-/// #1611: a source that returns more bodies than headers is refused, and the Bodies checkpoint does
+/// a source that returns more bodies than headers is refused, and the Bodies checkpoint does
 /// not pass the Headers checkpoint.
 #[test]
 fn a_source_with_more_bodies_than_headers_is_refused() {

@@ -1,4 +1,4 @@
-//! Local transactions (#2297): geth `--txpool.locals` and `core/txpool/locals/tx_tracker.go`.
+//! Local transactions: geth `--txpool.locals` and `core/txpool/locals/tx_tracker.go`.
 //!
 //! * Local senders ([`Pool::set_locals`]): the operator's own accounts. Their transactions pass
 //!   under the price floor and are never chosen for price eviction or pending truncation. Every
@@ -87,7 +87,7 @@ impl Pool {
         self.protected = self.locals.union(&self.priority).copied().collect();
     }
 
-    /// Sets the priority senders (#2309, `--txpool.priority-senders`), at most
+    /// Sets the priority senders (`--txpool.priority-senders`), at most
     /// [`MAX_LOCAL_SENDERS`]. Their transactions are never chosen for price eviction, and the
     /// producer orders them first after the special transactions. The price floor, every validity
     /// check and the per-sender slot limits stay.

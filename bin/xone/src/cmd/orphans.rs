@@ -1,4 +1,4 @@
-//! `xone db orphans` (issue #516): a read-only report of storage rows without an account and, with
+//! `xone db orphans`: a read-only report of storage rows without an account and, with
 //! `--code`, of bytecode rows the head state does not name.
 
 use std::{
@@ -20,7 +20,7 @@ use super::{db::human, fail};
 const PAGE: usize = 20_000;
 
 /// Storage rows whose account is not in `HashedAccounts`, and with `code` the bytecode rows that no
-/// account of the head state names (issue #516). Read-only and bounded: the storage scan keeps one
+/// account of the head state names. Read-only and bounded: the storage scan keeps one
 /// account prefix and `sample` examples; the code scan holds the set of distinct code hashes the
 /// accounts name. A row reported here may still be wanted by retained history, a side branch or the
 /// anchor of a snapshot: the report removes nothing.
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// #516: orphan storage rows and unreferenced code are counted, nothing is written, and an
+    /// orphan storage rows and unreferenced code are counted, nothing is written, and an
     /// orphan-free store reports zero.
     #[test]
     fn orphans_are_counted_and_nothing_is_written() {

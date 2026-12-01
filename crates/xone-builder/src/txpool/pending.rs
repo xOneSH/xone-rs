@@ -42,7 +42,7 @@ pub enum Reorged {
 }
 
 impl Pool {
-    /// #2333 `--rpc.txforward.local=false`: every admission check of [`Self::add_batch`] that
+    /// `--rpc.txforward.local=false`: every admission check of [`Self::add_batch`] that
     /// does not depend on what the pool would evict (known, basic, denylist, nonce, balance, fee
     /// floor, delegation), without inserting the transaction.
     pub fn check_decoded<S: StateRead>(
@@ -124,7 +124,7 @@ impl Pool {
     }
 
     /// [`Self::add_raw`] for transactions already decoded and sender-recovered with
-    /// [`super::PoolTx::decode`] (#808): the caller does the signature recovery before it takes
+    /// [`super::PoolTx::decode`]: the caller does the signature recovery before it takes
     /// whatever lock guards the pool, so a large gossip batch does not hold it for the recoveries.
     /// One result per input, in order; a decode error is returned as it is.
     pub fn add_decoded<S: StateRead>(
@@ -384,7 +384,7 @@ impl Pool {
     }
 
     /// [`Pool::reset`] for a head above the old head on the same branch, given the accounts every block since the
-    /// last reset changed (#815). Only those senders are read and revalidated; every other sender keeps its cached nonce and its
+    /// last reset changed. Only those senders are read and revalidated; every other sender keeps its cached nonce and its
     /// lists, which an unchanged account cannot alter. Anything the touched set cannot describe is a full reset:
     /// a head that is not above the old one, another gas limit, fork rules, fee tier or TRC21 fee table, or a change of
     /// candidates ([`Pool::set_authority`]). Pool contents equal a full reset in every case (`tests/reset_touched.rs`).

@@ -133,7 +133,7 @@ fn invalid_payloads(st: &dyn StateRead, ex: &Execution) -> Vec<(String, Vec<u8>)
 }
 
 pub const PRUNE_SLACK: u64 = 256;
-/// #2622: index rows and time one inline prune call may spend (reth's pruner limits).
+/// index rows and time one inline prune call may spend (reth's pruner limits).
 const PRUNE_STEP_ROWS: usize = 20_000;
 const PRUNE_STEP_TIME: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -142,7 +142,7 @@ const PRUNE_STEP_TIME: std::time::Duration = std::time::Duration::from_millis(10
 /// `3E + G - 1` (3,149 on every XDC network) below its pivot, and its pivot 64 below the head of the
 /// node that serves it (ADR-005 amendment 2026-11-12, `spec/snap/pivot.md`).
 pub const RETENTION: u64 = 4096;
-/// Blocks of deferred index rows built per step (#2054).
+/// Blocks of deferred index rows built per step.
 const INDEX_PAGE: usize = 2000;
 /// Blocks of an imported run whose senders are recovered ahead of the one executing.
 const SENDERS_AHEAD: usize = 16;
@@ -190,10 +190,10 @@ pub enum CoreError {
     Insert { number: u64, error: InsertError },
     #[error("{0}")]
     Inconsistent(String),
-    /// #2706: the reorg is deeper than the history window (Engine API `-38006`).
+    /// the reorg is deeper than the history window (Engine API `-38006`).
     #[error("{0}")]
     TooDeep(String),
-    /// #2706: a block of the branch is known by header only (SYNCING, not INVALID).
+    /// a block of the branch is known by header only (SYNCING, not INVALID).
     #[error("{0}")]
     Missing(String),
     #[error(
@@ -254,24 +254,24 @@ pub struct Opts {
     pub segment_readers: usize,
     /// The MDBX map geometry of `--db.max-size` and `--db.growth-step`.
     pub geometry: xone_db::mdbx::Geometry,
-    /// `--snapshot.chunk-bytes` (#514).
+    /// `--snapshot.chunk-bytes`.
     pub chunk_bytes: u64,
-    /// `--history.preimages` (#331).
+    /// `--history.preimages`.
     pub preimages: xone_sync::mdbx::Preimages,
-    /// `--db.readahead` (#479).
+    /// `--db.readahead`.
     pub readahead: xone_db::ReadAhead,
-    /// `--history.bodies` (#177); 0 keeps the whole chain.
+    /// `--history.bodies`; 0 keeps the whole chain.
     pub body_history: u64,
-    /// `--history.receipts` (#177); 0 keeps the whole chain.
+    /// `--history.receipts`; 0 keeps the whole chain.
     pub receipt_history: u64,
     /// `--history.pre-merge=drop`: Ethereum networks keep no bodies or receipts below the merge block.
     pub pre_merge_drop: bool,
-    /// `--history.logs` (#177); 0 serves the whole chain.
+    /// `--history.logs`; 0 serves the whole chain.
     pub log_history: u64,
     /// `--history.transactions`: blocks of transaction lookup index kept; 0 keeps all.
     pub tx_history: u64,
     /// An archive catch-up builds its transaction and log index rows in bulk at the end instead of per block
-    /// ([`Core::finish_index`], #2054).
+    /// ([`Core::finish_index`]).
     pub defer_index: bool,
 }
 
@@ -321,23 +321,33 @@ impl StateRead for Dyn<'_> {
     }
 }
 
-/// A block on the history tip whose store rows and publication wait for its commit (#2051).
+/// A block on the history tip whose store rows and publication wait for its commit.
+/// The `Rewards` row: the block hash, then the record JSON.
+pub(crate) fn reward_row(hash: B256, rec: &xone_consensus::reward::Record) -> Vec<u8> {
+    let mut row = hash.to_vec();
+    row.extend(serde_json::to_vec(rec).unwrap_or_default());
+    row
+}
+
 struct Staged {
     number: u64,
     hash: B256,
     codes: BTreeMap<B256, Bytes>,
     switch: Option<super::hist::Switch>,
     gap_row: Option<(u64, Vec<u8>)>,
+    reward: Option<Vec<u8>>,
 }
 
 struct Pending {
     hash: B256,
+    /// The `--store-reward` row of the block: hash, then the record JSON.
+    reward: Option<Vec<u8>>,
     snap: Option<Snapshot>,
     signs: Vec<SignTx>,
     codes: BTreeMap<B256, Bytes>,
     wide: Vec<(Address, Option<WideBalance>)>,
     receipts: Vec<Bytes>,
-    /// The accounts the block changed (#815).
+    /// The accounts the block changed.
     touched: Vec<Address>,
 }
 
@@ -347,14 +357,14 @@ pub struct History {
     /// Phase times of the block being imported (`--debug.logslowblock`), filled by
     /// [`NodeCheck`] and [`NodeExec`].
     phases: Mutex<Phases>,
-    /// Headers of Engine-API payloads stored without setting the head (refs #1463).
+    /// Headers of Engine-API payloads stored without setting the head.
     sides: Mutex<BTreeMap<B256, Header>>,
     /// Execution leftovers of those payloads, used when `forkchoiceUpdated` adopts them.
     engine_pending: Mutex<BTreeMap<B256, Pending>>,
-    /// #2051: the tip's number while its commit is in flight (`u64::MAX`: none). RPC answers below it.
+    /// the tip's number while its commit is in flight (`u64::MAX`: none). RPC answers below it.
     unpublished: std::sync::atomic::AtomicU64,
     /// Raw block access lists of the last executed Amsterdam blocks, so `getPayloadBodiesV2` and
-    /// `debug_getRawBlockAccessList` need no re-execution for recent blocks (#2096).
+    /// `debug_getRawBlockAccessList` need no re-execution for recent blocks.
     bals: Mutex<BalCache>,
 }
 
@@ -413,7 +423,7 @@ impl History {
         self.phases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// #2051: whether block `number` is in the history while its commit is in flight: RPC does not serve it.
+    /// whether block `number` is in the history while its commit is in flight: RPC does not serve it.
     pub fn unpublished(&self, number: u64) -> bool {
         self.unpublished.load(Ordering::Acquire) == number
     }
@@ -425,7 +435,7 @@ impl History {
             .insert(header.hash(), header);
     }
 
-    /// #2712: forgets the side headers numbered `below` or lower.
+    /// forgets the side headers numbered `below` or lower.
     pub fn prune_sides(&self, below: u64) {
         self.sides
             .lock()
@@ -493,7 +503,7 @@ impl BlockExecutor for NodeExec {
     ) -> Result<Execution, ExecError> {
         let fail = |e: String| ExecError::Failed(e);
         let t0 = Instant::now();
-        // #2366: start recovery at once so it overlaps the tip checks and pre-execution work;
+        // start recovery at once so it overlaps the tip checks and pre-execution work;
         // run_block pulls transaction i as soon as its sender is known.
         let homestead = self.spec.homestead.is_active(header.number);
         let mut recovered = {
@@ -507,7 +517,7 @@ impl BlockExecutor for NodeExec {
         let tip = h.tip();
         let pending = self.hist.pending();
         let extends_tip = header.parent_hash == tip.hash && header.number == h.tip_number() + 1;
-        // #247: the previous block may be committing and not yet on the history tip.
+        // the previous block may be committing and not yet on the history tip.
         let extends_pending = pending
             .as_ref()
             .is_some_and(|p| p.hash == header.parent_hash && header.number == h.tip_number() + 2);
@@ -550,7 +560,7 @@ impl BlockExecutor for NodeExec {
         )
         .map_err(|e| fail(e.to_string()))?;
         self.hist.phases().execute = t1.elapsed();
-        // Ethereum-layout blocks have no XDPoS seal to apply to the V1 snapshot (#1350).
+        // Ethereum-layout blocks have no XDPoS seal to apply to the V1 snapshot.
         let v1 = !header.ethereum_layout
             && self
                 .spec
@@ -563,7 +573,7 @@ impl BlockExecutor for NodeExec {
                 s.apply(std::slice::from_ref(header), self.spec.xdpos.epoch)
                     .map_err(|e| fail(e.to_string()))?,
             ),
-            // Keep the last snapshot so the next Ethereum-layout block has a parent snap (#1350).
+            // Keep the last snapshot so the next Ethereum-layout block has a parent snap.
             (false, Some(s)) if header.ethereum_layout => Some(s.clone()),
             _ => None,
         };
@@ -591,8 +601,10 @@ impl BlockExecutor for NodeExec {
         if let Some(raw) = &out.bal {
             self.hist.remember_bal(out.hash, raw.clone());
         }
+        let reward = out.reward.as_ref().map(|r| reward_row(out.hash, r));
         *self.hist.pending() = Some(Pending {
             hash: out.hash,
+            reward,
             snap: next,
             signs: out.signs,
             codes: out.codes,
@@ -625,7 +637,7 @@ impl BlockExecutor for NodeExec {
 pub struct NodeCheck {
     spec: ChainSpec,
     hist: std::sync::Arc<History>,
-    /// Double proposals are kept as evidence (#2606).
+    /// Double proposals are kept as evidence.
     evidence: std::sync::Arc<crate::evidence::Evidence>,
 }
 
@@ -665,7 +677,7 @@ impl HeaderCheck for NodeCheck {
 
 pub type NodeChain = Chain<NodeStore, NodeExec, NodeCheck>;
 
-/// #2716: unlinked payloads the stash keeps (reth: 2 epochs).
+/// unlinked payloads the stash keeps (reth: 2 epochs).
 const ENGINE_UNLINKED_MAX: usize = 64;
 /// Insertion order and the payloads by hash.
 type UnlinkedStash = (VecDeque<B256>, HashMap<B256, (Header, Body)>);
@@ -690,7 +702,7 @@ pub struct Core {
     pub retention: u64,
     /// Blocks the retention floor moves before the store is rewritten ([`PRUNE_SLACK`]; a test sets 0).
     pub prune_slack: u64,
-    /// `--history.bodies` / `--history.receipts` / `--history.logs` (#177); 0 keeps all.
+    /// `--history.bodies` / `--history.receipts` / `--history.logs`; 0 keeps all.
     pub body_history: u64,
     pub receipt_history: u64,
     pub log_history: u64,
@@ -700,14 +712,14 @@ pub struct Core {
     pub pre_merge_floor: u64,
     /// Recovers the senders of bodies as they arrive, ahead of their import.
     pub senders: std::sync::Arc<Senders>,
-    /// `--dev.fork`: pinned remote state for RPC reads and `eth_call` (#735).
+    /// `--dev.fork`: pinned remote state for RPC reads and `eth_call`.
     pub fork: Option<std::sync::Arc<crate::fork::Fork>>,
     /// The state checkpoint being written ([`Self::checkpoint_in_background`]).
     saving: Mutex<Option<std::thread::JoinHandle<Result<(), FileError>>>>,
     /// The subscription hubs of the WebSocket and IPC endpoints: each canonical block and each block
     /// a reorg removes is published to them ([`Self::publish`]).
     pub hubs: Mutex<Vec<std::sync::Arc<Hub>>>,
-    /// Vote and proposal equivocation evidence (#2606), `XDPoS_getEvidence`.
+    /// Vote and proposal equivocation evidence, `XDPoS_getEvidence`.
     pub evidence: std::sync::Arc<crate::evidence::Evidence>,
     /// Blocks this process has imported onto the head ([`Self::import`] returned `Extended`
     /// after the commit, history push and publication). Starts at 0 on every start, never
@@ -715,12 +727,12 @@ pub struct Core {
     /// import, side block or start-up replay: the `xone_blocks_imported_total` counter.
     pub imported: std::sync::atomic::AtomicU64,
     /// Blocks re-executed on start to reach the durable head. Zero when a disk-state node
-    /// reopened an intact head without EVM replay (#509).
+    /// reopened an intact head without EVM replay.
     pub evm_replayed: u64,
     /// The transaction delta of the branch switches ([`Self::adopt`]) the pool has not taken yet
     /// ([`Self::take_branch`]). Several switches before the pool runs are merged into one.
     branch: Mutex<Option<BranchDelta>>,
-    /// #815: the accounts every block imported since the pool last took this changed, so the pool revalidates
+    /// the accounts every block imported since the pool last took this changed, so the pool revalidates
     /// those senders only. `None`: something else moved the head (a side branch, an unwind, a failed import,
     /// the start), and the pool does a full reset.
     touched: Mutex<Option<std::collections::BTreeSet<Address>>>,
@@ -728,41 +740,41 @@ pub struct Core {
     pub slow_block: Option<Duration>,
     /// Blocks the slow-block log wrote (`xone_slow_blocks_total`).
     pub slow_blocks: AtomicU64,
-    /// Engine API outcomes (#1512): `xone_engine_*`.
+    /// Engine API outcomes: `xone_engine_*`.
     pub engine_tallies: crate::observe::metrics::EngineTallies,
-    /// Gas and wall time of imported blocks (#1512): `xone_gas_imported_total`,
+    /// Gas and wall time of imported blocks: `xone_gas_imported_total`,
     /// `xone_block_import_seconds`.
     pub import_tallies: crate::observe::metrics::ImportTallies,
     /// Evidence entries of invalid blocks dropped to stay inside the bounds ([`crate::invalid`]).
     pub invalid_dropped: crate::invalid::Dropped,
-    /// Kafka (or other) chain-data exporter (#232). Off when None. Import never waits on it.
+    /// Kafka (or other) chain-data exporter. Off when None. Import never waits on it.
     pub exporter: Mutex<Option<std::sync::Arc<crate::kafka::Exporter>>>,
-    /// In-process live chain hooks (#187). Import never waits on them.
+    /// In-process live chain hooks. Import never waits on them.
     pub hooks: Mutex<Vec<std::sync::Arc<dyn crate::hooks::LiveHooks>>>,
-    /// #2378 optional Parity `trace_*` store. Off (None) by default.
+    /// Optional Parity `trace_*` store. Off (None) by default.
     pub trace_store: Option<std::sync::Arc<crate::trace_store::TraceStore>>,
-    /// #2663 optional `--ots.index` address-appearance index. Off (None) by default.
+    /// Optional `--ots.index` address-appearance index. Off (None) by default.
     pub ots_index: Option<std::sync::Arc<crate::ots_index::OtsIndex>>,
-    /// In-process extensions (#1520, ADR-012): range notifications, the pruning hold, catch-up.
+    /// In-process extensions (ADR-012): range notifications, the pruning hold, catch-up.
     pub exex: std::sync::Arc<crate::exex::Manager>,
-    /// Last `newFinalizedHeads` number published; `u64::MAX` means none yet (#793).
+    /// Last `newFinalizedHeads` number published; `u64::MAX` means none yet.
     last_finalized: AtomicU64,
-    /// Canonical blocks whose store commit is not durable yet (`GroupCommit`); flushed when it is (#793).
+    /// Canonical blocks whose store commit is not durable yet (`GroupCommit`); flushed when it is.
     pending_persisted: Mutex<Vec<(Header, B256)>>,
     /// V2 blocks stored as a side block at the height of the head ([`Self::take_siblings`]): the producer votes on them.
     siblings: Mutex<Vec<(Header, Body)>>,
     /// Payloads `newPayload` carried whose parent we lack: the backfill starts from their header
-    /// and body instead of asking a peer for a block it may not have (#2448).
+    /// and body instead of asking a peer for a block it may not have.
     engine_unlinked: Mutex<UnlinkedStash>,
     /// Blocks the backfill refused as invalid: (hash, latest valid ancestor, reason). The Engine
     /// API drains them into its invalid tips, so `newPayload` and `forkchoiceUpdated` of the
-    /// block or a descendant answer INVALID (#2448).
+    /// block or a descendant answer INVALID.
     engine_refused: Mutex<Vec<(B256, B256, String)>>,
-    /// Gap-snapshot floor of the last [`Self::held`], by head (#3026).
+    /// Gap-snapshot floor of the last [`Self::held`], by head.
     gap_floor: xone_sync::bootstrap::minimal::GapFloorMemo,
-    /// #2710: serialises `engine_newPayload` (geth `newPayloadLock`).
+    /// serialises `engine_newPayload` (geth `newPayloadLock`).
     engine_new_payload: Mutex<()>,
-    /// Head hash a consensus client asked us to backfill (Engine API, refs #1463).
+    /// Head hash a consensus client asked us to backfill (Engine API).
     engine_sync: Mutex<Option<B256>>,
     /// Number of the block an Engine API backfill executes toward (0: none); `eth_syncing`
     /// reports it as the highest block.
@@ -914,7 +926,7 @@ fn export_block(s: &Stored) -> crate::kafka::BlockExport {
         .map(|r| json!(format!("0x{}", alloy_primitives::hex::encode(r))))
         .collect();
     let mut logs = Vec::new();
-    // `logIndex` is the position of the log in the block, as in the JSON-RPC (#1638)
+    // `logIndex` is the position of the log in the block, as in the JSON-RPC
     let mut index = 0usize;
     let mut undecoded = 0usize;
     for (i, raw) in s.receipts.iter().enumerate() {
@@ -1022,7 +1034,7 @@ fn append_disk_tail(
             body,
             receipts,
         };
-        // #1509: Ethereum rules have no XDPoS V1 signer snapshots to carry forward
+        // Ethereum rules have no XDPoS V1 signer snapshots to carry forward
         let v1 = !spec.ethereum_rules && v2_switch.is_none_or(|sw| n <= sw);
         if v1 {
             let parent = n.checked_sub(1).and_then(|p| inner.snaps.get(&p).cloned());
@@ -1053,7 +1065,7 @@ fn append_disk_tail(
     Ok(())
 }
 
-/// #2709: whether an insert error says the block is invalid. A store, reorg, side-branch or
+/// whether an insert error says the block is invalid. A store, reorg, side-branch or
 /// missing-record error is a fault of this node, not a verdict on the block.
 pub fn is_block_verdict(e: &xone_sync::chain::insert::InsertError) -> bool {
     use xone_sync::chain::insert::InsertError as I;
@@ -1063,12 +1075,12 @@ pub fn is_block_verdict(e: &xone_sync::chain::insert::InsertError) -> bool {
     )
 }
 
-/// #2747: where the history step of a block spends its time (state open and derivation, the
+/// where the history step of a block spends its time (state open and derivation, the
 /// history push, the store rows, the publish), summed over the process; a run of blocks logs its
 /// share.
 static HIST_PARTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-/// #2747: blocks whose history wrote store rows (each such write first waits for the commit).
+/// blocks whose history wrote store rows (each such write first waits for the commit).
 static HIST_ROW_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Runs of at least this many blocks log their history parts.
 const HIST_PARTS_RUN: usize = 8;
@@ -1182,7 +1194,7 @@ impl Core {
         node_store.set_segment_readers(segment_readers);
         node_store.set_defer_index(defer_index);
         // A node that does not sign: a block's code and consensus rows join the group commit instead
-        // of a steady commit each (#1953; on XDC #2747: 15 of 24 catch-up blocks paid a steady commit
+        // of a steady commit each (on XDC after a snap install: 15 of 24 catch-up blocks paid a steady commit
         // of about 50 ms for these rows). A signer has no group commit, so its rows stay steady.
         node_store.set_defer_side_writes(group_commit);
         let stored = node_store
@@ -1262,7 +1274,7 @@ impl Core {
             })
         });
         let window = window_of(&spec);
-        // #2849: the window read and the head reopen are the start's longest steps
+        // the window read and the head reopen are the start's longest steps
         let opened = std::time::Instant::now();
         let header = |n: u64| {
             node_store.canonical_header(n)?.ok_or_else(|| {
@@ -1316,11 +1328,11 @@ impl Core {
                     fork: None,
                     subnet_snaps: Default::default(),
                 };
-                // #2849: each block of the window costs a store read and the sender recovery of
+                // each block of the window costs a store read and the sender recovery of
                 // its transactions and seal; the blocks are read on all cores, then indexed in order
                 let read = |n: u64| -> Result<Stored, CoreError> {
                     let header = header(n)?;
-                    // The sign transactions are the stored bodies' (XOR-INT-34): a checkpoint
+                    // The sign transactions are the stored bodies': a checkpoint
                     // written after a reopen that lacked some carries the gap on. The
                     // checkpoint's own rows serve a block whose records the store no longer holds.
                     let (body, receipts) = store::records(&node_store, l, n)?;
@@ -1379,7 +1391,7 @@ impl Core {
                 );
                 if !anchored || !c.td.is_zero() {
                     // The history starts inside the chain: the checkpoint carries the total
-                    // difficulty (an anchored one since the snap install gives the pivot's, #119).
+                    // difficulty (an anchored one since the snap install gives the pivot's).
                     // A checkpoint of a snapshot file has none: the window's own sum is a lower
                     // bound, and XDPoS peers rank by block number and round, not by difficulty.
                     inner.td = c.td;
@@ -1431,7 +1443,7 @@ impl Core {
             }
             _ => {
                 let signers = if g.ethereum_layout {
-                    // Ethereum genesis extraData is not an XDPoS vanity+seal (#1350).
+                    // Ethereum genesis extraData is not an XDPoS vanity+seal.
                     Vec::new()
                 } else {
                     masternodes_of(&g.extra_data).map_err(|e| CoreError::Genesis(e.to_string()))?
@@ -1504,7 +1516,7 @@ impl Core {
             }
             Ok(())
         };
-        // #509: a disk-state datadir whose tables already sit at the durable head is opened
+        // a disk-state datadir whose tables already sit at the durable head is opened
         // there. History of the tail is rebuilt from the store (headers, bodies, receipts,
         // V1 snapshots, gap rows). The store is not unwound and the EVM is not run.
         let from_head = disk_state
@@ -1623,7 +1635,7 @@ impl Core {
                 "the store at block {start} is not the checkpoint's state"
             )));
         }
-        // #274: the total difficulty of `start` is exact unless an anchored datadir's checkpoint
+        // the total difficulty of `start` is exact unless an anchored datadir's checkpoint
         // has none (a snapshot file carries none); the store's index continues from it.
         if !anchored || ck.as_ref().is_some_and(|c| !c.td.is_zero()) {
             let (td, hash) = {
@@ -1742,7 +1754,7 @@ impl Core {
         Ok(core)
     }
 
-    /// Keeps the block and the error of a refused import for the operator (#588). Never fails.
+    /// Keeps the block and the error of a refused import for the operator. Never fails.
     fn dump_invalid(
         &self,
         number: u64,
@@ -1777,7 +1789,7 @@ impl Core {
     }
 
     /// Re-executes a refused block on the parent's state (the tip is still the parent) and
-    /// serialises prestate, the state diff and the receipts (#588). Empty when that is not possible.
+    /// serialises prestate, the state diff and the receipts. Empty when that is not possible.
     fn invalid_json(&self, header: &Header, body: &Body) -> Vec<(String, Vec<u8>)> {
         let gathered = self.chain.with_store(|s| {
             let st = s.state_at(header.parent_hash).ok()?;
@@ -1785,6 +1797,21 @@ impl Core {
             Some(invalid_payloads(&*st, &ex))
         });
         gathered.unwrap_or_default()
+    }
+
+    /// The header rules of the node (`NodeCheck`) for `header` on `parent`, with nothing stored and no
+    /// double-proposal evidence kept: `--mine.shadow` asks whether the block it built would be accepted.
+    pub fn check_header(&self, header: &Header, parent: &Header, now: u64) -> Result<(), String> {
+        let h = self.hist.read();
+        if parent.hash() != h.tip().hash && !h.is_head_sibling(header) {
+            return Err(format!("unknown ancestor {}", parent.number));
+        }
+        let ctx = h
+            .context(header, parent, h.snaps.get(&parent.number))
+            .map_err(|e| e.to_string())?;
+        HeaderVerifier::new(&self.spec)
+            .verify(header, parent, now, &ctx)
+            .map_err(|e| e.to_string())
     }
 
     /// The side blocks stored since the last call, oldest first.
@@ -1873,6 +1900,7 @@ impl Core {
             t.extend(p.touched.iter().copied());
         }
         let gap_row = gap.as_ref().map(|g| (g.number, gap_row(g)));
+        self.import_tallies.receipts(&p.receipts);
         let switch = self.hist.write().push(
             Stored {
                 hash,
@@ -1897,11 +1925,14 @@ impl Core {
         // What the history keeps of a block beyond its window, in the store's consensus tables. They
         // are written before any checkpoint of this block, so a restart that replays from a checkpoint
         // finds the rows of every block at or below it, and an unwind deletes the rows above its
-        // target with the blocks. New contract code is written into `Bytecodes` here too (#865).
-        if !p.codes.is_empty() || switch.is_some() || gap_row.is_some() {
+        // target with the blocks. New contract code is written into `Bytecodes` here too.
+        if !p.codes.is_empty() || switch.is_some() || gap_row.is_some() || p.reward.is_some() {
             self.chain.with_store_mut(|s| -> Result<(), StoreError> {
                 if !p.codes.is_empty() {
                     s.put_codes(p.codes.iter().map(|(h, c)| (*h, c.clone())))?;
+                }
+                if let Some(row) = &p.reward {
+                    s.put_consensus(T::Rewards, number, row)?;
                 }
                 if let Some(w) = &switch {
                     s.put_consensus(T::ConsensusEpoch, w.number, &switch_row(w))?;
@@ -1919,6 +1950,8 @@ impl Core {
             }
         }
         self.head.send_replace((number, hash));
+        self.import_tallies
+            .head(hash, crate::observe::metrics::unix_ms());
         self.publish(std::slice::from_ref(self.hist.read().tip()), false);
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
@@ -1949,14 +1982,19 @@ impl Core {
         Ok(out)
     }
 
-    /// Import a contiguous run, executing N+1 while N commits (#247). History of each published
+    /// Import a contiguous run, executing N+1 while N commits. History of each published
     /// block is applied after the next hand-off (or a final flush). At most one commit is in flight.
     pub fn import_run(&self, blocks: Vec<(Header, Body)>, now: u64) -> Result<usize, CoreError> {
         let parts0 = hist_parts();
         let rows0 = HIST_ROW_BLOCKS.load(Ordering::Relaxed);
         let mut n = 0usize;
-        let mut stash: Option<(Header, Body, Pending)> = None;
+        // the stashed block and its own import time so far: its execution, then its commit (read
+        // when the flush that waited for it returns) and its history. The next block's execution,
+        // which overlaps the commit, is not counted twice.
+        let mut stash: Option<(Header, Body, Pending, Duration)> = None;
         let mut blocks: std::collections::VecDeque<(Header, Body)> = blocks.into();
+        // a stale commit time from an import outside this run is not this run's first block's
+        let _ = xone_sync::timing::take_last_commit();
         // blocks at the front of `blocks` whose senders are already queued on the workers
         let mut warmed = 0usize;
         while let Some((header, body)) = blocks.pop_front() {
@@ -1970,19 +2008,24 @@ impl Core {
             }
             let block = Block::new(header.clone(), body.clone());
             let (hash, number) = (block.hash(), block.number());
-            // #2051: the previous block goes on the history tip (hidden from RPC), this block executes over
+            // the previous block goes on the history tip (hidden from RPC), this block executes over
             // the head plus its diff while its commit builds rows, then it is flushed and published
             let mut block = Some(block);
-            if let Some((h, b, p)) = if self.chain.overlapping() {
+            if let Some((h, b, p, mut own)) = if self.chain.overlapping() {
                 stash.take()
             } else {
                 None
             } {
                 let prev = h.number;
+                let prev_gas = h.gas_used;
+                let t = Instant::now();
                 let staged = xone_sync::timing::time(xone_sync::timing::Stage::History, || {
                     self.stage_history(h, b, p)
                 })?;
+                own += t.elapsed();
+                let t = Instant::now();
                 let prepared = block.take().map(|blk| self.chain.prepare_open(blk, now));
+                let mut this = t.elapsed();
                 if let Err(e) = self.chain.flush_pipeline() {
                     self.unstage(prev);
                     return Err(CoreError::Insert {
@@ -1990,9 +2033,13 @@ impl Core {
                         error: e.into(),
                     });
                 }
+                own += xone_sync::timing::take_last_commit();
+                let t = Instant::now();
                 xone_sync::timing::time(xone_sync::timing::Stage::History, || {
                     self.publish_history(staged)
                 })?;
+                self.import_tallies.block(prev_gas, own + t.elapsed());
+                let t = Instant::now();
                 let out = prepared
                     .ok_or_else(|| CoreError::Inconsistent("no block".into()))?
                     .and_then(|pr| self.chain.commit_prepared(pr))
@@ -2000,6 +2047,7 @@ impl Core {
                         self.dump_invalid(number, hash, &header, &body, &error);
                         CoreError::Insert { number, error }
                     })?;
+                this += t.elapsed();
                 if out != Outcome::Extended {
                     self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
                         number,
@@ -2011,28 +2059,28 @@ impl Core {
                 let p = self.hist.take_engine_pending(hash).ok_or_else(|| {
                     CoreError::Inconsistent(format!("no execution record for {hash}"))
                 })?;
-                stash = Some((header, body, p));
+                stash = Some((header, body, p, this));
                 n += 1;
                 continue;
             }
             // The header check and `NodeExec` both need the previous block on the history tip, so its
-            // commit and its history must be done before this block starts (#1282 ran this block first:
+            // commit and its history must be done before this block starts (the pipelined commit ran this block first:
             // every run of two or more blocks failed "does not extend the tip" and the import stalled).
-            if let Some((h, b, p)) = stash.take() {
+            if let Some((h, b, p, own)) = stash.take() {
                 let number = h.number;
                 self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
                     number,
                     error: e.into(),
                 })?;
-                xone_sync::timing::time(xone_sync::timing::Stage::History, || {
-                    self.finish_stashed_history(h, b, p)
-                })?;
+                self.finish_timed(h, b, p, own)?;
             }
             let block = block.ok_or_else(|| CoreError::Inconsistent("no block".into()))?;
+            let t = Instant::now();
             let out = self.chain.insert_open(block, now).map_err(|error| {
                 self.dump_invalid(number, hash, &header, &body, &error);
                 CoreError::Insert { number, error }
             })?;
+            let this = t.elapsed();
             if out != Outcome::Extended {
                 self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
                     number,
@@ -2044,20 +2092,18 @@ impl Core {
             let p = self.hist.take_engine_pending(hash).ok_or_else(|| {
                 CoreError::Inconsistent(format!("no execution record for {hash}"))
             })?;
-            stash = Some((header, body, p));
+            stash = Some((header, body, p, this));
             n += 1;
         }
         self.chain.flush_pipeline().map_err(|e| {
-            let number = stash.as_ref().map(|(h, _, _)| h.number).unwrap_or(0);
+            let number = stash.as_ref().map(|(h, _, _, _)| h.number).unwrap_or(0);
             CoreError::Insert {
                 number,
                 error: e.into(),
             }
         })?;
-        if let Some((h, b, p)) = stash {
-            xone_sync::timing::time(xone_sync::timing::Stage::History, || {
-                self.finish_stashed_history(h, b, p)
-            })?;
+        if let Some((h, b, p, own)) = stash {
+            self.finish_timed(h, b, p, own)?;
         }
         if n > 0 {
             self.housekeeping()?;
@@ -2081,6 +2127,26 @@ impl Core {
     }
 
     /// History, head publish and checkpoint of a block whose MDBX commit has already returned.
+    /// [`Self::finish_stashed_history`] of a block of a staged run whose commit was just flushed, and
+    /// its import time into `xone_block_import_seconds`: `own` (its execution) plus its commit plus
+    /// its history.
+    fn finish_timed(
+        &self,
+        header: Header,
+        body: Body,
+        p: Pending,
+        own: Duration,
+    ) -> Result<(), CoreError> {
+        let gas = header.gas_used;
+        let own = own + xone_sync::timing::take_last_commit();
+        let t = Instant::now();
+        xone_sync::timing::time(xone_sync::timing::Stage::History, || {
+            self.finish_stashed_history(header, body, p)
+        })?;
+        self.import_tallies.block(gas, own + t.elapsed());
+        Ok(())
+    }
+
     fn finish_stashed_history(
         &self,
         header: Header,
@@ -2091,7 +2157,7 @@ impl Core {
         self.publish_history(staged)
     }
 
-    /// #2051: takes a staged block back off the history tip: its commit failed.
+    /// takes a staged block back off the history tip: its commit failed.
     fn unstage(&self, number: u64) {
         let _ = self.hist.write().pop_to(number.saturating_sub(1));
         self.hist.unpublished.store(u64::MAX, Ordering::Release);
@@ -2146,6 +2212,7 @@ impl Core {
         hist_part(0, t);
         let t = std::time::Instant::now();
         let gap_row = gap.as_ref().map(|g| (g.number, gap_row(g)));
+        self.import_tallies.receipts(&p.receipts);
         let mut h = self.hist.write();
         self.hist.unpublished.store(number, Ordering::Release);
         let switch = h.push(
@@ -2170,6 +2237,7 @@ impl Core {
             codes: p.codes,
             switch,
             gap_row,
+            reward: p.reward,
         })
     }
 
@@ -2181,14 +2249,18 @@ impl Core {
             codes,
             switch,
             gap_row,
+            reward,
         } = st;
         self.hist.unpublished.store(u64::MAX, Ordering::Release);
         let t = std::time::Instant::now();
-        if !codes.is_empty() || switch.is_some() || gap_row.is_some() {
+        if !codes.is_empty() || switch.is_some() || gap_row.is_some() || reward.is_some() {
             HIST_ROW_BLOCKS.fetch_add(1, Ordering::Relaxed);
             self.chain.with_store_mut(|s| -> Result<(), StoreError> {
                 if !codes.is_empty() {
                     s.put_codes(codes.iter().map(|(h, c)| (*h, c.clone())))?;
+                }
+                if let Some(row) = &reward {
+                    s.put_consensus(T::Rewards, number, row)?;
                 }
                 if let Some(w) = &switch {
                     s.put_consensus(T::ConsensusEpoch, w.number, &switch_row(w))?;
@@ -2208,6 +2280,8 @@ impl Core {
         hist_part(2, t);
         let t = std::time::Instant::now();
         self.head.send_replace((number, hash));
+        self.import_tallies
+            .head(hash, crate::observe::metrics::unix_ms());
         self.publish(std::slice::from_ref(self.hist.read().tip()), false);
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
@@ -2221,7 +2295,7 @@ impl Core {
 
     /// The pruning and freezing that follow a block (or, for a run, its last block): both go up to a
     /// floor, so one call after a run does what a call after each block did, without a store lock, a
-    /// directory listing and possibly a commit per block (GAP-1212: 68 percent of a catch-up import).
+    /// directory listing and possibly a commit per block (68 percent of a catch-up import).
     fn housekeeping(&self) -> Result<(), CoreError> {
         xone_sync::timing::time(xone_sync::timing::Stage::Prune, || {
             self.prune()?;
@@ -2237,7 +2311,7 @@ impl Core {
     /// against a sibling at or below it and reorganises to a block above it whose parent is not the head
     /// (`keepsV2Head`, `writeBlockAndSetHead`, `core/blockchain.go:2419-2442`). If the branch fails to import, our blocks are imported back. Returns (dropped, added).
     /// The safety record is not touched: it lives outside the chain store (ADR-010 section 5).
-    /// Execute and store an Engine API payload without moving the canonical head (refs #1463).
+    /// Execute and store an Engine API payload without moving the canonical head.
     pub fn engine_store_payload(
         &self,
         header: Header,
@@ -2248,7 +2322,7 @@ impl Core {
     }
 
     /// [`Self::engine_store_payload`] for a header whose `tx_root` `engine_newPayload` computed from
-    /// this same body (#2464); every other source keeps the body's tx-root check.
+    /// this same body; every other source keeps the body's tx-root check.
     pub fn engine_store_new_payload(
         &self,
         header: Header,
@@ -2272,15 +2346,25 @@ impl Core {
         }
         let hash = header.hash();
         let number = header.number;
+        let gas = header.gas_used;
         let side = header.clone();
         let block = Block::new(header, body);
+        let t0 = Instant::now();
         let out = if tx_root_derived {
             self.chain.insert_engine_payload(block, now)
         } else {
             self.chain.insert_without_set_head(block, now)
         }
         .map_err(|error| CoreError::Insert { number, error })?;
-        // #2710: the header is a side header only once the insert kept the block
+        // a payload that executed (execution, state root, commit) is one block import; a known or a
+        // stateless one did no work
+        if matches!(
+            out,
+            Outcome::Extended | Outcome::Side | Outcome::Adopted { .. }
+        ) {
+            self.import_tallies.block(gas, t0.elapsed());
+        }
+        // the header is a side header only once the insert kept the block
         self.hist.note_side(side);
         self.hist.stash_engine_pending(hash);
         Ok(out)
@@ -2291,7 +2375,7 @@ impl Core {
             .engine_unlinked
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // #2716: 64 payloads, the oldest goes first; a dropped one is fetched from a peer
+        // 64 payloads, the oldest goes first; a dropped one is fetched from a peer
         let hash = header.hash();
         if m.1.insert(hash, (header, body)).is_some() {
             return;
@@ -2304,7 +2388,7 @@ impl Core {
         }
     }
 
-    /// #2710: the block ran, or is canonical. A header held without state is not executed.
+    /// the block ran, or is canonical. A header held without state is not executed.
     pub fn engine_is_executed(&self, hash: B256) -> bool {
         self.hist.read().by_hash(hash).is_some() || self.chain.record_any(hash).is_some()
     }
@@ -2322,7 +2406,7 @@ impl Core {
             return;
         };
         // The receipt checks run on the receipts that execution produced, after the body matched
-        // its header (#2982: Hive "Invalid Missing Ancestor Syncing ReOrg, ReceiptsRoot" and
+        // its header (Hive "Invalid Missing Ancestor Syncing ReOrg, ReceiptsRoot" and
         // "Incomplete Transactions" stayed SYNCING): a verdict on the block, as in geth
         // `ValidateState`.
         let executed = matches!(
@@ -2417,7 +2501,7 @@ impl Core {
                 return Some(b);
             }
         }
-        // #2356: a payload held in memory answers too
+        // a payload held in memory answers too
         self.chain.record_any(hash).map(|r| r.block.body)
     }
 
@@ -2441,7 +2525,7 @@ impl Core {
         if let Some((n, tip)) = canonical_at {
             if n < tip {
                 let dropped = self.unwind_to_keep(n)?;
-                // #1595: the transactions of the dropped blocks go back to the pool
+                // the transactions of the dropped blocks go back to the pool
                 self.note_branch(self.engine_delta(n, &dropped));
                 self.engine_keep_unwound(&dropped);
             }
@@ -2458,7 +2542,7 @@ impl Core {
                     }
                 }
             }
-            // #2706: a block kept without state (ACCEPTED) is executed by `engine_commit_one`
+            // a block kept without state (ACCEPTED) is executed by `engine_commit_one`
             let blk = match self.chain.record_any(cur) {
                 Some(rec) => rec.block,
                 None => self.chain.with_store(|s| s.stateless(cur)).ok_or_else(|| {
@@ -2480,24 +2564,24 @@ impl Core {
             match self.engine_commit_one(hdr, body, now) {
                 Ok(o) => last = o,
                 Err(e) => {
-                    // #1595: as `adopt`, our own blocks back when the branch does not commit
+                    // as `adopt`, our own blocks back when the branch does not commit
                     self.engine_restore(fork, &dropped, now);
                     return Err(e);
                 }
             }
         }
         if !dropped.is_empty() {
-            // #1595: as `adopt`, the pool takes back the transactions only the old blocks held
+            // as `adopt`, the pool takes back the transactions only the old blocks held
             self.note_branch(self.engine_delta(fork, &dropped));
             self.engine_keep_unwound(&dropped);
         }
         Ok(last)
     }
 
-    /// #1463 (Hive `Transaction Re-Org`, `Re-Org Back into Canonical Chain`): the blocks a
+    /// (Hive `Transaction Re-Org`, `Re-Org Back into Canonical Chain`): the blocks a
     /// forkchoice took off the canonical chain stay stored as side payloads, as geth keeps them,
-    /// so a later forkchoice back to them finds them. `unwind_to_keep` already kept the records
-    /// (#2714); no block runs again, only the side headers are noted.
+    /// so a later forkchoice back to them finds them. `unwind_to_keep` already kept the records;
+    /// no block runs again, only the side headers are noted.
     fn engine_keep_unwound(&self, dropped: &[Stored]) {
         for s in dropped {
             self.hist.note_side(s.header.clone());
@@ -2572,6 +2656,7 @@ impl Core {
             .take_engine_pending(hash)
             .unwrap_or_else(|| Pending {
                 hash,
+                reward: None,
                 snap: None,
                 signs: Vec::new(),
                 codes: BTreeMap::new(),
@@ -2586,7 +2671,7 @@ impl Core {
         self.housekeeping()
     }
 
-    /// #2033: make the stored V2 sibling `hash` of the head the head (a QC formed on it, not on our
+    /// make the stored V2 sibling `hash` of the head the head (a QC formed on it, not on our
     /// head): the head is taken off and the sibling, already executed beside it, is imported on the
     /// common parent. Returns the blocks taken off; on a failure the old head is put back.
     pub fn adopt_sibling(&self, hash: B256, now: u64) -> Result<Vec<Stored>, CoreError> {
@@ -2701,7 +2786,7 @@ impl Core {
         self.head.send_modify(|_| {});
     }
 
-    /// Puts back a delta the pool took and could not apply (#1641), ahead of any newer one, without
+    /// Puts back a delta the pool took and could not apply, ahead of any newer one, without
     /// a head notification: the next head change applies it.
     pub fn restore_branch(&self, older: BranchDelta) {
         let mut slot = self.branch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2738,7 +2823,7 @@ impl Core {
         self.unwind_to_with(number, false)
     }
 
-    /// [`Self::unwind_to`] for Engine API callers: the dropped blocks stay as side records (#2714).
+    /// [`Self::unwind_to`] for Engine API callers: the dropped blocks stay as side records.
     fn unwind_to_keep(&self, number: u64) -> Result<Vec<Stored>, CoreError> {
         self.unwind_to_with(number, true)
     }
@@ -2776,7 +2861,7 @@ impl Core {
     /// `core/blockchain.go:3572`). A block whose receipts do not decode is logged and skipped: the
     /// subscribers miss it, the chain does not.
     fn publish(&self, blocks: &[Stored], removed: bool) {
-        // #540: a reorg or set-head advances the read-only state-service generation.
+        // a reorg or set-head advances the read-only state-service generation.
         if removed {
             super::statesvc::bump_on_reorg();
         }
@@ -2913,7 +2998,7 @@ impl Core {
         }
     }
 
-    /// Attaches in-process extension `id` (#1520, ADR-012) at the current head: it first gets the
+    /// Attaches in-process extension `id` (ADR-012) at the current head: it first gets the
     /// range it missed since its last finished block (a reorg below that as `Reorged` from the
     /// committed block), then the live notifications.
     pub fn exex_register(&self, id: &str) -> Result<crate::exex::Handle, String> {
@@ -2922,7 +3007,7 @@ impl Core {
             .register(id, self.head(), final_number, |n| self.canonical_hash(n))
     }
 
-    /// Registers an in-process indexer hook (#187). Already-imported blocks are not replayed.
+    /// Registers an in-process indexer hook. Already-imported blocks are not replayed.
     pub fn add_hook(&self, hook: std::sync::Arc<dyn crate::hooks::LiveHooks>) {
         self.hooks
             .lock()
@@ -3042,7 +3127,7 @@ impl Core {
         Ok(Some((c, keep_from)))
     }
 
-    /// Block spacing of durable state checkpoints (`CHECKPOINT_EVERY` at open, #1211).
+    /// Block spacing of durable state checkpoints (`CHECKPOINT_EVERY` at open).
     pub fn trie_flush_interval(&self) -> u64 {
         self.ckpt_every.load(Ordering::Relaxed)
     }
@@ -3061,12 +3146,12 @@ impl Core {
         self.chain.head()
     }
 
-    /// #1615: the canonical hash of block `n`, from the window or the store.
+    /// the canonical hash of block `n`, from the window or the store.
     pub fn canonical_hash(&self, n: u64) -> Option<B256> {
         self.hist.read().hash_at(n)
     }
 
-    /// #1615: the export records of canonical block `n`, read back for a resumed Kafka export.
+    /// the export records of canonical block `n`, read back for a resumed Kafka export.
     pub fn export_at(&self, n: u64) -> Option<crate::kafka::BlockExport> {
         let (hash, header) = {
             let h = self.hist.read();
@@ -3101,7 +3186,7 @@ impl Core {
 
     /// `mem` of block `n` inside the memory window, else `disk` of the store. Below the window the
     /// read is the segment file and one MDBX read transaction, with no store lock and no import lock,
-    /// so a slow request for old blocks never waits for an import (XB-36). A block the store does not
+    /// so a slow request for old blocks never waits for an import. A block the store does not
     /// hold (below a minimal node's retention floor) is `None` at once.
     fn part<T>(
         &self,
@@ -3122,16 +3207,16 @@ impl Core {
         disk(&self.reader).ok()?
     }
 
-    /// Contract code by hash (#459): the history's code cache first, then the store's persistent
+    /// Contract code by hash: the history's code cache first, then the store's persistent
     /// `Bytecodes` table, read with no store or import lock. After a restart of a disk-state node,
     /// or once the cache no longer holds an entry, deployed code is still found. A failed store read
     /// is logged and answers `None`, like code the node does not hold.
-    /// The retained keccak preimage of `hash` (`debug_preimage`, #1170).
+    /// The retained keccak preimage of `hash` (`debug_preimage`).
     pub fn preimage(&self, hash: B256) -> Option<Bytes> {
         self.chain.with_store(|s| s.preimage(hash))
     }
 
-    /// State of `hash`, with `--dev.fork` filling accounts the local chain does not hold (#735).
+    /// State of `hash`, with `--dev.fork` filling accounts the local chain does not hold.
     pub fn with_fork_state(
         &self,
         hash: B256,
@@ -3156,7 +3241,7 @@ impl Core {
         r
     }
 
-    /// The store reader (no chain lock), for a detached snapshot export (#2298).
+    /// The store reader (no chain lock), for a detached snapshot export.
     pub fn store_reader(&self) -> &super::hist::Src {
         &self.reader
     }
@@ -3177,7 +3262,7 @@ impl Core {
         }
     }
 
-    /// The total difficulty after canonical block `n` (`hash`), from the store's index (#274);
+    /// The total difficulty after canonical block `n` (`hash`), from the store's index;
     /// `None` when the node does not know the exact value.
     pub fn td(&self, n: u64, hash: B256) -> Option<U256> {
         self.reader.td(n, hash).ok().flatten()
@@ -3203,7 +3288,7 @@ impl Core {
         self.reader.with_state_at(number, hash, f)
     }
 
-    /// The state rows after block `number` of an archive (#2071: what `eth_getProof` below the window
+    /// The state rows after block `number` of an archive (what `eth_getProof` below the window
     /// proves from); `None` on a node that is not an archive or when `hash` is not that block.
     pub fn history_state_rows(
         &self,
@@ -3258,7 +3343,7 @@ impl Core {
     }
 
     /// The state of `block` can be read: within the state window, or anywhere on an archive, which
-    /// serves it from its history tables (#2038: `--gcmode archive` alone leaves the window at 4096,
+    /// serves it from its history tables (`--gcmode archive` alone leaves the window at 4096,
     /// and the window check refused every block below it).
     pub fn state_held(&self, block: u64) -> Result<(), xone_sync::bootstrap::retention::Missing> {
         if self.archive {
@@ -3271,7 +3356,7 @@ impl Core {
 
     /// Deletes what the retention floor of the head has passed, from the store and the history
     /// (`minimal::prune`; the committed block is a ceiling).
-    /// Rewrite closed XSEG chunks below the committed floor as zstd v2 (#194).
+    /// Rewrite closed XSEG chunks below the committed floor as zstd v2.
     pub fn freeze_history(&self) -> Result<usize, CoreError> {
         let Some(floor) = self.chain.committed().map(|l| l.number) else {
             return Ok(0);
@@ -3289,7 +3374,7 @@ impl Core {
             .map_err(|e: StoreError| CoreError::Minimal(e.to_string()))
     }
 
-    /// Builds every index row a catch-up left out (#2054): the end of `xone bench sync`; a node does it
+    /// Builds every index row a catch-up left out: the end of `xone bench sync`; a node does it
     /// once its head is fresh ([`Core::freeze_history`]).
     pub fn finish_index(&self) -> Result<(), CoreError> {
         self.chain
@@ -3304,12 +3389,12 @@ impl Core {
         self.prune_history(self.prune_slack)
     }
 
-    /// Delete bodies and receipts below the operator and consensus floors (#177).
+    /// Delete bodies and receipts below the operator and consensus floors.
     /// `slack` 0 applies the floors immediately (used by `xone db prune`).
     pub fn prune_history(&self, slack: u64) -> Result<(), CoreError> {
         let committed = self.chain.committed().map(|l| l.number);
         let every = self.ckpt_every.load(Ordering::Relaxed);
-        // #2622: between imports a prune call is bounded; `xone db prune` (slack 0) is not
+        // between imports a prune call is bounded; `xone db prune` (slack 0) is not
         self.chain.with_store_mut(|s| {
             s.set_prune_budget((slack != 0).then_some((PRUNE_STEP_ROWS, PRUNE_STEP_TIME)))
         });
@@ -3318,9 +3403,9 @@ impl Core {
             receipts: self.receipt_history,
             logs: self.log_history,
         };
-        // #1509 `--history.pre-merge=drop` (Ethereum networks): bodies and receipts below the
+        // `--history.pre-merge=drop` (Ethereum networks): bodies and receipts below the
         // merge block go, headers stay; capped at the committed block and at the extension hold.
-        // The window presets below (#1510) still apply.
+        // The window presets below still apply.
         if self.spec.ethereum_rules && self.pre_merge_floor != 0 {
             let cap = match (committed, self.exex.prune_limit()) {
                 (Some(c), Some(h)) => Some(c.min(h.saturating_add(1))),
@@ -3328,7 +3413,7 @@ impl Core {
             };
             // The ommer rules read the bodies of the seven blocks below a new block (geth
             // `VerifyUncles`): keep them, or a block with an uncle is refused as a dangling uncle
-            // when the node imports pre-Merge blocks with the drop on (#2881).
+            // when the node imports pre-Merge blocks with the drop on.
             let ommer_window = self
                 .chain
                 .head()
@@ -3387,7 +3472,7 @@ impl Core {
             .map_err(|e| CoreError::Minimal(e.to_string()))?;
         if let Some(k) = kept {
             let (head, _) = self.chain.head();
-            // Ethereum networks have no XDPoS epoch, so no gap snapshots (#1496)
+            // Ethereum networks have no XDPoS epoch, so no gap snapshots
             let gaps_from = if self.spec.ethereum_rules {
                 0
             } else {
@@ -3409,7 +3494,7 @@ mod export_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    /// #1638: `logIndex` counts in the block across receipts of 2, 0 and 3 logs.
+    /// `logIndex` counts in the block across receipts of 2, 0 and 3 logs.
     #[test]
     fn exported_log_index_counts_in_the_block() {
         use xone_consensus::verify::Receipt;
@@ -3459,7 +3544,7 @@ mod export_tests {
 mod group_commit_tests {
     use super::*;
 
-    /// #2096: the cache keeps the newest lists and drops the oldest at its cap.
+    /// the cache keeps the newest lists and drops the oldest at its cap.
     #[test]
     fn bal_cache_is_bounded_and_newest_last() {
         let mut c = BalCache::default();

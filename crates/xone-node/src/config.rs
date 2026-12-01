@@ -1,4 +1,4 @@
-//! Typed node configuration (XB-19). Loaded from TOML, then flags are applied on top
+//! Typed node configuration. Loaded from TOML, then flags are applied on top
 //! with [`Config::set`], so a flag always wins over the file. Defaults follow geth for
 //! the flag semantics and ADR-007 for the limits.
 
@@ -73,75 +73,87 @@ pub struct Config {
     #[serde(default, rename = "chain")]
     #[schemars(with = "Option<String>")]
     pub ethereum_chain: Option<EthereumNetwork>,
+    /// `--chain ephemery`: needs `--override.genesis` with the released genesis of the current
+    /// iteration ([`xone_chainspec::ephemery`]). Set by the flag only, not a config-file key.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub ephemery: bool,
     pub network_id: Option<u64>,
     pub datadir: PathBuf,
-    /// The frozen history segment tree kept outside the datadir (`--datadir.ancient`, issue #225).
+    /// The frozen history segment tree kept outside the datadir (`--datadir.ancient`).
     /// None: the tree recorded in the datadir, else `<datadir>/xone/static`.
     pub datadir_ancient: Option<PathBuf>,
-    /// Bulk-download and snapshot-import staging volume (`--datadir.staging`, issue #520).
+    /// Bulk-download and snapshot-import staging volume (`--datadir.staging`).
     pub datadir_staging: Option<PathBuf>,
     pub identity: Option<String>,
-    /// `--pidfile`: write this process id here at start and remove the file on a clean stop (#1218).
+    /// `--pidfile`: write this process id here at start and remove the file on a clean stop.
     #[serde(alias = "pidfile")]
     pub pid_file: Option<PathBuf>,
     pub override_genesis: Option<PathBuf>,
     /// Fork table of a private chain (`--chainspec`); the table format of `generated/forks.json` with one network.
     pub chainspec: Option<PathBuf>,
-    /// Live shadow replay (`--shadow-replay`, #2586): a candidate fork table or genesis; each new
+    /// Live shadow replay (`--shadow-replay`): a candidate fork table or genesis; each new
     /// block also runs under it and the differences are counted. Nothing is written.
     pub shadow_replay: Option<PathBuf>,
     /// Expectation rules for the live shadow replay (`--shadow-replay.expect`).
     pub shadow_replay_expect: Option<PathBuf>,
     /// Record a changed consensus schedule whose changes all lie ahead of the head
-    /// (`--chainspec.update`, #444); a change at an active rule is refused regardless.
+    /// (`--chainspec.update`); a change at an active rule is refused regardless.
     pub chainspec_update: bool,
     /// `name:secret@host:port`, as geth.
     pub ethstats: Option<String>,
-    /// `--ethstats.allow-plaintext` (#1572): accept a `ws://` stats URL (private devnets only).
+    /// `--ethstats.allow-plaintext`: accept a `ws://` stats URL (private devnets only).
     pub ethstats_allow_plaintext: bool,
     pub sync: SyncCfg,
     pub p2p: P2p,
     pub http: Http,
-    /// `--graphql`: serve EIP-1767 at `/graphql` on the HTTP listener (issue #172).
+    /// `--graphql`: serve EIP-1767 at `/graphql` on the HTTP listener.
     pub graphql: bool,
-    /// `--exec.parallel`: opt-in parallel transaction execution with serial fallback (#260).
+    /// `--exec.parallel`: opt-in parallel transaction execution with serial fallback.
     pub exec_parallel: bool,
-    /// #2311 `--debug.rpc-consensus-url`: follow the head of this trusted RPC endpoint through the
+    /// `--debug.rpc-consensus-url`: follow the head of this trusted RPC endpoint through the
     /// node's own Engine API (Ethereum rules only; tests and debugging).
     pub debug_rpc_consensus_url: Option<String>,
-    /// #2310 `--vmtrace <name>`: a built-in live tracer (`supply`); None: off.
+    /// `--vmtrace <name>`: a built-in live tracer (`supply`); None: off.
     pub vmtrace: Option<String>,
-    /// #2310 `--vmtrace.jsonconfig`: the tracer's JSON config (`{"path","maxSize"}` for supply).
+    /// `--vmtrace.jsonconfig`: the tracer's JSON config (`{"path","maxSize"}` for supply).
     pub vmtrace_jsonconfig: Option<String>,
-    /// `--history.tx-state`: persist per-transaction historical state (#547). Default off.
+    /// `--history.tx-state`: persist per-transaction historical state. Default off.
     pub history_tx_state: bool,
-    /// #2378 `--trace.store`: persist Parity `trace_*` results at canonical import. Default off.
+    /// `--store-reward`: keep the reward record of each paying block for `eth_getRewardByHash`. Default off.
+    pub store_reward: bool,
+    /// `--trace.store`: persist Parity `trace_*` results at canonical import. Default off.
     pub trace_store: bool,
-    /// #2378 `--trace.store.blocks`: retained canonical blocks of traces (0 keeps all). Default 10000.
+    /// `--trace.store.blocks`: retained canonical blocks of traces (0 keeps all). Default 10000.
     pub trace_store_blocks: u64,
-    /// #2378 `--trace.store.types`: comma-separated kinds (`trace`, `rewards`). Default `trace,rewards`.
+    /// `--trace.store.types`: comma-separated kinds (`trace`, `rewards`). Default `trace,rewards`.
     pub trace_store_types: String,
-    /// #2663 `--ots.index`: address-appearance index for ots_searchTransactions*. Default off.
+    /// `--ots.index`: address-appearance index for ots_searchTransactions*. Default off.
     pub ots_index: bool,
-    /// #2663 `--ots.index.frames`: also index call-frame `from`/`to` (internal calls; trace_filter). Default off.
+    /// `--ots.index.frames`: also index call-frame `from`/`to` (internal calls; trace_filter). Default off.
     pub ots_index_frames: bool,
-    /// `--db.autocompact`: compact chain.mdbx at start when due after prune or finalization (#1202).
+    /// `--db.autocompact`: compact chain.mdbx at start when due after prune or finalization.
     pub db_autocompact: bool,
     /// `--db.autocompact.interval`: minimum seconds between automatic compactions (default 86400).
     pub db_autocompact_interval: u64,
-    /// `--history.serve`: listen address of the read-only closed-XSEG seed (#195). Empty disables it.
+    /// `--prune.trigger.free-space`: free bytes on the datadir volume below which one bounded prune
+    /// runs (0 = off, the default). Never on an archive node.
+    pub prune_trigger_free_space: u64,
+    /// `--prune.trigger.cooldown`: minimum seconds between two triggered prunes (default 3600).
+    pub prune_trigger_cooldown: u64,
+    /// `--history.serve`: listen address of the read-only closed-XSEG seed. Empty disables it.
     pub history_serve: Option<String>,
-    /// `--history.serve-pin`: `<number>=<0x hash>` bound into the seed manifest (#195).
+    /// `--history.serve-pin`: `<number>=<0x hash>` bound into the seed manifest.
     pub history_serve_pin: Option<String>,
-    /// #2298 `--snapshot.interval`: write a snapshot every this many blocks (0: off).
+    /// `--snapshot.interval`: write a snapshot every this many blocks (0: off).
     pub snapshot_interval: u64,
-    /// #2298 `--snapshot.dir`: where scheduled snapshots go; None: `<datadir>/xone/snapshots`.
+    /// `--snapshot.dir`: where scheduled snapshots go; None: `<datadir>/xone/snapshots`.
     pub snapshot_dir: Option<PathBuf>,
-    /// #2298 `--snapshot.keep`: scheduled snapshots kept (oldest deleted first).
+    /// `--snapshot.keep`: scheduled snapshots kept (oldest deleted first).
     pub snapshot_keep: u32,
-    /// #2305 `--snapshot.background-verify`: replay history to the snapshot anchor in the background.
+    /// `--snapshot.background-verify`: replay history to the snapshot anchor in the background.
     pub snapshot_background_verify: bool,
-    /// `--snapshot.serve`: listen address of the authenticated snapshot server (#1199).
+    /// `--snapshot.serve`: listen address of the authenticated snapshot server.
     pub snapshot_serve: Option<String>,
     /// `--snapshot.serve-file`: finalized `.xsnap` to serve.
     pub snapshot_serve_file: Option<PathBuf>,
@@ -155,7 +167,7 @@ pub struct Config {
     pub snapshot_serve_anchor_hash: Option<String>,
     pub snapshot_serve_state_root: Option<String>,
     pub snapshot_serve_pins: Option<PathBuf>,
-    /// `--snapshot.fallback-providers`: allowlisted HTTPS checkpoint providers (#1201).
+    /// `--snapshot.fallback-providers`: allowlisted HTTPS checkpoint providers.
     pub snapshot_fallback_providers: Vec<String>,
     /// `--snapshot.checkpoint`: pinned checkpoint hash.
     pub snapshot_checkpoint: Option<String>,
@@ -163,7 +175,7 @@ pub struct Config {
     pub snapshot_checkpoint_quorum: u32,
     /// `--snapshot.discover`: follow extra provider URLs (off by default).
     pub snapshot_discover: bool,
-    /// `--rpc.state-service`: listen address or Unix socket for the read-only pinned state service (#540).
+    /// `--rpc.state-service`: listen address or Unix socket for the read-only pinned state service.
     pub rpc_state_service: Option<String>,
     /// `--rpc.state-token`: shared token required by every remote state-service client.
     pub rpc_state_token: Option<String>,
@@ -175,34 +187,45 @@ pub struct Config {
     pub logging: Logging,
     pub metrics: Listen,
     pub metrics_push: MetricsPush,
-    /// `--metrics.readyz.maxheadage`: /readyz stale_head threshold, seconds (#1064).
+    /// `--metrics.readyz.maxheadage`: /readyz stale_head threshold, seconds.
     pub readyz_max_head_age_secs: u64,
-    /// `--metrics.compat geth,besu` (#2289): other clients' series names; 0 is off.
+    /// `--metrics.compat geth,besu`: other clients' series names; 0 is off.
     pub metrics_compat: u8,
-    /// `--permissions.accounts <file>` (#2240): Besu's account allowlist TOML. Off when None.
+    /// `--metrics.categories`: bit i is `observe::metrics::CATEGORIES[i]`; all by default.
+    pub metrics_categories: u8,
+    /// `--permissions.accounts <file>`: Besu's account allowlist TOML. Off when None.
     pub permissions_accounts: Option<PathBuf>,
-    /// Chain-data export to Kafka (#232). Off unless `brokers` is set.
+    /// `--builder.disallow <file>`: Reth's builder-submission disallow list (JSON address array).
+    pub builder_disallow: Option<PathBuf>,
+    /// Chain-data export to Kafka. Off unless `brokers` is set.
     pub kafka: KafkaCfg,
-    /// `--rpc.record <dir>` (issue #197): record dispatched RPC requests as JSONL. Off when None.
+    /// `--rpc.record <dir>`: record dispatched RPC requests as JSONL. Off when None.
     pub rpc_record: Option<PathBuf>,
-    /// Further RPC listeners beside `http` and `ws` (#492), each with its own namespaces, host and
+    /// Further RPC listeners beside `http` and `ws`, each with its own namespaces, host and
     /// origin lists and its own quotas (every listener is its own `Rpc`). Config file only.
     pub rpc_endpoints: Vec<Endpoint>,
     /// `--rpc.acl`: JSON map of JWT `sub` to allowed method patterns (`*`, `eth_*`, or exact).
     pub rpc_acl: Option<PathBuf>,
-    /// #2303 `--rpc.historical`: an archive JSON-RPC URL (https, or http on a loopback host) that
+    /// `--rpc.historical`: an archive JSON-RPC URL (https, or http on a loopback host) that
     /// answers the reads below this node's history or state floor.
     pub rpc_historical: Option<String>,
-    /// #2306 `--rpc.txforward`: a trusted JSON-RPC URL (same rule) that also gets each raw
+    /// `--rpc.txforward`: a trusted JSON-RPC URL (same rule) that also gets each raw
     /// transaction the local pool accepts.
     pub rpc_txforward: Option<String>,
-    /// #2333 `--rpc.txforward.local`: false is forward-only (validate, forward, keep nothing).
+    /// `--rpc.txforward.local`: false is forward-only (validate, forward, keep nothing).
     pub rpc_txforward_local: bool,
     pub pprof: Listen,
-    /// `--pprof.push.url` / `--pprof.push.interval` (#2592): continuous profiling push.
+    /// `--pprof.push.url` / `--pprof.push.interval`: continuous profiling push.
     pub pprof_push: PprofPush,
-    /// `--mcp`: disabled-by-default read-only MCP diagnosis interface (#539).
+    /// `--mcp`: disabled-by-default read-only MCP diagnosis interface.
     pub mcp: Listen,
+    /// `--ui`: experimental, disabled-by-default read-only node web page (head, peers, tx pool, gas).
+    pub ui: Listen,
+    /// `--ui.allow-remote`: permit a non-loopback `--ui.addr`.
+    pub ui_allow_remote: bool,
+    /// `--ui.vhosts`: host names the node page answers to besides loopback; needs
+    /// `--ui.allow-remote`.
+    pub ui_vhosts: Vec<String>,
     pub limits: Limits,
     pub dev: Dev,
 }
@@ -214,46 +237,46 @@ pub struct Dev {
     pub enabled: bool,
     /// Seconds between blocks.
     pub period: u64,
-    /// Funded accounts of the dev chain: the first `accounts` of `mnemonic` (#544).
+    /// Funded accounts of the dev chain: the first `accounts` of `mnemonic`.
     pub accounts: u32,
     /// BIP-39 mnemonic of the funded accounts; unset: the public Hardhat test mnemonic.
     pub mnemonic: Option<String>,
     /// Wei per funded account, decimal or 0x hex; unset: 1,000,000,000 XDC.
     pub balance: Option<String>,
-    /// Seed of the dev validator key (#743): the same seed (with the same accounts, mnemonic,
+    /// Seed of the dev validator key: the same seed (with the same accounts, mnemonic,
     /// balance and period) gives the same validator and genesis; unset: a random key.
     pub seed: Option<String>,
-    /// JSON connection file written once the dev node serves (#703): chain id, genesis hash,
+    /// JSON connection file written once the dev node serves: chain id, genesis hash,
     /// bound RPC endpoints and the funded test accounts; removed when the node stops.
     pub connection_file: Option<PathBuf>,
-    /// Fixture allocation file (#732): a genesis `alloc` object (balance, nonce, code, storage
+    /// Fixture allocation file: a genesis `alloc` object (balance, nonce, code, storage
     /// per address) merged into the dev genesis; protocol and funded accounts cannot be replaced.
     pub alloc: Option<PathBuf>,
-    /// Order of transactions in --dev blocks (#749): `fees` (tip, as every network) or `fifo`
+    /// Order of transactions in --dev blocks: `fees` (tip, as every network) or `fifo`
     /// (arrival order; nonce order per sender kept).
     pub order: String,
-    /// EVM rules of the dev chain from block 0 (#2599): a name of `dev::HARDFORKS`.
+    /// EVM rules of the dev chain from block 0: a name of `dev::HARDFORKS`.
     pub hardfork: String,
-    /// `--dev.explorer`: serve a loopback block explorer UI (#750).
+    /// `--dev.explorer`: serve a loopback block explorer UI.
     pub explorer: bool,
     /// `--dev.explorer.addr`.
     pub explorer_addr: String,
     /// `--dev.explorer.port`.
     pub explorer_port: u16,
-    /// `--dev.fork`: JSON-RPC URL of a node whose state is pinned for this isolated --dev chain (#735).
+    /// `--dev.fork`: JSON-RPC URL of a node whose state is pinned for this isolated --dev chain.
     pub fork: Option<String>,
     /// `--dev.fork-block`: `latest` (default) or a quantity; resolved once and stored in `dev/fork.json`.
     pub fork_block: Option<String>,
-    /// `--dev.fork-cache`: `off`, or the directory of the proven-read cache (#2601); unset is
+    /// `--dev.fork-cache`: `off`, or the directory of the proven-read cache; unset is
     /// `$XDG_CACHE_HOME/xone` (else `~/.cache/xone`).
     pub fork_cache: Option<String>,
-    /// `--dev.fork-tx`: pin the parent of this transaction's block and replay the block up to it (#2602).
+    /// `--dev.fork-tx`: pin the parent of this transaction's block and replay the block up to it.
     pub fork_tx: Option<String>,
     /// `--dev.fork-tx-after`: also replay the `--dev.fork-tx` transaction itself.
     pub fork_tx_after: bool,
 }
 
-/// Chain-data export to a Kafka broker (#232). Off unless `brokers` is set.
+/// Chain-data export to a Kafka broker. Off unless `brokers` is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct KafkaCfg {
@@ -265,7 +288,7 @@ pub struct KafkaCfg {
     pub checkpoint: Option<PathBuf>,
 }
 
-/// Metrics push to a Prometheus Pushgateway (issue #186). Off unless `url` is set.
+/// Metrics push to a Prometheus Pushgateway. Off unless `url` is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetricsPush {
@@ -281,7 +304,7 @@ pub struct MetricsPush {
     pub influx_password_file: Option<PathBuf>,
     /// Extra Influx tags, `k=v,k2=v2`.
     pub influx_tags: String,
-    /// #2315 `--metrics.influxdbv2`: write with the v2 API (token, organization, bucket).
+    /// `--metrics.influxdbv2`: write with the v2 API (token, organization, bucket).
     pub influx_v2: bool,
     /// File holding the InfluxDB v2 token; the token is never a flag or a config value.
     pub influx_token_file: Option<PathBuf>,
@@ -289,7 +312,7 @@ pub struct MetricsPush {
     pub influx_bucket: String,
 }
 
-/// The sync mode, parsed once from `--syncmode` or `[sync] mode` (#3061).
+/// The sync mode, parsed once from `--syncmode` or `[sync] mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncMode {
@@ -324,13 +347,13 @@ pub struct SyncCfg {
     pub target: Option<String>,
     /// `--exitwhensynced`: stop the node once synced (with a target: once it is held).
     pub exit_when_synced: bool,
-    /// #2299 `--halt.block`: import no block above this height, then stop (exit 0).
+    /// `--halt.block`: import no block above this height, then stop (exit 0).
     pub halt_block: Option<u64>,
-    /// #2299 `--halt.time`: import no block with a header time at or after this unix time, then
+    /// `--halt.time`: import no block with a header time at or after this unix time, then
     /// stop (exit 0).
     pub halt_time: Option<u64>,
     /// `--snap.pins`: a pins file (`<number> <0x hash>` per line, the `snapshot import --pins`
-    /// form) that pins the pivot's epoch-switch header. Required on XDC mainnet (SEC-1302); on the
+    /// form) that pins the pivot's epoch-switch header. Required on XDC mainnet; on the
     /// other XDC networks the header is taken from the peers, with a warning (`spec/snap/pivot.md`).
     pub snap_pins: Option<PathBuf>,
     /// `--snap.gap-rpc`: URL of any archive RPC that serves `eth_getProof`. A snap sync from geth-XDC
@@ -341,27 +364,27 @@ pub struct SyncCfg {
     /// `--syncmode snap` takes its pivot from the finalized block there (`eth/v2/beacon/blocks/finalized`).
     pub snap_beacon: Option<String>,
     /// `--era.path`: a directory of era1 / EraE files the Engine API backfill reads blocks from
-    /// instead of peers (#2623). Ethereum networks only.
+    /// instead of peers. Ethereum networks only.
     pub era_path: Option<PathBuf>,
     /// `--era.url`: an era1 / EraE mirror the Engine API backfill downloads epoch files from,
-    /// each checked against the mirror's checksum list (#2623). Ethereum networks only.
+    /// each checked against the mirror's checksum list. Ethereum networks only.
     pub era_url: Option<String>,
     /// `--beacon.light`: a beacon API URL served with the light-client endpoints. Under Ethereum
     /// rules the node follows the finalized block that the sync committee signs, with no consensus
-    /// client (#2087). Needs `--beacon.checkpoint`.
+    /// client. Needs `--beacon.checkpoint`.
     pub beacon_light: Option<String>,
     /// `--beacon.checkpoint`: the trusted finalized beacon block root the light client starts from.
     pub beacon_checkpoint: Option<String>,
-    /// `--beacon.light.head`: also follow the signed optimistic head, not only finalized (#2554).
+    /// `--beacon.light.head`: also follow the signed optimistic head, not only finalized.
     pub beacon_light_head: bool,
     /// `--beacon.api.header`: `Name: value` headers sent on every `--beacon.light` request
-    /// (comma-separated; #2556). Secret: redacted in dumps, never logged.
+    /// (comma-separated). Secret: redacted in dumps, never logged.
     pub beacon_api_headers: Vec<String>,
     /// `--snap.v2`: use snap/2 access lists (EIP-8189) instead of trie healing when the pivot moves
     /// over a finished download. `auto` (default): when Amsterdam is active at the pivot; `on`;
-    /// `off`. Without a snap/2 peer or a window it heals as before (#2081).
+    /// `off`. Without a snap/2 peer or a window it heals as before.
     pub snap_v2: String,
-    /// `--light.checkpoint`: the pinned header hash light-follow starts from (#1193).
+    /// `--light.checkpoint`: the pinned header hash light-follow starts from.
     pub light_checkpoint: Option<String>,
     /// `--light.upstream`: optional HTTPS (or loopback HTTP) archive used only as a source of
     /// headers and proofs; every proof is still verified against a checked header.
@@ -375,7 +398,7 @@ pub struct SyncCfg {
     /// full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).
     #[schemars(extend("enum" = ["full", "archive"]))]
     pub gcmode: String,
-    /// `--prune full|minimal|archive` (#1510): a named disk profile. Not a file key: when
+    /// `--prune full|minimal|archive`: a named disk profile. Not a file key: when
     /// given (flag or `XONE_PRUNE`) it fills the history settings still at their defaults, and
     /// `dumpconfig` shows those concrete values. Only with `--chain` or `--override.genesis` ([`Config::check`]).
     #[serde(skip)]
@@ -383,28 +406,28 @@ pub struct SyncCfg {
     pub prune: Option<String>,
     /// Start from the anchor of an imported snapshot and keep only the retention window.
     pub minimal: bool,
-    /// `--sync.overlap` (#2051): a block executes over the head plus the block whose commit is in flight.
+    /// `--sync.overlap`: a block executes over the head plus the block whose commit is in flight.
     pub overlap: bool,
     pub cache_mb: u32,
-    /// `--cache.nocap` (#2683): keep an explicit `--cache` above a third of the memory limit.
+    /// `--cache.nocap`: keep an explicit `--cache` above a third of the memory limit.
     pub cache_nocap: bool,
-    /// `--cache.prewarm-pool` (#2627): between payloads, read the state that the best pool
+    /// `--cache.prewarm-pool`: between payloads, read the state that the best pool
     /// transactions touch so the disk caches are warm for the next block. Ethereum rules; default off.
     pub cache_prewarm_pool: bool,
-    /// `--witness.precompute` (#2614): make the execution witness of each new head and keep the
+    /// `--witness.precompute`: make the execution witness of each new head and keep the
     /// last this many for `debug_executionWitness`; 0 is off.
     pub witness_precompute: u64,
-    /// `--witness.keep` (#2614): also keep the witness of each new head in the datadir, the last
+    /// `--witness.keep`: also keep the witness of each new head in the datadir, the last
     /// this many; 0 is off. It makes the witnesses even when `witness_precompute` is 0.
     pub witness_keep: u64,
-    /// `--cpu-cores` (#2697): cap every compute pool at this many cores; `None`: all available.
+    /// `--cpu-cores`: cap every compute pool at this many cores; `None`: all available.
     pub cpu_cores: Option<usize>,
     /// Blocks of transaction index kept; 0 is the whole chain.
     pub tx_history: u64,
     /// `--history.state`: recent blocks of state to retain. `None` is unset: a start uses the
     /// persisted datadir policy, or 4096 on a new datadir. `0` keeps every block (archive only).
     pub state_history: Option<u64>,
-    /// `--history.preimages`: `all` or `required` (address preimages only, #331).
+    /// `--history.preimages`: `all` or `required` (address preimages only).
     pub preimages: String,
     /// `--db.max-size`: bytes the MDBX database may grow to (`docs/ops/db-geometry.md`).
     pub db_max_size: u64,
@@ -412,30 +435,33 @@ pub struct SyncCfg {
     pub db_growth_step: u64,
     /// `--db.page-size`: the MDBX page size of a new database; 0 is the MDBX default (4 KiB).
     pub db_page_size: u64,
-    /// `--db.readahead`: `auto`, `on`, or `off` (#479).
+    /// `--db.readahead`: `auto`, `on`, or `off`.
     pub readahead: String,
     /// `--db.segment-readers`: read handles of closed segment chunks kept open (0 opens a file for
     /// every read).
     pub db_segment_readers: usize,
     /// `--snapshot.chunk-bytes`: rotate a history segment file when it would exceed this size;
-    /// 0 keeps rotation on the block grid only (#514).
+    /// 0 keeps rotation on the block grid only.
     pub chunk_bytes: u64,
-    /// `--history.bodies`: recent blocks whose bodies are kept; 0 is the whole chain (#177).
+    /// `--history.bodies`: recent blocks whose bodies are kept; 0 is the whole chain.
     pub body_history: u64,
-    /// `--history.receipts`: recent blocks whose receipts are kept; 0 is the whole chain (#177).
+    /// `--history.receipts`: recent blocks whose receipts are kept; 0 is the whole chain.
     pub receipt_history: u64,
     /// `--history.pre-merge=drop`: no bodies or receipts below the merge block (Ethereum networks).
     pub pre_merge_drop: bool,
-    /// `--history.logs`: recent blocks whose logs are served; 0 is the whole chain (#177).
+    /// `--history.logs`: recent blocks whose logs are served; 0 is the whole chain.
     /// Disk follows `--history.receipts` (logs live in receipts); this is the RPC window.
     pub log_history: u64,
-    /// `--history.bodies-from`: backfill bodies down to this block after snap (#196).
+    /// `--history.bodies-from`: backfill bodies down to this block after snap.
     /// `None` keeps the snap floor; `Some(0)` backfills to genesis.
     pub bodies_from: Option<u64>,
-    /// `--history.receipts-from`: backfill receipts down to this block after snap (#196).
+    /// `--history.epoch-backfill`: index the epoch switches below the snap pivot from peer headers. Default off.
+    pub epoch_backfill: bool,
+    /// `--history.receipts-from`: backfill receipts down to this block after snap.
     pub receipts_from: Option<u64>,
     /// `--history.retain-logs`: comma-separated contract addresses whose receipts are kept
-    /// after receipt pruning (#515). Empty: no selection.
+    /// after receipt pruning, each with an optional `:full`, `:distance:N` or `:before:B`
+    /// window. Empty: no selection.
     pub retain_logs: String,
 }
 
@@ -447,21 +473,21 @@ pub struct P2p {
     pub discovery_port: Option<u16>,
     pub max_peers: u32,
     /// `--p2p.inbound-per-prefix`: ordinary inbound sessions one public IPv4 /24 or IPv6 /48 may
-    /// hold; 0 is no cap (#1585).
+    /// hold; 0 is no cap.
     pub inbound_per_prefix: usize,
-    /// #2334 `--p2p.outbound-per-group`: ordinary dialled peers per ASN (with `--p2p.asmap`) or
+    /// `--p2p.outbound-per-group`: ordinary dialled peers per ASN (with `--p2p.asmap`) or
     /// per /24 or /48; 0 is off. Static and trusted peers are exempt.
     pub outbound_per_group: usize,
-    /// #2308 `--p2p.maxupload`: GiB per day of bodies, receipts and snap answers; 0: no budget.
+    /// `--p2p.maxupload`: GiB per day of bodies, receipts and snap answers; 0: no budget.
     pub max_upload_gib: u64,
-    /// #2337: the same budget in bytes, which the flag sets ([`parse_upload`]: GiB, or a size with
+    /// the same budget in bytes, which the flag sets ([`parse_upload`]: GiB, or a size with
     /// a K, M, G or T suffix); when not 0 it wins over `max_upload_gib`.
     pub max_upload_bytes: u64,
     pub no_discover: bool,
-    /// `--p2p.nodrop` (#2650): never drop a random peer at full slots. Without it, Ethereum rules
+    /// `--p2p.nodrop`: never drop a random peer at full slots. Without it, Ethereum rules
     /// networks drop one every 3 to 7 minutes (geth); XDC networks never do (masternode peers).
     pub no_drop: bool,
-    /// Node allowlist file (a JSON array of enode URLs, issue #199): when set, only these nodes
+    /// Node allowlist file (a JSON array of enode URLs): when set, only these nodes
     /// connect, in or out.
     pub permissions_nodes: Option<PathBuf>,
     pub nat: Option<String>,
@@ -470,18 +496,18 @@ pub struct P2p {
     pub addr: Option<String>,
     /// `--netrestrict`: CIDR masks this node discovers, dials and accepts (geth `Netlist`).
     pub netrestrict: Option<String>,
-    /// #2312 `--p2p.asmap`: a Bitcoin Core asmap file; the inbound cap then counts per ASN.
+    /// `--p2p.asmap`: a Bitcoin Core asmap file; the inbound cap then counts per ASN.
     pub asmap: Option<PathBuf>,
-    /// #2307 `--p2p.proxy`: a SOCKS5 proxy (`ip:port`) for outbound peer dials.
+    /// `--p2p.proxy`: a SOCKS5 proxy (`ip:port`) for outbound peer dials.
     pub proxy: Option<String>,
-    /// #2307 `--p2p.onlynet`: `ipv4`, `ipv6` or `proxy`; empty: any.
+    /// `--p2p.onlynet`: `ipv4`, `ipv6` or `proxy`; empty: any.
     pub onlynet: String,
     /// Empty: mainnet, Apothem, devnet and net2040 seed from the built-in list, `seed.xdc.dev`
-    /// first (`crate::bootnodes`, #619, #2961) unless `--nodiscover` or `--maxpeers 0`; other
+    /// first (`crate::bootnodes`) unless `--nodiscover` or `--maxpeers 0`; other
     /// chains get none.
     pub bootnodes: Vec<String>,
-    /// `--discovery.dns`: EIP-1459 enrtree URLs (#842); `none` turns DNS discovery off. Empty:
-    /// the geth ethdisco tree of a built-in Ethereum network (#1505), off on XDC networks.
+    /// `--discovery.dns`: EIP-1459 enrtree URLs; `none` turns DNS discovery off. Empty:
+    /// the geth ethdisco tree of a built-in Ethereum network, off on XDC networks.
     pub discovery_dns: Vec<String>,
     /// `--eth.requiredblocks`: `<n>=<0x hash>` entries the operator adds to, or uses to replace,
     /// the built-in ones of the network ([`Config::required_blocks`]).
@@ -498,7 +524,7 @@ pub struct P2p {
     /// Hive sets this when `HIVE_DISCV5=1`.
     pub discv5: bool,
     /// `--discovery.v4`: run discv4 (default). false keeps discv5 only, as geth
-    /// `--discovery.v4=false`; discv5 then starts by itself (#2975).
+    /// `--discovery.v4=false`; discv5 then starts by itself.
     pub discv4: bool,
     /// `--snap.offer2`: advertise snap/2 (EIP-8189) in the hello. Default is snap/1 only,
     /// so two xOne nodes keep the trie-node healing path.
@@ -526,7 +552,7 @@ pub struct Http {
     pub tls_client_ca: Option<PathBuf>,
 }
 
-/// One extra RPC listener (#492): `kind` is `http` or `ws`. `origins` is the CORS list of an `http`
+/// One extra RPC listener: `kind` is `http` or `ws`. `origins` is the CORS list of an `http`
 /// endpoint and the origin check of a `ws` one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -573,7 +599,7 @@ pub struct Ws {
     pub tls_key: Option<PathBuf>,
     /// `--ws.tls.clientca`: PEM CA; when set, clients must present a certificate.
     pub tls_client_ca: Option<PathBuf>,
-    /// `--ws.compression`: negotiate RFC 7692 permessage-deflate (#2317).
+    /// `--ws.compression`: negotiate RFC 7692 permessage-deflate.
     pub compression: bool,
 }
 
@@ -584,6 +610,19 @@ pub struct AuthRpc {
     pub port: u16,
     pub jwt_secret: Option<PathBuf>,
     pub vhosts: Vec<String>,
+    /// `--authrpc.ipc`: also serve the Engine API on a Unix socket, without a JWT (reth `--auth-ipc`).
+    pub ipc: bool,
+    /// None: `<datadir>/engine.ipc`.
+    pub ipc_path: Option<PathBuf>,
+}
+
+impl AuthRpc {
+    /// The Engine API socket path: `--authrpc.ipcpath`, else `<datadir>/engine.ipc`.
+    pub fn engine_ipc_path(&self, datadir: &std::path::Path) -> PathBuf {
+        self.ipc_path
+            .clone()
+            .unwrap_or_else(|| datadir.join("engine.ipc"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -592,7 +631,7 @@ pub struct Ipc {
     pub disabled: bool,
     /// None: `<datadir>/xone.ipc`.
     pub path: Option<PathBuf>,
-    /// `--ipc.api` (#2578): the namespaces served over IPC. Empty: [`IPC_DEFAULT_API`].
+    /// `--ipc.api`: the namespaces served over IPC. Empty: [`IPC_DEFAULT_API`].
     pub api: Vec<String>,
 }
 
@@ -614,11 +653,11 @@ pub struct TxPool {
     pub account_queue: u64,
     pub global_queue: u64,
     pub lifetime_secs: u64,
-    /// Remote transaction ingress (#813, `--txpool.ingress`): `all` (the default), `trusted`
+    /// Remote transaction ingress (`--txpool.ingress`): `all` (the default), `trusted`
     /// (only from trusted and static peers) or `none`. Blocks, consensus messages, local RPC
     /// submissions and the validators' sign transactions (to 0x89 or 0x90) are never limited.
     pub ingress: String,
-    /// Outbound transaction gossip (#2651, `--txpool.gossip`): `all` (the default), `trusted`
+    /// Outbound transaction gossip (`--txpool.gossip`): `all` (the default), `trusted`
     /// (only to trusted and static peers) or `none`.
     pub gossip: String,
     /// `--txpool.gossip.mode`: how many peers get a transaction whole, the rest its hash: `sqrt`
@@ -627,21 +666,28 @@ pub struct TxPool {
     /// `--txpool.nolocalgossip`: transactions of local senders and local RPC submissions are not
     /// gossiped (still pooled, mined and forwarded), and `GetPooledTransactions` does not serve them.
     pub no_local_gossip: bool,
-    /// #2297 (`--txpool.locals`): the operator's own senders, comma-separated addresses. Their
+    /// (`--txpool.locals`): the operator's own senders, comma-separated addresses. Their
     /// transactions pass under the price floor and are never evicted for price.
     pub locals: Vec<String>,
-    /// #2309 (`--txpool.priority-senders`): named senders, comma-separated addresses, never
+    /// (`--txpool.priority-senders`): named senders, comma-separated addresses, never
     /// evicted for price and first in a block after the special transactions.
     pub priority_senders: Vec<String>,
-    /// #2591 (`--txpool.filter`): addresses refused at pool admission (sender, recipient, 7702
+    /// (`--txpool.filter`): addresses refused at pool admission (sender, recipient, 7702
     /// delegates and authorities, access list), comma-separated or a file path. Empty is off.
     pub filter: String,
-    /// `--txpool.nolocals`: no local senders, no tracking, no journal (the behaviour before #2297).
+    /// `--txpool.nolocals`: no local senders, no tracking, no journal (the behaviour before local-transaction tracking).
     pub nolocals: bool,
-    /// #2351 `--blobpool.datacap`: sidecar bytes of pooled blob transactions (Ethereum rules;
+    /// `--txpool.censor.detect`: note when a pool transaction of a watched address stays out of blocks that had room. Off by default.
+    pub censor_detect: bool,
+    /// `--txpool.censor.addresses`: the watched addresses (sender or recipient), comma-separated.
+    pub censor_addresses: Vec<String>,
+    /// `--txpool.censor.blocks`: blocks with room a watched transaction may miss before it is reported.
+    #[schemars(range(min = 1))]
+    pub censor_blocks: u64,
+    /// `--blobpool.datacap`: sidecar bytes of pooled blob transactions (Ethereum rules;
     /// they are in memory); 0 is no cap.
     pub blob_datacap: u64,
-    /// #2351 `--blobpool.maxperaccount`: blob transactions one sender may hold; 0 is no limit.
+    /// `--blobpool.maxperaccount`: blob transactions one sender may hold; 0 is no limit.
     pub blob_per_account: u64,
     /// `--txpool.journal`: the journal of local RPC submissions, relative to the chain directory.
     /// Empty: no journal.
@@ -722,6 +768,18 @@ impl TxPool {
             .collect()
     }
 
+    /// The parsed `--txpool.censor.addresses`.
+    pub fn censor_addrs(&self) -> Result<Vec<alloy_primitives::Address>, ConfigError> {
+        self.censor_addresses
+            .iter()
+            .map(|a| {
+                a.parse().map_err(|_| {
+                    invalid("txpool.censor.addresses", a, "comma-separated 0x addresses")
+                })
+            })
+            .collect()
+    }
+
     pub fn local_senders(&self) -> Result<Vec<alloy_primitives::Address>, ConfigError> {
         if self.nolocals {
             return Ok(Vec::new());
@@ -768,6 +826,9 @@ impl Default for TxPool {
             filter: String::new(),
             priority_senders: Vec::new(),
             nolocals: false,
+            censor_detect: false,
+            censor_addresses: Vec::new(),
+            censor_blocks: 5,
             blob_datacap: 1 << 30,
             blob_per_account: 16,
             journal: "txpool-locals.bin".into(),
@@ -780,6 +841,8 @@ impl Default for TxPool {
 #[serde(default, deny_unknown_fields)]
 pub struct Mining {
     pub mine: bool,
+    /// `--mine.shadow`: build and sign every turn, never broadcast or import (any network).
+    pub shadow: bool,
     pub etherbase: Option<String>,
     /// File with the account password. The password itself is never a flag or a key.
     pub password_file: Option<PathBuf>,
@@ -789,25 +852,25 @@ pub struct Mining {
     /// The signer's quiet window in seconds (`--miner.quietwindow`, ADR-010 section 8). Only a value
     /// at or above the network's (`ChainSpec::quiet_window`) is accepted.
     pub quiet_window: Option<u64>,
-    /// A shorter first wait for a planned key handover (`--miner.handover`, ADR-010 section 8, #2853).
+    /// A shorter first wait for a planned key handover (`--miner.handover`, ADR-010 section 8).
     /// Below the quiet window it is allowed down to 0; a sighting of our key still restarts the full window.
     pub handover: Option<u64>,
-    /// The producer's gas ceiling (`--miner.gaslimit`, geth `Config.GasCeil`, #469). On a chain with the
+    /// The producer's gas ceiling (`--miner.gaslimit`, geth `Config.GasCeil`). On a chain with the
     /// `DynamicGasLimitBlock` row: the limit itself below the row, a target stepped toward by at most
     /// `parent / 1024 - 1` per block from it. Not read on a chain without the row. Unset is geth's
     /// default (60M). The range 5,000 to 420,000,000 is an xone check (geth has none).
     #[schemars(range(min = 5000, max = 420000000))]
     pub gas_limit: Option<u64>,
-    /// The producer's gas-floor target (`--miner.gasfloor`, #1186). From the `DynamicGasLimitBlock`
+    /// The producer's gas-floor target (`--miner.gasfloor`). From the `DynamicGasLimitBlock`
     /// row the producer steps toward this value (at most `parent / 1024 - 1` a block). Must be at
     /// most the ceiling. Not read on a chain without the row, or below the row (the limit is the
     /// ceiling). Unset means the ceiling is the target. Same 5,000 to 420,000,000 range.
     #[schemars(range(min = 5000, max = 420000000))]
     pub gas_floor: Option<u64>,
-    /// `--builder.extradata`: the `extraData` of the Engine API payloads this node builds (#1494),
+    /// `--builder.extradata`: the `extraData` of the Engine API payloads this node builds,
     /// at most 32 bytes (the Ethereum header limit). Unset is empty.
     pub builder_extradata: Option<String>,
-    /// `--signer.remote`: URL of an external signer (#1165, #1166).
+    /// `--signer.remote`: URL of an external signer.
     pub signer_remote: Option<String>,
     /// `--signer.address`: validator address the remote signer must hold.
     pub signer_address: Option<String>,
@@ -815,15 +878,17 @@ pub struct Mining {
     pub signer_timeout_ms: Option<u64>,
     /// `--signer.retries`: extra attempts for connect/429/503 failures (default 2).
     pub signer_retries: Option<u64>,
-    /// `--signer.tls-ca`: extra CA PEM for an https:// remote signer (#1166).
+    /// `--signer.tls-ca`: CA PEM trusted for an https:// remote signer.
+    /// When set, only this file is the trust root; when unset, the public roots are used.
     pub signer_tls_ca: Option<PathBuf>,
-    /// `--signer.tls-cert`: client certificate PEM for mutual TLS (#1166).
+    /// `--signer.tls-cert`: client certificate PEM for mutual TLS.
     pub signer_tls_cert: Option<PathBuf>,
     /// `--signer.tls-key`: client key PEM for `--signer.tls-cert`.
     pub signer_tls_key: Option<PathBuf>,
     /// `--signer.tls-key-password`: file holding the key password (never the password itself).
     pub signer_tls_key_password: Option<PathBuf>,
-    /// `--signer.allow-http`: development-only plaintext HTTP to a non-loopback host (#1166).
+    /// `--signer.allow-http`: development-only plaintext HTTP to a non-loopback host.
+    /// Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).
     pub signer_allow_http: bool,
 }
 
@@ -843,11 +908,15 @@ pub struct Logging {
     pub otlp: Option<String>,
     /// `--tracing.otlp.queue`: bounded export queue. A full queue drops the span.
     pub otlp_queue: u64,
-    /// #2318 `--logs.otlp`: OTLP/HTTP collector for log records. Off when unset.
+    /// `--logs.otlp`: OTLP/HTTP collector for log records. Off when unset.
     pub logs_otlp: Option<String>,
-    /// #2318 `--logs.otlp.filter`: the records exported, `info` or `warn,xone_rpc=debug`.
+    /// `--logs.otlp.filter`: the records exported, `info` or `warn,xone_rpc=debug`.
     pub logs_otlp_filter: String,
-    /// `--log.file`: write rotated logs here instead of stdout (#1206). Unset keeps stdout.
+    /// `--log.journald`: also write records to the systemd journal. Off by default.
+    pub journald: bool,
+    /// `--log.journald.filter`: the records sent to the journal, `warn` or `info,xone_rpc=debug`.
+    pub journald_filter: String,
+    /// `--log.file`: write rotated logs here instead of stdout. Unset keeps stdout.
     pub file: Option<std::path::PathBuf>,
     /// `--log.file.max-size`: rotate when the current file exceeds this many bytes (default 64 MiB).
     pub file_max_size: u64,
@@ -855,10 +924,10 @@ pub struct Logging {
     pub file_max_files: u64,
     /// `--log.file.compress`: gzip retired log files as `<path>.N.gz`.
     pub file_compress: bool,
-    /// #2693 `--log.stdout.verbosity`: with `--log.file`, also log to stdout at this level
+    /// `--log.stdout.verbosity`: with `--log.file`, also log to stdout at this level
     /// (0 off, the default); `--verbosity` and `--log.vmodule` then filter the file.
     pub stdout_verbosity: u8,
-    /// #2693 `--log.stdout.vmodule`: per-module levels of that stdout sink.
+    /// `--log.stdout.vmodule`: per-module levels of that stdout sink.
     pub stdout_vmodule: String,
 }
 
@@ -882,7 +951,7 @@ impl Logging {
         ))
     }
 
-    /// #2693: the stdout sink's levels beside `--log.file`; `None` when there is no second sink.
+    /// the stdout sink's levels beside `--log.file`; `None` when there is no second sink.
     pub fn stdout_tee(&self) -> Result<Option<crate::observe::logs::LevelCfg>, ConfigError> {
         let modules = crate::observe::logs::parse_vmodule(&self.stdout_vmodule)
             .map_err(|w| invalid("log.stdout.vmodule", &self.stdout_vmodule, w))?;
@@ -900,7 +969,7 @@ impl Logging {
         )
     }
 
-    /// Stdout, or a size-rotated file when `--log.file` is set (#1206).
+    /// Stdout, or a size-rotated file when `--log.file` is set.
     pub fn sink(&self) -> Result<crate::observe::logs::SinkCfg, ConfigError> {
         let Some(path) = self.file.as_ref().filter(|p| !p.as_os_str().is_empty()) else {
             return Ok(crate::observe::logs::SinkCfg::Stdout);
@@ -935,7 +1004,7 @@ impl Logging {
     }
 }
 
-/// `--pprof.push.*` (#2592): push a CPU profile (and the heap profile when sampling is on) every
+/// `--pprof.push.*`: push a CPU profile (and the heap profile when sampling is on) every
 /// `interval_secs` to a Pyroscope-compatible server. Off unless `url` is set; the
 /// `Authorization` value comes only from `XONE_PPROF_PUSH_AUTH`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -971,7 +1040,7 @@ pub struct Listen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Whole shutdown budget (XB-19: 5 s).
+    /// Whole shutdown budget (5 s).
     #[schemars(range(min = 1))]
     pub stop_timeout_ms: u64,
     /// Budget of one service inside it.
@@ -998,21 +1067,23 @@ pub struct Limits {
     pub rpc_tx_fee_cap: f64,
     /// Admit legacy transactions without EIP-155 replay protection over RPC.
     pub rpc_allow_unprotected_txs: bool,
+    /// Write addresses in RPC responses with the `xdc` prefix (XDC chains only).
+    pub rpc_xdc_prefix: bool,
     /// Deadline of `eth_call`; 0 keeps the RPC class deadline.
     pub rpc_evm_timeout_ms: u64,
-    /// #2316 `--rpc.slow`: log each RPC request that runs at least this long; 0 is off.
+    /// `--rpc.slow`: log each RPC request that runs at least this long; 0 is off.
     pub rpc_slow_ms: u64,
-    /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` block range; 0 is no limit (#1063).
+    /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` block range; 0 is no limit.
     pub rpc_range_limit: u64,
-    /// `--rpc.logs.maxresults`: max logs a query may return; 0 is no limit (#1063).
+    /// `--rpc.logs.maxresults`: max logs a query may return; 0 is no limit.
     pub rpc_logs_max_results: u64,
-    /// `--rpc.bucket.burst`: token-bucket burst in cost units (#1240).
+    /// `--rpc.bucket.burst`: token-bucket burst in cost units.
     pub rpc_bucket_burst: u64,
-    /// `--rpc.bucket.rate`: token-bucket refill in cost units per second (#1240).
+    /// `--rpc.bucket.rate`: token-bucket refill in cost units per second.
     pub rpc_bucket_rate: u64,
-    /// `--rpc.class.concurrency`: C1, C2, C3 in-flight caps; C0 stays the transport default (#1240).
+    /// `--rpc.class.concurrency`: C1, C2, C3 in-flight caps; C0 stays the transport default.
     pub rpc_class_concurrency: [u32; 3],
-    /// `--gpo.blocks`: recent blocks the fee oracle samples (1 to 1024, #2296).
+    /// `--gpo.blocks`: recent blocks the fee oracle samples (1 to 1024).
     #[schemars(range(min = 1, max = 1024))]
     pub rpc_gpo_blocks: u32,
     /// `--gpo.percentile`: percentile of the sampled tips (0 to 100).
@@ -1053,6 +1124,7 @@ fn strs(v: &[&str]) -> Vec<String> {
 defaults!(Config {
     profile: None,
     ethereum_chain: None,
+    ephemery: false,
     network_id: None,
     datadir: PathBuf::from("xone-data"),
     datadir_ancient: None,
@@ -1075,6 +1147,7 @@ defaults!(Config {
     vmtrace: None,
     vmtrace_jsonconfig: None,
     history_tx_state: false,
+    store_reward: false,
     trace_store: false,
     trace_store_blocks: 10_000,
     trace_store_types: "trace,rewards".into(),
@@ -1082,6 +1155,8 @@ defaults!(Config {
     ots_index_frames: false,
     db_autocompact: false,
     db_autocompact_interval: 24 * 60 * 60,
+    prune_trigger_free_space: 0,
+    prune_trigger_cooldown: 60 * 60,
     history_serve: None,
     history_serve_pin: None,
     snapshot_serve: None,
@@ -1113,7 +1188,9 @@ defaults!(Config {
     metrics_push: MetricsPush::default(),
     readyz_max_head_age_secs: 180,
     metrics_compat: 0,
+    metrics_categories: 0x7f,
     permissions_accounts: None,
+    builder_disallow: None,
     kafka: KafkaCfg::default(),
     rpc_record: None,
     rpc_endpoints: vec![],
@@ -1128,17 +1205,24 @@ defaults!(Config {
         addr: "127.0.0.1".into(),
         port: 8755
     },
+    ui: Listen {
+        enabled: false,
+        addr: "127.0.0.1".into(),
+        port: 8756
+    },
+    ui_allow_remote: false,
+    ui_vhosts: Vec::new(),
     limits: Limits::default(),
     dev: Dev::default(),
 });
-/// The `--cache` default in MB for a memory limit in bytes (#780, geth #34947): a quarter of the
+/// The `--cache` default in MB for a memory limit in bytes (geth #34947): a quarter of the
 /// limit, at least 256 and at most the fixed 4096; no known limit keeps 4096.
 pub fn default_cache_mb(limit_bytes: Option<u64>) -> u32 {
     const FIXED: u64 = 4096;
     limit_bytes.map_or(FIXED, |l| ((l / 4) >> 20).clamp(256, FIXED)) as u32
 }
 
-/// The cap on an operator `--cache` (#2683, geth `Sanitizing cache`): a third of the memory
+/// The cap on an operator `--cache` (geth `Sanitizing cache`): a third of the memory
 /// limit, at least 256. `Some(capped)` when `provided_mb` is above it.
 pub fn capped_cache_mb(provided_mb: u32, limit_bytes: u64) -> Option<u32> {
     let cap = u32::try_from((limit_bytes / 3) >> 20)
@@ -1229,12 +1313,13 @@ defaults!(SyncCfg {
     pre_merge_drop: false,
     log_history: 0,
     bodies_from: None,
+    epoch_backfill: false,
     receipts_from: None,
     retain_logs: "".into(),
 });
 impl P2p {
     /// UDP discovery (and the built-in boot nodes and DNS tree) off: `--nodiscover`, or
-    /// `--p2p.onlynet proxy` (#2307), where every peer is reached through the proxy.
+    /// `--p2p.onlynet proxy`, where every peer is reached through the proxy.
     pub fn discovery_off(&self) -> bool {
         self.no_discover || self.onlynet == "proxy"
     }
@@ -1297,7 +1382,9 @@ defaults!(AuthRpc {
     addr: "localhost".into(),
     port: 8551,
     jwt_secret: None,
-    vhosts: strs(&["localhost"])
+    vhosts: strs(&["localhost"]),
+    ipc: false,
+    ipc_path: None
 });
 defaults!(Listen {
     enabled: false,
@@ -1311,6 +1398,7 @@ defaults!(Ipc {
 });
 defaults!(Mining {
     mine: false,
+    shadow: false,
     etherbase: None,
     password_file: None,
     keystore: None,
@@ -1339,6 +1427,8 @@ defaults!(Logging {
     otlp_queue: 1024,
     logs_otlp: None,
     logs_otlp_filter: "info".into(),
+    journald: false,
+    journald_filter: "warn".into(),
     file: None,
     file_max_size: 64 * 1024 * 1024,
     file_max_files: 8,
@@ -1360,6 +1450,7 @@ defaults!(Limits {
     rpc_gas_cap: 50_000_000,
     rpc_tx_fee_cap: 1.0,
     rpc_allow_unprotected_txs: false,
+    rpc_xdc_prefix: false,
     rpc_evm_timeout_ms: 5_000,
     rpc_slow_ms: 0,
     rpc_range_limit: 10_000,
@@ -1403,7 +1494,7 @@ const MIN_GAS_CEIL: u64 = 5_000;
 const MAX_GAS_CEIL: u64 = xone_builder::producer::gaslimit::XDC_BLOCK_GAS_LIMIT;
 
 impl Limits {
-    /// The fee-oracle settings (#2296): blocks 1 to 1024, percentile 0 to 100, and the ignore
+    /// The fee-oracle settings: blocks 1 to 1024, percentile 0 to 100, and the ignore
     /// price below the maximum price.
     pub fn check_gpo(&self) -> Result<(), ConfigError> {
         if !(1..=1024).contains(&self.rpc_gpo_blocks) {
@@ -1540,7 +1631,7 @@ impl Config {
         Ok((target, self.sync.exit_when_synced))
     }
 
-    /// #2299: `(halt.block, halt.time)`, checked: neither goes with `--mine`, so a validator does
+    /// `(halt.block, halt.time)`, checked: neither goes with `--mine`, so a validator does
     /// not stop at a height by accident.
     pub fn halt(&self) -> Result<(Option<u64>, Option<u64>), ConfigError> {
         let h = (self.sync.halt_block, self.sync.halt_time);
@@ -1623,13 +1714,13 @@ fn sync_mode(key: &str, v: &str) -> Result<SyncMode, ConfigError> {
 }
 
 /// `full` keeps the state window; `archive` also writes the history of every block, so the RPC
-/// serves the state of any block (issue #152). The mode is the datadir's, fixed by its first block.
+/// serves the state of any block. The mode is the datadir's, fixed by its first block.
 /// reth `MINIMUM_PRUNING_DISTANCE` (two epochs of reorg room plus 10,000 blocks): the window the
-/// `full` and `minimal` presets keep (#1510). Above the 3213-block state floor.
+/// `full` and `minimal` presets keep. Above the 3213-block state floor.
 pub const ETH_PRUNE_DISTANCE: u64 = 10_064;
 
 impl Config {
-    /// Expand a `--prune` preset (#1510) into the history settings that are still at their
+    /// Expand a `--prune` preset into the history settings that are still at their
     /// defaults, so an explicit `--history.*`, `--gcmode` or file value is kept.
     /// - `archive`: `--gcmode archive`, the state of every block, the whole transaction index.
     /// - `full`: every body, receipt and the whole transaction index; 10,064 blocks of state.
@@ -1696,7 +1787,7 @@ fn readahead_mode(key: &str, v: &str) -> Result<String, ConfigError> {
 }
 
 impl SyncCfg {
-    /// `--history.preimages` as the store policy (#331).
+    /// `--history.preimages` as the store policy.
     pub fn preimage_policy(&self) -> xone_sync::mdbx::Preimages {
         match self.preimages.as_str() {
             "required" => xone_sync::mdbx::Preimages::Required,
@@ -1704,7 +1795,7 @@ impl SyncCfg {
         }
     }
 
-    /// `--db.readahead` as the store policy (#479).
+    /// `--db.readahead` as the store policy.
     pub fn readahead_policy(&self) -> xone_db::ReadAhead {
         xone_db::ReadAhead::parse(&self.readahead).unwrap_or(xone_db::ReadAhead::Auto)
     }
@@ -1712,10 +1803,10 @@ impl SyncCfg {
 
 impl Config {
     /// The checks of the effective config, after the file and the flags are merged and before a
-    /// listener, database or service is opened (#299): a zero capacity that would make a server
+    /// listener, database or service is opened: a zero capacity that would make a server
     /// wait for ever, byte sizes this platform cannot hold, and shutdown budgets that cannot nest.
     /// `rpc_http_waiting = 0` stays valid: no request waits for a slot, the 429 is immediate.
-    /// The JSON Schema of the TOML config file (#543), generated from these typed settings: every
+    /// The JSON Schema of the TOML config file, generated from these typed settings: every
     /// key with its type, default and the bounds [`Config::validate`] enforces; unknown keys are
     /// refused (`deny_unknown_fields`). Versioned by `$id`.
     pub fn json_schema() -> serde_json::Value {
@@ -1738,8 +1829,71 @@ impl Config {
             .unwrap_or(self.ethereum_chain.is_some())
     }
 
+    /// The public mainnet this config would run, if any.
+    ///
+    /// Identified the same way the node picks a built-in chain: `--chain mainnet` is
+    /// Ethereum (chain id 1); `--network mainnet` or a default with no `--chain`,
+    /// `--network`, `--networkid` or `--override.genesis` is XDC (chain id 50).
+    /// `--dev` and testnets (Apothem, Sepolia, Hoodi, devnets) are not mainnets.
+    pub fn public_mainnet(&self) -> Option<&'static str> {
+        if self.dev.enabled {
+            return None;
+        }
+        if let Some(eth) = self.ethereum_chain {
+            return (eth == EthereumNetwork::Mainnet).then_some("Ethereum mainnet (chain id 1)");
+        }
+        if self.profile == Some(Profile::Mainnet) {
+            return Some("XDC mainnet (chain id 50)");
+        }
+        if self.profile.is_none() && self.override_genesis.is_none() {
+            return match self.network_id {
+                None | Some(50) => Some("XDC mainnet (chain id 50)"),
+                Some(1) => Some("Ethereum mainnet (chain id 1)"),
+                _ => None,
+            };
+        }
+        match self.network_id {
+            Some(50) => Some("XDC mainnet (chain id 50)"),
+            Some(1) => Some("Ethereum mainnet (chain id 1)"),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.limits.check_gpo()?;
+        if let Some(path) = &self.builder_disallow {
+            xone_rpc::flashbots::load_disallow(path).map_err(|e| ConfigError::Invalid {
+                key: "builder.disallow".to_owned(),
+                value: format!("{}: {e}", path.display()),
+                why: "a JSON array of 0x addresses",
+            })?;
+        }
+        if self.ephemery {
+            let Some(path) = self.override_genesis.as_ref() else {
+                return Err(invalid(
+                    "chain",
+                    "ephemery",
+                    "--chain ephemery needs --override.genesis <file> (the released Ephemery genesis.json)",
+                ));
+            };
+            let json = std::fs::read_to_string(path).map_err(|_| {
+                invalid(
+                    "override.genesis",
+                    &path.display().to_string(),
+                    "cannot read the Ephemery genesis",
+                )
+            })?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            xone_chainspec::ephemery::check_genesis(&json, now).map_err(|e| {
+                ConfigError::Invalid {
+                    key: "override.genesis".to_owned(),
+                    value: e.to_string(),
+                    why: "not the current Ephemery genesis: download the new release and wipe the datadir",
+                }
+            })?;
+        }
         if let (Some(eth), Some(_)) = (self.ethereum_chain, self.profile) {
             return Err(invalid(
                 "chain",
@@ -1811,7 +1965,7 @@ impl Config {
                 return Err(invalid(k, &v.to_string(), "a percent: 0 to 100"));
             }
         }
-        // #544: funding options make sense on a --dev chain only, never on a real network
+        // funding options make sense on a --dev chain only, never on a real network
         let d = &self.dev;
         if !d.enabled && d.seed.is_some() {
             return Err(invalid(
@@ -1854,6 +2008,35 @@ impl Config {
                 &d.hardfork,
                 "the EVM rules choice is a --dev option; set --dev or remove it",
             ));
+        }
+        if self.ui.enabled && !self.ui_allow_remote && !crate::endpoints::is_loopback(&self.ui.addr)
+        {
+            return Err(invalid(
+                "ui.addr",
+                &self.ui.addr,
+                "the node page has no login; use a loopback address, or set --ui.allow-remote",
+            ));
+        }
+        if self.ui.enabled && !self.ui_vhosts.is_empty() {
+            let v = self.ui_vhosts.join(",");
+            if !self.ui_allow_remote {
+                return Err(invalid(
+                    "ui.vhosts",
+                    &v,
+                    "host names other than loopback need --ui.allow-remote",
+                ));
+            }
+            if self
+                .ui_vhosts
+                .iter()
+                .any(|h| h.is_empty() || h.contains('*'))
+            {
+                return Err(invalid(
+                    "ui.vhosts",
+                    &v,
+                    "list each host name; a wildcard would let any DNS name reach the page",
+                ));
+            }
         }
         if !d.enabled && d.explorer {
             return Err(invalid(
@@ -1988,6 +2171,14 @@ impl Config {
                 "must be at least 1 and at most limits.stop_timeout_ms",
             ));
         }
+        // plaintext to a non-loopback remote signer is a development override.
+        if self.mining.signer_allow_http {
+            if let Some(net) = self.public_mainnet() {
+                return Err(ConfigError::Other(format!(
+                    "--signer.allow-http is refused on {net}: plaintext to a non-loopback remote signer is only for testnet and development. Use https://, or a loopback http:// URL without this flag"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -2028,7 +2219,7 @@ impl Config {
 
     /// The values a start parses only when it opens a service: the boot nodes, `--ethstats` and
     /// the JWT secret files. `xone checkconfig` runs it so that "config ok" means a start gets
-    /// past them (#1581). The start path uses the same parsers.
+    /// past them. The start path uses the same parsers.
     pub fn check_values(&self) -> Result<(), String> {
         for b in &self.p2p.bootnodes {
             b.parse::<crate::enode::Enode>()
@@ -2045,8 +2236,26 @@ impl Config {
             .as_ref()
             .filter(|p| self.ethereum_chain.is_none() || p.exists())
         {
-            crate::services::rpc::load_jwt_secret(p)
-                .map_err(|e| e.replacen("--rpc.jwtsecret", "--authrpc.jwtsecret", 1))?;
+            crate::services::rpc::load_authrpc_jwt_secret(p)?;
+        }
+        if self.authrpc.ipc && self.ethereum_chain.is_none() {
+            return Err(
+                "--authrpc.ipc is for Ethereum networks (--chain); XDC chains use XDPoS".into(),
+            );
+        }
+        if self.authrpc.ipc && !self.ipc.disabled {
+            let engine = self.authrpc.engine_ipc_path(&self.datadir);
+            let regular = self
+                .ipc
+                .path
+                .clone()
+                .unwrap_or_else(|| self.datadir.join("xone.ipc"));
+            if engine == regular {
+                return Err(format!(
+                    "--authrpc.ipcpath {} is also the regular IPC socket (--ipcpath); use another path",
+                    engine.display()
+                ));
+            }
         }
         for p in [&self.http.jwt_secret, &self.ws.jwt_secret]
             .into_iter()
@@ -2060,6 +2269,12 @@ impl Config {
     /// The flags that cannot run together, checked once they are all set. An archive holds the state
     /// of every block from genesis: it syncs in full, never from a snap pivot or a snapshot anchor.
     pub fn check(&self) -> Result<(), ConfigError> {
+        if self.mining.shadow && self.mining.mine {
+            return Err(ConfigError::Other(
+                "--mine.shadow cannot be used with --mine: one signer per key, never a shadow and a real run of the same key"
+                    .into(),
+            ));
+        }
         if !self.rpc_txforward_local && self.rpc_txforward.is_none() {
             return Err(ConfigError::Other(
                 "--rpc.txforward.local=false needs --rpc.txforward".into(),
@@ -2146,7 +2361,7 @@ impl Config {
                 "under --chain, snap sync takes its pivot from the consensus client: pass --snap.beacon <beacon API URL>, e.g. http://127.0.0.1:5052",
             ));
         }
-        // #1496: the mainnet state does not fit in memory; a snap install into the memory state
+        // the mainnet state does not fit in memory; a snap install into the memory state
         // would fill RAM before the download ends.
         if self.ethereum_chain == Some(EthereumNetwork::Mainnet)
             && self.sync.mode == SyncMode::Snap
@@ -2194,7 +2409,7 @@ impl Config {
                 }
             }
         }
-        // GAP-1279 (#3014): the preset only sets retentions, so a custom genesis takes it too
+        // the preset only sets retentions, so a custom genesis takes it too
         if let Some(p) = &self.sync.prune {
             if self.ethereum_chain.is_none() && self.override_genesis.is_none() {
                 return Err(invalid(
@@ -2221,7 +2436,7 @@ impl Config {
                 ));
             }
         }
-        // Load TLS material now so an invalid key prevents readiness (#542).
+        // Load TLS material now so an invalid key prevents readiness.
         self.http_tls().map_err(ConfigError::Other)?;
         self.ws_tls().map_err(ConfigError::Other)?;
         self.p2p_proxy().map_err(ConfigError::Other)?;
@@ -2326,7 +2541,7 @@ impl Config {
         )
     }
 
-    /// #2307: `--p2p.proxy` and `--p2p.onlynet` parsed. `onlynet proxy` needs a proxy.
+    /// `--p2p.proxy` and `--p2p.onlynet` parsed. `onlynet proxy` needs a proxy.
     pub fn p2p_proxy(
         &self,
     ) -> Result<(Option<std::net::SocketAddr>, xone_net::socks5::OnlyNet), String> {
@@ -2439,7 +2654,7 @@ impl Config {
                 }
             }
         }
-        // #1605: the state-service token and the dev seed are secrets; URL user info is scrubbed
+        // the state-service token and the dev seed are secrets; URL user info is scrubbed
         // the same way in every URL setting
         if c.rpc_state_token.is_some() {
             c.rpc_state_token = Some(R.into());
@@ -2501,11 +2716,13 @@ impl Config {
                     });
                 }
             }
+            "chain" if v == "ephemery" => self.ephemery = true,
+            "chain" if v == "ephemery" => self.ephemery = true,
             "chain" => {
                 self.ethereum_chain = Some(v.parse().map_err(|_| ConfigError::Invalid {
                     key: key.to_owned(),
                     value: v.to_owned(),
-                    why: "one of mainnet, sepolia, hoodi",
+                    why: "one of mainnet, sepolia, hoodi, ephemery",
                 })?);
             }
             "network" => {
@@ -2576,7 +2793,7 @@ impl Config {
                     _ => return Err(invalid(key, v, "keep or drop")),
                 }
             }
-            // geth `--history.chain` (#2289): `all` and `postmerge` are the two cut points this
+            // geth `--history.chain`: `all` and `postmerge` are the two cut points this
             // store defines; geth's later ones and `<n>:<hash>` are not
             "history.chain" => {
                 self.sync.pre_merge_drop = match v {
@@ -2591,7 +2808,7 @@ impl Config {
                     }
                 }
             }
-            // geth `--state.scheme` (#2289): this store is keyed by hash
+            // geth `--state.scheme`: this store is keyed by hash
             "state.scheme" => {
                 if v != "hash" {
                     return Err(invalid(
@@ -2604,6 +2821,7 @@ impl Config {
             "history.receipts" => self.sync.receipt_history = num(key, v)?,
             "history.logs" => self.sync.log_history = num(key, v)?,
             "history.bodies-from" => self.sync.bodies_from = Some(num(key, v)?),
+            "history.epoch-backfill" => self.sync.epoch_backfill = flag(key, v)?,
             "history.receipts-from" => self.sync.receipts_from = Some(num(key, v)?),
             "history.retain-logs" => self.sync.retain_logs = v.to_owned(),
             "history.state" => self.sync.state_history = Some(num(key, v)?),
@@ -2698,7 +2916,18 @@ impl Config {
             }
             "db.autocompact" => self.db_autocompact = flag(key, v)?,
             "db.autocompact.interval" => self.db_autocompact_interval = interval_secs(key, v)?,
+            "prune.trigger.free-space" => {
+                self.prune_trigger_free_space = parse_size(v, 30).ok_or_else(|| {
+                    invalid(
+                        key,
+                        v,
+                        "expected a size such as 50G (a plain number is GiB)",
+                    )
+                })?;
+            }
+            "prune.trigger.cooldown" => self.prune_trigger_cooldown = interval_secs(key, v)?,
             "history.tx-state" => self.history_tx_state = flag(key, v)?,
+            "store-reward" => self.store_reward = flag(key, v)?,
             "ots.index" => self.ots_index = flag(key, v)?,
             "ots.index.frames" => self.ots_index_frames = flag(key, v)?,
             "trace.store" => self.trace_store = flag(key, v)?,
@@ -2808,11 +3037,14 @@ impl Config {
             "authrpc.port" => self.authrpc.port = num(key, v)?,
             "authrpc.jwtsecret" => self.authrpc.jwt_secret = Some(v.into()),
             "authrpc.vhosts" => self.authrpc.vhosts = list(v),
+            "authrpc.ipc" => self.authrpc.ipc = flag(key, v)?,
+            "authrpc.ipcpath" => self.authrpc.ipc_path = Some(v.into()),
             "ipcdisable" => self.ipc.disabled = flag(key, v)?,
             "ipcpath" => self.ipc.path = Some(v.into()),
             "ipc.api" => self.ipc.api = list(v),
             "pidfile" => self.pid_file = Some(v.into()),
             "mine" => self.mining.mine = flag(key, v)?,
+            "mine.shadow" => self.mining.shadow = flag(key, v)?,
             "miner.etherbase" => self.mining.etherbase = Some(v.to_owned()),
             "miner.quietwindow" => self.mining.quiet_window = Some(num(key, v)?),
             "miner.handover" => self.mining.handover = Some(num(key, v)?),
@@ -2910,6 +3142,12 @@ impl Config {
                     .map_err(|_| invalid(key, v, "a level, then target=level entries"))?;
                 self.logging.logs_otlp_filter = v.to_owned();
             }
+            "log.journald" => self.logging.journald = flag(key, v)?,
+            "log.journald.filter" => {
+                crate::observe::logs::journald_filter(v)
+                    .map_err(|_| invalid(key, v, "a level, then target=level entries"))?;
+                self.logging.journald_filter = v.to_owned();
+            }
             "tracing.otlp.queue" => {
                 let n: u64 = num(key, v)?;
                 if n == 0 {
@@ -2925,7 +3163,18 @@ impl Config {
                 self.metrics_compat = crate::observe::metrics::parse_compat(v)
                     .map_err(|_| invalid(key, v, "a list of geth, besu or none"))?
             }
+            "metrics.categories" => {
+                self.metrics_categories =
+                    crate::observe::metrics::parse_categories(v).map_err(|_| {
+                        invalid(
+                            key,
+                            v,
+                            "a list of chain, sync, p2p, txpool, rpc, db, system",
+                        )
+                    })?
+            }
             "permissions.accounts" => self.permissions_accounts = Some(v.into()),
+            "builder.disallow" => self.builder_disallow = Some(v.into()),
             "dev" => self.dev.enabled = flag(key, v)?,
             "dev.period" => {
                 let n: u64 = num(key, v)?;
@@ -3063,6 +3312,11 @@ impl Config {
             "mcp" => self.mcp.enabled = flag(key, v)?,
             "mcp.addr" => self.mcp.addr = v.to_owned(),
             "mcp.port" => self.mcp.port = num(key, v)?,
+            "ui" => self.ui.enabled = flag(key, v)?,
+            "ui.addr" => self.ui.addr = v.to_owned(),
+            "ui.port" => self.ui.port = num(key, v)?,
+            "ui.allow-remote" => self.ui_allow_remote = flag(key, v)?,
+            "ui.vhosts" => self.ui_vhosts = list(v),
             "rpc.gascap" => self.limits.rpc_gas_cap = num(key, v)?,
             "gpo.blocks" => self.limits.rpc_gpo_blocks = num(key, v)?,
             "gpo.percentile" => self.limits.rpc_gpo_percentile = num(key, v)?,
@@ -3075,6 +3329,7 @@ impl Config {
                 }
                 self.limits.rpc_tx_fee_cap = cap;
             }
+            "rpc.xdc-prefix" | "enable-xdc-prefix" => self.limits.rpc_xdc_prefix = flag(key, v)?,
             "rpc.allow-unprotected-txs" => self.limits.rpc_allow_unprotected_txs = flag(key, v)?,
             "rpc.evmtimeout" => {
                 self.limits.rpc_evm_timeout_ms =
@@ -3191,6 +3446,22 @@ impl Config {
                 self.txpool.priority_addrs()?;
             }
             "txpool.nolocals" => self.txpool.nolocals = flag(key, v)?,
+            "txpool.censor.detect" => self.txpool.censor_detect = flag(key, v)?,
+            "txpool.censor.addresses" => {
+                self.txpool.censor_addresses = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                self.txpool.censor_addrs()?;
+            }
+            "txpool.censor.blocks" => {
+                self.txpool.censor_blocks = num(key, v)?;
+                if self.txpool.censor_blocks == 0 {
+                    return Err(invalid(key, v, "at least 1"));
+                }
+            }
             "txpool.journal" => self.txpool.journal = v.to_owned(),
             "blobpool.datacap" => {
                 self.txpool.blob_datacap = parse_size(v, 0).ok_or_else(|| {
@@ -3223,7 +3494,7 @@ impl P2p {
     }
 }
 
-/// #2337 `--p2p.maxupload`: a plain number is GiB per day (as before); a number with a
+/// `--p2p.maxupload`: a plain number is GiB per day (as before); a number with a
 /// 1024-based `K`, `M`, `G` or `T` suffix (an optional `iB` or `B` after it) is that size. `None`
 /// for anything else or a size beyond `u64`.
 pub fn parse_upload(v: &str) -> Option<u64> {
@@ -3255,7 +3526,25 @@ pub fn parse_size(v: &str, plain_shift: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    /// #2697: `--cpu-cores` takes a positive count.
+    /// `--builder.disallow` is read at config validation: a malformed file is refused.
+    #[test]
+    fn builder_disallow_file_is_checked() {
+        let dir = std::env::temp_dir().join(format!("xone-disallow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = Config::default();
+        for (text, ok) in [
+            (r#"["0x0101010101010101010101010101010101010101"]"#, true),
+            ("0x01", false),
+        ] {
+            let f = dir.join("d.json");
+            std::fs::write(&f, text).unwrap();
+            c.set("builder.disallow", f.to_str().unwrap()).unwrap();
+            assert_eq!(c.validate().is_ok(), ok, "{text}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `--cpu-cores` takes a positive count.
     #[test]
     fn cpu_cores_flag() {
         let mut c = Config::default();
@@ -3266,7 +3555,16 @@ mod tests {
         assert!(c.set("cpu-cores", "x").is_err());
     }
 
-    /// #2298: the snapshot schedule flags.
+    /// the snapshot schedule flags.
+    #[test]
+    fn metric_categories_default_to_all_and_unknown_names_are_refused() {
+        let mut c = Config::default();
+        assert_eq!(c.metrics_categories, 0x7f);
+        c.set("metrics.categories", "p2p,rpc").unwrap();
+        assert_eq!(c.metrics_categories, 0b1_0100);
+        assert!(c.set("metrics.categories", "p2p,nope").is_err());
+    }
+
     #[test]
     fn snapshot_schedule_flags_are_checked() {
         let mut c = Config::default();
@@ -3280,7 +3578,7 @@ mod tests {
         assert!(c.set("snapshot.interval", "x").is_err());
     }
 
-    /// #2311: the follower URL is checked and cannot be combined with --mine.
+    /// the follower URL is checked and cannot be combined with --mine.
     #[test]
     fn rpc_consensus_url_is_checked() {
         let mut c = Config::default();
@@ -3295,7 +3593,7 @@ mod tests {
         assert!(c.check().is_err());
     }
 
-    /// #2310: `--vmtrace` takes only built-in names and its JSON config is checked at start.
+    /// `--vmtrace` takes only built-in names and its JSON config is checked at start.
     #[test]
     fn vmtrace_flags_are_checked() {
         let mut c = Config::default();
@@ -3310,7 +3608,7 @@ mod tests {
         assert!(d.check().is_err(), "jsonconfig without vmtrace");
     }
 
-    /// #2296: the fee-oracle flags land in [limits] and out-of-range values are refused.
+    /// the fee-oracle flags land in [limits] and out-of-range values are refused.
     #[test]
     fn gpo_flags_are_checked() {
         let mut c = Config::default();
@@ -3376,7 +3674,7 @@ mod tests {
 
     use super::*;
 
-    /// #2297: the local-transaction flags.
+    /// the local-transaction flags.
     #[test]
     fn txpool_priority_senders_are_checked() {
         let mut c = Config::default();
@@ -3412,7 +3710,7 @@ mod tests {
         assert!(c.check().is_err());
     }
 
-    /// #2299: the halt flags parse and do not go with --mine.
+    /// the halt flags parse and do not go with --mine.
     #[test]
     fn halt_flags_are_checked() {
         let mut c = Config::default();
@@ -3425,7 +3723,7 @@ mod tests {
         assert!(c.halt().is_err());
     }
 
-    /// #2303: `--rpc.historical` takes https, or http on loopback only.
+    /// `--rpc.historical` takes https, or http on loopback only.
     #[test]
     fn rpc_historical_urls_are_checked() {
         let mut c = Config::default();
@@ -3441,7 +3739,7 @@ mod tests {
             .is_err());
     }
 
-    /// #2306: `--rpc.txforward` takes https, or http on loopback only; off by default.
+    /// `--rpc.txforward` takes https, or http on loopback only; off by default.
     #[test]
     fn rpc_txforward_urls_are_checked() {
         let mut c = Config::default();
@@ -3454,7 +3752,7 @@ mod tests {
         );
         c.set("rpc.txforward", "http://127.0.0.1:8545").unwrap();
         assert!(c.set("rpc.txforward", "http://relay.example.org").is_err());
-        // #2333: forward-only needs an upstream
+        // forward-only needs an upstream
         let mut f = Config::default();
         assert!(f.rpc_txforward_local);
         f.set("rpc.txforward.local", "false").unwrap();
@@ -3467,7 +3765,7 @@ mod tests {
         f.check().unwrap();
     }
 
-    /// #2318: `--logs.otlp` refuses credentials; the filter must parse; off by default.
+    /// `--logs.otlp` refuses credentials; the filter must parse; off by default.
     #[test]
     fn logs_otlp_keys_are_checked() {
         let mut c = Config::default();
@@ -3481,7 +3779,18 @@ mod tests {
         assert!(c.set("logs.otlp.filter", "xone_rpc=loud").is_err());
     }
 
-    /// #2351: `--blobpool.datacap` takes bytes or a size; `--blobpool.maxperaccount` a count.
+    /// `--log.journald` is off by default; its filter must parse.
+    #[test]
+    fn log_journald_keys_are_checked() {
+        let mut c = Config::default();
+        assert!(!c.logging.journald);
+        assert_eq!(c.logging.journald_filter, "warn");
+        c.set("log.journald", "true").unwrap();
+        c.set("log.journald.filter", "info,xone_rpc=debug").unwrap();
+        assert!(c.set("log.journald.filter", "xone_rpc=loud").is_err());
+    }
+
+    /// `--blobpool.datacap` takes bytes or a size; `--blobpool.maxperaccount` a count.
     #[test]
     fn blobpool_limits() {
         let mut c = Config::default();
@@ -3498,7 +3807,7 @@ mod tests {
         assert!(c.set("blobpool.datacap", "big").is_err());
     }
 
-    /// #2308: `--p2p.maxupload` takes GiB per day; off by default. #2337: or a size with a
+    /// `--p2p.maxupload` takes GiB per day; off by default. Or a size with a
     /// 1024-based K, M, G or T suffix (Bitcoin Core `-maxuploadtarget` takes the same suffixes).
     #[test]
     fn p2p_maxupload_takes_gib() {
@@ -3526,7 +3835,7 @@ mod tests {
         }
     }
 
-    /// #2307: `--p2p.proxy` takes ip:port; `--p2p.onlynet proxy` needs it and turns UDP
+    /// `--p2p.proxy` takes ip:port; `--p2p.onlynet proxy` needs it and turns UDP
     /// discovery off.
     #[test]
     fn p2p_proxy_and_onlynet_are_checked() {
@@ -3547,7 +3856,7 @@ mod tests {
         assert_eq!(o, xone_net::socks5::OnlyNet::Proxy);
     }
 
-    /// #2316: `--rpc.slow` takes a duration; off by default.
+    /// `--rpc.slow` takes a duration; off by default.
     #[test]
     fn rpc_slow_takes_a_duration() {
         let mut c = Config::default();
@@ -3599,7 +3908,7 @@ mod tests {
         assert!(ok.validate().is_ok());
     }
 
-    /// #544: dev funding options need --dev; the mnemonic is redacted.
+    /// dev funding options need --dev; the mnemonic is redacted.
     #[test]
     fn dev_funding_needs_dev_and_is_redacted() {
         let mut c = Config::default();
@@ -3668,7 +3977,7 @@ mod tests {
         assert_eq!(plain.redacted(), plain);
     }
 
-    /// #1605: dumpconfig hides the state-service token, the dev seed, and user info in every URL.
+    /// dumpconfig hides the state-service token, the dev seed, and user info in every URL.
     #[test]
     fn redacted_hides_the_state_token_the_dev_seed_and_url_user_info() {
         let mut c = Config::default();
@@ -3689,7 +3998,7 @@ mod tests {
         assert!(t.contains("https://<redacted>@beacon.example"), "{t}");
     }
 
-    /// #3061: a file value is parsed once into the typed mode; aliases dump as the mode they run,
+    /// a file value is parsed once into the typed mode; aliases dump as the mode they run,
     /// a bad string names the key, a non-string stays a TOML type error.
     #[test]
     fn sync_mode_file_values_parse_once() {
@@ -3810,7 +4119,7 @@ mod tests {
     }
 
     /// Modes the node does not run are refused by the flag and the config file alike, never accepted
-    /// #2081: `--snap.v2` takes auto, on or off.
+    /// `--snap.v2` takes auto, on or off.
     #[test]
     fn snap_v2_values() {
         let mut c = Config::default();
@@ -3880,7 +4189,7 @@ mod tests {
         }
     }
 
-    /// GAP-1309: every `[sync]` string of a config file is checked when it loads; `snap_v2` and
+    /// every `[sync]` string of a config file is checked when it loads; `snap_v2` and
     /// `readahead` used to run as `auto` on any value.
     #[test]
     fn sync_file_strings_are_checked_on_load() {
@@ -3983,7 +4292,7 @@ mod tests {
         let mut c = Config::default();
         c.set("chain", "hoodi").unwrap_or_else(|e| panic!("{e}"));
         assert!(c.set("prune", "everything").is_err());
-        // #1509: --history.pre-merge is keep (default) or drop
+        // --history.pre-merge is keep (default) or drop
         assert!(!c.sync.pre_merge_drop);
         c.set("history.pre-merge", "drop")
             .unwrap_or_else(|e| panic!("{e}"));
@@ -3992,7 +4301,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(!c.sync.pre_merge_drop);
         assert!(c.set("history.pre-merge", "some").is_err());
-        // geth spellings (#2289)
+        // geth spellings
         c.set("history.chain", "postmerge")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(c.sync.pre_merge_drop);
@@ -4021,7 +4330,7 @@ mod tests {
         d.check().unwrap_or_else(|e| panic!("{e}"));
     }
 
-    /// GAP-1279 (#3014): a custom genesis (`--override.genesis`) takes the presets too.
+    /// a custom genesis (`--override.genesis`) takes the presets too.
     #[test]
     fn prune_presets_work_with_a_custom_genesis() {
         let mut c = Config::default();
@@ -4108,7 +4417,7 @@ mod tests {
         assert!(!e.state_disk(), "explicit false wins");
     }
 
-    /// #1496: mainnet snap with the memory state is refused; the disk default and Hoodi pass.
+    /// mainnet snap with the memory state is refused; the disk default and Hoodi pass.
     #[test]
     fn mainnet_snap_refuses_the_memory_state() {
         let snap = |chain: &str, disk: Option<&str>| {
@@ -4126,6 +4435,22 @@ mod tests {
         assert!(err.contains("needs the disk state"), "{err}");
         snap("mainnet", None).unwrap_or_else(|e| panic!("{e}"));
         snap("hoodi", Some("false")).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn ephemery_needs_a_current_override_genesis() {
+        let mut c = Config::default();
+        c.set("chain", "ephemery").unwrap_or_else(|e| panic!("{e}"));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("--override.genesis"), "{err}");
+        let f = std::env::temp_dir().join(format!("eph-expired-{}.json", std::process::id()));
+        // chain id of iteration 0 and timestamp 0: long expired
+        std::fs::write(&f, r#"{"config":{"chainId":39438000},"timestamp":"0x0"}"#).unwrap();
+        c.set("override.genesis", f.to_str().unwrap())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let err = c.validate().unwrap_err().to_string();
+        let _ = std::fs::remove_file(&f);
+        assert!(err.contains("current Ephemery genesis"), "{err}");
     }
 
     #[test]
@@ -4193,6 +4518,69 @@ mod tests {
         c.validate().unwrap();
         c.dev.fork = None;
         assert!(c.validate().is_err());
+    }
+
+    /// `--signer.allow-http` is refused on XDC and Ethereum mainnet, and stays
+    /// available on testnet and `--dev`.
+    #[test]
+    fn audit_gap1336_allow_http_is_refused_on_public_mainnets() {
+        let mut c = Config::default();
+        c.mining.signer_allow_http = true;
+        let err = c.validate().expect_err("default profile is XDC mainnet");
+        let msg = err.to_string();
+        assert!(msg.contains("--signer.allow-http"), "{msg}");
+        assert!(msg.contains("XDC mainnet") && msg.contains("50"), "{msg}");
+        assert!(msg.contains("https://"), "{msg}");
+
+        c.set("network", "mainnet")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let msg = c.validate().expect_err("explicit XDC mainnet").to_string();
+        assert!(msg.contains("XDC mainnet") && msg.contains("50"), "{msg}");
+
+        let mut eth = Config::default();
+        eth.mining.signer_allow_http = true;
+        eth.set("chain", "mainnet")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let msg = eth.validate().expect_err("Ethereum mainnet").to_string();
+        assert!(
+            msg.contains("Ethereum mainnet") && msg.contains("1"),
+            "{msg}"
+        );
+        assert!(msg.contains("--signer.allow-http"), "{msg}");
+
+        let mut apothem = Config::default();
+        apothem.mining.signer_allow_http = true;
+        apothem
+            .set("apothem", "true")
+            .unwrap_or_else(|e| panic!("{e}"));
+        apothem
+            .validate()
+            .unwrap_or_else(|e| panic!("apothem: {e}"));
+
+        let mut sepolia = Config::default();
+        sepolia.mining.signer_allow_http = true;
+        sepolia
+            .set("chain", "sepolia")
+            .unwrap_or_else(|e| panic!("{e}"));
+        sepolia
+            .validate()
+            .unwrap_or_else(|e| panic!("sepolia: {e}"));
+
+        let mut hoodi = Config::default();
+        hoodi.mining.signer_allow_http = true;
+        hoodi
+            .set("chain", "hoodi")
+            .unwrap_or_else(|e| panic!("{e}"));
+        hoodi.validate().unwrap_or_else(|e| panic!("hoodi: {e}"));
+
+        let mut dev = Config::default();
+        dev.mining.signer_allow_http = true;
+        dev.dev.enabled = true;
+        dev.validate().unwrap_or_else(|e| panic!("dev: {e}"));
+
+        Config::default()
+            .validate()
+            .unwrap_or_else(|e| panic!("flag unset: {e}"));
     }
 
     #[test]

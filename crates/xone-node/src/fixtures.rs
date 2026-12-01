@@ -1,4 +1,4 @@
-//! Guarded development fixture API for account balance, nonce, bytecode and storage (#739).
+//! Guarded development fixture API for account balance, nonce, bytecode and storage.
 //!
 //! The set lives on a `--dev` node only (registered with the other dev controls). Public
 //! profiles never get these methods. Wide balances are stored and returned as the true
@@ -30,7 +30,7 @@ pub struct AccountFix {
     pub balance: Option<WideBalance>,
     pub code: Option<Bytes>,
     pub storage: BTreeMap<B256, U256>,
-    /// `anvil_addBalance` (#2257): added to the balance the account has when the fixture is
+    /// `anvil_addBalance`: added to the balance the account has when the fixture is
     /// applied, unless `balance` is set (then it was added to that).
     pub add: Option<U256>,
 }
@@ -113,13 +113,13 @@ impl FixtureSet {
 
     pub fn set_storage(&self, addr: Address, slot: B256, value: U256) -> Result<B256, String> {
         self.mutate(addr, |f| {
-            // a zero is kept: it clears the slot when the fixture is applied (#2257)
+            // a zero is kept: it clears the slot when the fixture is applied
             f.storage.insert(slot, value);
             Ok(())
         })
     }
 
-    /// `anvil_addBalance` (#2257): onto a pending `balance`, else onto the account's balance when
+    /// `anvil_addBalance`: onto a pending `balance`, else onto the account's balance when
     /// the fixture is applied.
     pub fn add_balance(&self, addr: Address, amount: U256) -> Result<B256, String> {
         self.mutate(addr, |f| {
@@ -142,7 +142,7 @@ impl FixtureSet {
         })
     }
 
-    /// Every pending fixture, taken for the next dev block (#2257); the set is empty after.
+    /// Every pending fixture, taken for the next dev block; the set is empty after.
     pub fn drain(&self) -> Vec<(Address, AccountFix)> {
         let mut g = self.inner.lock().expect("fixtures");
         let out: Vec<_> = std::mem::take(&mut g.accounts).into_iter().collect();

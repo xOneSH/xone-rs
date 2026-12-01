@@ -1,6 +1,6 @@
 {
  "name": "p256verify-call",
- "coupling": "CALL P256VERIFY (0x100) with the published RIP-7212 ok_1 vector; slot 0 stores 1; precompile gas 6900 at Osaka (issue 120)",
+ "coupling": "CALL P256VERIFY (0x100) with the published RIP-7212 ok_1 vector; slot 0 stores 1; precompile gas 6900 at Osaka",
  "network": "net2040",
  "block": {
   "number": 19800,

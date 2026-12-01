@@ -1,4 +1,4 @@
-//! Nethermind `proof_call` and `proof_getProofWithMeta` (opt-in `proof` namespace, #2240).
+//! Nethermind `proof_call` and `proof_getProofWithMeta` (opt-in `proof` namespace).
 //!
 //! `proof_call` runs the call as `eth_call` does on the post-state of the block (default `latest`)
 //! and returns its output with the execution witness `{codes, state, keys, headers}`: the

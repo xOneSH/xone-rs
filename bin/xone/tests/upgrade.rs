@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! #2313 (GAP-0463): `xone upgrade prepare|status|rollback|run` end-to-end tests:
+//! `xone upgrade prepare|status|rollback|run` end-to-end tests:
 //! - unsigned and bad-signature binaries are refused
 //! - devnet switch at `--at <block>` halts cleanly at height and launches the staged binary
 //! - rollback restores the previous binary without touching `xone/safety/`

@@ -1,6 +1,6 @@
-# RPC limits: hostile-request matrix (XOR-AUD-06, #2119)
+# RPC limits: hostile-request matrix
 
-Build `7d15435a` (then `main`), dev node, defaults, `--http.api eth,net,web3,debug,txpool`, loopback. Script: `ci/rpc-hostile-matrix.py PORT PID`.
+Build `main` of 2026-11-20 (then `main`), dev node, defaults, `--http.api eth,net,web3,debug,txpool`, loopback. Script: `ci/rpc-hostile-matrix.py PORT PID`.
 
 ## Default limits (`xone-rpc/src/server.rs`, `Limits::default`)
 
@@ -34,7 +34,7 @@ Build `7d15435a` (then `main`), dev node, defaults, `--http.api eth,net,web3,deb
 | `Origin: evil.com` | served, no CORS header (cors list is empty) |
 | 20,000 `eth_newFilter` | stops at 79 with "limit exceeded" |
 | 80 `eth_subscribe` on one WebSocket, 40 MiB WebSocket message, fragments | 80th refused; message refused; fragments cut at about 11 MiB |
-| `debug_traceCall` struct tracer, loop at 5,000,000 gas | peak 2.7 GiB, then "response too large". At 50,000,000 gas the process was killed for memory. **Finding XOR-INT-43 (#2213), fixed in #2214** |
+| `debug_traceCall` struct tracer, loop at 5,000,000 gas | peak 2.7 GiB, then "response too large". At 50,000,000 gas the process was killed for memory. **Finding fixed in the struct logger step limit change** |
 | 6,000 idle connections from one source | the 256-connection cap is full: other clients get no answer until the 30 s header timeout closes them (see below) |
 | slow body (header says 1 MB, 1 byte sent) | 408 after 30 s |
 
@@ -42,4 +42,4 @@ Build `7d15435a` (then `main`), dev node, defaults, `--http.api eth,net,web3,deb
 
 The connection cap is global (ADR-007 Q12 to Q14). One source that holds 256 idle sockets keeps every other client out for 30 s, and can repeat it. geth has no cap at all, so this is not a regression. A per-source cap is wrong behind a reverse proxy (all clients share one address), so it needs an operator setting, not a default. Recommendation: put the RPC behind a proxy with a per-client connection limit. Owner decision if a built-in per-source limit is wanted.
 
-The 30 s deadline of trace methods (geth: 5 s) was left as it is; with the step bound of #2214 the memory is bounded.
+The 30 s deadline of trace methods (geth: 5 s) was left as it is; with the step bound of the struct logger step limit change the memory is bounded.

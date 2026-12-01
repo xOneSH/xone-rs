@@ -1,4 +1,4 @@
-//! #2305 `--snapshot.background-verify`: after a snapshot bootstrap, re-execute history from
+//! `--snapshot.background-verify`: after a snapshot bootstrap, re-execute history from
 //! genesis in the background and check that it reaches the snapshot's anchor, as Bitcoin Core
 //! `assumeutxo` background validation does.
 //!

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline datadir operations for a stopped FOLLOWER (#654 #693). Custody files are never touched.
+"""Offline datadir operations for a stopped FOLLOWER (resync keeping the identity, backup and restore rehearsal). Custody files are never touched.
 
   xone-datadir.py resync-plan DIR [--yes]      list chain data and custody files; --yes moves chain data to DIR/.quarantine-<time>
   xone-datadir.py backup DIR OUT.tar.gz        chain data only, with MANIFEST.json (digests) written last, and OUT.sha256

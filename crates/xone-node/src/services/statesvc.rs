@@ -1,4 +1,4 @@
-//! Optional authenticated read-only state service for a remote RPC worker (#540).
+//! Optional authenticated read-only state service for a remote RPC worker.
 //!
 //! The node process is the only chain writer. This service pins committed
 //! state views and answers account, storage and code reads. A reorg bumps
@@ -17,9 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Sessions served at once (each one is a thread); a connection over the cap is closed (SEC-1304).
+/// Sessions served at once (each one is a thread); a connection over the cap is closed.
 const MAX_SESSIONS: usize = 64;
-/// Time a client has to send its `hello`, however slowly it sends the bytes (SEC-1304).
+/// Time a client has to send its `hello`, however slowly it sends the bytes.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 
 /// One session slot, given back when the session thread ends.
@@ -140,7 +140,7 @@ fn bind_addr(listen: &str) -> Result<(Bind, String), String> {
     }
 }
 
-/// What the accept loop does after an `accept` error (#1642).
+/// What the accept loop does after an `accept` error.
 #[derive(Debug, PartialEq, Eq)]
 enum AcceptStep {
     /// No connection is waiting (`WouldBlock`).
@@ -391,7 +391,7 @@ fn read_account(
         });
     })?;
     // the flat row of a contract on disk state can hold an older storage root than the account
-    // trie (GAP-1233): the trie's is the answer, as `eth_getProof` gives it
+    // trie: the trie's is the answer, as `eth_getProof` gives it
     if let Some(Response::Account {
         storage_root,
         code_hash,
@@ -535,7 +535,7 @@ pub fn generate_token() -> String {
 mod accept_tests {
     use super::*;
 
-    /// #1642: a passing accept failure is retried; only a broken listener stops the service.
+    /// a passing accept failure is retried; only a broken listener stops the service.
     #[test]
     fn passing_accept_errors_retry_and_a_broken_listener_stops() {
         let os = io::Error::from_raw_os_error;
@@ -552,7 +552,7 @@ mod accept_tests {
         }
     }
 
-    /// SEC-1304: at most `MAX_SESSIONS` sessions hold a thread; a slot is given back when its
+    /// at most `MAX_SESSIONS` sessions hold a thread; a slot is given back when its
     /// session ends.
     #[test]
     fn audit_sec1304_sessions_are_capped_and_slots_come_back() {
@@ -567,7 +567,7 @@ mod accept_tests {
         assert!(Slot::take(&live).is_some());
     }
 
-    /// SEC-1304: a reader past its deadline fails, so a slow `hello` cannot hold a session.
+    /// a reader past its deadline fails, so a slow `hello` cannot hold a session.
     #[test]
     fn audit_sec1304_a_hello_past_its_deadline_is_refused() {
         let mut src: &[u8] = &[1, 0, 0, 0, b'1'];

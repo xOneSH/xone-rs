@@ -1,4 +1,4 @@
-//! `xone evm opcode-perf` (#483): run the adversarial opcode and precompile corpus
+//! `xone evm opcode-perf`: run the adversarial opcode and precompile corpus
 //! with a correctness oracle, cold/warm timings, variance, and machine provenance.
 
 use std::{

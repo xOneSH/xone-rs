@@ -1,4 +1,4 @@
-//! The endpoints the services actually bound (#710), for the one-line startup summary. A service
+//! The endpoints the services actually bound, for the one-line startup summary. A service
 //! records an endpoint only after its listener is bound, so the summary shows real ports (`:0`
 //! resolved) and nothing for a listener that failed. Addresses and paths only: never a secret.
 
@@ -37,7 +37,7 @@ pub fn summary(list: &[(String, String)]) -> String {
 
 /// The `Host` header of an HTTP request head names this machine: `localhost` or an IP literal,
 /// with an optional port (the RPC `vhosts` default). A missing header or any other name is refused,
-/// so a page on a rebinding DNS name cannot reach a loopback listener (#1606).
+/// so a page on a rebinding DNS name cannot reach a loopback listener.
 pub fn host_header_is_local(head: &str) -> bool {
     let Some(host) = head.split("\r\n").skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -56,20 +56,23 @@ pub fn host_header_is_local(head: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// A warning line when a debug listener binds a non-loopback address (#1606).
-pub fn warn_unless_loopback(service: &str, addr: &str) {
-    let local = addr.eq_ignore_ascii_case("localhost")
+/// A warning line when a debug listener binds a non-loopback address.
+pub fn is_loopback(addr: &str) -> bool {
+    addr.eq_ignore_ascii_case("localhost")
         || addr
             .trim_matches(|c| c == '[' || c == ']')
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !local {
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn warn_unless_loopback(service: &str, addr: &str) {
+    if !is_loopback(addr) {
         eprintln!("WARN {service}: listening on {addr}, not a loopback address: any host that reaches it can use it");
     }
 }
 
-/// The connections a side listener (pprof, MCP, light RPC, dev explorer) serves at once
-/// (GAP-1307): each one holds a thread, so a client cannot make the listener start threads
+/// The connections a side listener (pprof, MCP, light RPC, dev explorer) serves at once:
+/// each one holds a thread, so a client cannot make the listener start threads
 /// without bound. Over the cap a new connection is closed at once.
 #[derive(Clone)]
 pub struct ConnSlots {
@@ -110,7 +113,7 @@ impl Drop for ConnSlot {
 mod tests {
     use super::*;
 
-    /// GAP-1307: a side listener holds at most `max` connections; a closed one frees its slot.
+    /// a side listener holds at most `max` connections; a closed one frees its slot.
     #[test]
     fn audit_gap1307_side_listener_slots_are_capped_and_come_back() {
         let slots = ConnSlots::new(3);

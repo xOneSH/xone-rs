@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-The address-appearance index behind --ots.index (#2663).
+The address-appearance index behind --ots.index.
 
 Usage: xone db ots-index <COMMAND>
 

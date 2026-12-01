@@ -1,4 +1,4 @@
-//! The `producer` service (XB-23): builds, seals and sends the blocks of one validator, and drives the V2
+//! The `producer` service: builds, seals and sends the blocks of one validator, and drives the V2
 //! BFT step machine for it. It runs only with `--mine`, an explicit keystore and password file, and never on
 //! chain id 50 (mainnet) in this build (a typed refusal, temporary until Gate D). Every other chain signs behind the ADR-010
 //! quiet window of its chainspec (`ChainSpec::quiet_window`), fed by the sightings of our key in votes, timeouts and headers.
@@ -86,7 +86,7 @@ use crate::{
 /// The miner's static gas ceiling, read on a chain that has a `DynamicGasLimitBlock` row: geth's default
 /// `GasCeil` (`miner/miner.go:70`), the value the geth validators of such a chain build with.
 /// The gas ceiling without `--miner.gaslimit`: geth's default.
-/// Shared producer gas ceiling and floor, updated through admin RPC (#1186, #1216).
+/// Shared producer gas ceiling and floor, updated through admin RPC.
 #[derive(Debug)]
 pub struct GasTargets {
     ceil: std::sync::atomic::AtomicU64,
@@ -154,7 +154,7 @@ impl GasTargets {
     }
 }
 
-/// Outcome of a runtime signing identity transition (#2300).
+/// Outcome of a runtime signing identity transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerSwapOutcome {
     pub active: bool,
@@ -167,7 +167,7 @@ pub(crate) enum SignerCmd {
     Set {
         source: String,
         password_or_file: Option<String>,
-        /// `--handover` of `signer set-identity` (#2853): the first wait in seconds.
+        /// `--handover` of `signer set-identity`: the first wait in seconds.
         handover: Option<u64>,
         reply: std::sync::mpsc::SyncSender<Result<SignerSwapOutcome, String>>,
     },
@@ -176,7 +176,7 @@ pub(crate) enum SignerCmd {
     },
 }
 
-/// Operator pause and runtime signer control for block production (#1187, #2300).
+/// Operator pause and runtime signer control for block production.
 /// Distinct from [`ProducerService::stop`], which tears the service down. History and the safety
 /// record are never deleted.
 pub struct MiningCtl {
@@ -230,7 +230,7 @@ impl MiningCtl {
             .store(signer_ok, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Hot-swap the active signing identity on a running node (#2300).
+    /// Hot-swap the active signing identity on a running node.
     pub fn set_signer(
         &self,
         source: String,
@@ -257,7 +257,7 @@ impl MiningCtl {
             .map_err(|_| "timed out waiting for producer to switch signer".to_owned())?
     }
 
-    /// Clear the active signing identity and drop to follower mode without restart (#2300).
+    /// Clear the active signing identity and drop to follower mode without restart.
     pub fn clear_signer(&self) -> Result<SignerSwapOutcome, String> {
         let tx = self
             .cmd_tx
@@ -274,7 +274,7 @@ impl MiningCtl {
             .map_err(|_| "timed out waiting for producer to clear signer".to_owned())?
     }
 
-    /// `admin_pauseBlockProcessing` / `admin_resumeBlockProcessing` (#2278): the import gate's
+    /// `admin_pauseBlockProcessing` / `admin_resumeBlockProcessing`: the import gate's
     /// pause bit.
     pub fn set_processing_paused(&self, on: bool) {
         self.gate.slot(crate::diskguard::PAUSE_SLOT).set(on);
@@ -346,13 +346,13 @@ impl MiningCtl {
     }
 }
 
-/// Live BFT vote and timeout pool sizes for `XDPoS_getLatestPoolStatus` (#1179).
+/// Live BFT vote and timeout pool sizes for `XDPoS_getLatestPoolStatus`.
 #[derive(Default)]
 pub struct BftPool {
     votes: std::sync::atomic::AtomicU64,
     timeouts: std::sync::atomic::AtomicU64,
     round: std::sync::atomic::AtomicU64,
-    /// Best-effort last-seen signing observations (#1191).
+    /// Best-effort last-seen signing observations.
     liveness: std::sync::Mutex<xone_consensus::v2::liveness::Book>,
 }
 
@@ -444,11 +444,11 @@ pub struct Plan {
     pub custody: Custody,
     /// The ADR-010 quiet window in ticks of 1 s: the network's, or a larger configured one.
     pub quiet: u32,
-    /// A planned key handover (`--miner.handover`, #2853): the first wait in seconds, below `quiet`.
+    /// A planned key handover (`--miner.handover`): the first wait in seconds, below `quiet`.
     pub handover: Option<u32>,
 }
 
-/// The first wait of a planned key handover (#2853), when it is below the quiet window `quiet`; `None` keeps
+/// The first wait of a planned key handover, when it is below the quiet window `quiet`; `None` keeps
 /// the default. A value at or above the window is no handover. A `--dev` key has no window to lower.
 pub fn handover_first(asked: Option<u64>, quiet: u32) -> Option<u32> {
     let first = u32::try_from(asked?).unwrap_or(u32::MAX);
@@ -464,10 +464,63 @@ pub fn handover_warning(first: u32, quiet: u32) -> String {
     )
 }
 
+/// on a node without `--mine`, `--keystore` and `--password` load nothing; the key is never
+/// decrypted. Each such flag gets one startup note, so an operator does not keep key material and a
+/// plaintext password next to a follower without knowing it is unused. On Unix the mode of each path
+/// is read with a stat (nothing is opened or read): a password or keystore file that the group or
+/// others can access, or a keystore directory wider than 0700, gets a louder note with the fix.
+/// Nothing here refuses the start; a refused `--mine` is still checked in [`plan`].
+pub fn unused_key_notes(cfg: &Config) -> Vec<String> {
+    if cfg.mining.mine || cfg.mining.shadow {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (flag, path) in [
+        ("--keystore", cfg.mining.keystore.as_deref()),
+        ("--password", cfg.mining.password_file.as_deref()),
+    ] {
+        let Some(path) = path else { continue };
+        out.push(format!(
+            "WARNING: {flag} {} is set but --mine is not: the key is not loaded on this node. \
+             If you do not intend to produce blocks, remove {flag} and move the key material off this host.",
+            path.display()
+        ));
+        #[cfg(unix)]
+        if let Some(note) = loose_key_path(flag, path) {
+            out.push(note);
+        }
+    }
+    out
+}
+
+/// the mode of `path` (following symlinks); `Some(note)` when the group or others can reach
+/// it (any bit in 0o077). The path is only stat'ed, never opened, so a FIFO or a device given by
+/// mistake cannot block a follower's start, and the content is never read.
+#[cfg(unix)]
+fn loose_key_path(flag: &str, path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let md = std::fs::metadata(path).ok()?;
+    let mode = md.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return None;
+    }
+    let fix = if md.is_dir() {
+        "chmod 700"
+    } else {
+        "chmod 600"
+    };
+    Some(format!(
+        "WARNING: {flag} {} has mode {mode:o}: users other than its owner can reach it; run {fix} on it, \
+         or delete it if this node never produces blocks",
+        path.display()
+    ))
+}
+
 /// The checks of `--mine`, in order: the network, local files or a remote signer, the quiet window.
 pub fn plan(cfg: &Config, spec: &ChainSpec) -> Result<Plan, ProducerError> {
     let chain_id = spec.chain_id;
-    if chain_id == 50 {
+    // `--mine.shadow` signs nothing that leaves the node, so chain 50 is open to it; real signing is not
+    if chain_id == 50 && !cfg.mining.shadow {
         return Err(ProducerError::PublicNetwork(chain_id));
     }
     let min = spec.quiet_window();
@@ -537,7 +590,7 @@ pub fn plan(cfg: &Config, spec: &ChainSpec) -> Result<Plan, ProducerError> {
     })
 }
 
-/// The key behind the safety unit: a local keystore or a fenced remote signer (#1165).
+/// The key behind the safety unit: a local keystore or a fenced remote signer.
 pub enum ProdSigner {
     Local(LocalSigner),
     Remote(Fenced<HttpRemoteSigner>),
@@ -551,7 +604,7 @@ impl ProdSigner {
         }
     }
 
-    /// Local keys are always ready. A remote signer is probed at `/upcheck` and never signs (#1167).
+    /// Local keys are always ready. A remote signer is probed at `/upcheck` and never signs.
     pub fn health(&self) -> Result<(), xone_signer::remote::Refusal> {
         match self {
             Self::Local(_) => Ok(()),
@@ -589,7 +642,7 @@ fn facts(s: &Stored) -> HeaderFacts {
 
 /// The facts of a side header (a V2 sibling kept beside the head). Unlike a canonical header, which can be a
 /// V1 block with no V2 fields, a side header is always V2: one whose extra does not decode is not read as round
-/// 0 with no QC (#1805) but left out, so the BFT machine treats it as unknown. xOneGo does the same
+/// 0 with no QC but left out, so the BFT machine treats it as unknown. xOneGo does the same
 /// (`consensus/xdpos` `DecodeV2RoundQC` returns the error, `HeadV2RoundState` returns ok=false).
 fn side_facts(h: &Header) -> Option<HeaderFacts> {
     match h.extra_fields_v2() {
@@ -659,7 +712,7 @@ impl HistChain<'_> {
     }
 
     /// Epoch facts of a header that is itself the epoch switch, including one that is
-    /// only in `side` and not yet on the canonical chain (#1345).
+    /// only in `side` and not yet on the canonical chain.
     fn facts_of_switch_header(
         &self,
         hash: &B256,
@@ -712,14 +765,14 @@ impl Chain for HistChain<'_> {
             .ok_or(v2::Error::MissingHeader { hash: *hash })?;
         // A late first block of an epoch lives only in `side` until it is certified.
         // `switch_of` sees canonical switches only, so a lookup by number would inherit
-        // the previous epoch's gap (net2040 852529, #1345).
+        // the previous epoch's gap (net2040 852529).
         if self.is_switch_header(h) {
             return self.facts_of_switch_header(hash, h);
         }
         self.epoch_of(h.number)
     }
     // ponytail: a round of an epoch that has no switch block yet answers with the last known epoch.
-    // Once a late switch is in `side`, its gap is used (#1294, #1345).
+    // Once a late switch is in `side`, its gap is used.
     fn epoch_of_round(&self, round: u64) -> Result<Arc<EpochFacts>, v2::Error> {
         let canon = self.0.switches.iter().rev().find(|w| w.round <= round);
         let side = self.side_switch_at(round);
@@ -806,24 +859,24 @@ struct Worker {
     peers: Peers,
     unit: Unit,
     bft: Bft<Secp>,
-    /// Shared with `XDPoS_getLatestPoolStatus` (#1179).
+    /// Shared with `XDPoS_getLatestPoolStatus`.
     bft_pool: std::sync::Arc<BftPool>,
     me: Address,
     spec: ChainSpec,
-    /// `--miner.gaslimit` / `--miner.gasfloor`, shared with admin RPC (#469, #1186).
+    /// `--miner.gaslimit` / `--miner.gasfloor`, shared with admin RPC.
     gas: std::sync::Arc<GasTargets>,
-    /// Operator pause (#1187), shared with miner_start / miner_stop.
+    /// Operator pause, shared with miner_start / miner_stop.
     mining: std::sync::Arc<MiningCtl>,
     /// An unexplained sighting of our key is holding the fence closed.
     doppelganger: bool,
-    /// Last remote-signer `/upcheck` result (#1167). Local signers stay true.
+    /// Last remote-signer `/upcheck` result. Local signers stay true.
     remote: Option<xone_signer::remote::HttpRemoteSigner>,
     remote_up: bool,
     health_at: Instant,
     stop: Arc<AtomicBool>,
     dir: PathBuf,
     last_head: B256,
-    /// Parent state already loaded off the tick path (#598).
+    /// Parent state already loaded off the tick path.
     warm: std::sync::Arc<std::sync::Mutex<Option<B256>>>,
     prefetching: std::sync::Arc<AtomicBool>,
     /// The last round a cold-state skip was logged.
@@ -853,7 +906,7 @@ struct Worker {
     last_skip: Option<std::mem::Discriminant<schedule::Skip>>,
     /// The last round a timeout was said for (geth resends one every timeout period).
     timeout_said: u64,
-    /// Shared with NodeStats (#994).
+    /// Shared with NodeStats.
     tallies: std::sync::Arc<Tallies>,
     /// A V2 round this node was scheduled to propose and has not sealed yet.
     eligible_open: Option<u64>,
@@ -864,9 +917,13 @@ struct Worker {
     solo: bool,
     /// The block of `pending.rlp` found at the start, until `finish_pending` decides.
     pending: Option<(Header, Vec<Bytes>)>,
+    /// `--mine.shadow`: the transaction hashes of each shadow block by number, until the canonical block of
+    /// that number arrives. `Some` closes every path that would put a block, a vote or a transaction of
+    /// this key on the network or in the real safety record.
+    shadow: Option<BTreeMap<u64, Vec<B256>>>,
     /// How long the last seal took (record write, sync and signature).
     seal_ms: u128,
-    /// #2608: what the last filled body holds, for the "sealed and sent" line and the metrics.
+    /// what the last filled body holds, for the "sealed and sent" line and the metrics.
     last_fill: Option<FillReport>,
     /// Peer votes received per round (the last 16 rounds), for the `stuck` line.
     votes_in: BTreeMap<u64, u32>,
@@ -876,18 +933,18 @@ struct Worker {
     gate: crate::diskguard::ImportGate,
     /// The last BFT round whose refused signature was logged (one line per round).
     fence_said: u64,
-    /// The last leader round skipped for the closed fence (one line per round, #1715).
+    /// The last leader round skipped for the closed fence (one line per round).
     fence_leader_said: u64,
-    /// #1980: the last logged state of the fence clock and the window left at the last credit.
+    /// the last logged state of the fence clock and the window left at the last credit.
     fence_clock: Option<FenceClock>,
     fence_left: u32,
-    /// `--dev.order fifo` (#749): block transactions in arrival order.
+    /// `--dev.order fifo`: block transactions in arrival order.
     fifo: bool,
-    /// `--dev` mining control (#672): automine off holds proposals until a block is asked for.
+    /// `--dev` mining control: automine off holds proposals until a block is asked for.
     dev: Option<Arc<crate::devctl::DevControl>>,
-    /// Votes for a block this node does not hold, shared with the chain follower (#1304).
+    /// Votes for a block this node does not hold, shared with the chain follower.
     wants: super::chain::BlockWants,
-    /// Shared configuration for runtime identity swaps (#2300).
+    /// Shared configuration for runtime identity swaps.
     swap: SwapEnv,
 }
 
@@ -895,13 +952,15 @@ struct Worker {
 struct SwapEnv {
     datadir: PathBuf,
     quiet_override: Option<u64>,
-    /// `--miner.handover` (#2853): the default first wait of a runtime swap.
+    /// `--miner.handover`: the default first wait of a runtime swap.
     handover: Option<u64>,
     remote_timeout_ms: u64,
     remote_retries: u32,
     tls: xone_signer::remote::TlsOptions,
     cmd_rx: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<SignerCmd>>>,
     recent_sights: Arc<std::sync::Mutex<HashMap<Address, Instant>>>,
+    /// `--mine.shadow`: a runtime signer switch would open the real safety record, so it is refused.
+    shadow: bool,
 }
 
 struct StandbyState {
@@ -931,7 +990,7 @@ enum Runner {
     Active(Box<Worker>),
 }
 
-/// #1637: a vote or a timeout whose signature recovers to an address other than `me` that `is_masternode`
+/// a vote or a timeout whose signature recovers to an address other than `me` that `is_masternode`
 /// accepts. A SyncInfo, or a signature that does not recover, is not.
 fn signed_by_another_masternode(
     msg: &BftMessage,
@@ -952,7 +1011,7 @@ fn signed_by_another_masternode(
     }
 }
 
-/// #1980: the longest silence between two valid gossip messages that still counts as connected time:
+/// the longest silence between two valid gossip messages that still counts as connected time:
 /// the V2 timeout period at `round` (a live network sends a timeout at least once per period), never
 /// less than the 5 s freshness. Mainnet and net2040: 60 s.
 fn fence_bridge(spec: &ChainSpec, round: u64) -> Duration {
@@ -965,7 +1024,7 @@ fn fence_bridge(spec: &ChainSpec, round: u64) -> Duration {
     Duration::from_secs(period).max(xone_consensus::v2::safety::FENCE_GOSSIP_FRESH)
 }
 
-/// #1980: why the ADR-010 fence clock counts or not.
+/// why the ADR-010 fence clock counts or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FenceClock {
     Counting,
@@ -1021,7 +1080,7 @@ fn fence_clock_line(
     format!("fence clock {why}, {left} s of the quiet window left (ADR-010)")
 }
 
-/// What the ADR-010 fence counts as heard gossip at a head of number `head` (#1650). A V2 vote or timeout
+/// What the ADR-010 fence counts as heard gossip at a head of number `head`. A V2 vote or timeout
 /// that passed the checks sets `heard_at`. Where none can exist, none is waited for: at block 0 nothing has
 /// been signed yet, and a V1 chain has no votes or timeouts (a twin instance shows in the headers it seals,
 /// which the sighting check reads). There the connected time with peers counts. Before, a fresh devnet never
@@ -1057,7 +1116,7 @@ fn say(m: impl std::fmt::Display) {
     eprintln!("producer: {m}");
 }
 
-/// A forensics proof is two diverging QCs: a safety violation. Say it at WARN and count it (#2479).
+/// A forensics proof is two diverging QCs: a safety violation. Say it at WARN and count it.
 /// Vote-equivocation proofs are not built yet (`v2/forensics.rs`).
 fn record_proofs(tallies: &Tallies, proofs: &[xone_consensus::v2::forensics::Proof]) {
     for p in proofs {
@@ -1074,7 +1133,7 @@ fn record_proofs(tallies: &Tallies, proofs: &[xone_consensus::v2::forensics::Pro
     }
 }
 
-/// One signer voted for two blocks in one round: say it at WARN and count it with the proofs (#2479).
+/// One signer voted for two blocks in one round: say it at WARN and count it with the proofs.
 fn record_equivocations(
     tallies: &Tallies,
     evidence: &crate::evidence::Evidence,
@@ -1147,7 +1206,7 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts loading `hash` on a `producer-prefetch` thread unless it is already warm or a load is in flight (#598).
+/// Starts loading `hash` on a `producer-prefetch` thread unless it is already warm or a load is in flight.
 fn kick_warm(
     warm: &Arc<std::sync::Mutex<Option<B256>>>,
     busy: &Arc<AtomicBool>,
@@ -1211,7 +1270,7 @@ impl Worker {
         }
     }
 
-    /// The time block production uses: the wall clock, moved by `--dev` time control (#738).
+    /// The time block production uses: the wall clock, moved by `--dev` time control.
     fn clock(&self) -> u64 {
         self.dev.as_ref().map_or_else(now, |d| d.clock(now()))
     }
@@ -1224,7 +1283,7 @@ impl Worker {
         })
     }
 
-    /// `--dev` with automine off and no block asked for (#672).
+    /// `--dev` with automine off and no block asked for.
     fn dev_held(&self) -> bool {
         self.dev.as_ref().is_some_and(|d| !d.may_build())
     }
@@ -1279,7 +1338,7 @@ impl Worker {
             (t.tip_number(), tip.hash, tip.header.parent_hash)
         };
         // Extends the head, or is a same-height sibling on the head's parent
-        // (the highest-QC block when the head has no QC, #1280 / #1345).
+        // (the highest-QC block when the head has no QC).
         let extends = h.parent_hash == head && h.number == n + 1;
         let sibling = h.number == n && h.parent_hash == parent && parent != head;
         if extends || sibling {
@@ -1363,7 +1422,7 @@ impl Worker {
             d.set_min_gap(self.mine_period.max(self.spec.xdpos.period).max(1));
         }
         // The fence (ADR-010 section 8) counts wall seconds of connected time with valid gossip.
-        // Credit elapsed monotonic time so a delayed loop cannot drop seconds (#1435).
+        // Credit elapsed monotonic time so a delayed loop cannot drop seconds.
         let was = self.unit.fence_mut().open();
         let peers = self.peers.peer_count();
         let now = Instant::now();
@@ -1418,7 +1477,7 @@ impl Worker {
         }
     }
 
-    /// `--dev` revert (#669): the chain back to `to` (V1 only, within the retained window), and
+    /// `--dev` revert: the chain back to `to` (V1 only, within the retained window), and
     /// the safety unit onto a new empty record, so that the heights above `to` can be sealed again.
     /// The key is in memory only (`solo`), so the abandoned blocks exist on no other node.
     fn dev_rewind(&mut self, (number, hash): (u64, B256)) -> Result<(), String> {
@@ -1441,7 +1500,7 @@ impl Worker {
         if number < tip {
             self.core.unwind_to(number).map_err(|e| e.to_string())?;
         }
-        // #2257: the fixtures of the abandoned blocks go with them
+        // the fixtures of the abandoned blocks go with them
         xone_executor::dev_patch::forget_above(number);
         if let Err(e) = crate::devctl::save_patches(&self.dir) {
             say(format!("dev: fixture patches not saved: {e}"));
@@ -1496,6 +1555,26 @@ impl Worker {
             let t = h.tip();
             (t.miner, t.header.clone())
         };
+        if let Some(open) = self.shadow.as_mut() {
+            // the canonical block of a shadow turn: the transactions both hold
+            if let Some(mine) = open.remove(&number) {
+                let canon: HashSet<B256> = self
+                    .core
+                    .hist
+                    .read()
+                    .tip()
+                    .body
+                    .transactions
+                    .iter()
+                    .map(alloy_primitives::keccak256)
+                    .collect();
+                let shared = mine.iter().filter(|h| canon.contains(*h)).count();
+                crate::observe::metrics::sign_shadow("compared", 1);
+                crate::observe::metrics::sign_shadow("tx_shared", shared as u64);
+                crate::observe::metrics::sign_shadow("tx_canonical", canon.len() as u64);
+            }
+            open.retain(|n, _| *n > number);
+        }
         let head_round = header.extra_fields_v2().ok().map(|f| f.round).unwrap_or(0);
         self.bft_pool
             .observe(miner, "header", head_round, "canonicalHeader");
@@ -1556,7 +1635,8 @@ impl Worker {
     /// The 0x89 transaction for block `number`, every 15th block and every block of this node's, also when
     /// the node is penalised (it is a candidate then, which is the gate).
     fn sign_tx_for(&mut self, number: u64, hash: B256) {
-        if !self.signed_for.insert(hash) || self.stopped() {
+        // a sign transaction goes to the pool and to every peer: not in a shadow run
+        if self.shadow.is_some() || !self.signed_for.insert(hash) || self.stopped() {
             return;
         }
         let candidate = self.candidates(&self.core.hist.read()).contains(&self.me);
@@ -1590,7 +1670,7 @@ impl Worker {
                 // To the peers, as geth's pool announces a local transaction (`eth/handler.go`
                 // `txBroadcastLoop`), and again every transaction of ours still in the pool: a peer
                 // that was missing, busy or dropped the first send left a nonce gap that kept every
-                // later sign transaction out of a block (#615). One sign block in 15: no flood.
+                // later sign transaction out of a block. One sign block in 15: no flood.
                 let own: Vec<_> = self.pool.raws_of(self.me).iter().map(to_wire).collect();
                 if !own.is_empty() {
                     let reached = self.peers.broadcast_transactions(own);
@@ -1614,7 +1694,7 @@ impl Worker {
         move |h| core.chain.reader().with_state(h, &mut |_| {}).is_ok()
     }
 
-    /// Loads `hash` off the tick path so a later tick finds it warm (#598).
+    /// Loads `hash` off the tick path so a later tick finds it warm.
     fn kick_warm(&self, hash: B256) {
         kick_warm(&self.warm, &self.prefetching, hash, self.loader());
     }
@@ -1708,7 +1788,7 @@ impl Worker {
             return;
         }
         // a closed gate (disk guard, admin_pauseBlockProcessing) is not an attempt: the slot is
-        // tried again once it reopens, so a solo producer does not stall on the same head (#2278)
+        // tried again once it reopens, so a solo producer does not stall on the same head
         if self.gate.stopped() {
             return;
         }
@@ -1888,7 +1968,7 @@ impl Worker {
             let tip = h.tip();
             match h.by_hash(qc_hash) {
                 None => Err(format!("the block of the highest QC (number {}, round {}) is not here", qc.number, qc.round)),
-                // #1280: when the head has no QC and is the child of the highest-QC block, build
+                // when the head has no QC and is the child of the highest-QC block, build
                 // on that QC parent (geth FindParentBlockToAssign). The sibling is imported as a
                 // side block (keepsV2Head); the QC block's state stays available for root_with.
                 Some(p) if p.hash != tip.hash && tip.header.parent_hash != p.hash => Err(format!(
@@ -1987,7 +2067,7 @@ impl Worker {
         // Do not remember the attempt until the block is sealed and imported
         // (or stored as a side sibling). A failed first try — a peer re-serving
         // the uncertified head mid-build, a transient state-view error — must
-        // be retried on the next tick of the same round (#1345).
+        // be retried on the next tick of the same round.
         let lists = if self.spec.xdpos.subnet {
             switch.then_some((ctx.masternodes.clone(), Vec::new()))
         } else {
@@ -2091,7 +2171,7 @@ impl Worker {
         }
     }
 
-    /// #2033 (net2040 round 915719): the highest QC is on a sibling of the head that this node holds as a side
+    /// net2040 round 915719: the highest QC is on a sibling of the head that this node holds as a side
     /// block (pushed, or fetched by hash for a vote). geth builds on the QC block whatever the head; here the
     /// sibling becomes the head first, so the turn builds on it at the next tick instead of timing out.
     fn qc_on_sibling(&mut self, round: u64, qc: &xone_primitives::BlockInfo) -> bool {
@@ -2219,7 +2299,7 @@ impl Worker {
             priority: self.pool.priority_senders(),
         };
         let stop = self.stop.clone();
-        // #485: the first selection charges each transaction its declared gas. Once the body has
+        // the first selection charges each transaction its declared gas. Once the body has
         // executed, the receipts give what each transaction really used; the selection is made
         // again charging that (declared gas for the ones not yet executed), which fills the room
         // the declared limits left, and the larger body is executed. A refinement that fails or does
@@ -2332,7 +2412,7 @@ impl Worker {
         author: Address,
         body: &Body,
     ) -> Result<Result<BlockOutcome, ExecError>, String> {
-        // #2257: a `--dev` producer's pending fixtures become this block's pre-state patch
+        // a `--dev` producer's pending fixtures become this block's pre-state patch
         if let Some(d) = &self.dev {
             crate::devctl::arm_fixtures(d, h.number, parent.hash());
         }
@@ -2359,6 +2439,9 @@ impl Worker {
     // ---- seal, import, send ----
 
     fn write_pending(&self, h: &Header, body: &Body) -> Result<(), String> {
+        if self.shadow.is_some() {
+            return Ok(()); // a shadow block is never sent, so a restart has nothing to finish
+        }
         let mut b = Vec::new();
         h.encode(&mut b);
         body.transactions.encode(&mut b);
@@ -2372,6 +2455,9 @@ impl Worker {
         delay: Duration,
     ) -> Result<(), String> {
         let sealed = self.seal(h)?;
+        if self.shadow.is_some() {
+            return self.shadow_turn(sealed, &body, false);
+        }
         self.wait(delay);
         if self.stopped() {
             return Err("stopped".into());
@@ -2381,6 +2467,9 @@ impl Worker {
 
     fn seal_and_send(&mut self, h: Header, body: Body, v2_vote: bool) -> Result<(), String> {
         let sealed = self.seal(h)?;
+        if self.shadow.is_some() {
+            return self.shadow_turn(sealed, &body, v2_vote);
+        }
         // a block whose time is still ahead waits for it (geth `commitMinedBlock`, `xdpos_worker.go:957-967`)
         let ahead = sealed.timestamp.saturating_sub(self.clock());
         self.wait(Duration::from_secs(ahead));
@@ -2442,7 +2531,72 @@ impl Worker {
         Ok(s.header)
     }
 
+    /// `--mine.shadow`: what a sealed block would have been, kept as numbers. The block is not imported, not
+    /// sent and not announced; its transactions are only hashed. Counts: built, ready within one mine period
+    /// of its own timestamp, header accepted by the node's rules on its parent, and (later, in `on_head`) the
+    /// transactions it shares with the canonical block of its number. The V2 vote is signed by the machine
+    /// into the shadow record and counted in `bft_event`; it is not broadcast there.
+    fn shadow_turn(&mut self, sealed: Header, body: &Body, v2_vote: bool) -> Result<(), String> {
+        use crate::observe::metrics::sign_shadow;
+        let hash = sealed.hash();
+        let number = sealed.number;
+        let period = self.mine_period.max(self.spec.xdpos.period);
+        let ready_ms = self.clock_ms();
+        sign_shadow("turn", 1);
+        if ready_ms <= (sealed.timestamp + period) * 1000 {
+            sign_shadow("on_time", 1);
+        }
+        let parent = {
+            let h = self.core.hist.read();
+            let tip = h.tip();
+            (tip.hash == sealed.parent_hash).then(|| tip.header.clone())
+        }
+        .or_else(|| self.side.get(&sealed.parent_hash).cloned());
+        // a block stamped ahead of our clock is checked at its own time: the wait is not simulated
+        let valid = match &parent {
+            Some(p) => self
+                .core
+                .check_header(&sealed, p, sealed.timestamp.max(self.clock())),
+            None => Err("parent not held".into()),
+        };
+        match &valid {
+            Ok(()) => sign_shadow("header_valid", 1),
+            Err(e) => {
+                sign_shadow("header_invalid", 1);
+                say(format!("shadow block {number} {hash}: header refused: {e}"));
+            }
+        }
+        let txs: Vec<B256> = body
+            .transactions
+            .iter()
+            .map(alloy_primitives::keccak256)
+            .collect();
+        say(format!(
+            "shadow block {number} {hash} built and signed, not sent ({} txs, header {})",
+            txs.len(),
+            if valid.is_ok() { "valid" } else { "refused" }
+        ));
+        if let Some(open) = self.shadow.as_mut() {
+            open.insert(number, txs);
+            while open.len() > 64 {
+                open.pop_first();
+            }
+        }
+        if v2_vote {
+            // the machine reads the header from `side` for the vote; it is taken out again at once
+            self.side.insert(hash, sealed);
+            self.fed.insert(hash);
+            self.bft_event(Event::Proposal(hash));
+            self.side.remove(&hash);
+        }
+        Ok(())
+    }
+
     fn import_and_send(&mut self, h: Header, body: Body) -> Result<(), String> {
+        // the last guard: nothing of a shadow run is stored or sent, whatever path got here
+        if self.shadow.is_some() {
+            return Err("--mine.shadow never imports or sends".into());
+        }
         let hash = h.hash();
         let number = h.number;
         let ts = h.timestamp;
@@ -2454,14 +2608,14 @@ impl Worker {
         let _ = std::fs::remove_file(self.dir.join("pending.rlp"));
         // A same-height sibling of an uncertified head is stored as a side block (geth
         // keepsV2Head). That is success: the block is sealed, broadcast, and voted. The
-        // canonical head stays until a child of the sibling arrives and reorgs (#1280).
+        // canonical head stays until a child of the sibling arrives and reorgs.
         let td = self.core.hist.read().td;
         match out {
             Outcome::Extended | Outcome::Adopted { .. } => {
                 self.last_head = hash;
                 if let Some(d) = &self.dev {
                     d.produced_at(ts, now());
-                    // #2270: impersonated senders are saved with the patches
+                    // impersonated senders are saved with the patches
                     if xone_executor::dev_patch::patch_for(number, h.parent_hash).is_some()
                         || !xone_executor::dev_patch::senders().is_empty()
                     {
@@ -2544,7 +2698,7 @@ impl Worker {
                     while self.votes_in.len() > 16 {
                         self.votes_in.pop_first();
                     }
-                    // a vote for a block we do not hold: ask the sender for that block (#1304)
+                    // a vote for a block we do not hold: ask the sender for that block
                     let info = &v.proposed_block_info;
                     let have = self.core.hist.read().number_of(info.hash);
                     if self
@@ -2564,7 +2718,7 @@ impl Worker {
                 BftMessage::SyncInfo(s) => Event::SyncInfo(s.clone(), Some(tag)),
             };
             if self.mining.paused() {
-                // #1637: the machine does not run while paused, so only a signature of a masternode
+                // the machine does not run while paused, so only a signature of a masternode
                 // counts as valid gossip
                 if self.paused_gossip_valid(&msg) {
                     self.heard_at = Some(Instant::now());
@@ -2578,7 +2732,7 @@ impl Worker {
         }
     }
 
-    /// #1637: whether a BFT message heard while paused is valid gossip for the fence: a vote or a timeout
+    /// whether a BFT message heard while paused is valid gossip for the fence: a vote or a timeout
     /// whose signature recovers to a masternode of the head's epoch other than this node. A SyncInfo
     /// carries no signature of its sender and does not count.
     fn paused_gossip_valid(&self, msg: &BftMessage) -> bool {
@@ -2708,7 +2862,11 @@ impl Worker {
                     "bft vote: round {} block {} hash {:#x}",
                     i.round, i.number, &i.hash
                 ));
-                self.peers.broadcast_bft(&BftMessage::Vote(v.clone()));
+                if self.shadow.is_some() {
+                    crate::observe::metrics::sign_shadow("vote_signed", 1);
+                } else {
+                    self.peers.broadcast_bft(&BftMessage::Vote(v.clone()));
+                }
                 q.push_back(Event::Vote(v, None));
             }
             for t in d.timeouts {
@@ -2760,11 +2918,15 @@ impl Worker {
                     self.tallies.missed_turn();
                     self.eligible_open = None;
                 }
-                self.peers.broadcast_bft(&BftMessage::Timeout(t.clone()));
+                if self.shadow.is_none() {
+                    self.peers.broadcast_bft(&BftMessage::Timeout(t.clone()));
+                }
                 q.push_back(Event::Timeout(t, None));
             }
             for s in d.sync_infos {
-                self.peers.broadcast_bft(&BftMessage::SyncInfo(s));
+                if self.shadow.is_none() {
+                    self.peers.broadcast_bft(&BftMessage::SyncInfo(s));
+                }
             }
         }
         clean
@@ -3086,6 +3248,7 @@ impl StandbyState {
             caught_up: false,
             solo: self.solo,
             pending: None,
+            shadow: None,
             seal_ms: 0,
             last_fill: None,
             votes_in: BTreeMap::new(),
@@ -3220,6 +3383,12 @@ impl Runner {
                             },
                         ),
                     };
+                    if swap_env.shadow {
+                        let _ = reply.send(Err(
+                            "runtime signer switch is refused with --mine.shadow".into(),
+                        ));
+                        continue;
+                    }
                     if spec.chain_id == 50 && !solo {
                         let _ =
                             reply.send(Err("runtime signer switch is refused on mainnet".into()));
@@ -3324,7 +3493,7 @@ pub struct ProducerService {
     runner: Option<Runner>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    /// The worker thread is critical (#445).
+    /// The worker thread is critical.
     supervisor: crate::lifecycle::Supervisor,
 }
 
@@ -3335,7 +3504,7 @@ impl ProducerService {
     }
 
     /// The disk guard's gate: no block is sealed while it is closed.
-    /// `--dev` mining control (#672); `None` on every other node.
+    /// `--dev` mining control; `None` on every other node.
     pub fn with_dev(mut self, dev: Option<Arc<crate::devctl::DevControl>>) -> Self {
         match self.runner.as_mut() {
             Some(Runner::Active(w)) => {
@@ -3365,7 +3534,7 @@ impl ProducerService {
         self
     }
 
-    /// Shared with the chain follower so a vote for an unknown hash can fetch that block (#1304).
+    /// Shared with the chain follower so a vote for an unknown hash can fetch that block.
     pub fn with_wants(mut self, wants: super::chain::BlockWants) -> Self {
         match self.runner.as_mut() {
             Some(Runner::Active(w)) => w.wants = wants,
@@ -3375,7 +3544,7 @@ impl ProducerService {
         self
     }
 
-    /// Share producer tallies with the metrics snapshot (#994).
+    /// Share producer tallies with the metrics snapshot.
     pub fn with_tallies(mut self, t: std::sync::Arc<Tallies>) -> Self {
         match self.runner.as_mut() {
             Some(Runner::Active(w)) => w.tallies = t,
@@ -3385,7 +3554,7 @@ impl ProducerService {
         self
     }
 
-    /// Standby follower producer service that accepts `xone_setSigner` at runtime (#2300).
+    /// Standby follower producer service that accepts `xone_setSigner` at runtime.
     #[allow(
         clippy::too_many_arguments,
         reason = "the config, the chain, the pool, the peers, the BFT channels and the progress of one standby producer"
@@ -3427,6 +3596,7 @@ impl ProducerService {
             tls,
             cmd_rx: Arc::new(std::sync::Mutex::new(cmd_rx)),
             recent_sights: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shadow: false,
         };
         Ok(Self {
             runner: Some(Runner::Standby(Box::new(StandbyState {
@@ -3474,14 +3644,26 @@ impl ProducerService {
         bft_pool: Arc<BftPool>,
     ) -> Result<Self, String> {
         let me = signer.address();
-        let dir = cfg.datadir.join("xone").join("producer");
+        // `--mine.shadow` keeps its own record and files: a shadow run never touches the real safety record,
+        // so a later real seal is not blocked by it, and it cannot be fenced or replayed by it
+        let shadow = cfg.mining.shadow;
+        let dir = cfg.datadir.join("xone").join(if shadow {
+            "producer-shadow"
+        } else {
+            "producer"
+        });
+        let safety_dir = if shadow {
+            cfg.datadir.join("xone").join("safety-shadow")
+        } else {
+            super::safety_file::dir(&cfg.datadir)
+        };
         // a producer that has run left `pending.rlp` or `syncinfo.rlp`: its safety record must still be there
         let history = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let store = FileSafety::open_checked(&super::safety_file::dir(&cfg.datadir), history)
+        let store = FileSafety::open_checked(&safety_dir, history)
             .map_err(|e| format!("safety store: {e}"))?;
         // ADR-010 section 8 on every chain: a private chain can have a second signer on the key too
-        // (a copied datadir, a failover), so no chain runs with an inactive fence (#118)
+        // (a copied datadir, a failover), so no chain runs with an inactive fence
         // `--dev` only (`crate::dev::prepare` sets it; `services::build_dev` refuses other chains)
         let solo = cfg.dev.enabled && core.spec.chain_id == crate::dev::CHAIN_ID;
         // The window `plan` checked. A `--dev` key was made in memory at this start and is never written,
@@ -3580,6 +3762,7 @@ impl ProducerService {
             tls,
             cmd_rx: Arc::new(std::sync::Mutex::new(cmd_rx)),
             recent_sights: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shadow,
         };
         Ok(Self {
             runner: Some(Runner::Active(Box::new(Worker {
@@ -3625,6 +3808,7 @@ impl ProducerService {
                 caught_up: false,
                 solo,
                 pending: None,
+                shadow: cfg.mining.shadow.then(BTreeMap::new),
                 seal_ms: 0,
                 last_fill: None,
                 votes_in: BTreeMap::new(),
@@ -3684,7 +3868,7 @@ fn refused_index(e: &ExecError) -> Option<usize> {
     }
 }
 
-/// #2608: what one filled block holds (geth-XDC "Committing new block" `txs`, `special_txs`; bsc
+/// what one filled block holds (geth-XDC "Committing new block" `txs`, `special_txs`; bsc
 /// and rbuilder built-block series).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FillReport {
@@ -4002,7 +4186,7 @@ mod late_epoch_gap_tests {
         v2_header(LATE, parent, LATE_ROUND, 845_999, PARENT, nodes.into())
     }
 
-    /// #1345: a late first block of an epoch that is not yet canonical must be voted with
+    /// a late first block of an epoch that is not yet canonical must be voted with
     /// the new epoch's gap, not the previous switch's.
     #[test]
     fn a_late_epoch_switch_in_side_uses_the_new_gap() {
@@ -4058,7 +4242,7 @@ mod fence_gossip_tests {
 
     #[test]
     fn the_fence_opens_on_a_fresh_chain_and_a_v1_head_but_waits_for_gossip_on_v2() {
-        // #1650: Apothem is V1 below its switch block, V2 above it
+        // Apothem is V1 below its switch block, V2 above it
         let spec = xone_chainspec::apothem();
         let switch = spec.xdpos.v2.as_ref().unwrap().switch_block;
         let t0 = Instant::now();
@@ -4132,7 +4316,7 @@ mod fence_gossip_tests {
 
     #[test]
     fn paused_gossip_counts_only_a_masternode_signature() {
-        // #1637: a SyncInfo or a vote with a junk signature never counts, whatever the masternode set
+        // a SyncInfo or a vote with a junk signature never counts, whatever the masternode set
         let me = Address::repeat_byte(1);
         let junk = BftMessage::Timeout(xone_primitives::Timeout {
             round: 7,
@@ -4236,5 +4420,66 @@ mod refused_index_tests {
             side: xone_executor::DenySide::Sender,
         };
         assert_eq!(refused_index(&e), Some(3));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod unused_key_tests {
+    use super::unused_key_notes;
+    use crate::Config;
+
+    /// no key flag, or `--mine`, gives no note.
+    #[test]
+    fn audit_gap3200_no_note_without_key_flags_or_with_mine() {
+        let c = Config::default();
+        assert!(unused_key_notes(&c).is_empty());
+        let mut m = Config::default();
+        m.mining.mine = true;
+        m.mining.keystore = Some("/nonexistent/ks".into());
+        m.mining.password_file = Some("/nonexistent/pw".into());
+        assert!(unused_key_notes(&m).is_empty());
+    }
+
+    /// a follower with `--keystore` and `--password` is told the key is not loaded; a
+    /// password file that others can read, and a keystore dir wider than 0700, get the fix.
+    /// The password itself never reaches a note.
+    #[cfg(unix)]
+    #[test]
+    fn audit_gap3200_a_follower_with_key_flags_is_warned_and_loose_modes_are_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xone-gap3200-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ks = dir.join("keystore");
+        std::fs::create_dir_all(&ks).unwrap();
+        let pw = dir.join("password.txt");
+        let secret = "not-a-real-password-3200";
+        std::fs::write(&pw, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&ks, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = Config::default();
+        c.mining.keystore = Some(ks.clone());
+        c.mining.password_file = Some(pw.clone());
+
+        let tight = unused_key_notes(&c);
+        assert_eq!(tight.len(), 2, "{tight:?}");
+        assert!(tight[0].contains("--keystore") && tight[0].contains("not loaded"));
+        assert!(tight[1].contains("--password") && tight[1].contains("--mine"));
+
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&ks, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose = unused_key_notes(&c);
+        assert_eq!(loose.len(), 4, "{loose:?}");
+        assert!(loose
+            .iter()
+            .any(|n| n.contains("password.txt") && n.contains("644") && n.contains("chmod 600")));
+        assert!(loose
+            .iter()
+            .any(|n| n.contains("keystore") && n.contains("755") && n.contains("chmod 700")));
+        assert!(
+            loose.iter().all(|n| !n.contains(secret)),
+            "no secret in a note"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

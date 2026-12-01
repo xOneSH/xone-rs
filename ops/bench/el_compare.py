@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execution-client comparison harness (#1498). Read-only: JSON-RPC reads, /proc and du.
+"""Execution-client comparison harness. Read-only: JSON-RPC reads, /proc and du.
 
   el_compare.py sample --name NAME --rpc URL --datadir DIR [--pid PID] [--metrics URL]
                        [--minutes M] [--interval S] --out FILE.json

@@ -218,7 +218,7 @@ func main() {
 		name string
 		cfg  *params.ChainConfig
 	}{"net2040", g2040.Config})
-	// EIP-1559 active at genesis (xOneGo#643): devnet551 with `Eip1559Block = 0`.
+	// EIP-1559 active at genesis: devnet551 with `Eip1559Block = 0`.
 	atGenesis := *params.XDCDevnet551ChainConfig
 	atGenesis.Eip1559Block = big.NewInt(0)
 	nets = append(nets, struct {

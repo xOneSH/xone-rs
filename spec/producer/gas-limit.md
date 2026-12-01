@@ -1,4 +1,4 @@
-# Gas limit and base fee of a built block (XB-23)
+# Gas limit and base fee of a built block
 
 ## Rule
 

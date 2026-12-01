@@ -1,4 +1,4 @@
-//! Decoded receipts by block hash, bounded in bytes (issue #488; geth keeps recent receipts of
+//! Decoded receipts by block hash, bounded in bytes (geth keeps recent receipts of
 //! `GetReceiptsByHash` in an LRU).
 //!
 //! The key is the block hash, so a reorg cannot make an entry wrong: the receipts of a hash never

@@ -1,4 +1,4 @@
-// Network selection and checks (#705). Every value that is a chain quantity stays a bigint.
+// Network selection and checks. Every value that is a chain quantity stays a bigint.
 import { createPublicClient, defineChain, http, webSocket, type Chain, type PublicClient } from "viem";
 
 export type NetName = "local" | "apothem";

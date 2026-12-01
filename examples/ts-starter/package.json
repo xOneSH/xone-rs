@@ -2,7 +2,7 @@
   "name": "xone-ts-starter",
   "private": true,
   "version": "0.1.0",
-  "description": "Minimal viem starter for xOneRS local dev mode and Apothem (#705)",
+  "description": "Minimal viem starter for xOneRS local dev mode and Apothem",
   "type": "module",
   "engines": { "node": ">=22.18" },
   "scripts": {

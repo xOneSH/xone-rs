@@ -1,5 +1,5 @@
 //! `xone db backup --from <copy> --to <adapter.toml>` and `xone db restore --from <adapter.toml>
-//! --to <dir>` (#2301): a chain-data copy made by `xone db copy` sent to any object store through
+//! --to <dir>`: a chain-data copy made by `xone db copy` sent to any object store through
 //! operator commands, as Aptos `command_adapter`. No cloud SDK is linked: the adapter file names
 //! shell commands, and each gets the local file in `$FILE` and the object name in `$NAME`
 //! (environment variables, never pasted into the command text).
@@ -100,7 +100,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The files a backup sends: those the verified copy manifest lists, and the manifest itself
-/// (GAP-1334: anything else in the directory, such as a node key added after the copy, stays out).
+/// (anything else in the directory, such as a node key added after the copy, stays out).
 fn files(m: &copymanifest::CopyManifest) -> Vec<String> {
     let mut out: Vec<String> = m.files.iter().map(|f| f.name.clone()).collect();
     out.push(copymanifest::MANIFEST_NAME.to_owned());
@@ -109,7 +109,7 @@ fn files(m: &copymanifest::CopyManifest) -> Vec<String> {
     out
 }
 
-/// A part object name: the sha256 of the part, 64 lowercase hex digits (GAP-1334).
+/// A part object name: the sha256 of the part, 64 lowercase hex digits.
 fn is_digest(h: &str) -> bool {
     h.len() == 64
         && h.bytes()
@@ -357,7 +357,7 @@ mod tests {
         assert!(!safe("../x") && !safe("/etc/x") && safe("seg/a"));
     }
 
-    /// GAP-1334: a file the copy manifest does not list is not uploaded, and a part name that is
+    /// a file the copy manifest does not list is not uploaded, and a part name that is
     /// not a sha256 digest stops the restore before the adapter runs.
     #[test]
     fn audit_gap1334_only_manifest_files_are_sent_and_part_names_are_checked() {

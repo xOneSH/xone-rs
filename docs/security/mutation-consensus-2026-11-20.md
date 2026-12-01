@@ -1,4 +1,4 @@
-# Mutation testing of the consensus crate, 2026-11-20 (XOR-AUD-01, #2114)
+# Mutation testing of the consensus crate, 2026-11-20
 
 Tool: `cargo-mutants` 27.1.0, `cargo mutants -p xone-consensus` with the whole test suite of the crate (the nightly job in `ci.yml` and `mutants.toml` run `--lib` only, which is 54 tests; the integration tests carry most of the consensus checks). Scope: nine files that decide whether a header, body, certificate or BFT message is accepted: `verify/header.rs`, `verify/body.rs`, `v2/cert.rs`, `v2/epoch_switch.rs`, `v2/syncinfo.rs`, `v2/bft/{vote,timeout,rule}.rs`, `penalty/comeback.rs`. 429 mutants of the 1,787 in the crate.
 
@@ -34,17 +34,17 @@ None of the survivors is a defect in the code: each is a check that the tests do
 ## Not done
 
 - 1,358 mutants of the crate outside these nine files (`v1/gosort.rs` 231, `v2/safety.rs` 161, `reward/mod.rs` 145, `v1/turn.rs` 81 and others): about 8 hours on this box.
-- Killing the other 49 survivors. The list is in the comment on #2114.
+- Killing the other 49 survivors. The list is in the comment on the manual consensus review.
 - `xone-primitives` and `xone-signer`, which `mutants.toml` also lists.
 
-## Follow-up pass (2026-11-22, #2114)
+## Follow-up pass (2026-11-22)
 
-- `unique_signers` in `v2/cert.rs` was removed as dead code in PR #2411.
+- `unique_signers` in `v2/cert.rs` was removed as dead code in the dead helper cleanup change.
 - `of_header` in `v2/epoch_switch.rs` has active callers (`xone-executor`, `xone-node`, `xone-sync`, `xone-rpc`), so it is retained rather than deleted.
 - Added targeted unit and integration tests covering the remaining surviving mutants in `v2/epoch_switch.rs` (`lists` switch_block + 1 guard), `v2/syncinfo.rs` (`MAX_PEER_SIGNATURES` boundary), `v2/bft/vote.rs` (`form_qc` filter conjunctions), `v2/bft/timeout.rs` (`on_timeout` dual epoch gates), `verify/header.rs` (`ethereum_layout` pre-merge/Paris gate, `parent_link` arithmetic, `now` and `gas_used` boundaries, epoch-switch zero nonce), and `verify/body.rs` (`Receipt::encode_network`, `tx_recipient`, `tx_facts` blobs, blob-gas fork limits 6/9, `signing_tx_bound` `MAX_BLOCK_SIZE` and `2 * max_masternodes_v2`).
 - Remaining full-crate 1,358-mutant 8h sweep and `xone-primitives` / `xone-signer` mutation pass tracked in a separate follow-up issue.
 
-## `v2/safety.rs` pass (2026-11-23, #2439)
+## `v2/safety.rs` pass (2026-11-23)
 
 `cargo mutants --file crates/xone-consensus/src/v2/safety.rs`: 95 mutants in 83 min, 82 caught, 8 unviable, 5 missed.
 
@@ -57,7 +57,7 @@ None of the survivors is a defect in the code: each is a check that the tests do
 
 The ADR-010 vote bound (`i.round <= rec.highest_voted_round`, line 416) is caught by the existing tests.
 
-## `xone-signer` pass (2026-11-23, #2439)
+## `xone-signer` pass (2026-11-23)
 
 Full crate: 472 mutants in 2 h, 381 caught, 48 unviable, 15 timeouts, 28 missed (plus 1 in a re-run). Tests added in this pass: `secret.rs` `debug_prints_a_marker_and_no_bytes`, `secure_file.rs` `a_file_of_exactly_max_bytes_is_read_whole`, `tests/keys.rs` `local_signer_debug_shows_the_address_only` and `an_in_process_signer_lists_no_accounts`, and in `remote.rs` `key_lists_take_the_cap_public_key_strings_and_address_objects`, `io_errors_are_classified`, `a_get_names_the_port_and_carries_no_body_headers`, `a_reply_of_one_mib_is_read_and_one_byte_more_is_refused` and `health_and_accounts_wait_before_a_retry_and_not_after_the_last`.
 
@@ -73,7 +73,7 @@ A re-run of the touched functions (99 mutants): 74 caught, 5 timeouts, 14 unviab
 
 `local_keystore.rs:324` (`iters > MAX_PBKDF2_C` to `>=`) is not pinned: a test at exactly 2^24 PBKDF2 rounds takes too long for the suite. The bound is one round of 16.7 million.
 
-## `v1/gosort.rs`, `reward/mod.rs` and `xone-primitives` pass (2026-11-23, #2439)
+## `v1/gosort.rs`, `reward/mod.rs` and `xone-primitives` pass (2026-11-23)
 
 Sweeps: gosort 231 mutants (188 caught, 11 timeouts, 32 missed); reward 145 (122 caught, 3 unviable, 20 missed); xone-primitives 289 (236 caught, 19 unviable, 34 missed).
 
@@ -86,4 +86,4 @@ Equivalent:
 - `reward/mod.rs` `split` lines 312 to 321: `VOTER_PERCENT` is 0, so the voter pool is 0 and every share is 0 with or without the mutation.
 - `AlgorithmId::id` to `1`: the enum has one variant, `Secp256k1Keccak = 1`.
 - `crypto_hybrid.rs:23`, `1 + 2 + 2*2 + 4`: still 11.
-- `verify_hybrid` line 179: unreachable while `never_active` refuses every PQ id (groundwork, #1961).
+- `verify_hybrid` line 179: unreachable while `never_active` refuses every PQ id (groundwork).

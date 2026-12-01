@@ -63,7 +63,7 @@ impl Handle {
         });
     }
 
-    fn head(&self) -> Option<BlockInfo> {
+    pub(crate) fn head(&self) -> Option<BlockInfo> {
         self.inner
             .head
             .lock()
@@ -71,7 +71,7 @@ impl Handle {
             .clone()
     }
 
-    fn peer_count(&self) -> usize {
+    pub(crate) fn peer_count(&self) -> usize {
         self.inner
             .peers
             .lock()

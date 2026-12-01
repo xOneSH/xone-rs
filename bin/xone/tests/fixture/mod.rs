@@ -1,4 +1,4 @@
-//! A disposable `xone --dev` process for integration tests (#715): the real binary, isolated
+//! A disposable `xone --dev` process for integration tests: the real binary, isolated
 //! ports (all `:0`, read back from `--dev.connection-file`) and an own datadir, readiness with a
 //! deadline, bounded logs on failure, and the child killed and reaped when the value is dropped
 //! (also when the test panics). In-process `NodeBuilder` tests stay separate.

@@ -27,6 +27,7 @@ pub mod senders;
 pub mod snap;
 mod snapauth;
 mod snapflight;
+mod snaprpc;
 pub mod snapsync;
 pub mod snapview;
 pub mod stall;
@@ -81,7 +82,7 @@ pub struct Built {
     pub core: std::sync::Arc<core::Core>,
 }
 
-/// #1495: whether a node in full mode starts with snap sync instead: only under Ethereum rules
+/// whether a node in full mode starts with snap sync instead: only under Ethereum rules
 /// (XDC and Apothem are never switched), on an empty datadir, with `--snap.beacon` given, when the
 /// consensus client's finalized block is more than [`engine_sync::FAR_HEAD`] blocks above
 /// genesis, and when nothing needs the full history (archive, minimal, a sync target, mining).
@@ -146,13 +147,13 @@ pub fn auto_snap(cfg: &crate::Config, spec: &xone_chainspec::ChainSpec) -> Optio
         return None;
     }
     eprintln!(
-        "sync: the finalized block {finalized} is more than {} blocks above an empty datadir: starting with snap sync from it (#1495); pass no --snap.beacon to walk and execute from genesis",
+        "sync: the finalized block {finalized} is more than {} blocks above an empty datadir: starting with snap sync from it; pass no --snap.beacon to walk and execute from genesis",
         engine_sync::FAR_HEAD
     );
     Some(c)
 }
 
-/// GAP-1330: the snap pin rule (SEC-1302) a start applies, read-only, for `xone checkconfig`.
+/// the snap pin rule a start applies, read-only, for `xone checkconfig`.
 /// `Err` when a start would refuse; else the warning a start would log, if any. It applies only to
 /// `--syncmode snap` on an empty datadir, as at start.
 pub fn snap_pin_check(
@@ -190,7 +191,7 @@ pub fn snap_sync(
         );
         return Ok(());
     }
-    // SEC-1302: before any listener or peer, so a refused mainnet start leaves nothing behind
+    // before any listener or peer, so a refused mainnet start leaves nothing behind
     let pins = snapsync::read_pins(cfg)?;
     if let Some(w) = snapsync::pin_policy(
         spec.chain_id,
@@ -223,7 +224,7 @@ pub fn snap_sync(
         Some(path) if spec.ethereum_rules => Some(snap_authrpc(cfg, &path, spec.chain_id, stamp)?),
         _ => None,
     };
-    // #2083: the `xone_snap_*` series are scrapeable while the download runs, on the node's own
+    // the `xone_snap_*` series are scrapeable while the download runs, on the node's own
     // metrics address; the node's server takes the port after the install
     let mut metrics = cfg.metrics.enabled.then(|| {
         crate::observe::metrics::MetricsServer::new(
@@ -239,7 +240,22 @@ pub fn snap_sync(
         eprintln!("snap: metrics: {e}");
         metrics = None;
     }
+    // the HTTP port answers sync status from the start; state methods wait for the install
+    let stub = snaprpc::start(
+        cfg,
+        snaprpc::Stub {
+            chain_id: spec.chain_id,
+            network_id: cfg.network_id.unwrap_or(spec.chain_id),
+            stamp: stamp.to_owned(),
+            apis: cfg.http.api.clone(),
+            view: view.clone(),
+        },
+    );
     let r = snapsync::run(cfg, spec, genesis, stamp, stop, &view);
+    if let Some((rt, _)) = stub {
+        // frees the HTTP port for the node's own RPC server
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
     if let Some(mut m) = metrics {
         m.stop();
     }
@@ -253,7 +269,7 @@ pub fn snap_sync(
     r
 }
 
-/// #2869: whether the sessions of a snap sync, opened under `snap`, may serve the node configured as
+/// whether the sessions of a snap sync, opened under `snap`, may serve the node configured as
 /// `node`: the same network, protocols and peer limits. The head moves with [`Peers::set_head`].
 ///
 /// [`Peers::set_head`]: xone_net::peers::Peers::set_head
@@ -361,14 +377,18 @@ fn build_with(
     let (stop_at, exit_when_synced) = cfg.sync_stop().map_err(|e| e.to_string())?;
     let (halt_block, halt_time) = cfg.halt().map_err(|e| e.to_string())?;
     let halt = Arc::new(crate::syncstop::Halt::new(halt_block, halt_time));
-    // `--dev` only: pause and mint blocks on request (#672)
+    // `--dev` only: pause and mint blocks on request
     let is_dev = dev_key.is_some();
+    // key flags on a follower load nothing; say so, and name a loose mode
+    if !is_dev {
+        for note in producer::unused_key_notes(cfg) {
+            eprintln!("{note}");
+        }
+    }
     // the producer's checks come first: a refused `--mine` opens nothing
     let producer_key = match dev_key {
         Some(k) => Some(producer::ProdSigner::Local(k)),
-        None => cfg
-            .mining
-            .mine
+        None => (cfg.mining.mine || cfg.mining.shadow)
             .then(|| producer::plan(cfg, &spec))
             .transpose()
             .map_err(|e| e.to_string())?
@@ -411,7 +431,7 @@ fn build_with(
             .transpose()?,
     };
 
-    // a key disabled through the key manager is not used to produce (#1570)
+    // a key disabled through the key manager is not used to produce
     if let Some(k) = producer_key.as_ref().filter(|_| !is_dev) {
         if crate::keyman::is_disabled(&cfg.datadir, k.address())? {
             return Err(format!(
@@ -425,7 +445,7 @@ fn build_with(
         xone_db::segments::set_static_root(&cfg.datadir.join("xone"), tree)
             .map_err(|e| format!("--datadir.ancient: {e}"))?;
     }
-    // #2849: where the start after an install or a restart spends its time, one line per step
+    // where the start after an install or a restart spends its time, one line per step
     let began = std::time::Instant::now();
     let mark = |step: &str| {
         eprintln!(
@@ -433,6 +453,10 @@ fn build_with(
             began.elapsed().as_millis()
         )
     };
+    // the KZG trusted setup loads beside the store open, not inside the first blob transaction
+    if spec.ethereum_rules {
+        let _ = xone_evm::kzg::warmup_in_background();
+    }
     let geometry = cfg.db_geometry().map_err(|e| e.to_string())?;
     let store = cfg.datadir.join("xone");
     match crate::autocompact::maybe_at_start(
@@ -474,7 +498,7 @@ fn build_with(
         )
     };
     // a snap-synced datadir is anchored: it runs as a minimal node from its pivot. So does an
-    // Ethereum datadir that `xone init-state` installed (#1509), whatever the sync mode.
+    // Ethereum datadir that `xone init-state` installed, whatever the sync mode.
     let core = match open(cfg.sync.minimal) {
         Err(core::CoreError::Anchored)
             if cfg.sync.mode == SyncMode::Snap || spec.ethereum_rules =>
@@ -487,18 +511,9 @@ fn build_with(
     mark("store and core open");
     core.chain.set_overlap(cfg.sync.overlap);
     if !cfg.sync.retain_logs.trim().is_empty() {
-        let mut addrs = std::collections::BTreeSet::new();
-        for part in cfg.sync.retain_logs.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let a: alloy_primitives::Address = part
-                .parse()
-                .map_err(|_| format!("--history.retain-logs: not an address: {part}"))?;
-            addrs.insert(a);
-        }
-        core.chain.with_store_mut(|s| s.set_retain_logs(addrs));
+        let rules = xone_sync::bootstrap::retention::parse_retain_logs(&cfg.sync.retain_logs)
+            .map_err(|e| format!("--history.retain-logs: {e}"))?;
+        core.chain.with_store_mut(|s| s.set_retain_logs(rules));
     }
     // checked in the peer sessions (below), and for every block and header the chain takes
     let required = cfg
@@ -559,7 +574,7 @@ fn build_with(
     let core = Arc::new(core);
     if let Some(idx) = &core.ots_index {
         if cfg.ots_index_frames {
-            // #2663: trace each indexed block for its internal-call addresses
+            // trace each indexed block for its internal-call addresses
             let weak = Arc::downgrade(&core);
             idx.set_frames(Box::new(move |_, hash| {
                 let c = weak.upgrade().ok_or("the node is stopping")?;
@@ -567,7 +582,7 @@ fn build_with(
             }));
         }
         core.add_hook(idx.hook());
-        // #2663: fill the index from the blocks the datadir already holds, below the live writes
+        // fill the index from the blocks the datadir already holds, below the live writes
         let (idx, weak) = (idx.clone(), Arc::downgrade(&core));
         let _ = std::thread::Builder::new()
             .name("ots-backfill".into())
@@ -589,7 +604,7 @@ fn build_with(
             });
     }
     if let Some(path) = &cfg.shadow_replay {
-        // #2586: replay each new block under the candidate spec on a worker thread
+        // replay each new block under the candidate spec on a worker thread
         let read = |p: &std::path::Path| {
             std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
         };
@@ -696,7 +711,7 @@ fn build_with(
             .map_err(|e| format!("--p2p.asmap: asmap {}: {e}", path.display()))?;
         let m =
             xone_net::asmap::AsMap::from_bytes(&data).map_err(|e| format!("--p2p.asmap: {e}"))?;
-        // #2336: the hash to compare with the published SHA256SUMS (docs/ops/asmap.md)
+        // the hash to compare with the published SHA256SUMS (docs/ops/asmap.md)
         let sha = {
             use sha2::Digest;
             alloy_primitives::hex::encode(sha2::Sha256::digest(&data))
@@ -736,7 +751,7 @@ fn build_with(
     }
     let (rt, peers, events) = match snapsync::take_handover() {
         Some(h) if handover_fits(h.peers.config(), &pc) => {
-            // #2869: the sessions of the snap sync go on; new ones announce the installed head
+            // the sessions of the snap sync go on; new ones announce the installed head
             h.peers.set_head(pc.head, pc.td);
             let (tx, rx) = tokio::sync::mpsc::channel(pc.event_queue.max(1));
             let (live, mut events) = (h.live, h.events);
@@ -803,8 +818,14 @@ fn build_with(
             rejournal_secs: cfg.txpool.rejournal_secs,
         });
     }
+    if cfg.txpool.censor_detect {
+        pool.set_censor(
+            cfg.txpool.censor_addrs().map_err(|e| e.to_string())?,
+            cfg.txpool.censor_blocks,
+        );
+    }
     pool.set_priority(cfg.txpool.priority_addrs().map_err(|e| e.to_string())?);
-    // #1500: blob sidecars live on disk under Ethereum rules; XDC has no blob transactions
+    // blob sidecars live on disk under Ethereum rules; XDC has no blob transactions
     if core.spec.ethereum_rules {
         let dir = core.dir.join("blobpool");
         if let Err(e) = pool.set_blob_store(&dir) {
@@ -934,7 +955,7 @@ fn build_with(
         Duration::from_millis(l.service_stop_timeout_ms),
         Duration::from_millis(l.stop_timeout_ms),
     );
-    // #2695: first in, last out, so a clean stop pops the record after every other service
+    // first in, last out, so a clean stop pops the record after every other service
     node.add(Box::new(crate::unclean::UncleanShutdownService::new(
         &cfg.datadir,
     )));
@@ -956,7 +977,7 @@ fn build_with(
         solo: cfg.dev.enabled,
         initial_sync: std::sync::atomic::AtomicBool::new(false),
     });
-    // #2862: a status line while the head does not move
+    // a status line while the head does not move
     {
         let period = if core.spec.ethereum_rules {
             12
@@ -965,7 +986,7 @@ fn build_with(
         };
         rth.spawn(stall::run(stats.clone(), period));
     }
-    // #2650: at full slots drop one random unprotected peer every 3 to 7 minutes. Ethereum rules
+    // at full slots drop one random unprotected peer every 3 to 7 minutes. Ethereum rules
     // only (XDC peers are masternodes); never while syncing.
     if core.spec.ethereum_rules && !cfg.p2p.no_drop {
         let (peers, stats) = (nh.peers.clone(), stats.clone());
@@ -998,14 +1019,32 @@ fn build_with(
         Some(stats.clone()),
     )?;
     // first: the guard reads free space before the node imports anything
-    node.add(Box::new(crate::diskguard::DiskGuard::new(
+    let mut guard = crate::diskguard::DiskGuard::new(
         cfg.datadir.clone(),
         cfg.limits.clone(),
         gate.clone(),
         node.internal_stop(),
-    )));
+    );
+    // --prune.trigger.free-space: a bounded prune (the scheduled prune's floors) off the import thread
+    if cfg.prune_trigger_free_space != 0 {
+        if core.archive {
+            eprintln!("xone-node: --prune.trigger.free-space ignored on an archive node");
+        } else {
+            let c = core.clone();
+            guard = guard.with_prune(crate::diskguard::PruneTrigger {
+                below: cfg.prune_trigger_free_space,
+                cooldown: std::time::Duration::from_secs(cfg.prune_trigger_cooldown),
+                run: Arc::new(move || {
+                    if let Err(e) = c.prune_history(1) {
+                        eprintln!("xone-node: triggered prune failed: {e}");
+                    }
+                }),
+            });
+        }
+    }
+    node.add(Box::new(guard));
     // a segment tree on another filesystem (--datadir.ancient) has its own free space: its guard
-    // owns a second gate bit, so block writes stop when either volume runs low (#673)
+    // owns a second gate bit, so block writes stop when either volume runs low
     if let Ok(tree) = xone_db::segments::static_root_of(&cfg.datadir.join("xone")) {
         if tree.exists() && !crate::diskguard::same_filesystem(&cfg.datadir, &tree) {
             node.add(Box::new(
@@ -1048,6 +1087,13 @@ fn build_with(
                 cfg.sync.receipts_from,
             )));
         }
+        if cfg.sync.epoch_backfill && core.spec.xdpos.v2.is_some() && !core.spec.xdpos.subnet {
+            node.add(Box::new(backfill::EpochBackfillService::new(
+                core.clone(),
+                nh.peers.clone(),
+                nh.runtime(),
+            )));
+        }
         if core.spec.ethereum_rules {
             let era = match (&cfg.sync.era_path, &cfg.sync.era_url) {
                 (Some(p), _) => Some(engine_sync::EraOrigin::Path(p.clone())),
@@ -1058,7 +1104,7 @@ fn build_with(
                 engine_sync::EngineSyncService::new(core.clone(), nh.peers.clone(), nh.runtime())
                     .with_era(era),
             ));
-            // #2640: warn and fail readiness when no consensus client drives the node. The
+            // warn and fail readiness when no consensus client drives the node. The
             // in-process beacon light client does not go through the Engine API, so it is not
             // watched.
             if cfg.sync.beacon_light.is_none() {
@@ -1183,6 +1229,7 @@ fn build_with(
         )));
     }
     crate::observe::metrics::set_compat(cfg.metrics_compat);
+    crate::observe::metrics::set_selection(cfg.metrics_categories);
     if cfg.metrics.enabled {
         node.add(Box::new(crate::observe::metrics::MetricsServer::new(
             crate::observe::metrics::MetricsCfg {
@@ -1239,6 +1286,17 @@ fn build_with(
             progress.clone(),
             nh.clone(),
         )));
+    }
+    if cfg.ui.enabled {
+        let hint = format!("{}:{}", cfg.http.addr, cfg.http.port);
+        node.add(Box::new(
+            crate::ui::Ui::new(cfg.ui.addr.clone(), cfg.ui.port, hint).with_hosts(
+                crate::ui::HostPolicy {
+                    remote: cfg.ui_allow_remote,
+                    names: cfg.ui_vhosts.clone(),
+                },
+            ),
+        ));
     }
     if cfg.dev.enabled && cfg.dev.explorer {
         let hint = format!("{}:{}", cfg.http.addr, cfg.http.port);
@@ -1302,7 +1360,7 @@ fn build_with(
         let last = crate::kafka::read_checkpoint(&ckpt)
             .map_err(|e| format!("--kafka.checkpoint {}: {e}", ckpt.display()))?;
         let exp = Arc::new(crate::kafka::Exporter::start(broker, Some(ckpt), 4096));
-        // #1615: export the blocks after the checkpoint before live blocks
+        // export the blocks after the checkpoint before live blocks
         if let Some(ck) = last {
             let head = core.head().0;
             match crate::kafka::resume_point(&ck, |n| {
@@ -1362,7 +1420,7 @@ fn sync_mode(mode: SyncMode, minimal: bool, anchored: bool) -> &'static str {
 
 /// The client name announced to peers, in `web3_clientVersion` and to ethstats: the build stamp,
 /// with `--identity` after the client as geth does (`Geth/<identity>/v1.x`, node/config.go
-/// NodeName). Without `--identity`, or with a blank one, it is the stamp unchanged (#2974).
+/// NodeName). Without `--identity`, or with a blank one, it is the stamp unchanged.
 pub fn node_name(stamp: &str, identity: Option<&str>) -> String {
     match (
         identity.map(str::trim).filter(|i| !i.is_empty()),
@@ -1400,7 +1458,7 @@ mod tests {
     use super::identity;
     use crate::observe::ethstats::hello;
 
-    /// The ethstats `node` and `client` are the build stamp, byte for byte (#22).
+    /// The ethstats `node` and `client` are the build stamp, byte for byte.
     #[test]
     fn ethstats_identity_is_the_stamp() {
         let stamp = "xone/v1-abcd1234-01012026/linux-x86_64/rustc1";
@@ -1422,7 +1480,7 @@ mod tests {
         assert_eq!(super::node_name("xOne", Some("a")), "xOne/a");
     }
 
-    /// The hello `syncMode` per node type (#123): full, snap and fast anchored, minimal.
+    /// The hello `syncMode` per node type: full, snap and fast anchored, minimal.
     #[test]
     fn hello_sync_mode_per_node_type() {
         for (flags, anchored, want) in [
@@ -1454,7 +1512,7 @@ mod tests {
 mod auto_snap_tests {
     use super::*;
 
-    /// GAP-1330: checkconfig sees the snap pin rule of a start.
+    /// checkconfig sees the snap pin rule of a start.
     #[test]
     fn audit_gap1330_snap_pin_check_matches_the_start() {
         let dir = std::env::temp_dir().join(format!("xone-gap1330-{}", std::process::id()));
@@ -1483,7 +1541,7 @@ mod auto_snap_tests {
         std::fs::write(&pins, "# no entries yet\n").unwrap();
         assert!(
             snap_pin_check(&cfg, &spec).is_err_and(|e| e.contains("no entries")),
-            "GAP-1342: a pins file with no entries"
+            "a pins file with no entries"
         );
         std::fs::write(
             &pins,
@@ -1526,7 +1584,7 @@ mod snap_metrics_tests {
     use super::*;
     use std::io::{Read, Write};
 
-    /// #2083: the metrics port answers with the `xone_snap_*` series before the node's services
+    /// the metrics port answers with the `xone_snap_*` series before the node's services
     /// exist (no chain, no net), as it does during the snap download.
     #[test]
     fn the_snap_series_are_served_without_a_node() {
@@ -1555,7 +1613,7 @@ mod handover_tests {
     use alloy_primitives::B256;
     use xone_net::{peers::Config, rlpx::Sub};
 
-    /// #2869: the snap sync's sessions carry over only under the node's own peer settings.
+    /// the snap sync's sessions carry over only under the node's own peer settings.
     #[test]
     fn snap_sessions_carry_over_only_under_the_same_peer_settings() {
         let snap = Config::new("xone/test", 551, B256::repeat_byte(7));

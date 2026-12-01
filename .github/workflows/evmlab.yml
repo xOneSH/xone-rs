@@ -1,6 +1,6 @@
 name: evmlab
 
-# Nightly differential EVM fuzzing (#2666): xone against geth's evm with goevmlab for 60 minutes
+# Nightly differential EVM fuzzing: xone against geth's evm with goevmlab for 60 minutes
 # (conformance/goevmlab/run.sh, the same script as a local run). A mismatch fails the job and
 # uploads the failing test with its traces.
 on:

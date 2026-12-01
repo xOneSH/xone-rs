@@ -13,17 +13,17 @@ use crate::Config;
 
 pub const MARKER: &str = "xone-chain.json";
 
-/// The encoding of the stored [`Schedule`] (#1567). 0: a marker written before the version was
+/// The encoding of the stored [`Schedule`]. 0: a marker written before the version was
 /// recorded, whose v2 round configurations are Rust `Debug` text. 1: each round configuration is
 /// an explicit `name=value` list ([`v2_config_text`]). 2: a chain under Ethereum rules records
-/// `rules.ethereum` (#1575); an older marker takes it from the build. A marker with an older version
+/// `rules.ethereum`; an older marker takes it from the build. A marker with an older version
 /// is converted on read and rewritten. 3: `fork.tip_increase_masternodes` and
-/// `xdpos.maxMasternodesV2` carry the network constants (#1002, #1946); an older marker that holds
+/// `xdpos.maxMasternodesV2` carry the network constants; an older marker that holds
 /// the unset placeholders (`never`, `0`) takes the build's values.
 pub const SCHEDULE_VERSION: u32 = 3;
 
 /// Rows an older build recorded as unset placeholders before the network constants were applied
-/// (#1002 mainnet and Apothem, #1946 custom chains): `(name, placeholder)`.
+/// (mainnet and Apothem, and custom chains): `(name, placeholder)`.
 const BACKFILLED_ROWS: [(&str, &str); 2] = [
     ("fork.tip_increase_masternodes", "never"),
     ("xdpos.maxMasternodesV2", "0"),
@@ -33,7 +33,7 @@ const BACKFILLED_ROWS: [(&str, &str); 2] = [
 pub struct Marker {
     pub chain_id: u64,
     pub genesis_hash: String,
-    /// The consensus rules the datadir runs with (#444). Absent in a marker written before it:
+    /// The consensus rules the datadir runs with. Absent in a marker written before it:
     /// the next start records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
@@ -94,7 +94,7 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     ] {
         s.insert(format!("xdpos.{k}"), at(v, 0));
     }
-    // #1575: a switch between XDC and Ethereum rules changes block 0 and every rule after it
+    // a switch between XDC and Ethereum rules changes block 0 and every rule after it
     if spec.ethereum_rules {
         s.insert(
             "rules.ethereum".into(),
@@ -118,7 +118,7 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     s
 }
 
-/// A v2 round configuration as a stable `name=value` list in field order (#1567). Every field is
+/// A v2 round configuration as a stable `name=value` list in field order. Every field is
 /// named here, so a new `V2Config` field does not compile until it is given a name, and the stored
 /// text then needs a new [`SCHEDULE_VERSION`].
 pub fn v2_config_text(c: &V2Config) -> String {
@@ -247,7 +247,7 @@ fn upgrade_schedule(have: &Schedule, version: u32, want: &Schedule) -> Schedule 
 ///
 /// A v2 round configuration (`xdpos.v2.config.{round}`) is keyed by a round: with the round of the
 /// head block known (`head_round`) it applies once that round is reached, so a configuration for a
-/// future round can be announced (#1580). Without it the row counts from the switch block.
+/// future round can be announced. Without it the row counts from the switch block.
 fn schedule_changes(
     have: &Schedule,
     want: &Schedule,
@@ -358,7 +358,7 @@ fn identify(genesis_json: &str) -> Result<(ChainSpec, Genesis, Marker), DatadirE
             Some(n) => n.spec(),
             None => {
                 let spec = ChainSpec::from_genesis_json(genesis_json)?;
-                // #1575: an XDPoS genesis that the heuristic sends to Ethereum rules is named at start
+                // an XDPoS genesis that the heuristic sends to Ethereum rules is named at start
                 if let Some(why) = ChainSpec::xdpos_genesis_ethereum_reason(genesis_json) {
                     eprintln!(
                         "genesis: chain {} has an XDPoS section but runs Ethereum rules ({why}): Ethereum header layout and EVM rules, no XDC system contracts, unmodelled fork rows ignored",
@@ -425,7 +425,7 @@ fn stored_head(datadir: &Path) -> Result<Option<u64>, DatadirError> {
         .map_err(|e| DatadirError::BadMarker(path, format!("reading the head: {e}")))
 }
 
-/// The V2 round of the datadir's committed head block (#1580), read-only. `None` when it cannot be
+/// The V2 round of the datadir's committed head block, read-only. `None` when it cannot be
 /// read (no block, a V1 head, the store in use by a running node, or a read error): the caller then
 /// keeps the conservative rule.
 fn stored_head_round(datadir: &Path) -> Option<u64> {
@@ -536,12 +536,12 @@ pub fn prepare_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), Datad
 }
 
 /// The marker, chain spec and genesis the configuration selects (built-in network, or
-/// `override_genesis` with an optional private `chainspec`), without touching the datadir (#686).
+/// `override_genesis` with an optional private `chainspec`), without touching the datadir.
 pub fn resolve(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirError> {
     resolve_chain(cfg)
 }
 
-/// What [`prepare_chain`] checks, read-only (#466): the genesis, the chain spec and the
+/// What [`prepare_chain`] checks, read-only: the genesis, the chain spec and the
 /// `--networkid` are resolved, and an existing marker must match. Nothing is created or written;
 /// `Ok(false)` means the datadir has no marker yet (a first start would write it).
 pub fn check_chain(cfg: &Config) -> Result<(Marker, bool), DatadirError> {
@@ -560,7 +560,7 @@ fn mismatch(have: Marker, want: Marker) -> DatadirError {
     }
 }
 
-/// #1578: the genesis hash and state root of a `--chainspec` table must be the ones computed from the
+/// the genesis hash and state root of a `--chainspec` table must be the ones computed from the
 /// genesis file. A zero value in the table means "not set" and takes the computed one, in the spec
 /// the node runs (not only in the marker).
 fn check_table_genesis(
@@ -638,7 +638,7 @@ fn resolve_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirEr
             if matches!(spec.chain_id, 50 | 51) {
                 return Err(DatadirError::PublicChainspec(spec.chain_id));
             }
-            // #1578: a private fork table goes with its own genesis file, never the mainnet one
+            // a private fork table goes with its own genesis file, never the mainnet one
             if cfg.override_genesis.is_none() {
                 return Err(DatadirError::ChainspecWithoutGenesis);
             }
@@ -674,7 +674,7 @@ mod tests {
         d
     }
 
-    /// XOR-INT-41: a datadir that the node creates is private; an existing one keeps its mode.
+    /// a datadir that the node creates is private; an existing one keeps its mode.
     #[test]
     fn a_new_datadir_is_created_with_mode_0700_and_an_existing_one_keeps_its_mode() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -791,7 +791,7 @@ mod tests {
         assert!(identity("{}").is_err());
     }
 
-    /// #1575: Ethereum rules are a recorded rule; a v1 marker without the row takes it on upgrade, and
+    /// Ethereum rules are a recorded rule; a v1 marker without the row takes it on upgrade, and
     /// an XDC datadir is refused under Ethereum rules.
     #[test]
     fn ethereum_rules_are_recorded_in_the_schedule() {
@@ -819,7 +819,7 @@ mod tests {
         assert!(active, "{changes:?}");
     }
 
-    /// #1580: a v2 round configuration is live from its round, read from the head header: one for a
+    /// a v2 round configuration is live from its round, read from the head header: one for a
     /// future round is a change ahead of the head (overridable with --chainspec.update), one for a
     /// passed round stays refused, and without the head round the switch-block rule is kept.
     #[test]
@@ -857,7 +857,7 @@ mod tests {
         assert_eq!(stored_head_round(&dir("no-store")), None);
     }
 
-    /// #1578: a `--chainspec` table must agree with its genesis file, and needs one.
+    /// a `--chainspec` table must agree with its genesis file, and needs one.
     #[test]
     fn a_chainspec_table_must_match_its_genesis_file() {
         use serde_json::{json, Value};
@@ -1046,7 +1046,7 @@ mod tests {
         old
     }
 
-    /// #1567: every built-in round configuration reads back from its `Debug` text to the stable
+    /// every built-in round configuration reads back from its `Debug` text to the stable
     /// encoding, which names each field.
     #[test]
     fn debug_round_configs_convert_to_the_stable_encoding() {
@@ -1066,7 +1066,7 @@ mod tests {
         assert_eq!(v2_config_from_debug("garbage"), None);
     }
 
-    /// An Apothem marker written before the network constants (#1002) holds the unset placeholders
+    /// An Apothem marker written before the network constants holds the unset placeholders
     /// for the masternode rows; it is upgraded to the build's values, while a real recorded value
     /// is kept and still found as a change.
     #[test]
@@ -1102,7 +1102,7 @@ mod tests {
         assert_eq!(upgrade_schedule(&real, 0, &want), real);
     }
 
-    /// #1567: a version-0 marker of an unchanged private chain is accepted and rewritten in the
+    /// a version-0 marker of an unchanged private chain is accepted and rewritten in the
     /// current encoding; a changed round configuration at a rule in force is still refused.
     #[test]
     fn an_old_schedule_encoding_is_converted_and_a_real_change_still_refused() {

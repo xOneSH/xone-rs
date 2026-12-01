@@ -4,7 +4,7 @@
     clippy::as_conversions,
     reason = "test code"
 )]
-//! Head change with reinjection (geth `legacypool.go:1736-1871`, #63): a reorg drops two blocks and their
+//! Head change with reinjection (geth `legacypool.go:1736-1871`): a reorg drops two blocks and their
 //! eligible transactions come back; a transaction the new branch includes and one the new state makes
 //! invalid do not.
 

@@ -1,4 +1,4 @@
-//! #2613: `xone verify stateless` against a local `--dev` node. A clean range verifies `ok`; a
+//! `xone verify stateless` against a local `--dev` node. A clean range verifies `ok`; a
 //! node (a proxy in front of it) that serves a witness without its state nodes gives
 //! `missing_witness`; a header with a wrong state root fails its seal and breaks the chain link of
 //! the next block; a verifier whose rules differ from the chain's gives `root_mismatch`.
@@ -331,7 +331,7 @@ fn a_clean_range_verifies_ok_and_the_report_has_one_line_per_block() {
     );
 }
 
-/// #2612: on `--state.disk` the witness proofs come from the trie rows (the parent's rows are
+/// on `--state.disk` the witness proofs come from the trie rows (the parent's rows are
 /// not copied to memory), for the head's parent and for the blocks below it in the state window.
 #[test]
 fn a_disk_state_node_serves_witnesses_that_verify() {

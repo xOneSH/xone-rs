@@ -1,5 +1,5 @@
 # xdcmainnet bootnodes, one enode URL per line. Source: XDCIndia/go-ethereum params/bootnodes.go (XDCMainnetBootnodes) at 6fc8e8c2.
-# seed.xdc.dev (#2961): a geth-XDC full node (discv4) and two xOneRS full nodes that serve snap/1, the default
+# seed.xdc.dev: a geth-XDC full node (discv4) and two xOneRS full nodes that serve snap/1, the default
 # seed of every XDC network; they list first,
 # the upstream list below stays as the fallback.
 enode://d17e8d00db894bb0a77d58889548dcb37dd2c004afe1e05312eaa33b545dc9fe9f2d7811c36edf11ec46577c1c708400d13b3c7ce45523c1f2d345eae093208a@seed.xdc.dev:30306

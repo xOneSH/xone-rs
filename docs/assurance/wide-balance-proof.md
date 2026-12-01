@@ -1,14 +1,14 @@
-# Wide-balance proof: geth-XDC semantics on revm 43.0.3 (XA-02, issue #7)
+# Wide-balance proof: geth-XDC semantics on revm 43.0.3
 
 Status: a proof document assembled from the vectors and tests that are on `main`. It states what is proved, by which file, and what is not. It adds no code and no vector.
 
-Pins. geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`spikes/wide-balance/oracle/PIN`, `conformance/PIN`). revm `=43.0.3` (`crates/xone-evm/Cargo.toml:15`, `Cargo.lock`). xOne base `origin/main` `a99fcf7290fc9a78be30a700badb7504a931be2a`. Spike report: `spikes/wide-balance/REPORT.md`. Spec page: `spec/evm/wide-balance.md`. ADR-002 decision 1 and 2 rest on this document.
+Pins. geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`spikes/wide-balance/oracle/PIN`, `conformance/PIN`). revm `=43.0.3` (`crates/xone-evm/Cargo.toml:15`, `Cargo.lock`). xOne base `main` of 2026-11-14. Spike report: `spikes/wide-balance/REPORT.md`. Spec page: `spec/evm/wide-balance.md`. ADR-002 decision 1 and 2 rest on this document.
 
 ## 1. Claim
 
 At revm `=43.0.3`, with no change to a revm, alloy-trie or reth source file, xOne reproduces geth-XDC for balances above 2^256 - 1 ("wide balances") on every path of the matrix in section 4, and reproduces the account RLP, slim RLP and trie leaf for every boundary value in section 3.
 
-The semantics being reproduced (geth-XDC at the pin; from issue #7 and `REPORT.md`):
+The semantics being reproduced (geth-XDC at the pin; from the wide-balance and revm compatibility spike issue and `REPORT.md`):
 
 1. An account holds two values: the wrapped low 256 bits (`StateAccount.Balance`) and the true integer (`BigBalance`, set only when the true value is above 2^256 - 1).
 2. `BALANCE`, `SELFBALANCE` and `SELFDESTRUCT` use the wrapped value.
@@ -31,7 +31,7 @@ The vectors are printed by `spikes/wide-balance/oracle/run.sh` and never edited 
 
 `REPORT.md` section "Encoder replacement" has the byte table. Evidence by test:
 
-| Obligation (issue #7) | Test | What it checks |
+| Obligation | Test | What it checks |
 | --- | --- | --- |
 | Account RLP, trie leaf and snap slim body equal geth at 2^256 - 1, 2^256, 2^256 + 1, 2^264 - 1, 2^264 and the observed maximum (plus 0 and 1) | `spikes/wide-balance/tests/encoding.rs::leaf_slim_and_root_match_go` | account RLP, slim RLP and the one-account root from an encoder that uses neither `TrieAccount` nor a revm type, for all 8 vectors |
 | The production type encodes the same bytes | `crates/xone-primitives/tests/wide_balance.rs::matches_go_oracle` | `WideBalance` RLP bytes, `low()` and `is_wide()` equal Go for all 8 vectors |
@@ -81,7 +81,7 @@ Six historical Apothem blocks that touch a wide account (`vectors/adjudication.j
 
 ## 8. Results of the tests on 2026-11-14
 
-Run from a worktree of `origin/main` `a99fcf7` with `CARGO_TARGET_DIR` outside the repository, `--locked`, debug profile, on a shared host.
+Run from a worktree of `main` of 2026-11-14 with `CARGO_TARGET_DIR` outside the repository, `--locked`, debug profile, on a shared host.
 
 | Command | Result |
 | --- | --- |
@@ -100,7 +100,7 @@ Not run: `cargo test --release -p wide-balance-spike --test perf -- --ignored` (
 | --- | --- |
 | Legacy `BALANCE` or `SELFDESTRUCT` touching a wide account in history | No such block found (all wide Apothem accounts are EOAs; no archive scan of 85 million blocks is possible with the allowed calls). The question "did legacy v2.6.8 push a value above 2^256 for `BALANCE`" is open; it needs another data source or an owner decision (`REPORT.md` "Legacy adjudication") |
 | Mainnet | No mainnet archive. The claim rests on the supply argument |
-| `0x89` and `0x90` special transactions and the TRC21 fee path with a wide account | Deferred in the matrix to issue #28. The routing and receipt code is on `main` (`crates/xone-evm/src/route.rs`, `special.rs`) but no wide-account row exercises it |
+| `0x89` and `0x90` special transactions and the TRC21 fee path with a wide account | Deferred in the matrix to the special transactions and system contracts issue. The routing and receipt code is on `main` (`crates/xone-evm/src/route.rs`, `special.rs`) but no wide-account row exercises it |
 | Gas | Not compared; Prague, Osaka and Amsterdam rules are not run (Apothem at blocks 40M and 72M only) |
 | Tracing | geth-XDC loses wide semantics when tracing wraps the StateDB (`REPORT.md` finding 1). xOne tracing must not change execution; no xOne test covers a traced wide transaction |
 | Production overflow hooks | Stock revm ignores the result of `incr_balance` in `reimburse_caller` and `reward_beneficiary`. `WideJournal::fault` is the production answer; the case is unreachable under the supply bound and is not in the matrix |

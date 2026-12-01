@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-exposure.sh (#697): which xone endpoints can other machines reach, as installed?
+# xone-exposure.sh: which xone endpoints can other machines reach, as installed?
 #
 #   ops/xone-exposure.sh                 # every local xone process and xone container
 #   ops/xone-exposure.sh --pid 1234

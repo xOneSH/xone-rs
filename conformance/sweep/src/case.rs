@@ -113,7 +113,7 @@ pub struct AcctIn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<String>,
     /// True balance when it does not fit in 256 bits (`BigBalance`). The low 256 bits stay in
-    /// `balance`. Used by the #120 mask row.
+    /// `balance`. Used by the EVM-oracle-gap mask row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wide_balance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

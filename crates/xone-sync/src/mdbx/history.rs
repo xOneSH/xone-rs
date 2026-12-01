@@ -1,8 +1,8 @@
 //! `--gcmode archive`: the state after any canonical block, read from the history tables over the
-//! head's tables in one MDBX read transaction (issue #152).
+//! head's tables in one MDBX read transaction.
 //!
 //! Every block commit of an archive datadir writes its changeset by block (`AccountChangeSets`,
-//! for the unwind) and a per-key change-height index (`AccountHistIdx`, `StorageHistIdx`, #818).
+//! for the unwind) and a per-key change-height index (`AccountHistIdx`, `StorageHistIdx`).
 //! The first index height of `key` above `n` locates the prior value in the changeset of that
 //! block; the head's row is used when there is none. Legacy datadirs that still store a second
 //! copy of each value in `AccountHistory` / `StorageHistory` are read until the `histidx` marker
@@ -74,7 +74,7 @@ impl<'r, 'e> HistState<'r, 'e> {
     }
 }
 
-/// An `AccountHistory` value (#698): exactly `[0]` is the absent marker, `1 || rlp` the prior
+/// An `AccountHistory` value: exactly `[0]` is the absent marker, `1 || rlp` the prior
 /// account; an empty value, any other tag or `0` with trailing bytes is a damaged row.
 /// Sorted `(key, value after the block)` rows of the keys that changed after a block; `None` is a key that did not exist.
 type NewerIter<'r> = Box<dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)> + 'r>;
@@ -91,7 +91,7 @@ fn account_change(v: &[u8]) -> Result<Option<&[u8]>, String> {
     }
 }
 
-/// A storage value is at most 32 bytes (#698); a longer row is damaged, not truncated.
+/// A storage value is at most 32 bytes; a longer row is damaged, not truncated.
 fn storage_value(v: &[u8]) -> Result<U256, String> {
     if v.len() > 32 {
         return Err(format!("storage row of {} bytes", v.len()));
@@ -464,7 +464,7 @@ pub fn root_at_paged(rd: &Rd, n: u64, page: usize) -> Result<B256, StoreError> {
     }
 }
 
-/// Every account and slot row after block `n`, ascending (#2071: `eth_getProof` below the window
+/// Every account and slot row after block `n`, ascending (`eth_getProof` below the window
 /// proves from these, as the head's rows are proved from `state_rows`).
 pub fn rows_after(rd: &Rd, n: u64) -> Result<StateRows, StoreError> {
     let err = RefCell::new(None);
@@ -481,7 +481,7 @@ pub fn rows_after(rd: &Rd, n: u64) -> Result<StateRows, StoreError> {
 
 /// Prior values of keys changed after `n`, from per-block changesets, in key order.
 /// Changesets are stored as `block || key`, so they are spilled into bounded sorted
-/// runs and merged: memory stays a page of rows plus the merge heads, not the whole window (#824).
+/// runs and merged: memory stays a page of rows plus the merge heads, not the whole window.
 fn changeset_newer<'r>(
     rd: &'r Rd<'_>,
     sets: T,
@@ -749,7 +749,7 @@ fn merge_rows<'r, 'e>(
 }
 
 /// An archive datadir keeps the history index of every block, so a block below the head reads
-/// from it. Only the `gcmode` row says so (#2342): the index format marker is also written on a
+/// from it. Only the `gcmode` row says so: the index format marker is also written on a
 /// datadir that is not an archive (its history tables were empty when it opened), and the index
 /// of such a datadir is empty, so the old marker test gave the head rows for every block.
 pub(crate) fn is_archive(rd: &Rd<'_>) -> bool {
@@ -781,7 +781,7 @@ fn raw_rows_at<'r, 'e>(
 }
 
 /// State root after canonical block `n` (head number `head`): archive index, head tables, or the
-/// retained changeset window (#517).
+/// retained changeset window.
 pub fn root_of_block(rd: &Rd<'_>, n: u64, head: u64) -> Result<B256, StoreError> {
     if n == head || is_archive(rd) {
         return root_at(rd, n);
@@ -852,7 +852,7 @@ pub fn root_of_block(rd: &Rd<'_>, n: u64, head: u64) -> Result<B256, StoreError>
     }
 }
 
-/// Hashed accounts after block `n`, in key order, with bounded pages (#517).
+/// Hashed accounts after block `n`, in key order, with bounded pages.
 pub fn walk_accounts_at(
     rd: &Rd<'_>,
     n: u64,
@@ -888,7 +888,7 @@ pub fn walk_accounts_at(
     }
 }
 
-/// Hashed slots after block `n`, in key order, with bounded pages (#517).
+/// Hashed slots after block `n`, in key order, with bounded pages.
 pub fn walk_slots_at(
     rd: &Rd<'_>,
     n: u64,
@@ -935,7 +935,7 @@ pub fn walk_slots_at(
     }
 }
 
-/// [`walk_accounts_at`] starting at hashed key `from`, stopping when `f` returns false (#285).
+/// [`walk_accounts_at`] starting at hashed key `from`, stopping when `f` returns false.
 pub fn walk_accounts_from(
     rd: &Rd<'_>,
     n: u64,
@@ -974,7 +974,7 @@ pub fn walk_accounts_from(
     }
 }
 
-/// [`walk_slots_at`] starting at hashed `account || slot` `from`, stopping when `f` returns false (#285).
+/// [`walk_slots_at`] starting at hashed `account || slot` `from`, stopping when `f` returns false.
 pub fn walk_slots_from(
     rd: &Rd<'_>,
     n: u64,
@@ -1111,7 +1111,7 @@ mod malformed_rows {
     }
 }
 
-/// One change of an account or a slot (#524): block `block` changed it from `before` to `after`.
+/// One change of an account or a slot: block `block` changed it from `before` to `after`.
 /// Accounts are `None` when absent; a slot's absent value is zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change<V> {
@@ -1254,7 +1254,7 @@ fn assemble<V: Clone>(
     }
 }
 
-/// The changes of `address` in blocks `from..=to` (#524), at most `limit`: read-only, from the
+/// The changes of `address` in blocks `from..=to`, at most `limit`: read-only, from the
 /// archive index when the datadir has one, else from the retained changesets.
 pub fn account_changes(
     rd: &Rd<'_>,
@@ -1297,7 +1297,7 @@ pub fn account_changes(
     Ok(assemble(rows, next, head, limit, source))
 }
 
-/// The changes of slot `slot` of `address` in blocks `from..=to` (#524), as [`account_changes`].
+/// The changes of slot `slot` of `address` in blocks `from..=to`, as [`account_changes`].
 pub fn storage_changes(
     rd: &Rd<'_>,
     address: Address,

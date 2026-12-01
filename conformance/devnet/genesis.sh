@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1494 local devnet genesis: jwt.hex, EL genesis.json, CL config, genesis.ssz, interop keystores.
+# Local devnet genesis (CL-grade payload builder): jwt.hex, EL genesis.json, CL config, genesis.ssz, interop keystores.
 # No network access at run time. Steps 1-3 only write files; step 4-5 run two pinned binaries and
 # need RUN_GENESIS_TOOL=yes (the owner's grant). Env: ROOT RUN N START_DELAY GENESIS_TIME FORCE RUN_GENESIS_TOOL.
 set -euo pipefail

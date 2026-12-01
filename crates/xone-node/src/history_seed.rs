@@ -1,10 +1,10 @@
-//! Seeded XSEG history distribution (#195): a node may serve closed chunks
+//! Seeded XSEG history distribution: a node may serve closed chunks
 //! read-only, and an importer may fetch them from several seeds, verifying
 //! each file by keccak256 and the manifest against the pins. Every chunk of
 //! the manifest must match a `chunk` line of the pins file (segment, range and
-//! keccak256), so the digests come from the pins, not from the seed (#3122).
+//! keccak256), so the digests come from the pins, not from the seed.
 //!
-//! Serving is off by default. BitTorrent is out of scope (plan #1 B3.7).
+//! Serving is off by default. BitTorrent is out of scope (the rebuild plan B3.7).
 //! The active chunk and MDBX are never served. No p99 or throughput figure
 //! is claimed.
 
@@ -40,11 +40,11 @@ pub const VERSION: &str = "XSM1";
 /// serving path of the active writer. Not a measured import-p99 bound.
 const BURST: u64 = 8 * 1024 * 1024;
 const RATE: u64 = 4 * 1024 * 1024;
-/// Charged before a `/manifest` is built or served (#1616).
+/// Charged before a `/manifest` is built or served.
 const MANIFEST_COST: u64 = 64 * 1024;
-/// Live connection threads (#1616); a connection above it gets 503.
+/// Live connection threads; a connection above it gets 503.
 const MAX_CONNS: usize = 64;
-/// Limiter entries kept before idle ones (bucket full again) are removed (#1616).
+/// Limiter entries kept before idle ones (bucket full again) are removed.
 const MAX_BUCKETS: usize = 4096;
 
 /// The (name, size, mtime) of each closed file.
@@ -52,7 +52,7 @@ type ManifestKey = Vec<(PathBuf, u64, Option<SystemTime>)>;
 /// The last manifest body and the key it was built from.
 type ManifestCache = Mutex<Option<(ManifestKey, Arc<Vec<u8>>)>>;
 
-/// State shared by the connection threads (#1616).
+/// State shared by the connection threads.
 #[derive(Default)]
 struct SeedShared {
     /// Per-IP bucket and the time of its last charge.
@@ -108,10 +108,10 @@ pub enum SeedError {
 
 /// The most bytes one chunk file may hold: the chunk ceiling of the segment writer plus the
 /// largest single frame (a frame larger than the ceiling gets its own file, `xone_db::segments`).
-/// A seed's claimed size above it is refused, and a download stops once it passes the size (#3122).
+/// A seed's claimed size above it is refused, and a download stops once it passes the size.
 pub const MAX_CHUNK_BYTES: u64 = DEFAULT_CHUNK_BYTES + (256 << 20) + 16;
 
-/// A `chunk <segment> <first> <last> <0x keccak256> [bytes]` line of the pins file (#3122). With
+/// A `chunk <segment> <first> <last> <0x keccak256> [bytes]` line of the pins file. With
 /// `bytes`, the size is pinned too; without it the size is only capped at `MAX_CHUNK_BYTES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkPin {
@@ -335,7 +335,7 @@ pub fn resolve_pin(flag: Option<&str>, datadir: &Path) -> Result<PinRef, SeedErr
 
 /// The manifest must name a pinned checkpoint, and every chunk must match its
 /// `chunk` pin exactly (segment, first, last, keccak256). A chunk with no pin,
-/// another range or another digest refuses the whole manifest (#3122).
+/// another range or another digest refuses the whole manifest.
 pub fn verify_manifest(
     m: &Manifest,
     pins: &[(u64, B256)],
@@ -503,7 +503,7 @@ fn serve_one(mut s: TcpStream, peer: SocketAddr, root: &Path, pin: &PinRef, shar
         }
     }
     if path == "/manifest" {
-        // charged before the work (#1616)
+        // charged before the work
         if !admit(buckets, peer, MANIFEST_COST) {
             let _ = s.write_all(
                 b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -538,7 +538,7 @@ fn serve_one(mut s: TcpStream, peer: SocketAddr, root: &Path, pin: &PinRef, shar
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
-    // the window comes from the file size and the range, before any read (#1616)
+    // the window comes from the file size and the range, before any read
     let window = match byte_window(range, total) {
         Ok(w) => w,
         Err(()) => {
@@ -634,7 +634,7 @@ fn parse_range(v: &str) -> Option<ByteRange> {
 }
 
 /// The inclusive byte window of `range` over a file of `total` bytes: `Ok(None)` for an empty
-/// body (empty file, no range), `Err` for 416 (#1616: a reversed range or a range over an empty
+/// body (empty file, no range), `Err` for 416 (a reversed range or a range over an empty
 /// file never indexes).
 fn byte_window(range: Option<ByteRange>, total: u64) -> Result<Option<(u64, u64)>, ()> {
     let last = match total.checked_sub(1) {
@@ -654,7 +654,7 @@ fn byte_window(range: Option<ByteRange>, total: u64) -> Result<Option<(u64, u64)
     }
 }
 
-/// The manifest body, rebuilt only when a closed file's name, size or mtime changed (#1616).
+/// The manifest body, rebuilt only when a closed file's name, size or mtime changed.
 fn cached_manifest(
     root: &Path,
     pin: &PinRef,
@@ -738,7 +738,7 @@ pub fn fetch_from_seeds(
     };
     let _ = first_url;
     // A chunk already in the datadir is never replaced: a different digest refuses the import
-    // before anything is fetched (#3122).
+    // before anything is fetched.
     for ch in &manifest.chunks {
         existing_chunk_ok(ch, dest)?;
     }
@@ -913,11 +913,11 @@ fn http_get(url: &str, range: Option<(u64, Option<u64>)>) -> Result<Vec<u8>, See
     Ok(body)
 }
 
-/// GAP-1324: the largest `/manifest` reply read (a mainnet manifest lists a few thousand chunks).
+/// the largest `/manifest` reply read (a mainnet manifest lists a few thousand chunks).
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 
 /// Writes `prefix` then the rest of `r` to `w`, failing once more than `max` bytes arrive
-/// (GAP-1324: a seed cannot make the importer hold or write more than it asked for).
+/// (a seed cannot make the importer hold or write more than it asked for).
 fn copy_capped(
     r: &mut dyn Read,
     prefix: &[u8],
@@ -1099,8 +1099,8 @@ mod tests {
         file_keccak(p).unwrap().0
     }
 
-    /// #1616: windows for reversed, suffix and empty-file ranges never index out of bounds.
-    /// GAP-1324: a seed reply larger than the chunk size the manifest names is refused before
+    /// windows for reversed, suffix and empty-file ranges never index out of bounds.
+    /// a seed reply larger than the chunk size the manifest names is refused before
     /// more than that is written, and the manifest read is capped.
     #[test]
     fn audit_gap1324_seed_replies_are_capped() {
@@ -1162,7 +1162,7 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// #1616: a reversed range gets 416, an empty chunk 200 with no body, bytes=0-0 one byte,
+    /// a reversed range gets 416, an empty chunk 200 with no body, bytes=0-0 one byte,
     /// and a second /manifest reuses the first body.
     #[test]
     fn seed_ranges_do_not_panic_and_the_manifest_is_cached() {

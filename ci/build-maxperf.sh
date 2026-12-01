@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Optional non-portable release artifacts (refs #2370, tracker #2353).
+# Optional non-portable release artifacts.
 #   ci/build-maxperf.sh              # fat LTO, default (portable) target-cpu
 #   ci/build-maxperf.sh --cpu-v3     # also -C target-cpu=x86-64-v3
 #   ci/build-maxperf.sh --pgo-help   # print cargo-pgo steps; does not train
-# This is not the published `release` tarball. The JIT path in #2370 / #536 is on hold.
+# This is not the published `release` tarball. The optional JIT backend is on hold.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
     --cpu-v3) cpu_v3=1 ;;
     --pgo-help)
       cat <<'PGO'
-PGO (optional, cargo-pgo). Train only on the #2353 fixtures or an equivalent
+PGO (optional, cargo-pgo). Train only on the parity-tracker fixtures or an equivalent
 local replay; do not ship a PGO binary trained on a different machine's CPU
 as the default artifact.
 

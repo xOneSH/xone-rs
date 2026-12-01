@@ -3,7 +3,7 @@
 A closed history chunk is an immutable XSEG file (`static/<segment>/<first>.seg`)
 with a CRC per frame and a keccak256 of the whole file. The active chunk and
 the MDBX store are never part of this protocol. BitTorrent is out of scope
-(plan #1 B3.7). Issue #195.
+(the rebuild plan B3.7).
 
 ## Manifest
 
@@ -24,7 +24,7 @@ The `pin` names a checkpoint. The manifest is data. The importer's pins file
 (`<number> <0x hash>` lines, `spec/bootstrap-anchor.md`) is the authority: a
 manifest whose `pin` is not in that list is refused.
 
-The pins file also binds the chunks (#3122): one
+The pins file also binds the chunks: one
 `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per chunk. Every
 chunk of the manifest must match one such line exactly. A chunk with no line,
 another `first`/`last`, another digest or (when the line has `bytes`) another

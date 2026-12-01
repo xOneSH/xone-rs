@@ -350,7 +350,7 @@ fn real(cli: Cli) -> Result<ExitCode, String> {
                 Some(m) => return Err(format!("unknown mutant {m}")),
             }
             eprintln!(
-                "DIAGNOSTIC-PIVOT: the state of block {block} is archive-sourced; this proves execution and consensus rules, not bootstrap trust (XA-09)"
+                "DIAGNOSTIC-PIVOT: the state of block {block} is archive-sourced; this proves execution and consensus rules, not bootstrap trust"
             );
             let t0 = Instant::now();
             let lo = block.saturating_sub(history);

@@ -1,4 +1,4 @@
-//! Process-level tests of the xone binary (XB-19).
+//! Process-level tests of the xone binary.
 
 use std::{
     io::{BufRead, BufReader},
@@ -457,7 +457,7 @@ fn import_and_export_run_the_pipeline_and_write_geth_block_files() {
     assert_eq!(o.status.code(), Some(1));
 }
 
-/// #2055: `xone bench sync` imports the blocks below --from untimed and times --from..--to.
+/// `xone bench sync` imports the blocks below --from untimed and times --from..--to.
 #[test]
 fn bench_sync_times_the_range_and_prints_the_splits() {
     let dir = scratch("bench-sync");
@@ -557,7 +557,7 @@ fn http(port: u16, method: &str, path: &str, body: &str, want: &str) -> String {
     }
 }
 
-/// One identity string (#22): `--version`, `web3_clientVersion` and `xone_build_info` of a running
+/// One identity string: `--version`, `web3_clientVersion` and `xone_build_info` of a running
 /// node are the same text as the stamp that feeds the p2p name and the ethstats hello; none is `unknown`.
 #[test]
 fn identity_surfaces_equal_and_nothing_is_unknown() {
@@ -597,6 +597,235 @@ fn identity_surfaces_equal_and_nothing_is_unknown() {
         scrape.contains(&format!("xone_build_info{{version=\"{stamp}\"}} 1")),
         "{scrape}"
     );
+}
+
+/// The Engine API listener (authrpc) records into the node's per-method RPC metrics: after
+/// `engine_exchangeCapabilities` and one call each of `engine_newPayloadV1` to `V4` over the JWT
+/// port, `/metrics` has a `xone_rpc_request_duration_seconds{method}` histogram for each of them
+/// (the newPayload calls carry no payload, so they end as errors, which are timed the same way).
+#[cfg(unix)]
+#[test]
+fn engine_calls_on_authrpc_are_in_the_rpc_duration_histogram() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("engine-metrics");
+    std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    let jwt = d.with_extension("jwt.hex");
+    let secret = [0x5au8; 32];
+    std::fs::write(&jwt, "5a".repeat(32)).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&jwt, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (auth, metrics) = (free_port(), free_port());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args([
+            "--datadir",
+            d.to_str().unwrap_or_default(),
+            "--chain",
+            "hoodi",
+        ])
+        .args(["--syncmode", "full", "--port", "0", "--nodiscover"])
+        .args(["--netrestrict", "127.0.0.1/32"])
+        .args([
+            "--authrpc.addr",
+            "127.0.0.1",
+            "--authrpc.port",
+            &auth.to_string(),
+        ])
+        .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+        .args(["--metrics", "--metrics.addr", "127.0.0.1"])
+        .args(["--metrics.port", &metrics.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    // one JWT call on authrpc, retried until the listener answers
+    let call = |id: usize, method: &str, params: &str| -> String {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#);
+        let t = Instant::now();
+        loop {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", auth)) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let token = xone_rpc::policy::sign_jwt(&secret, now);
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut r = String::new();
+                if s.write_all(req.as_bytes()).is_ok()
+                    && s.read_to_string(&mut r).is_ok()
+                    && r.contains("\"jsonrpc\"")
+                {
+                    return r;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(120),
+                "{method}: authrpc did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let caps = call(
+        1,
+        "engine_exchangeCapabilities",
+        r#"[["engine_newPayloadV4"]]"#,
+    );
+    let mut replies = Vec::new();
+    for v in 1..=4 {
+        replies.push(call(1 + v, &format!("engine_newPayloadV{v}"), "[]"));
+    }
+    let scrape = http(
+        metrics,
+        "GET",
+        "/metrics",
+        "",
+        "xone_rpc_request_duration_seconds_count{method=\"engine_newPayloadV4\"}",
+    );
+    kill(child.id());
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_file(&jwt);
+    assert!(caps.contains("\"result\""), "{caps}");
+    for (v, r) in (1..=4).zip(&replies) {
+        assert!(r.contains("\"error\""), "engine_newPayloadV{v}: {r}");
+    }
+    assert!(
+        scrape.contains(
+            "xone_rpc_request_duration_seconds_count{method=\"engine_exchangeCapabilities\"} 1\n"
+        ),
+        "{scrape}"
+    );
+    for v in 1..=4 {
+        let m = format!("engine_newPayloadV{v}");
+        for want in [
+            format!("xone_rpc_request_duration_seconds_bucket{{method=\"{m}\",le=\"+Inf\"}} 1\n"),
+            format!("xone_rpc_request_duration_seconds_count{{method=\"{m}\"}} 1\n"),
+            format!("xone_rpc_requests_total{{method=\"{m}\",outcome=\"error\"}} 1\n"),
+        ] {
+            assert!(scrape.contains(&want), "missing {want}");
+        }
+        assert!(
+            scrape.contains(&format!(
+                "xone_rpc_request_duration_seconds_bucket{{method=\"{m}\",le=\"0.001\"}}"
+            )),
+            "{m}: no bucket series"
+        );
+    }
+}
+
+/// a snap sync with no snap/1 peer (none reachable here: discovery off, dials limited to
+/// loopback) binds the HTTP RPC port at once; `eth_syncing` and `eth_chainId` answer, a state
+/// method is a JSON-RPC error (nothing answers from a partial state), and SIGTERM stops it.
+#[test]
+fn snap_without_a_peer_serves_sync_status_on_the_http_port() {
+    let rpc = free_port();
+    let d = scratch("snap-stub-rpc");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", d.to_str().unwrap_or_default(), "--apothem"])
+        .args(["--syncmode", "snap", "--port", "0", "--nodiscover"])
+        .args(["--netrestrict", "127.0.0.1/32"])
+        .args(["--http", "--http.addr", "127.0.0.1"])
+        .args(["--http.port", &rpc.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let sync = http(
+        rpc,
+        "POST",
+        "/",
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_syncing","params":[]}"#,
+        "startingBlock",
+    );
+    let chain = http(
+        rpc,
+        "POST",
+        "/",
+        r#"{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}"#,
+        "result",
+    );
+    let state = http(
+        rpc,
+        "POST",
+        "/",
+        r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000000","latest"]}"#,
+        "error",
+    );
+    kill(child.id());
+    let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(sync.contains(r#""currentBlock":"0x0""#), "{sync}");
+    assert!(chain.contains(r#""result":"0x33""#), "{chain}");
+    assert!(
+        state.contains("-32000") && state.contains("snap sync"),
+        "{state}"
+    );
+    assert!(status.success(), "{status}");
+}
+
+/// JWT secret mode check up front: a snap start with a JWT secret others can read stops at once, before the
+/// sync-status RPC or the download starts, and the error names the flag that gave the file.
+#[cfg(unix)]
+#[test]
+fn snap_start_refuses_a_wide_jwt_secret_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    for (flag, name) in [
+        ("--rpc.jwtsecret", "rpc"),
+        ("--authrpc.jwtsecret", "authrpc"),
+    ] {
+        let d = scratch(&format!("snap-jwt-{name}"));
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let jwt = d.with_extension("jwt.hex");
+        std::fs::write(&jwt, "44".repeat(32)).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&jwt, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let rpc = free_port().to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(["--datadir", d.to_str().unwrap_or_default(), "--apothem"])
+            .args(["--syncmode", "snap", "--port", "0", "--nodiscover"])
+            .args(["--netrestrict", "127.0.0.1/32"])
+            .args(["--http", "--http.addr", "127.0.0.1", "--http.port", &rpc])
+            .args([flag, jwt.to_str().unwrap_or_default()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let began = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap_or_else(|e| panic!("{e}")) {
+                break s;
+            }
+            if began.elapsed() > Duration::from_secs(60) {
+                kill(child.id());
+                let _ = child.wait();
+                panic!("{flag}: a 0644 secret did not stop the start within 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut e, &mut err);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&jwt);
+        assert!(!status.success(), "{flag}: {err}");
+        assert!(
+            err.contains(&format!("{flag} ")) && err.contains("644") && err.contains("chmod 600"),
+            "{flag}: {err}"
+        );
+        if flag == "--authrpc.jwtsecret" {
+            assert!(!err.contains(" --rpc.jwtsecret"), "{err}");
+            assert!(!err.contains("\n--rpc.jwtsecret"), "{err}");
+        }
+        assert!(
+            !err.contains("snap: HTTP RPC") && !err.contains("snap: no sync-status RPC"),
+            "{flag}: the stub started before the refusal: {err}"
+        );
+    }
 }
 
 const APOTHEM_ANCHOR: &str =
@@ -726,7 +955,7 @@ fn gzip_block_archives_import_like_plain_files_and_export_as_gzip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #227: `XONE_<FLAG>` and `GETH_<FLAG>` configure the node; a flag wins over both.
+/// `XONE_<FLAG>` and `GETH_<FLAG>` configure the node; a flag wins over both.
 #[test]
 fn environment_variables_configure_and_flags_win() {
     let run = |env: &[(&str, &str)], args: &[&str]| {
@@ -759,7 +988,7 @@ fn environment_variables_configure_and_flags_win() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("XONE_MAXPEERS"));
 }
 
-/// #475: `doctor` reports every check, writes nothing, and fails on a limit a sync cannot run
+/// `doctor` reports every check, writes nothing, and fails on a limit a sync cannot run
 /// under (a 1 GiB address-space limit against the MDBX map).
 #[test]
 fn doctor_reports_host_limits_without_writing() {
@@ -794,7 +1023,7 @@ fn doctor_reports_host_limits_without_writing() {
     }
 }
 
-/// #1581: `checkconfig` refuses a bad --bootnodes, --ethstats or JWT secret file, as a start does.
+/// `checkconfig` refuses a bad --bootnodes, --ethstats or JWT secret file, as a start does.
 #[test]
 fn checkconfig_refuses_values_a_start_refuses() {
     let dd = scratch("checkconfig-values");
@@ -828,7 +1057,7 @@ fn checkconfig_refuses_values_a_start_refuses() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
-/// #466: `checkconfig` runs the start-up configuration checks without creating the datadir,
+/// `checkconfig` runs the start-up configuration checks without creating the datadir,
 /// writing a marker or binding a port, and refuses what a start would refuse.
 #[test]
 fn checkconfig_validates_without_touching_the_datadir() {
@@ -888,7 +1117,7 @@ fn write_genesis(dd: &std::path::Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// #532: `xone license` prints the AGPL-3.0-or-later text and `--notices` the lockfile packages, offline and
+/// `xone license` prints the AGPL-3.0-or-later text and `--notices` the lockfile packages, offline and
 /// without a datadir.
 #[test]
 fn license_and_notices_are_printed_offline() {
@@ -912,7 +1141,7 @@ fn license_and_notices_are_printed_offline() {
     assert!(!std::path::Path::new(dd).exists());
 }
 
-/// #543: `dumpconfig --schema` prints the versioned JSON Schema without reading a config.
+/// `dumpconfig --schema` prints the versioned JSON Schema without reading a config.
 #[test]
 fn dumpconfig_schema_prints_the_config_schema() {
     let o = xone(&[
@@ -931,7 +1160,7 @@ fn dumpconfig_schema_prints_the_config_schema() {
     assert!(v["properties"]["limits"].is_object());
 }
 
-/// #664: `account roles` tells the p2p identity from the validator address, names missing files
+/// `account roles` tells the p2p identity from the validator address, names missing files
 /// and prints no secret.
 #[test]
 fn account_roles_separates_identities_and_prints_no_secret() {
@@ -1005,7 +1234,7 @@ fn account_roles_separates_identities_and_prints_no_secret() {
     );
 }
 
-/// #691: `account export` copies only encrypted keystore files with a manifest, never the password,
+/// `account export` copies only encrypted keystore files with a manifest, never the password,
 /// leaves the keystore unchanged, and `verify-export` detects a changed file.
 #[test]
 fn account_export_is_encrypted_only_and_verifiable() {
@@ -1065,7 +1294,7 @@ fn account_export_is_encrypted_only_and_verifiable() {
     assert!(out(&o).contains("CHANGED"), "{}", out(&o));
 }
 
-/// #1192: `account delete` is a dry run unless --apply, requires a verified export backup and a
+/// `account delete` is a dry run unless --apply, requires a verified export backup and a
 /// stopped node, removes only the selected key file, and leaves the safety record alone.
 #[test]
 fn account_delete_is_guarded_and_dry_run_by_default() {
@@ -1189,7 +1418,7 @@ fn account_delete_is_guarded_and_dry_run_by_default() {
     );
 }
 
-/// #625: `account verify-backup` unlocks a keystore copy in memory, reports its address, fails on
+/// `account verify-backup` unlocks a keystore copy in memory, reports its address, fails on
 /// a wrong password or address, and writes nothing.
 #[test]
 fn account_verify_backup() {
@@ -1277,7 +1506,7 @@ fn account_verify_backup() {
     assert_eq!(listing(&ks).len(), 1);
 }
 
-/// #624: `account import-keystore` copies a V3 file unchanged with mode 0600 after it unlocks;
+/// `account import-keystore` copies a V3 file unchanged with mode 0600 after it unlocks;
 /// a wrong password, malformed file or duplicate address leaves the keystore unchanged.
 #[test]
 fn account_import_keystore() {
@@ -1384,7 +1613,7 @@ fn account_import_keystore() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
-/// #622: without --password the password is read from the terminal; a non-terminal input is
+/// without --password the password is read from the terminal; a non-terminal input is
 /// refused before any key is written.
 #[test]
 fn account_password_needs_terminal_or_file() {
@@ -1415,7 +1644,7 @@ fn account_password_needs_terminal_or_file() {
     );
 }
 
-/// #1509: era1 import and export on a real mainnet fixture (blocks 0..=19 of mainnet-00000, the
+/// era1 import and export on a real mainnet fixture (blocks 0..=19 of mainnet-00000, the
 /// accumulator recomputed for the shorter file).
 #[test]
 fn era1_import_verifies_and_export_writes_the_same_file() {
@@ -1483,7 +1712,7 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
         String::from_utf8_lossy(&o.stderr)
     );
 
-    // #2055: `xone bench sync` reads an era1 directory too
+    // `xone bench sync` reads an era1 directory too
     let o = xone(&[
         "--chain",
         "mainnet",
@@ -1504,7 +1733,7 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
         out(&o)
     );
 
-    // #2614: with a witness flag the run also makes and keeps the witness of the last blocks, after the
+    // with a witness flag the run also makes and keeps the witness of the last blocks, after the
     // timed import, and times `debug_executionWitness` for the head
     let o = xone(&[
         "--chain",
@@ -1581,7 +1810,7 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
     );
 }
 
-/// #2377: EraE export/import round-trip on the same mainnet 0..=19 fixture, plus a bad checksum
+/// EraE export/import round-trip on the same mainnet 0..=19 fixture, plus a bad checksum
 /// refusal and the Ethereum-only guard.
 #[test]
 fn erae_export_round_trips_and_a_bad_checksum_is_refused() {

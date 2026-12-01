@@ -1,8 +1,8 @@
 # Proposal A1: PQ account authentication, wallets and legacy balances
 
-Issue #19 (XA-14), track B research. **This is research. It does not change the network and it activates nothing.** No production activation without network governance, independent audits and a multi-client devnet (see [governance-activation.md](governance-activation.md)).
+The PQ account, wallet and validator migration research issue, track B research. **This is research. It does not change the network and it activates nothing.** No production activation without network governance, independent audits and a multi-client devnet (see [governance-activation.md](governance-activation.md)).
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Row IDs `T..` and `P..` are in [`../inventory.md`](../inventory.md); `S..` sources in [`../threat-model.md`](../threat-model.md) section 10.
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14. Row IDs `T..` and `P..` are in [`../inventory.md`](../inventory.md); `S..` sources in [`../threat-model.md`](../threat-model.md) section 10.
 
 ## 1. Problem
 
@@ -59,7 +59,7 @@ Measurement owed before any choice: from an archive state at a pinned block, the
 ## 6. ecrecover-dependent contracts
 
 - Precompile 0x01 stays byte-for-byte unchanged (T32); removing or changing it would break every contract that uses it.
-- A new verification precompile (algorithm id, public key, message, signature) would let contracts verify PQ signatures. Its gas price needs the cost lab (the cost lab plan, `docs/pq/cost-lab-plan.md` from PR 281, Q1, Q3, Q4, Q5), not a guess.
+- A new verification precompile (algorithm id, public key, message, signature) would let contracts verify PQ signatures. Its gas price needs the cost lab (the cost lab plan, `docs/pq/cost-lab-plan.md`, Q1, Q3, Q4, Q5), not a guess.
 - Contracts that verify ECDSA (permits, multisigs, bridges) have no migration path from the client; their owners must migrate (see [bridges-release-signing.md](bridges-release-signing.md)).
 
 ## 7. Budgets (arithmetic from the lab sizes; not measured on a network)

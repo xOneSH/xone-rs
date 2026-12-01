@@ -7,7 +7,7 @@ the [README](../README.md) and the support matrix come from one registry, `docs/
 
 ## Rebuild planning documents
 
-The [rebuild plan in issue #1](https://github.com/XDCIndia/xOne/issues/1) is the baseline proposal. The documents here add a review of correctness, durability, performance and post-quantum migration requirements. Research was completed on **10 November 2026**; repository packaging was added on **11 November 2026**.
+The rebuild plan is the baseline proposal. The documents here add a review of correctness, durability, performance and post-quantum migration requirements. Research was completed on **10 November 2026**; repository packaging was added on **11 November 2026**.
 
 | Document | Purpose |
 | --- | --- |
@@ -17,7 +17,7 @@ The [rebuild plan in issue #1](https://github.com/XDCIndia/xOne/issues/1) is the
 
 ## How to start
 
-1. Read the review alongside issue #1 and the current repository instructions. Reconcile proposed changes with accepted ADRs; do not silently overwrite an existing decision.
+1. Read the review alongside the rebuild plan and the current repository instructions. Reconcile proposed changes with accepted ADRs; do not silently overwrite an existing decision.
 2. Establish exact source pins, inspect existing issues/PRs, and verify findings before publishing dedicated issues.
 3. Finish with the reconciled issue ledger, gate dependency graph and next three to five ready work items. Implementation is a later scope.
 

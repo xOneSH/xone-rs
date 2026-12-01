@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Test of ci/release.sh (XB-26), local only. In a temp clone: overlay the working tree (so an
-# uncommitted change is tested), commit it as a throwaway commit, tag v<workspace version>, make a
-# throwaway gpg key, then
-#   1. refusals: dirty tree, no tag, tag that differs from the workspace version, no key
-#   2. two builders: clone A and clone B (different paths, built in parallel) run ci/release.sh
-#   3. checks on A: artifacts, SHA256SUMS verifies, signature verifies with the throwaway key and
-#      fails on a changed file, provenance fields are filled, `xone --version` equals the tag stamp
+# Test of ci/release.sh, local only. In a temp clone: overlay the working tree (so an
+# uncommitted change is tested), commit it as a throwaway commit, tag v<workspace version>, then
+#   1. refusals: dirty tree, no tag, tag that differs from the workspace version, XONE_UNSIGNED=1
+#      without XONE_DRY_RUN=1, a non-dry run without XONE_MINISIGN_SECRET, a secret that others can
+#      read, no pinned public key, a dry run into dist/, an unknown XONE_SIGN
+#   2. two builders: clone A and clone B (different paths, built in parallel) run a dry run
+#      (XONE_DRY_RUN=1 XONE_UNSIGNED=1) into scratch directories
+#   3. checks on A: artifacts, SHA256SUMS verifies, no signature file, the dry-run marker is there and
+#      ci/publish.sh refuses the directory, SHA256SUMS lists the raw installer binary, provenance
+#      fields are filled, `xone --version` equals the tag stamp
+#   3b. ci/publish.sh on a copy without the marker refuses: no signature, no pinned key, a bad
+#      signature (minisign's published signature of another file), a rewritten SHA256SUMS, a
+#      tampered file and a tampered SHA256SUMS; it never changes the directory
 #   4. A and B binaries and tarballs have the same SHA-256 (SOURCE_DATE_EPOCH = commit time)
-# Nothing here is pushed, and no real key exists or is used. Cost: two release builds from nothing.
+# No key of any kind is made, read or used here (release keys are made and held only by the owner);
+# the refusals use an empty placeholder file. Nothing is pushed. Cost: two release builds from nothing.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d /tmp/xrel.XXXXXX)
@@ -16,10 +23,11 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok   $*"; }
 G="git -c user.name=t -c user.email=t@example.invalid"
 
-export GNUPGHOME=$W/gnupg; mkdir -m700 "$GNUPGHOME"
-gpg --batch --passphrase '' --quick-generate-key throwaway-xone-release@example.invalid ed25519 sign never 2>/dev/null
-KEY=$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
-export XONE_RELEASE_KEY=$KEY
+unset XONE_SIGN XONE_MINISIGN_SECRET XONE_MINISIGN_PUBKEY XONE_MINISIGN_BACKUP_PUBKEY XONE_RELEASE_KEY XONE_DIST
+DRYRUN=(XONE_DRY_RUN=1 XONE_UNSIGNED=1)
+# A placeholder, not a key: every refusal below fires before minisign would read it.
+sec=$W/sec; mkdir -m700 "$sec"; install -m600 /dev/null "$sec/placeholder.key"
+PUB_SHAPE=RWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 git clone -q "$src" "$W/a"
 (cd "$src" && git ls-files -co --exclude-standard -z) | tar -C "$src" --null -T - -cf - 2>/dev/null | tar -C "$W/a" -xf -
@@ -28,35 +36,79 @@ cd "$W/a"
 $G add -A && $G commit -qm "throwaway release test commit"
 
 rel() { (cd "$1" && shift && env "$@" ci/release.sh 2>&1); }
-out=$(rel "$W/a" XONE_RELEASE_KEY="$KEY" || true); [[ "$out" == *"not at a tag"* || "$out" == *"not exactly"* || "$out" == *"HEAD is not at a tag"* ]] || fail "untagged HEAD was not refused: $out"
+out=$(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" || true); [[ "$out" == *"not at a tag"* || "$out" == *"not exactly"* || "$out" == *"HEAD is not at a tag"* ]] || fail "untagged HEAD was not refused: $out"
 ok "refuses HEAD without a tag"
 $G tag "v9.9.9"
-out=$(rel "$W/a" XONE_RELEASE_KEY="$KEY" || true); [[ "$out" == *"workspace version"* ]] || fail "tag/version mismatch was not refused: $out"
+out=$(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" || true); [[ "$out" == *"workspace version"* ]] || fail "tag/version mismatch was not refused: $out"
 ok "refuses a tag that differs from the workspace version"
-$G tag -d v9.9.9 >/dev/null; $G tag "v$ver"
-out=$(rel "$W/a" XONE_RELEASE_KEY= || true); [[ "$out" == *"XONE_RELEASE_KEY"* ]] || fail "missing key was not refused: $out"
-ok "refuses without XONE_RELEASE_KEY"
+$G tag -d v9.9.9 >/dev/null; $G tag -f "v$ver" >/dev/null
+out=$(rel "$W/a" XONE_UNSIGNED=1 || true); [[ "$out" == *"unsigned non-dry-run refused"* ]] || fail "unsigned non-dry run was not refused: $out"
+ok "refuses XONE_UNSIGNED=1 without XONE_DRY_RUN=1"
+out=$(rel "$W/a" || true); [[ "$out" == *"XONE_MINISIGN_SECRET"* ]] || fail "non-dry run without a key was not refused: $out"
+ok "refuses a non-dry run without XONE_MINISIGN_SECRET"
+chmod 644 "$sec/placeholder.key"
+out=$(rel "$W/a" XONE_MINISIGN_SECRET="$sec/placeholder.key" XONE_MINISIGN_PUBKEY=$PUB_SHAPE || true); [[ "$out" == *"mode 0600 or 0400"* ]] || fail "readable secret was not refused: $out"
+chmod 600 "$sec/placeholder.key"
+ok "refuses a secret key file that others can read"
+out=$(rel "$W/a" XONE_MINISIGN_SECRET="$sec/placeholder.key" || true); [[ "$out" == *"no pinned primary public key"* ]] || fail "missing public key was not refused: $out"
+ok "refuses without a pinned primary public key"
+out=$(rel "$W/a" XONE_MINISIGN_SECRET="$sec/placeholder.key" XONE_MINISIGN_PUBKEY=$PUB_SHAPE XONE_MINISIGN_BACKUP_PUBKEY=$PUB_SHAPE || true); [[ "$out" == *"equals the pinned backup"* ]] || fail "backup key as primary was not refused: $out"
+ok "refuses a primary key equal to the backup key"
+out=$(rel "$W/a" "${DRYRUN[@]}" || true); [[ "$out" == *"needs XONE_DIST"* ]] || fail "dry run without XONE_DIST was not refused: $out"
+out=$(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a/dist/x" || true); [[ "$out" == *"may not write"* ]] || fail "dry run into dist/ was not refused: $out"
+ok "refuses a dry run that would write dist/"
+out=$(rel "$W/a" XONE_SIGN=gpg "${DRYRUN[@]}" XONE_DIST="$W/a-dist" || true); [[ "$out" == *"not supported"* ]] || fail "XONE_SIGN=gpg was not refused: $out"
+ok "refuses XONE_SIGN other than minisign"
+[ ! -e "$W/a/dist" ] || fail "a refused run wrote dist/"
 echo x > "$W/a/stray.txt"
-out=$(rel "$W/a" XONE_RELEASE_KEY="$KEY" || true); [[ "$out" == *"dirty tree"* ]] || fail "dirty tree was not refused: $out"
+out=$(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" || true); [[ "$out" == *"dirty tree"* ]] || fail "dirty tree was not refused: $out"
 rm "$W/a/stray.txt"
 ok "refuses a dirty tree"
 
 git clone -q "$W/a" "$W/b"; (cd "$W/b" && git fetch -q --tags origin && git checkout -q "v$ver")
-(rel "$W/a" XONE_RELEASE_KEY="$KEY" > "$W/a.log") & pa=$!
-(rel "$W/b" XONE_RELEASE_KEY="$KEY" > "$W/b.log") & pb=$!
+(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" > "$W/a.log") & pa=$!
+(rel "$W/b" "${DRYRUN[@]}" XONE_DIST="$W/b-dist" > "$W/b.log") & pb=$!
 wait $pa || { tail -20 "$W/a.log"; fail "release in A"; }
 wait $pb || { tail -20 "$W/b.log"; fail "release in B"; }
-ok "release.sh ran in two clones"
+ok "release.sh dry run ran in two clones"
 
-d=$W/a/dist; n=xone-$ver-linux-x86_64-musl
-for f in "$n.tar.gz" "xone-$ver.cdx.json" "xone-$ver.provenance.json" SHA256SUMS SHA256SUMS.sig; do [ -s "$d/$f" ] || fail "missing artifact $f"; done
+d=$W/a-dist; n=xone-$ver-linux-x86_64-musl
+for f in "$n.tar.gz" "xone-rs-v$ver-linux-amd64" "xone-$ver.cdx.json" "xone-$ver.provenance.json" SHA256SUMS DRY-RUN-NOT-FOR-RELEASE; do [ -s "$d/$f" ] || fail "missing artifact $f"; done
 ok "artifacts present: $(cd "$d" && echo *)"
 (cd "$d" && sha256sum -c SHA256SUMS >/dev/null) || fail "checksums"
 ok "SHA256SUMS verifies"
-gpg --batch --verify "$d/SHA256SUMS.sig" "$d/SHA256SUMS" 2>/dev/null || fail "signature"
-cp "$d/SHA256SUMS" "$W/tampered"; echo "00" >> "$W/tampered"
-! gpg --batch --verify "$d/SHA256SUMS.sig" "$W/tampered" 2>/dev/null || fail "tampered sums verified"
-ok "signature verifies with the throwaway key and fails on a changed file"
+for f in SHA256SUMS.sig SHA256SUMS.minisig; do [ ! -e "$d/$f" ] || fail "dry run wrote $f"; done
+[ ! -e "$W/a/dist" ] || fail "dry run wrote dist/"
+grep -q 'XONE_UNSIGNED=1 (dry run)' "$W/a.log" || fail "no unsigned warning in the log"
+ok "dry run: unsigned, marked DRY-RUN-NOT-FOR-RELEASE, dist/ untouched"
+out=$(cd "$W/a" && XONE_DIST="$d" ci/publish.sh "v$ver" --dry-run --skip-docker --skip-r2 2>&1 || true); [[ "$out" == *"dry run (DRY-RUN-NOT-FOR-RELEASE)"* ]] || fail "publish.sh did not refuse the dry-run directory: $out"
+ok "ci/publish.sh refuses the dry-run directory"
+grep -q "  xone-rs-v$ver-linux-amd64\$" "$d/SHA256SUMS" || fail "the raw binary is not in SHA256SUMS"
+cmp -s "$d/xone-rs-v$ver-linux-amd64" "$W/a/target/x86_64-unknown-linux-musl/release/xone" || fail "the raw binary is not the built binary"
+ok "SHA256SUMS is final: it lists the raw installer binary"
+
+# ci/publish.sh verify-and-refuse on a copy without the marker. No key is made: the signature is
+# minisign's published signature of another file (ci/fixtures/minisign), so it must not verify.
+VEC_PUB=RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
+p=$W/pub; cp -r "$d" "$p"; rm "$p/DRY-RUN-NOT-FOR-RELEASE"
+pub() { (cd "$W/a" && env XONE_DIST="$p" "$@" ci/publish.sh "v$ver" --dry-run --skip-docker --skip-r2 2>&1); }
+snap() { (cd "$p" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
+out=$(pub XONE_MINISIGN_PUBKEY=$VEC_PUB || true); [[ "$out" == *"SHA256SUMS.minisig does not verify: it is missing"* ]] || fail "unsigned dist was not refused: $out"
+ok "publish.sh refuses an unsigned dist/"
+cp "$W/a/ci/fixtures/minisign/minisign-0.12.tar.gz.minisig" "$p/SHA256SUMS.minisig"
+out=$(pub || true); [[ "$out" == *"no pinned primary public key"* ]] || fail "missing public key was not refused: $out"
+ok "publish.sh refuses without a pinned primary public key"
+before=$(snap)
+out=$(pub XONE_MINISIGN_PUBKEY=$VEC_PUB || true); [[ "$out" == *"SHA256SUMS.minisig does not verify with the pinned primary public key"* ]] || fail "bad signature was not refused: $out"
+[ "$(snap)" = "$before" ] || fail "publish.sh changed dist/"
+ok "publish.sh refuses a bad signature and leaves dist/ unchanged"
+grep -v provenance "$p/SHA256SUMS" > "$W/sums.short"; cp "$W/sums.short" "$p/SHA256SUMS"
+out=$(pub XONE_MINISIGN_PUBKEY=$VEC_PUB || true); [[ "$out" == *"does not verify with the pinned primary public key"* ]] || fail "rewritten SHA256SUMS was not refused: $out"
+cp "$d/SHA256SUMS" "$p/SHA256SUMS"; printf 'x' >> "$p/xone-rs-v$ver-linux-amd64"
+out=$(pub XONE_MINISIGN_PUBKEY=$VEC_PUB || true); [[ "$out" == *"SHA256SUMS does not verify against the files"* ]] || fail "tampered file was not refused: $out"
+printf -v x '%s' "$(head -c1 "$p/SHA256SUMS")"; [ "$x" = 0 ] && x=1 || x=0; sed -i "1s/^./$x/" "$p/SHA256SUMS"
+out=$(pub XONE_MINISIGN_PUBKEY=$VEC_PUB || true); [[ "$out" == *"SHA256SUMS does not verify"* ]] || fail "tampered SHA256SUMS was not refused: $out"
+ok "publish.sh refuses a tampered SHA256SUMS and a tampered file"
 
 mkdir "$W/x"; tar -C "$W/x" -xzf "$d/$n.tar.gz"
 want="xone/v$ver-$(git -C "$W/a" rev-parse --short=8 HEAD)-$(date -u -d "@$(git -C "$W/a" log -1 --format=%ct)" +%d%m%Y)/linux-x86_64/rustc$(rustc --version | cut -d' ' -f2)"
@@ -64,14 +116,16 @@ got=$("$W/x/$n/xone" --version)
 [ "$got" = "$want" ] || fail "stamp '$got' != '$want'"
 ok "xone --version == $got"
 python3 -I - "$d/xone-$ver.provenance.json" "$ver" "$(git -C "$W/a" rev-parse HEAD)" "$got" <<'PY' || fail "provenance"
-import json, sys
+import json, os, sys
 p = json.load(open(sys.argv[1])); ver, commit, stamp = sys.argv[2:]
 pr = p["predicate"]
 assert p["predicateType"] == "https://slsa.dev/provenance/v1"
 assert pr["runDetails"]["builder"]["id"]
 assert pr["runDetails"]["metadata"]["startedOn"] and pr["runDetails"]["metadata"]["finishedOn"]
 assert p["xone:commit"] == commit and p["xone:tag"] == "v" + ver and p["xone:stamp"] == stamp
-assert all(s["digest"]["sha256"] and len(s["digest"]["sha256"]) == 64 for s in p["subject"]) and len(p["subject"]) == 2
+sums = dict(reversed(l.split()) for l in open(os.path.join(os.path.dirname(sys.argv[1]), "SHA256SUMS")) if l.strip())
+# every tarball and package plus the SBOM; each subject digest is the one in SHA256SUMS
+assert len(p["subject"]) == len(sums) - 1 and all(sums[s["name"]] == s["digest"]["sha256"] for s in p["subject"])
 deps = {d["uri"]: d["digest"] for d in pr["buildDefinition"]["resolvedDependencies"]}
 assert len(deps["Cargo.lock"]["sha256"]) == 64 and len(deps["rust-toolchain.toml"]["sha256"]) == 64
 assert p["xone:toolchain"].startswith("rustc 1.94.0") and pr["buildDefinition"]["internalParameters"]["SOURCE_DATE_EPOCH"]
@@ -81,11 +135,11 @@ ok "provenance fields filled"
 python3 -I -c 'import json,sys;b=json.load(open(sys.argv[1]));assert b["bomFormat"]=="CycloneDX" and b["components"]' "$d/xone-$ver.cdx.json" || fail "sbom"
 ok "SBOM is CycloneDX with components"
 
-ha=$(sha256sum "$W/a/target/release/xone" | cut -d' ' -f1); hb=$(sha256sum "$W/b/target/release/xone" | cut -d' ' -f1)
-ta=$(sha256sum "$d/$n.tar.gz" | cut -d' ' -f1); tb=$(sha256sum "$W/b/dist/$n.tar.gz" | cut -d' ' -f1)
+ha=$(sha256sum "$W/a/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1); hb=$(sha256sum "$W/b/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1)
+ta=$(sha256sum "$d/$n.tar.gz" | cut -d' ' -f1); tb=$(sha256sum "$W/b-dist/$n.tar.gz" | cut -d' ' -f1)
 echo "     binary A $ha"; echo "     binary B $hb"; echo "     tarball A $ta"; echo "     tarball B $tb"
 if [ "$ha" != "$hb" ] || [ "$ta" != "$tb" ]; then
-  objdump -h "$W/a/target/release/xone" > "$W/a.h"; objdump -h "$W/b/target/release/xone" > "$W/b.h"; diff "$W/a.h" "$W/b.h" | head -20
+  objdump -h "$W/a/target/x86_64-unknown-linux-musl/release/xone" > "$W/a.h"; objdump -h "$W/b/target/x86_64-unknown-linux-musl/release/xone" > "$W/b.h"; diff "$W/a.h" "$W/b.h" | head -20
   fail "two clones differ"
 fi
 ok "two clones in different paths: identical binary and tarball SHA-256"

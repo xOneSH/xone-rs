@@ -1,6 +1,6 @@
-# Spike XA-02: wide balances on revm 43.0.3
+# Spike: wide balances on revm 43.0.3
 
-Issue XDCIndia/xOne#7. Oracle: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`oracle/PIN`).
+Wide-balance domain and revm compatibility proof. Oracle: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`oracle/PIN`).
 revm `=43.0.3` (tag `v120`, `6b2e655b`), with and without `account-ext`. Throwaway code; the matrix,
 the vectors and this text are what persists.
 
@@ -129,8 +129,8 @@ storage and roots.
 | SetBalance clearing | `set_balance_clears` | 2^256+1000 -> SetBalance(12345): BigBalance cleared | = | = | no |
 | SetBalance clearing (EIP-161 side effect) | `wide_low_zero_empty` | account with true value 2^256, low 0, nonce 0, no code is "empty" to geth (`stateObject.empty()` tests the wrapped balance, `state_object.go:92-94`), so finalisation deletes it and burns the 2^256 | **differs** | = | no for B; A cannot be fixed outside revm |
 | precompile calls | `precompile_value` | wide contract CALLs identity (0x04) with 5x10^21: success, precompile account holds the value | = | = | no |
-| 0x89 / 0x90 special txs | deferred to #28 | needs special-tx block processing (no fee, no touch, `types.IsSpecialTx`) that does not exist in xOne yet | - | - | - |
-| TRC21 fee path | deferred to #28 | needs TRC21 capacity and issuer-state lookups; the oracle uses the coinbase as fee owner (`core.ApplyMessage` owner argument), which equals revm's coinbase credit | - | - | - |
+| 0x89 / 0x90 special txs | deferred to the special-transaction work | needs special-tx block processing (no fee, no touch, `types.IsSpecialTx`) that does not exist in xOne yet | - | - | - |
+| TRC21 fee path | deferred to the special-transaction work | needs TRC21 capacity and issuer-state lookups; the oracle uses the coinbase as fee owner (`core.ApplyMessage` owner argument), which equals revm's coinbase credit | - | - | - |
 
 Divergence, option A, `wide_low_zero_empty.legacy`. `AccountInfo::is_empty` in revm-state 43.0.1
 (`account_info.rs:316-321`) also requires an empty extension, so an account whose wrapped balance is zero but
@@ -304,7 +304,7 @@ It is not evidence about BALANCE or SELFDESTRUCT, see above.
 
 * Mainnet: no archive access in scope; the claim rests on the supply argument.
 * Legacy adjudication for BALANCE and SELFDESTRUCT: no instance found (see above).
-* 0x89/0x90 special txs and the TRC21 fee path: deferred to #28 (need block-processing machinery).
+* 0x89/0x90 special txs and the TRC21 fee path: deferred to the special-transaction work (need block-processing machinery).
 * Gas is not compared; Prague, Osaka and Amsterdam rules are not run (Apothem at blocks 40M and 72M only).
 * The wide-account list is complete under the stated method, not by enumeration.
 * `oracle/` runs against a geth-XDC checkout supplied by `GETH_SRC`; a different checkout than `oracle/PIN`

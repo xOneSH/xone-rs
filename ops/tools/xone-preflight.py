@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only host preflight for an xone install (#678 #643 #632 #680 #717).
+"""Read-only host preflight for an xone install: OS and reboot, clock sync, container runtime, storage mounts, combined resources.
 
   ops/tools/xone-preflight.py [os|reboot|runtime|clock|mount PATH|resources PATH|all PATH] [--json] [--expect-mount]
 
@@ -10,7 +10,7 @@ import json, os, re, shutil, subprocess, sys
 
 # The release tarball is built on Ubuntu 22.04 (docs/ops/release.md); older glibc is not supported.
 SUPPORTED = {"ubuntu": ("22.04", "24.04"), "debian": ("12",)}
-# Measured ranges are not yet published (#717): unknown stays unknown.
+# Measured ranges are not yet published: unknown stays unknown.
 COMPONENTS = {"node": None, "monitoring": None}
 
 

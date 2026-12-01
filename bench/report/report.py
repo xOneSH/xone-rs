@@ -1,4 +1,4 @@
-"""Offline execution-timings comparison report (#709).
+"""Offline execution-timings comparison report.
 
     python3 -I bench/report/report.py RUN.json [RUN.json ...] --out DIR
                                       [--client-version V ...] [--run RUN_ID ...]

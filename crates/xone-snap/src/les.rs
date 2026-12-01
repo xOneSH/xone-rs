@@ -1,4 +1,4 @@
-//! LES/2 client and server for on-demand account and storage proofs (#1198).
+//! LES/2 client and server for on-demand account and storage proofs.
 //!
 //! A proof that does not verify against the pinned root, or a history the peer does
 //! not hold, is [`Outcome::Unavailable`]. A verified exclusion is [`Outcome::Empty`].
@@ -258,7 +258,7 @@ impl Server {
 
 /// Verify a LES account proof against a pinned state root. Empty nodes are unavailable, never
 /// empty. A storage proof is made of storage-trie nodes and needs the account's storage root, which
-/// the state root alone does not give (#1612): use [`verify_all`] with the account request of the
+/// the state root alone does not give: use [`verify_all`] with the account request of the
 /// same block and account before it, or [`verify_storage`]. Here it is [`Outcome::Unavailable`].
 pub fn verify(root: B256, req: &ProofReq, proof: &Proof) -> Result<Outcome, Error> {
     if req.is_storage() {
@@ -268,7 +268,7 @@ pub fn verify(root: B256, req: &ProofReq, proof: &Proof) -> Result<Outcome, Erro
 }
 
 /// Verify a LES storage proof against the storage root of its account (from a verified account
-/// proof) (#1612).
+/// proof).
 pub fn verify_storage(storage_root: B256, req: &ProofReq, proof: &Proof) -> Result<Outcome, Error> {
     if !req.is_storage() || req.slot.len() != 32 {
         return Ok(Outcome::Unavailable);
@@ -318,7 +318,7 @@ fn storage_root_of(account_rlp: &[u8]) -> Option<B256> {
 
 /// Verify every answer of a batch. A storage request is checked against the storage root of a
 /// verified account answer for the same block and account earlier in the batch; without one it
-/// is [`Outcome::Unavailable`] (#1612).
+/// is [`Outcome::Unavailable`].
 pub fn verify_all(root: B256, req: &GetProofs, ans: &Proofs) -> Result<Vec<Outcome>, Error> {
     if req.proofs.len() > MAX_PROOFS {
         return Err(Error::TooMany);
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(Message::decode(m.code(), &m.encode()).unwrap(), m);
     }
 
-    /// #1612: a storage answer verifies against the storage root of the proved account.
+    /// a storage answer verifies against the storage root of the proved account.
     #[test]
     fn storage_proofs_verify_through_the_account() {
         let addr = Address::repeat_byte(0x11);

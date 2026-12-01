@@ -1,4 +1,4 @@
-//! `xone network init` (issue #223, first slice): the files of a private XDPoS network of `M`
+//! `xone network init` (first slice): the files of a private XDPoS network of `M`
 //! masternodes on one host, from the devnet genesis (the layout of `ops/devnet/gen.py`, through
 //! [`crate::dev::chain_with`]).
 //!
@@ -84,7 +84,7 @@ pub struct Taken {
     pub replaced: usize,
 }
 
-/// #2587: reads a `xone db dump` JSONL (every account by address, every slot by key) into genesis
+/// reads a `xone db dump` JSONL (every account by address, every slot by key) into genesis
 /// alloc entries, without the accounts in `reserved`.
 pub fn state_from_dump(
     dump: impl std::io::BufRead,
@@ -150,7 +150,7 @@ pub fn state_from_dump(
     ))
 }
 
-/// [`init`], with the accounts of `state` in the genesis (a shadow fork, #2587).
+/// [`init`], with the accounts of `state` in the genesis (a shadow fork).
 pub fn init_with(
     out: &Path,
     plan: &Plan,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Port plan, firewall plan and listener exposure report for xone instances (#642 #647 #697).
+"""Port plan, firewall plan and listener exposure report for xone instances.
 
   xone-ports.py plan  --state plan.json NAME [NAME...]   allocate and persist ports; reruns keep them
   xone-ports.py firewall --state plan.json NAME [--ssh-port N] [--tool ufw|nft]   print a plan, apply nothing

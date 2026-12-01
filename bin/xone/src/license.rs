@@ -1,4 +1,4 @@
-//! `xone license` (#532): the project licence and the dependency notices of this build, both
+//! `xone license`: the project licence and the dependency notices of this build, both
 //! compiled into the binary so the command works offline in a packaged install.
 
 /// The licence text at the repository root, as built.

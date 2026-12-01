@@ -1,4 +1,4 @@
-//! #2697: one CPU count for every compute pool. `--cpu-cores` caps it when xone shares a host
+//! one CPU count for every compute pool. `--cpu-cores` caps it when xone shares a host
 //! (geth uses `GOMAXPROCS`, reth `--engine.*-threads`, Nethermind `--Init.ProcessingThreads`);
 //! unset, it is `available_parallelism()` as before. Set once at start by the binary.
 

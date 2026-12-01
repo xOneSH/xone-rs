@@ -1,4 +1,4 @@
-# EVM oracle gap vectors (#120)
+# EVM oracle gap vectors
 
 These cases close the S1 gaps that a captured Apothem transaction could not
 prove. They are specified from the EVM gas schedule and from geth-XDC's

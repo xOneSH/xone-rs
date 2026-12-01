@@ -1,4 +1,4 @@
-//! UPnP IGD and NAT-PMP helpers for `--nat` (issue #167). Codecs and parsers are pure so
+//! UPnP IGD and NAT-PMP helpers for `--nat`. Codecs and parsers are pure so
 //! a fake gateway can drive them; the probe talks to the network with short timeouts and
 //! never blocks the node start.
 
@@ -32,7 +32,7 @@ pub enum Prefer {
     },
 }
 
-/// The lease asked for on each port mapping, NAT-PMP and UPnP (#1586).
+/// The lease asked for on each port mapping, NAT-PMP and UPnP.
 pub const LEASE_S: u32 = 3600;
 
 /// An external address learned from a gateway, whose TCP and UDP ports it mapped.
@@ -40,12 +40,12 @@ pub const LEASE_S: u32 = 3600;
 pub struct Mapped {
     pub ip: IpAddr,
     pub source: &'static str,
-    /// The shortest lease the gateway granted; `None` for a permanent mapping (#1586).
+    /// The shortest lease the gateway granted; `None` for a permanent mapping.
     pub lease: Option<Duration>,
 }
 
 /// When to repeat the probe so the mappings do not lapse: half of the granted lease, at least
-/// one second (#1586). `None` for a permanent mapping.
+/// one second. `None` for a permanent mapping.
 pub fn renew_after(m: &Mapped) -> Option<Duration> {
     m.lease.map(|l| (l / 2).max(Duration::from_secs(1)))
 }
@@ -77,7 +77,7 @@ pub fn pmp_map_request(udp: bool, private: u16, public: u16, lifetime: u32) -> [
     b
 }
 
-/// NAT-PMP map response to a request for `udp` and `public` (#1586): the granted lifetime in
+/// NAT-PMP map response to a request for `udp` and `public`: the granted lifetime in
 /// seconds. `None` when the packet is short, answers another opcode, has a non-zero result code,
 /// or maps another public port (the node advertises its own port).
 pub fn parse_pmp_map(buf: &[u8], udp: bool, public: u16) -> Option<u32> {
@@ -200,7 +200,7 @@ fn soap_get_external() -> &'static str {
 }
 
 /// Probe the local gateway and map the TCP and UDP ports. Returns quickly (`timeout`) and never
-/// panics on a missing gateway. A gateway that refuses a mapping gives `None` (#1586): the node
+/// panics on a missing gateway. A gateway that refuses a mapping gives `None`: the node
 /// does not advertise an address whose port is closed. Call it again after [`renew_after`].
 pub fn probe(prefer: Prefer, tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
     match prefer {
@@ -230,7 +230,7 @@ fn pmp_at(dest: SocketAddr, tcp: u16, udp: u16, timeout: Duration) -> Option<Map
     sock.set_write_timeout(Some(timeout)).ok()?;
     sock.send_to(&pmp_external_request(), dest).ok()?;
     let mut buf = [0u8; 16];
-    // only the gateway's answer counts (#1625)
+    // only the gateway's answer counts
     let n = recv_only_from(&sock, dest, &mut buf, timeout)?;
     let ip = parse_pmp_external(&buf[..n])?;
     let mut lease = u32::MAX;
@@ -315,7 +315,7 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
     let (n, from) = sock.recv_from(&mut buf).ok()?;
     let text = std::str::from_utf8(&buf[..n]).ok()?;
     let location = parse_ssdp_location(text)?;
-    // the device description and the control URL are on the host that answered (#1625)
+    // the device description and the control URL are on the host that answered
     if !url_is_on(&location, from.ip()) {
         return None;
     }
@@ -332,7 +332,7 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
         timeout,
     )?;
     let ip = parse_external_ip_soap(&body)?;
-    // a learned address without an open port is not advertised (#1586)
+    // a learned address without an open port is not advertised
     let client = local_ip_toward(from.ip())?;
     let lease = upnp_map(&control, client, tcp, udp, timeout)?;
     Some(Mapped {
@@ -342,7 +342,7 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
     })
 }
 
-/// Waits up to `timeout` for a datagram from `from`; others are dropped (#1625).
+/// Waits up to `timeout` for a datagram from `from`; others are dropped.
 fn recv_only_from(
     sock: &UdpSocket,
     from: SocketAddr,
@@ -363,14 +363,14 @@ fn recv_only_from(
     }
 }
 
-/// Whether the http URL's host is the address `ip` (#1625).
+/// Whether the http URL's host is the address `ip`.
 fn url_is_on(url: &str, ip: IpAddr) -> bool {
     parse_http_url(url)
         .and_then(|u| u.host.parse::<IpAddr>().ok())
         .is_some_and(|h| h == ip)
 }
 
-/// The most read from a gateway's HTTP answer (#1625).
+/// The most read from a gateway's HTTP answer.
 const MAX_HTTP: usize = 64 * 1024;
 
 struct Url {
@@ -454,7 +454,7 @@ fn http_exchange(
         req.push_str(b);
     }
     stream.write_all(req.as_bytes()).ok()?;
-    // at most MAX_HTTP bytes, and one total deadline, not one per read (#1625)
+    // at most MAX_HTTP bytes, and one total deadline, not one per read
     let end = Instant::now() + timeout;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -487,7 +487,7 @@ fn http_exchange(
 mod tests {
     use super::*;
 
-    /// #1625: a datagram from another socket is dropped; the gateway's is taken.
+    /// a datagram from another socket is dropped; the gateway's is taken.
     #[test]
     fn only_the_gateway_answer_is_read() {
         let me = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -524,7 +524,7 @@ mod tests {
         ));
     }
 
-    /// #1625: a server that sends without end is cut at the cap within the deadline.
+    /// a server that sends without end is cut at the cap within the deadline.
     #[test]
     fn an_endless_http_answer_is_bounded() {
         use std::net::TcpListener;
@@ -602,7 +602,7 @@ mod tests {
         at
     }
 
-    /// #1586: a granted mapping reports its lease and is renewed at half of it; a refused one
+    /// a granted mapping reports its lease and is renewed at half of it; a refused one
     /// (non-zero result code) or a lifetime of 0 is no mapping.
     #[test]
     fn pmp_mapping_is_checked_and_renewed_at_half_the_lease() {
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(renew_after(&tiny), Some(Duration::from_secs(1)));
     }
 
-    /// #1586: UPnP AddPortMapping against a fake control URL; a fault is a refusal, and a gateway
+    /// UPnP AddPortMapping against a fake control URL; a fault is a refusal, and a gateway
     /// that only takes permanent leases gets one.
     #[test]
     fn upnp_add_port_mapping_is_sent_and_checked() {

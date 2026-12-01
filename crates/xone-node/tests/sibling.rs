@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! The two rules of the leader's sibling that the xOneTS Gate D fault case A1 found (issue #128; TS
+//! The two rules of the leader's sibling that the xOneTS Gate D fault case A1 found (TS
 //! `packages/node/test/gate-d.test.ts` tests 13 and 14): no sibling when the head's round is at or above the
 //! leader's round, and the transactions of the blocks taken off go back to the pool.
 
@@ -116,7 +116,7 @@ fn a_reopen_replays_stored_blocks_without_counting_them_as_imports() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2033 (net2040 round 915719): the node held the sibling of its head that the QC formed on, and still said
+/// net2040 round 915719: the node held the sibling of its head that the QC formed on, and still said
 /// "the block of the highest QC is not here" at its turn. `adopt_sibling` makes the held sibling the head and
 /// gives back the block taken off. Fixture: the Gate D devnet run of `follow.rs` (block 64 of round 34, our head,
 /// and block 64 of round 35, its sibling).

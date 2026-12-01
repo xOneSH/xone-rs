@@ -1,4 +1,4 @@
-//! Peer churn at full slots (#2650; behaviour of geth `eth/dropper.go`): every 3 to 7 minutes one
+//! Peer churn at full slots (behaviour of geth `eth/dropper.go`): every 3 to 7 minutes one
 //! random peer of a full slot category is disconnected, so a node with full slots keeps finding
 //! fresh peers. Trusted, static and young peers, and the 10% of a category that delivered the most
 //! transactions that were later included, are never picked.

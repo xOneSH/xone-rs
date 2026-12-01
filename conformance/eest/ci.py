@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""EEST gate (#1497): run state_tests, blockchain_tests and transaction_tests (#2632) under --state.eth.
+"""EEST gate: run state_tests, blockchain_tests and transaction_tests under --state.eth.
 
-Every fork and fork-transition directory of the pinned release runs, Frontier to Amsterdam (#2630, #2667).
+Every fork and fork-transition directory of the pinned release runs, Frontier to Amsterdam.
 
 Usage: ci.py <xone-binary> [--update] [--jobs N]   (fixtures from conformance/eest/fixtures, see fetch.sh)
 Fails when a suite runs no case, passes fewer cases than baseline.json records, fails a
 case that no allowlist entry covers, keeps an allowlist entry no failure uses, or grows the
-allowlist past allow_max (a ratchet, #2877). --update rewrites the counts; the allowlist is edited by hand.
+allowlist past allow_max (a ratchet). --update rewrites the counts; the allowlist is edited by hand.
 Prints a markdown table of counts (also appended to $GITHUB_STEP_SUMMARY).
 """
 import json, os, subprocess, sys, re
@@ -88,7 +88,7 @@ def main():
                 bad.append(f"{key}: not in allowlist: {name}")
     if os.environ.get("EEST_FAILURES"):  # every failed case, for writing the allowlist
         open(os.environ["EEST_FAILURES"], "w").write("\n".join(f"{s}/{f}\t{n}" for (s, f), r in zip(pairs, results) for n in r[1]) + "\n")
-    # #2877 ratchet: an entry no failure uses fails the gate (prune it), and the list may only
+    # Ratchet: an entry no failure uses fails the gate (prune it), and the list may only
     # shrink: `allow_max` is the size --update last recorded and never rises
     for i, a in enumerate(allow):
         if i not in used:

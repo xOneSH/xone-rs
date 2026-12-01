@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nightly xbench run (#3027): pinned competitors, a quiet-host guard, dated JSON and an index.
+"""Nightly xbench run: pinned competitors, a quiet-host guard, dated JSON and an index.
 
   nightly.py run       --xone PATH [--results DIR] [--cache DIR] [--max-load 1.0] [--dry-run]
   nightly.py reproduce [--xone PATH] [--trials 5] [--idle 30]    (bench/xbench/run.sh)

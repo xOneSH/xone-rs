@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Typed blocking JSON-RPC client for xOneRS and XDC nodes (#546)"
+description = "Typed blocking JSON-RPC client for xOneRS and XDC nodes"
 
 [lints]
 workspace = true

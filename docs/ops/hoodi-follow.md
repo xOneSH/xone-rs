@@ -2,12 +2,12 @@
 
 Live follow of the Hoodi execution chain, driven by Lighthouse over the Engine API. Every number below was read from the process, its logs, or an RPC response during the run. Times are Asia/Calcutta (IST, UTC+5:30).
 
-This is not a finished follow: at the last sample the canonical head was still genesis, and Lighthouse still reported `el_offline: true` because the running execution binary predated PR #1470.
+This is not a finished follow: at the last sample the canonical head was still genesis, and Lighthouse still reported `el_offline: true` because the running execution binary predated the eth on authrpc change.
 
 ## Setup
 
 - Date: 16 Nov 2026.
-- Execution client: `./target/release/xone` at `021c3cf` (Engine API from #1468, CL-driven backfill from #1466).
+- Execution client: `./target/release/xone` at the 16 Nov 2026 Engine API build (Engine API from the Engine API under Ethereum rules change, CL-driven backfill from the CL-driven backfill change).
   Flags: `--chain hoodi --datadir $DATA/hoodi-follow/el --port 30303 --http --http.addr 127.0.0.1 --http.port 8545 --http.api eth,net,web3 --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret <shared file> --authrpc.vhosts localhost --gcmode full --history.state 4096 --verbosity 3`.
 - Consensus client: `sigp/lighthouse:v8.3.2` (image digest `sha256:6b83ea5d5b5b183536d7dd45d1db1b6d4c8aa038eb7bbd0f336a2e175e9fe28a`), host networking, shared 32-byte JWT, `--network hoodi --execution-endpoint http://127.0.0.1:8551 --checkpoint-sync-url https://checkpoint-sync.hoodi.ethpandaops.io --http --http-address 127.0.0.1 --http-port 5052 --disable-upnp`.
 - Disk at the start of the follow: 36 GiB free of 128 GiB (72% used).
@@ -51,19 +51,19 @@ Lighthouse logged, repeatedly, on the Engine port (`:8551`):
 - `-32601` `the method eth_syncing does not exist/is not available`
 - `InvalidClientVersion("Input must be exactly 8 characters long (excluding any '0x' prefix)")`
 
-Those are tracked in #1469 and fixed in PR #1470 (`287493c`): authrpc now serves `eth` next to `engine`, and `engine_getClientVersionV1` returns 4-byte hex `code` / `commit`. The Hoodi execution process was **not** restarted onto that binary during the samples above, so that the in-memory header cache would not be dropped. `el_offline: true` in the table is therefore expected for this run.
+Those are tracked in the Lighthouse Hoodi offline report and fixed in the eth on authrpc change (the eth-on-authrpc build): authrpc now serves `eth` next to `engine`, and `engine_getClientVersionV1` returns 4-byte hex `code` / `commit`. The Hoodi execution process was **not** restarted onto that binary during the samples above, so that the in-memory header cache would not be dropped. `el_offline: true` in the table is therefore expected for this run.
 
 ## What is still outstanding
 
 - The header walk is not finished. Lighthouse checkpointed at slot 4382688; the backfill target is the first `forkchoiceUpdated` head `0x6d4fb4f4…fee49e`. At 267 headers/s the remaining walk would take hours if that rate held; that figure is a projection from the measured average, not a measured finish time.
 - After the header chain connects to genesis, the node still has to download bodies and execute the run forward. Snap sync was not used. Those phases have not started in this run, so there is no measured body or execution rate, and no measured disk use for a full Hoodi execution database. 34 GiB were free at the last sample.
-- Confirming that Lighthouse sets `el_offline: false` needs a restart onto `287493c` (or later). That restart will drop the in-memory header cache of this run.
+- Confirming that Lighthouse sets `el_offline: false` needs a restart onto the eth-on-authrpc build (or later). That restart will drop the in-memory header cache of this run.
 
 A full Ethereum mainnet sync was not attempted.
 
-## Restart on `287493c` (confirmation of #1470)
+## Restart on the eth-on-authrpc build (confirmation of the eth on authrpc change)
 
-A short second run on 16 Nov 2026 used a fresh datadir and the `287493c` binary, then was stopped. Times are IST.
+A short second run on 16 Nov 2026 used a fresh datadir and the eth-on-authrpc build binary, then was stopped. Times are IST.
 
 | Event | Time (IST) | Notes |
 | --- | --- | --- |
@@ -79,4 +79,4 @@ Two further Engine-port problems then appeared, and by 11:15:14 IST Lighthouse r
 - From 11:14:51 IST, several `engine_*` calls returned **HTTP 429**. The public-RPC token bucket (burst 400, 200 units/s; `newPayload` is class C3 at 100 units) is also applied to authrpc. A consensus client can exhaust it during a payload burst.
 - At 11:15:03 IST, `InvalidClientVersion("Invalid client code: 0x584f4e45")`. The Engine API `code` field is a two-letter `ClientCode` (for example `GE`, `RH`), not a 4-byte hex string. The 4-byte hex encoding applies only to `commit`. The first run's `InvalidClientVersion` ("exactly 8 characters") was the `commit` value `unknown`, not the two-letter `code`.
 
-Both are fixed after `287493c` (two-letter `code` `XR`, 4-byte hex `commit`; authrpc uses a 1_000_000-unit bucket and a higher C3 concurrency). This second run was not restarted onto that later binary. The processes were stopped and the Hoodi datadirs removed; 35 GiB were free afterwards.
+Both are fixed after the eth-on-authrpc build (two-letter `code` `XR`, 4-byte hex `commit`; authrpc uses a 1_000_000-unit bucket and a higher C3 concurrency). This second run was not restarted onto that later binary. The processes were stopped and the Hoodi datadirs removed; 35 GiB were free afterwards.

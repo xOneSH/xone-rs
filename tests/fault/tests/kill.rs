@@ -412,7 +412,7 @@ fn no_space(s: &Scn, signed: &mut usize) -> (usize, usize) {
             }
             let what = format!("{} sticky={sticky} write {nth}", s.name);
             if !sticky && store.durability() == Durability::Durable {
-                // #1564: a reorg whose new branch failed to commit puts the old branch back; with
+                // a reorg whose new branch failed to commit puts the old branch back; with
                 // the fault gone (not sticky) that succeeds and the store is whole again
                 assert_eq!(
                     store.head(),

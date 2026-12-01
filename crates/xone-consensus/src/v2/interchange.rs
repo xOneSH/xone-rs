@@ -1,4 +1,4 @@
-//! EIP-3076-style slashing-protection interchange for XDC signing history (#1169).
+//! EIP-3076-style slashing-protection interchange for XDC signing history.
 //!
 //! Versioned XDC profile `xdc-1`: genesis identity, proposals, votes, timeouts, V1 seals and
 //! signing roots. Export never includes private keys or passwords. Import is monotonic: a

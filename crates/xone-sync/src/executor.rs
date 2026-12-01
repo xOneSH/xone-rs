@@ -1,4 +1,4 @@
-//! What the chain manager needs from block execution. The real executor (XB-07/XA-05) implements
+//! What the chain manager needs from block execution. The real executor implements
 //! [`BlockExecutor`]; [`crate::testkit::VectorExecutor`] replays recorded results.
 
 use alloy_primitives::{Bloom, Bytes, B256};
@@ -26,12 +26,12 @@ pub struct Execution {
     /// empty for an executor that keeps nothing.
     pub aux: Bytes,
     /// The receipts root and bloom of `receipts`, when the executor derived them already: the
-    /// chain compares the header with these instead of decoding and re-rooting the receipts
-    /// (#245). `None` derives them from `receipts`.
+    /// chain compares the header with these instead of decoding and re-rooting the receipts.
+    /// `None` derives them from `receipts`.
     pub roots: Option<ReceiptRoots>,
-    /// Incremental per-transaction diffs when `--history.tx-state` is on (#547).
+    /// Incremental per-transaction diffs when `--history.tx-state` is on.
     pub tx_diffs: Option<Vec<StateDiff>>,
-    /// The raw block access list (EIP-7928) of an Amsterdam block, stored with the block (#2080).
+    /// The raw block access list (EIP-7928) of an Amsterdam block, stored with the block.
     pub bal: Option<Bytes>,
 }
 

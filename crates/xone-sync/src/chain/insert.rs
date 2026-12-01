@@ -75,14 +75,14 @@ pub enum InsertError {
     Side(#[from] SideError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
-    /// The block failed execution or its roots before (#825); nothing ran again.
+    /// The block failed execution or its roots before; nothing ran again.
     #[error("block {number} ({hash}) is known invalid: {reason}")]
     KnownInvalid {
         number: u64,
         hash: B256,
         reason: String,
     },
-    /// The parent is known invalid (#825), so the block is too.
+    /// The parent is known invalid, so the block is too.
     #[error("block {number} descends from invalid block {ancestor}: {reason}")]
     InvalidAncestor {
         number: u64,
@@ -146,7 +146,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     }
 
     /// [`Self::insert_without_set_head`] for a block whose header `tx_root` was computed from its own
-    /// body (Engine API `newPayload`): the body check does not compute that root a second time (#2464).
+    /// body (Engine API `newPayload`): the body check does not compute that root a second time.
     pub fn insert_engine_payload(&self, block: Block, now: u64) -> Result<Outcome, InsertError> {
         self.insert_payload(block, now, true)
     }
@@ -160,7 +160,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         self.known_invalid(&block)?;
         self.check_required(&block.header)?;
         if self.is_held(block.parent()) {
-            // #2356: the child executes on its parent's stored side state
+            // the child executes on its parent's stored side state
             let _import = self.lock_import();
             self.persist_held()?;
         }
@@ -202,7 +202,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
             return Ok(Outcome::Known);
         }
         let _import = self.lock_import();
-        // #2356: a held payload on the head commits from memory (its store write never happens);
+        // a held payload on the head commits from memory (its store write never happens);
         // any other forkchoice first writes the held payloads, as the reorg reads them from the store
         let out = if self.is_held(hash) && rec.block.parent() == head_hash {
             let rec = self.take_held(hash).unwrap_or(rec);
@@ -216,7 +216,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     }
 
     /// Like [`Self::insert`], but leaves the block's commit in flight so the caller can
-    /// execute the next block against it (#247). The caller must [`Chain::flush_pipeline`].
+    /// execute the next block against it. The caller must [`Chain::flush_pipeline`].
     pub fn insert_open(&self, block: Block, now: u64) -> Result<Outcome, InsertError> {
         self.known_invalid(&block)?;
         self.check_required(&block.header)?;
@@ -239,7 +239,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         self.insert_locked(block)
     }
 
-    /// Import a run of blocks, executing N+1 while N commits (#247). The head of each
+    /// Import a run of blocks, executing N+1 while N commits. The head of each
     /// block is published before the next hand-off (at most one commit in flight). A
     /// single [`Self::insert`] still waits for its own publication before returning.
     pub fn insert_run(&self, blocks: Vec<Block>, now: u64) -> Result<Vec<Outcome>, InsertError> {
@@ -314,7 +314,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
             Executed::Done(out) => Ok(out),
             Executed::Rec(rec) => {
                 if keep_head {
-                    // #2356: VALID from memory; the store write waits for the forkchoice
+                    // VALID from memory; the store write waits for the forkchoice
                     self.hold(*rec)?;
                     return Ok(Outcome::Side);
                 }
@@ -323,7 +323,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         }
     }
 
-    /// #2051: [`Self::insert_open`] up to the store writes: header check, execution and the checks of
+    /// [`Self::insert_open`] up to the store writes: header check, execution and the checks of
     /// its result, which may run while the parent's commit is in flight. [`Self::commit_prepared`]
     /// hands the block to the commit after the caller has flushed the parent.
     pub fn prepare_open(&self, block: Block, now: u64) -> Result<Prepared, InsertError> {
@@ -409,7 +409,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     ) -> Result<Executed, InsertError> {
         let (hash, number) = (block.hash(), block.number());
         if self.is_held(hash) {
-            // #2356: the same payload again; an import that is not the Engine API needs it stored
+            // the same payload again; an import that is not the Engine API needs it stored
             if keep_head {
                 return Ok(Executed::Done(Outcome::Known));
             }
@@ -432,7 +432,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         let verifier = BodyVerifier::new(&self.spec);
         verifier.verify_body_with(&block.header, &block.body, tx_root_derived)?;
         if self.spec.ethereum_rules && !block.body.uncles.is_empty() {
-            // #2881: the ommer rules read the parent and six more ancestors with their ommers
+            // the ommer rules read the parent and six more ancestors with their ommers
             self.flush_pipeline()?;
             let ancestors = self.ommer_ancestors(block.header.parent_hash);
             validate_ommers(&self.spec, &block.header, &block.body.uncles, &ancestors)?;
@@ -442,7 +442,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         let mut used_overlay = false;
         let executed = {
             let parent = block.parent();
-            // the block in flight has its header in its record until its commit publishes it (#2051)
+            // the block in flight has its header in its record until its commit publishes it
             let in_flight =
                 self.overlap() && self.inflight_block().is_some_and(|(h, _, _)| h == parent);
             if !in_flight && self.rd().header(parent).is_none() {
@@ -453,7 +453,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
             } else {
                 None
             };
-            // #2051: the parent is still committing: execute and root over the head plus its diff, while the
+            // the parent is still committing: execute and root over the head plus its diff, while the
             // commit builds its rows under a read lock (None: it published meanwhile, or the store cannot)
             let overlapped = over.and_then(|(_, grand, diff)| {
                 let g = self.rd();
@@ -473,7 +473,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
                 self.overlapped[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 overlapped
             } else {
-                // #2051: the parent published while this block got here: its own post-state is the head, so
+                // the parent published while this block got here: its own post-state is the head, so
                 // no snapshot copy of the head (the commit's ack is still unread)
                 let published = self.overlap() && self.rd().head().1 == parent;
                 match if published {
@@ -481,7 +481,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
                 } else {
                     self.inflight_overlay(parent)?
                 } {
-                    // the parent is still committing: execute on the published head plus its diff (#1282)
+                    // the parent is still committing: execute on the published head plus its diff
                     Some(diff) => {
                         let published = self.rd().head().1;
                         let before = self.rd().state_read_failures();
@@ -496,13 +496,13 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
                             Err(_) => None,
                         }
                     }
-                    // executed on the parent's own post-state, as it was before #1282
+                    // executed on the parent's own post-state, as it was before the pipelined commit
                     None => {
                         let g = self.rd();
                         let before = g.state_read_failures();
                         let r = match g.state_at(parent) {
                             Ok(parent_state) => {
-                                // #1463: an Engine API payload (Ethereum rules) on an executed side
+                                // an Engine API payload (Ethereum rules) on an executed side
                                 // parent is rooted through the side diffs; XDC import is unchanged.
                                 let side = xone_state::SideRoots(&*parent_state);
                                 let state: &dyn xone_state::StateRead =
@@ -528,7 +528,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
                 .store_stateless(&block, head_number)
                 .map(Executed::Done);
         };
-        // #825: from here a failure follows from the block's committed contents and its parent
+        // from here a failure follows from the block's committed contents and its parent
         // state alone (the body matched its header above), unless a state read failed
         let checked = (|| -> Result<crate::executor::Execution, InsertError> {
             let ex = executed?;
@@ -563,7 +563,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         })();
         let ex = match checked {
             Ok(ex) => ex,
-            // #2051: an overlapped execution that fails is never recorded: the parent is committed and the
+            // an overlapped execution that fails is never recorded: the parent is committed and the
             // block runs again on the parent's own post-state, which decides
             Err(_) if used_overlay => {
                 self.overlapped[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -572,7 +572,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
             }
             Err(e) => {
                 // A side-block parent may have no trie, so a state-root cannot
-                // be computed yet (Engine API newPayload, refs #1463). That is
+                // be computed yet (Engine API newPayload). That is
                 // not a permanent invalid payload. Nor is a block whose parent is a side block the
                 // executor has no state for (live Hoodi backfill: block 2 on a side block 1 after
                 // a restart was recorded invalid, and the Engine API would answer INVALID).
@@ -585,7 +585,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
                 if !read_failed && !unrootable {
                     self.invalid().note(hash, number, e.to_string());
                 }
-                // #1463: an Engine API payload (keep_head, Ethereum rules only) on a side parent
+                // an Engine API payload (keep_head, Ethereum rules only) on a side parent
                 // without a trie is kept without state, as a payload whose parent has no state
                 // view is: its child must find it (geth answers ACCEPTED and stores it), not get
                 // SYNCING for a parent it was just sent. XDC import never takes this path.
@@ -613,7 +613,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     }
 
     fn store_stateless(&self, block: &Block, head_number: u64) -> Result<Outcome, InsertError> {
-        let hash = block.hash(); // #480: encode and hash the header once
+        let hash = block.hash(); // encode and hash the header once
         let canonical = side_index::admit(
             &*self.rd(),
             hash,
@@ -668,7 +668,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     /// blocks of the new branch in order. A crash between two of these steps leaves a consistent
     /// head (the ancestor or a block of the new branch), which `resume` finds.
     ///
-    /// #1564: every record of the new branch is loaded and checked (present, linked, legal
+    /// every record of the new branch is loaded and checked (present, linked, legal
     /// balances) before the unwind, so a branch that cannot be committed leaves the head where it
     /// was. A commit that still fails after the unwind puts the old branch back (its blocks were
     /// kept as side blocks) and returns the original error.
@@ -800,7 +800,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
 }
 
 /// geth `ValidateState`'s receipt checks (count, bloom, receipts root). With the bloom and root the
-/// executor derived (#245) they are compared, not derived again; a debug build checks that both
+/// executor derived they are compared, not derived again; a debug build checks that both
 /// paths give the same verdict.
 fn check_receipts(
     verifier: &BodyVerifier<'_>,

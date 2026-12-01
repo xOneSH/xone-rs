@@ -5,7 +5,7 @@
     clippy::disallowed_methods
 )]
 //! Freeze crash points K-freeze-1..4 and the fail-stop path of `freeze_one` (tests/fault/PLAN.md
-//! section 5, #2453). A chunk closed by `freeze_below` is frozen to `.seg.v2`; a crash anywhere in
+//! section 5). A chunk closed by `freeze_below` is frozen to `.seg.v2`; a crash anywhere in
 //! that leaves either v1 authoritative (no sidecar) or v2 authoritative (no v1) after restart.
 
 mod support;

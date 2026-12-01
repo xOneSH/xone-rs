@@ -118,7 +118,7 @@ pub(super) fn datadir(cfg: &xone_node::Config) -> Result<xone_node::services::co
 }
 
 /// [`datadir`] for a command that writes many blocks (`import`, `import-era`): group commit, one
-/// steady point per period instead of a durable commit per block (#2051); `Core`'s drop makes the
+/// steady point per period instead of a durable commit per block; `Core`'s drop makes the
 /// last blocks steady.
 pub(super) fn datadir_bulk(
     cfg: &xone_node::Config,
@@ -162,6 +162,7 @@ fn open_datadir(
             log_history: cfg.sync.log_history,
             tx_history: cfg.sync.tx_history,
             pre_merge_drop: cfg.sync.pre_merge_drop,
+            archive: cfg.sync.gcmode == "archive",
             ..xone_node::services::core::Opts::default()
         },
     )

@@ -1,4 +1,4 @@
-"""nightly.py helpers (#3027): index update, load skip, regression rule, sha256 pins.
+"""nightly.py helpers: index update, load skip, regression rule, sha256 pins.
 Run: python3 -m unittest discover -s bench/xbench/tests"""
 import hashlib
 import io

@@ -1,4 +1,4 @@
-//! Block execution witnesses (#467): the parent-state and ancestor inputs a block
+//! Block execution witnesses: the parent-state and ancestor inputs a block
 //! touched, so the same block can be replayed without the original database.
 //!
 //! Version `XEW1`. Persistent files are JSON; headers and accounts are RLP hex.
@@ -36,7 +36,7 @@ pub struct Witness {
     pub accounts: BTreeMap<Address, Option<Account>>,
     pub storage: BTreeMap<(Address, B256), U256>,
     pub codes: BTreeMap<B256, Bytes>,
-    /// Every wide parent balance (`Env::wide_balances`), not a truncated U256 (#467).
+    /// Every wide parent balance (`Env::wide_balances`), not a truncated U256.
     pub wide: BTreeMap<Address, WideBalance>,
     /// Header facts the reward walk read (`BlockReader::header`), by block hash.
     pub headers: BTreeMap<B256, Option<HeaderView>>,
@@ -127,7 +127,7 @@ pub fn export<V: StateRead, E: Env>(
     ))
 }
 
-/// What one call read from its block's post-state and history (`proof_call`, #2240).
+/// What one call read from its block's post-state and history (`proof_call`).
 #[derive(Debug, Clone, Default)]
 pub struct CallReads {
     /// Every account the call read, with every slot it read under it (possibly none).
@@ -1071,7 +1071,7 @@ mod tests {
         let _ = replay(&spec, &wit).unwrap();
     }
 
-    /// #2577 `overlay_getLogs`: the overridden code runs in place of the stored one and its log is
+    /// `overlay_getLogs`: the overridden code runs in place of the stored one and its log is
     /// returned; without the override the stored code emits none. `overlay_callConstructor`: a
     /// creation call returns the runtime code of the init code.
     #[test]

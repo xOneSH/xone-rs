@@ -1,8 +1,8 @@
-# Measuring receive versus head flip (#1015)
+# Measuring receive versus head flip
 
-Issue #1015 reported that xOneRS flipped its net2040 head 0.28–0.58 s later than geth-XDC and the forks on the same host. This change does not treat that range as a new result.
+The late net2040 head report reported that xOneRS flipped its net2040 head 0.28–0.58 s later than geth-XDC and the forks on the same host. This change does not treat that range as a new result.
 
-`ops/bench/measure-head-lag.sh` samples `eth_getBlockByNumber("latest")` on `XONE_RPC` and, when `XONE_PEER_RPC` is set, records dt_peer_minus_local_s, the first time the second client showed the same or a higher number minus the first time the local node did. A negative value means the peer was already at or past that block when the local head flipped (#1224).
+`ops/bench/measure-head-lag.sh` samples `eth_getBlockByNumber("latest")` on `XONE_RPC` and, when `XONE_PEER_RPC` is set, records dt_peer_minus_local_s, the first time the second client showed the same or a higher number minus the first time the local node did. A negative value means the peer was already at or past that block when the local head flipped.
 
 ## Checklist
 

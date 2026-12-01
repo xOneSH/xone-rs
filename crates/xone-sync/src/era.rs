@@ -1,4 +1,4 @@
-//! Consensus-layer `.era` files (#2625): the execution blocks inside the beacon blocks of an era
+//! Consensus-layer `.era` files: the execution blocks inside the beacon blocks of an era
 //! ([e2store-format-specs `formats/era.md`](https://github.com/eth-clients/e2store-format-specs/blob/main/formats/era.md)).
 //!
 //! ```text
@@ -438,7 +438,7 @@ pub(crate) mod tests {
         Bytes::from(out)
     }
 
-    /// #2625: two Deneb blocks and a pre-merge Altair-shaped one are read back: the pre-merge one
+    /// two Deneb blocks and a pre-merge Altair-shaped one are read back: the pre-merge one
     /// is skipped, the headers hash to their payload hashes and keep the beacon parent root; a
     /// payload with a wrong block hash and a broken parent link are refused.
     #[test]
@@ -491,7 +491,7 @@ pub(crate) mod tests {
         assert!(is_era_name("mainnet-01000-ab12cd34.era") && !is_era_name("x.era1"));
     }
 
-    /// #2625: an Electra block's requests hash comes from its `ExecutionRequests` lists.
+    /// an Electra block's requests hash comes from its `ExecutionRequests` lists.
     #[test]
     fn electra_requests_hash_is_rebuilt() {
         let empty = Body {

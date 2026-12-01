@@ -6,7 +6,7 @@
     reason = "test code: vectors are trusted inputs and a panic is the failure signal"
 )]
 //! The V2 header verifier against the corpus blocks: QC signatures of real headers, the per-round
-//! `minePeriod` spacing (xOneGo #622), and `Validators` and `Penalties` computed from the gap snapshot
+//! `minePeriod` spacing, and `Validators` and `Penalties` computed from the gap snapshot
 //! instead of read from the context (no tolerant mode).
 
 #[path = "../../../conformance/negative-gen/src/vector.rs"]
@@ -203,7 +203,7 @@ fn a_v2_block_closer_to_its_parent_than_the_min_period_of_its_round_is_rejected(
     }
 }
 
-/// #9 (R3.3): a context without the parent's masternodes, when the parent is not the V1 switch
+/// Exact validation (R3.3): a context without the parent's masternodes, when the parent is not the V1 switch
 /// block, is a typed `MissingMasternodes`, never an empty list (geth `verifyQC` fails on a missing
 /// `getEpochSwitchInfo`, `engine_v2/utils.go`). The same blocks pass with the list.
 #[test]
@@ -551,7 +551,7 @@ fn v2_header_boundary_checks_kill_remaining_mutants() {
     ));
 
     // parent_link arithmetic: h.number = 4 requires parent.number = 3 (`h.number - 1` vs `h.number / 1`)
-    // #2877: a valid pre-Merge London header, so only the parent link is under test.
+    // a valid pre-Merge London header, so only the parent link is under test.
     let p3 = Header {
         number: 3,
         gas_limit: 30_000_000,

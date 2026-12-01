@@ -1,4 +1,4 @@
-# RPC transport exposure (issue #60)
+# RPC transport exposure
 
 One contract for HTTP, WebSocket and IPC. Source: `crates/xone-rpc/src/{policy,transport}.rs`,
 `crates/xone-node/src/services/rpc.rs`. geth references at the oracle pin `6fc8e8c2`:

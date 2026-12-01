@@ -1,4 +1,4 @@
-//! `xone profile export|import` (#638): a portable setup profile, moved between hosts without
+//! `xone profile export|import`: a portable setup profile, moved between hosts without
 //! secrets or host paths.
 //!
 //! A profile is one JSON document, `{"format": "xone-profile", "version": 1, "network",
@@ -43,6 +43,7 @@ fn path_slots(c: &mut Config) -> Vec<(&'static str, &mut Option<PathBuf>)> {
         ("sync.snap_pins", &mut c.sync.snap_pins),
         ("p2p.permissions_nodes", &mut c.p2p.permissions_nodes),
         ("permissions_accounts", &mut c.permissions_accounts),
+        ("builder_disallow", &mut c.builder_disallow),
         ("p2p.peers_file", &mut c.p2p.peers_file),
         ("http.jwt_secret", &mut c.http.jwt_secret),
         ("ws.jwt_secret", &mut c.ws.jwt_secret),

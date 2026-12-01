@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional monitoring on/off without touching the node (#722). Plan by default; --yes runs the printed compose command.
+"""Optional monitoring on/off without touching the node. Plan by default; --yes runs the printed compose command.
 
   xone-monitoring.py enable  [--yes]    docker compose up -d for ops/grafana/docker-compose.yml
   xone-monitoring.py disable [--yes]    docker compose stop (containers stop; volumes with history are KEPT)

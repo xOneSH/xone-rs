@@ -1,4 +1,4 @@
-# Alertmanager for the xOne monitoring stack (#661). No receiver is enabled by default: every
+# Alertmanager for the xOne monitoring stack. No receiver is enabled by default: every
 # alert goes to "none" and is dropped. To deliver alerts, write the webhook URL (Slack incoming
 # webhook, a chat bridge, PagerDuty Events v2 via a relay, ...) into ops/alertmanager/webhook_url
 # (mode 600, gitignored), set `receiver: webhook` below, then

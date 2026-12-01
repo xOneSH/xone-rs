@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-disk-bench.sh (#645): a bounded storage check before a long sync.
+# xone-disk-bench.sh: a bounded storage check before a long sync.
 #
 #   ops/xone-disk-bench.sh /data/xone [--size 256]     # MiB of scratch data, 16..4096
 #

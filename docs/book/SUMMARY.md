@@ -70,7 +70,7 @@
 
 # keys
 
-- [Keystore-v3 intake under hostile input (issue #61)](spec/keys/keystore-intake.md)
+- [Keystore-v3 intake under hostile input](spec/keys/keystore-intake.md)
 - [Keystore v3 (Web3 Secret Storage) as read by geth-XDC](spec/keys/keystore-v3.md)
 - [Node key file (`nodekey`) in geth-XDC](spec/keys/node-key.md)
 
@@ -90,27 +90,27 @@
 
 # producer
 
-- [Block construction (XB-23)](spec/producer/construction.md)
-- [Gas limit and base fee of a built block (XB-23)](spec/producer/gas-limit.md)
-- [Who builds the next block (XB-23)](spec/producer/schedule.md)
-- [V1 Prepare and Seal (XB-23)](spec/producer/seal-v1.md)
-- [V2 Prepare and Seal (XB-23)](spec/producer/seal-v2.md)
-- [Slot timing (XB-23)](spec/producer/timing.md)
+- [Block construction](spec/producer/construction.md)
+- [Gas limit and base fee of a built block](spec/producer/gas-limit.md)
+- [Who builds the next block](spec/producer/schedule.md)
+- [V1 Prepare and Seal](spec/producer/seal-v1.md)
+- [V2 Prepare and Seal](spec/producer/seal-v2.md)
+- [Slot timing](spec/producer/timing.md)
 
 # rpc
 
-- [`eth_getMultiProof` (#789 / GAP-0353)](spec/rpc/eth-get-multi-proof.md)
-- [RPC scope (ADR-008 working assumption) and quotas (XB-22)](spec/rpc/scope-adr-008.md)
-- [RPC transport exposure (issue #60)](spec/rpc/transport-exposure.md)
-- [XDC `eth_*` extensions and the JSON shapes (XB-22)](spec/rpc/xdc-eth-extensions.md)
-- [The `XDPoS` RPC namespace (XB-22)](spec/rpc/xdpos-namespace.md)
+- [`eth_getMultiProof`](spec/rpc/eth-get-multi-proof.md)
+- [RPC scope (ADR-008 working assumption) and quotas](spec/rpc/scope-adr-008.md)
+- [RPC transport exposure](spec/rpc/transport-exposure.md)
+- [XDC `eth_*` extensions and the JSON shapes](spec/rpc/xdc-eth-extensions.md)
+- [The `XDPoS` RPC namespace](spec/rpc/xdpos-namespace.md)
 
 # snap
 
 - [snap completeness: the state is not the whole pivot](spec/snap/completeness.md)
 - [snap/1 messages, framing, limits and the Q15 bounds](spec/snap/messages.md)
 - [les/2: on-demand account and storage proofs](spec/snap/les.md)
-- [History backfill after snap (#196)](spec/snap/backfill.md)
+- [History backfill after snap](spec/snap/backfill.md)
 - [Snap sync in the node: the pivot rule](spec/snap/pivot.md)
 - [xpre/1: preimages for an address-keyed state](spec/snap/preimages.md)
 - [xpre/2: block witness node hashes](spec/snap/witness.md)
@@ -131,7 +131,7 @@
 # txpool
 
 - [Admission: what a transaction must satisfy to enter the pool, in geth's order](spec/txpool/admission.md)
-- [Txpool: canonical-head transition (issue #63)](spec/txpool/canonical-head.md)
+- [Txpool: canonical-head transition](spec/txpool/canonical-head.md)
 - [Ordering and eviction: queue, promotion, demotion, replacement, bounds](spec/txpool/ordering-and-eviction.md)
 - [Propagation: broadcast, announce and fetch as pure functions, and the intake bounds](spec/txpool/propagation.md)
 - [Special transactions: a sign transaction is admitted only from a candidate, penalised ones included, skips the price floor and goes straight to pending](spec/txpool/special-txs.md)

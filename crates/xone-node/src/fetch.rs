@@ -1,4 +1,4 @@
-//! HTTPS (and loopback HTTP) snapshot fetch with SHA-256 checksum and Range resume (#185).
+//! HTTPS (and loopback HTTP) snapshot fetch with SHA-256 checksum and Range resume.
 //!
 //! A remote `http://` URL is refused unless the host is loopback. Credentials in the URL
 //! are refused. The file is hashed only after the transfer finishes; a wrong checksum is
@@ -68,7 +68,7 @@ fn allow_plaintext(t: &Target) -> bool {
     matches!(t.host.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
-/// What a download is, for its size limit (GAP-1332). Each default is far above a real file of
+/// What a download is, for its size limit. Each default is far above a real file of
 /// that kind; the commands take `--download.max-size` to change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -98,8 +98,8 @@ pub fn download(url: &str, dest: &Path, checksum: Option<&Checksum>) -> Result<u
     download_kind(url, dest, checksum, Kind::Snapshot.default_max())
 }
 
-/// [`download`] where a reply that declares no length stops at `no_length_max` bytes of file
-/// (GAP-1332). A declared length is the limit otherwise.
+/// [`download`] where a reply that declares no length stops at `no_length_max` bytes of file.
+/// A declared length is the limit otherwise.
 pub fn download_kind(
     url: &str,
     dest: &Path,
@@ -110,7 +110,7 @@ pub fn download_kind(
 }
 
 /// [`download`] for a file of at most `max` bytes, declared length or not. Either way the body
-/// stops at the length the server declared (GAP-1328): a longer body, or a file above `max`, is
+/// stops at the length the server declared: a longer body, or a file above `max`, is
 /// removed and refused.
 pub fn download_max(
     url: &str,
@@ -150,7 +150,7 @@ fn download_with(
     if let Some(sum) = checksum {
         let got = Checksum::of_path(dest)?;
         if got != *sum {
-            // a kept file would be resumed (416) and refused again on every rerun (#1614)
+            // a kept file would be resumed (416) and refused again on every rerun
             let removed = fs::remove_file(dest).is_ok();
             return Err(format!(
                 "checksum mismatch: expected {}, got {}{}",
@@ -165,6 +165,47 @@ fn download_with(
         }
     }
     Ok(written)
+}
+
+/// Bytes `start..start+len` of `url`, by one `Range` request. Only a 206 whose `Content-Range`
+/// starts at `start` is accepted, and the body must be exactly `len` bytes: a server without range
+/// support (200) or a short or long body is an error. The caller bounds `len`.
+pub fn fetch_range(url: &str, start: u64, len: u64) -> Result<Vec<u8>, String> {
+    let t = parse_target(url, ["https", "http"], "/").map_err(|e| format!("webseed: {e}"))?;
+    if !t.tls && !allow_plaintext(&t) {
+        return Err("webseed: plaintext HTTP is only allowed for a loopback host".into());
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let (mut stream, _) = connect(&t, allow_plaintext(&t), Duration::from_secs(10))
+        .map_err(|e| format!("connect: {e}"))?;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xone\r\nAccept: */*\r\nRange: bytes={start}-{}\r\nConnection: close\r\n\r\n",
+        t.path,
+        t.authority(),
+        start + len - 1
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("request: {e}"))?;
+    let (status, headers, mut body) = read_headers(&mut *stream)?;
+    if status != 206 || content_range(&headers).map(|(s, _)| s) != Some(Some(start)) {
+        return Err(format!(
+            "webseed: expected 206 from byte {start}, got status {status}"
+        ));
+    }
+    // read at most one byte past `len`, to see an overlong body
+    let left = (len + 1).saturating_sub(body.len() as u64);
+    (&mut *stream)
+        .take(left)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("download: {e}"))?;
+    if body.len() as u64 != len {
+        return Err(format!("webseed: got {} bytes, wanted {len}", body.len()));
+    }
+    Ok(body)
 }
 
 fn fetch_once(
@@ -196,7 +237,7 @@ fn fetch_once(
         let range = content_range(&headers);
         // a 206 that does not start at the end of the partial file cannot be appended, and a 416
         // whose total is not the partial size means the partial file is not this object: start
-        // over without a Range (#1614)
+        // over without a Range
         let restart = match status {
             206 => range.map(|(start, _)| start) != Some(Some(already)),
             416 => range.and_then(|(_, total)| total) != Some(already),
@@ -275,7 +316,7 @@ fn fetch_once(
 }
 
 /// The body bytes a reply may carry from byte `start` of the file: up to the declared file `total`
-/// and to `max` (GAP-1328), or without a declared length up to `no_length_max` (GAP-1332).
+/// and to `max`, or without a declared length up to `no_length_max`.
 fn body_limit(total: Option<u64>, start: u64, max: u64, no_length_max: u64) -> u64 {
     let room = max.saturating_sub(start);
     match total {
@@ -375,7 +416,7 @@ mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
 
-    /// One connection answered with `head` and `body` as given (GAP-1328).
+    /// One connection answered with `head` and `body` as given.
     fn serve_raw(head: String, body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -390,7 +431,7 @@ mod tests {
         format!("http://127.0.0.1:{port}/f")
     }
 
-    /// GAP-1332: without a declared length the per-kind maximum applies; with one, only `max`.
+    /// without a declared length the per-kind maximum applies; with one, only `max`.
     #[test]
     fn audit_gap1332_no_length_replies_stop_at_the_kind_maximum() {
         assert_eq!(body_limit(None, 0, u64::MAX, 4096), 4096);
@@ -457,6 +498,23 @@ mod tests {
         assert_eq!(download_max(&url, &dest, None, 4096).unwrap(), 5);
         assert_eq!(fs::read(&dest).unwrap(), b"hello");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_range_needs_a_206_from_the_asked_byte_and_the_exact_length() {
+        let ok = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/10\r\nConnection: close\r\n\r\n";
+        let url = serve_raw(ok.into(), b"abcd".to_vec());
+        assert_eq!(fetch_range(&url, 4, 4).unwrap(), b"abcd");
+        let url = serve_raw(ok.into(), b"abcde".to_vec());
+        assert!(fetch_range(&url, 4, 4).unwrap_err().contains("wanted 4"));
+        let url = serve_raw(ok.into(), b"ab".to_vec());
+        assert!(fetch_range(&url, 4, 4).is_err());
+        // a server that ignores Range answers 200
+        let url = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".into(),
+            b"abcd".to_vec(),
+        );
+        assert!(fetch_range(&url, 4, 4).unwrap_err().contains("206"));
     }
 
     fn tmp() -> std::path::PathBuf {
@@ -549,7 +607,7 @@ mod tests {
         .unwrap();
         let err = download(&url, &dest, Some(&wrong)).unwrap_err();
         assert!(err.contains("checksum mismatch"), "{err}");
-        // the refused file is removed, so a rerun downloads it again instead of resuming (#1614)
+        // the refused file is removed, so a rerun downloads it again instead of resuming
         assert!(err.contains("removed"), "{err}");
         assert!(!dest.exists());
         let err = download(&url, &dest, Some(&wrong)).unwrap_err();

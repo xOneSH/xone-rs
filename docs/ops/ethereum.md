@@ -1,8 +1,8 @@
-# Running xone on an Ethereum network (#1513)
+# Running xone on an Ethereum network
 
 **Status: experimental.** Under `--chain mainnet|sepolia|hoodi`, xone is an execution client
 driven by a consensus client over the Engine API. No Ethereum network has been followed to the
-head from genesis by a released build yet: #1464
+head from genesis by a released build yet: the Ethereum follow issue
 tracks that, and [hoodi-follow.md](hoodi-follow.md) records the live runs so far. Use it to test
 and to report bugs. Do not use it for validators or anything that needs a correct head.
 
@@ -88,22 +88,21 @@ That is expected for the whole initial sync.
 2. xone does not have that block, answers `SYNCING`, and walks headers backwards from it over
    eth/68+ peers until it reaches a block it has (genesis on a new datadir). The walked headers go
    to a journal in the datadir, so a restart resumes the walk instead of starting again
-   (journal: PR #1535, not yet merged).
+   (journal: the engine backfill journal change, not yet merged).
 3. It then downloads bodies and executes every block from that point up, oldest first.
 4. Once it has the head, `engine_newPayload` and `engine_forkchoiceUpdated` move it block by
    block, and the consensus client marks the execution layer as synced.
 
-Full sync from genesis is the default. Snap sync (`--syncmode snap --snap.beacon`,
-#1496) is implemented, but a full Ethereum-scale
+Full sync from genesis is the default. Snap sync (`--syncmode snap --snap.beacon`) is implemented, but a full Ethereum-scale
 run is not recorded yet. Pruning presets are tracked in
-#1510.
+the Ethereum pruning presets issue.
 
-## Engine API additions (#2283)
+## Engine API additions
 
 The auth port also serves:
 
 - geth's `engine_newPayloadWithWitnessV1`..`V6`: a VALID answer carries the block's stateless witness in `witness`, the RLP of geth's `ExtWitness`. The witness is built from the payload on its parent state, so it is there before a forkchoice update makes the block canonical.
-- geth's `engine_executeStatelessPayloadV1`..`V5` (#2286): it takes the `newPayloadV*` parameters followed by such a witness, runs the block on the witness alone, and answers geth's `{status, stateRoot, receiptsRoot, validationError}`. Every trie node is checked against its hash. A node the block needs but the witness lacks makes the answer INVALID; it is never read as empty. Gas used, the bloom and the requests hash are checked; the roots are returned for the caller to compare, as geth does. Nothing is written to the node's stores.
+- geth's `engine_executeStatelessPayloadV1`..`V5`: it takes the `newPayloadV*` parameters followed by such a witness, runs the block on the witness alone, and answers geth's `{status, stateRoot, receiptsRoot, validationError}`. Every trie node is checked against its hash. A node the block needs but the witness lacks makes the answer INVALID; it is never read as empty. Gas used, the bloom and the requests hash are checked; the roots are returned for the caller to compare, as geth does. Nothing is written to the node's stores.
 - geth's `engine_forkchoiceUpdatedWithWitnessV1`..`V4`: these behave like `engine_forkchoiceUpdatedV*`, and when they start a payload build, `engine_getPayloadV2`+ for that id adds a `witness` field with the same encoding. `getPayloadV1` returns the bare payload. Building the witness needs state for the parent, so a node that holds only imported history answers `no state`.
 - `engine_hasBlobs`.
 - `engine_exchangeTransitionConfigurationV1`, with geth's TTD and terminal-block checks.
@@ -112,25 +111,25 @@ The auth port also serves:
 
 These methods are not served on the plain HTTP port. `engine_signalSuperchainV1` is refused, because this is not an OP Stack node.
 
-## History archives (era1, EraE; #1509, #2377, #2382)
+## History archives (era1, EraE)
 
 - `xone import-era <dir|url> --chain <net>` verifies each era1 file (chain links, total
   difficulty, accumulator root against the name, and on mainnet against the built-in table of the
   1,896 full epochs), then executes every block.
 - `xone export-era` writes the same files back, byte for byte.
 - On a running node with `admin` in the HTTP API list, Nethermind's `admin_exportHistory(dir, start,
-  end)` and `admin_importHistory(dir, start, end, accumulatorFile?)` do the same as a background task
-  (#2278). They answer `Started export task` / `Started import task`, and the result line goes to the
+  end)` and `admin_importHistory(dir, start, end, accumulatorFile?)` do the same as a background task.
+  They answer `Started export task` / `Started import task`, and the result line goes to the
   node log (`export history: …`, `import history: …`). Only one task of each kind runs at a time.
   `end` 0 means the head (export) or no bound (import). Relative paths are under `<datadir>/xone`.
   An import is refused while the node has peers, as `admin_importChain` is. `accumulatorFile` is a
   trusted root list, one per line, as `--accumulators`.
-- EraE (`.ere`, legacy `.erae`, the `noproofs` profile; #2377, GAP-0482) covers pre- and post-merge
+- EraE (`.ere`, legacy `.erae`, the `noproofs` profile) covers pre- and post-merge
   history. `xone export-erae --from --to <dir>` writes one file per 8192 blocks and a
   `checksums_sha256.txt` next to them. `xone import-erae <dir> [--from] [--to] [--checksums]`
   verifies each file (layout, parent links, total difficulty and the era1 accumulator of pre-merge
   blocks when present, and sha256 when a checksum list is present) and imports blocks above the
-  head. `xone download-erae <url> <dir>` (#2382) fetches missing epoch files from an https mirror
+  head. `xone download-erae <url> <dir>` fetches missing epoch files from an https mirror
   (or http on a loopback host), checks each file against `--checksums` or the mirror's
   `checksums_sha256.txt`, and resumes an interrupted transfer. `xone import-erae --remote-url`
   does the same fetch before the import; `--import` on `download-erae` imports after it. A file
@@ -140,8 +139,7 @@ These methods are not served on the plain HTTP port. `engine_signalSuperchainV1`
   the era1 export/import task flags, use the same "Started export task" / "Started import task"
   answers, and refuse an import while the node has peers. Relative paths are under `<datadir>/xone`.
   `end` 0 is the head (export) or no bound (import).
-- Consensus-layer `.era` files (`<network>-<era>-<root>.era`, as beacon-node mirrors serve them;
-  #2625) carry post-merge history. `xone import-era-cl <dir> [--from] [--to]` rebuilds the
+- Consensus-layer `.era` files (`<network>-<era>-<root>.era`, as beacon-node mirrors serve them) carry post-merge history. `xone import-era-cl <dir> [--from] [--to]` rebuilds the
   execution block of each signed beacon block (Bellatrix through Fulu, detected from the SSZ
   layout), requires its hash to equal the payload's `block_hash` and to link to its parent, and
   imports blocks above the head through the node's block validation and durable commit. Beacon
@@ -154,7 +152,7 @@ These methods are not served on the plain HTTP port. `engine_signalSuperchainV1`
   node advertises the first block it serves, and the history backfill never asks peers for blocks
   below the merge block.
 
-Measured on the box (release `f97526e2`, 2026-11-18):
+Measured on the box (release `main` of 2026-11-18, 2026-11-18):
 
 | Run | Blocks | Time | Datadir |
 | --- | ---: | --- | --- |
@@ -164,7 +162,7 @@ Measured on the box (release `f97526e2`, 2026-11-18):
 
 The Sepolia run shared the box with a Hoodi snap download, so its time is an upper bound.
 
-## Optional trace store (#2378)
+## Optional trace store
 
 `--trace.store` (off by default) writes Parity `trace_*` flat call traces to
 `<datadir>/xone/tracestore` when a block becomes canonical. Later `trace_block`,
@@ -205,10 +203,10 @@ first two rows above.
 ## Not covered yet
 
 - Validators and block building (`engine_getPayload`) on public Ethereum networks.
-- Hive, Kurtosis and long-run qualification (#1464).
-- Multi-arch images (#1514).
+- Hive, Kurtosis and long-run qualification.
+- Multi-arch images.
 
-## Relay block validation (#2287)
+## Relay block validation
 
 With `flashbots` in `--http.api` (it is never on by default), an Ethereum-rules node serves Reth's
 `flashbots_validateBuilderSubmissionV3`..`V5`. Nethermind serves V3 too. A relay sends a builder's
@@ -229,12 +227,13 @@ missing or more than 3 blocks below the head. The checks run in Reth's order:
    or else the last transaction is a successful plain transfer of exactly `value` to it with a zero
    effective tip.
 
-Differences from Reth: there is no disallow list (`--builder.disallow`), so `apply_blacklist` has no
-effect. V1 and V2 answer `unimplemented`, as in Reth. V6 (Gloas `ExecutionPayloadV4`, with builder
+`--builder.disallow <file>` (a JSON array of addresses, read once at start) refuses a block whose fee
+recipient, transaction sender or transaction recipient is listed, or an account in the post-state changes: `block accesses blacklisted address: <address>`.
+Differences from Reth: the list does not reload, and accounts only read, and EIP-7702 authorities, are not checked. V1 and V2 answer `unimplemented`, as in Reth. V6 (Gloas `ExecutionPayloadV4`, with builder
 deposit and exit requests) is refused until that request encoding is final. On an XDC network the
 methods are absent, as the Engine API is.
 
-## Compared with the other clients (#2289)
+## Compared with the other clients
 
 | | geth | Erigon | Reth | Nethermind | Besu | xOneRS |
 |---|---|---|---|---|---|---|

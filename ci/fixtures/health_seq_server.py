@@ -1,4 +1,4 @@
-# Test fixture for ci/test-packaging.sh (#725): GET answers the next status of a comma list, POST bodies are appended to a file.
+# Test fixture for ci/test-packaging.sh: GET answers the next status of a comma list, POST bodies are appended to a file.
 import http.server, sys, os
 seq = sys.argv[2].split(','); log = sys.argv[3]; i = [0]
 class H(http.server.BaseHTTPRequestHandler):

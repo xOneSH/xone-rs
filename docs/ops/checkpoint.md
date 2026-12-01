@@ -1,6 +1,6 @@
 # Checkpoint provider comparison (`xone snapshot checkpoint`)
 
-Issue #1201. Compare an allowlist of HTTPS snapshot providers and accept only a pinned or quorum-matching checkpoint before a fallback import.
+Issue: checkpoint provider comparison. Compare an allowlist of HTTPS snapshot providers and accept only a pinned or quorum-matching checkpoint before a fallback import.
 
 ```
 xone snapshot checkpoint \

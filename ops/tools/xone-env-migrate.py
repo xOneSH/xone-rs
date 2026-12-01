@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Migrate a launcher env file (#637).
+"""Migrate a launcher env file.
 
   xone-env-migrate.py FILE            report only (default): renames, value changes, unknown keys
   xone-env-migrate.py FILE --apply    write FILE after saving FILE.premigrate (once); comments are kept

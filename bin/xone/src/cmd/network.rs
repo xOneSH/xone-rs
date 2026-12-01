@@ -1,4 +1,4 @@
-//! `xone network init` and `xone dumpgenesis` (issue #223). The work is `xone_node::netgen`.
+//! `xone network init` and `xone dumpgenesis`. The work is `xone_node::netgen`.
 
 use std::{
     path::{Path, PathBuf},
@@ -63,7 +63,7 @@ fn network_init(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// #2587 `xone network shadowfork`: a private network whose genesis is the source head state.
+/// `xone network shadowfork`: a private network whose genesis is the source head state.
 fn network_shadowfork(s: &ArgMatches) -> ExitCode {
     let run = || -> Result<(), String> {
         let source = PathBuf::from(s.get_one::<String>("source").map_or("", String::as_str));

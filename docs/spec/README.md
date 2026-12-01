@@ -1,4 +1,4 @@
-# Pinned rule register and generated fork table (issue #6)
+# Pinned rule register and generated fork table
 
 Two files here are generated. Do not edit them.
 

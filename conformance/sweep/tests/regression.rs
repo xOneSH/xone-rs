@@ -1,5 +1,5 @@
 //! The named regression transactions: archive-derived cases in `conformance/vectors/evm/regression/`
-//! and the #120 gap cases in `conformance/vectors/evm/gaps/`. Each must replay with no divergence,
+//! and the EVM-oracle gap cases in `conformance/vectors/evm/gaps/`. Each must replay with no divergence,
 //! and a named mutant must be caught.
 
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-# Lab results 2026-11-27: leanXMSS and leanVM aggregation for XDPoS QCs (#2983)
+# Lab results 2026-11-27: leanXMSS and leanVM aggregation for XDPoS QCs
 
 **Research only.** Nothing here is in a shipping crate. The harness is `labs/pq/leanvm`. It is a separate Cargo workspace because leanVM needs Rust 1.95 or later, and nothing in the xOneRS workspace depends on it. Run it with `RUSTUP_TOOLCHAIN=stable labs/pq/leanvm/run.sh <out-dir>`. The raw output is in `labs/pq/results/2026-11-27/leanvm/`. The proposal that uses these numbers is [proposals/validators-qc-tc.md](proposals/validators-qc-tc.md) section 3.6.
 

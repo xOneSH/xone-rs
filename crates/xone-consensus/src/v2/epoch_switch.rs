@@ -140,7 +140,7 @@ pub fn lists(
     })
 }
 
-/// [`lists`] with the penalties of the V2 penalty engine (XB-10) over the chain reader.
+/// [`lists`] with the penalties of the V2 penalty engine over the chain reader.
 pub fn expected<R: BlockReader + PenaltyHistory>(
     spec: &ChainSpec,
     reader: &R,

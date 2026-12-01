@@ -26,7 +26,7 @@ Devnet, Apothem and mainnet after the V2 switch.
 
 ## Rust
 
-`crates/xone-net/src/bft_gossip.rs` (`Gossip`, `Known`; tests `each_message_reaches_each_peer_once`, `own_message_is_sent_once_and_its_echo_is_a_duplicate`, `size_caps_malformed_and_non_canonical_are_scored`, `memory_is_bounded`), `crates/xone-net/src/peers/mod.rs` (`broadcast_bft`, `relay_bft`, queue Q1), `crates/xone-net/tests/peers.rs` `bft_messages_are_delivered_once_to_the_app_and_once_to_each_peer`. Vote semantics (round and distance guards, signatures) are XB-15 and are not here.
+`crates/xone-net/src/bft_gossip.rs` (`Gossip`, `Known`; tests `each_message_reaches_each_peer_once`, `own_message_is_sent_once_and_its_echo_is_a_duplicate`, `size_caps_malformed_and_non_canonical_are_scored`, `memory_is_bounded`), `crates/xone-net/src/peers/mod.rs` (`broadcast_bft`, `relay_bft`, queue Q1), `crates/xone-net/tests/peers.rs` `bft_messages_are_delivered_once_to_the_app_and_once_to_each_peer`. Vote semantics (round and distance guards, signatures) are the V2 BFT step machine's and are not here.
 
 ## Not covered
 

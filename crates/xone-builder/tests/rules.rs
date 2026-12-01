@@ -426,7 +426,7 @@ fn the_slot_cap_refuses_a_cheaper_tx_when_full_and_evicts_the_cheapest_for_a_dea
     assert_eq!(p.len().1, 6, "one in, the cheapest out");
 }
 
-/// #744: the dev drop controls remove a transaction by hash (later nonces of the sender go back to
+/// the dev drop controls remove a transaction by hash (later nonces of the sender go back to
 /// the queue, as for a replacement), report an unknown hash, and empty the pool.
 #[test]
 fn dev_drop_one_and_all() {
@@ -503,7 +503,7 @@ fn diagnose_names_the_missing_nonce_the_funds_and_the_replacement() {
     assert_eq!(p.diagnose(&s, &better.hash), Diagnosis::Pending);
 }
 
-/// #866: clearing a snapshot generation removes only that set, keeps a later arrival and the
+/// clearing a snapshot generation removes only that set, keeps a later arrival and the
 /// validator sign transactions unless asked, reports each count, and leaves the indexes consistent.
 #[test]
 fn clear_generation_removes_only_the_selected_set() {
@@ -557,7 +557,7 @@ fn eth_spec() -> xone_chainspec::ChainSpec {
     s
 }
 
-/// #1366: under Ethereum rules, type 1 is legal from Berlin and type 2 from London even
+/// under Ethereum rules, type 1 is legal from Berlin and type 2 from London even
 /// when `eip1559Block` is unset. The XDC "not yet at EIP-1559" gate and the 250 gwei floor stay.
 #[test]
 fn ethereum_rules_accept_type1_and_type2_when_eip1559_block_is_unset() {
@@ -597,7 +597,7 @@ fn ethereum_rules_accept_type1_and_type2_when_eip1559_block_is_unset() {
     );
 }
 
-/// #1366: a low-fee Ethereum-rules transaction is not rejected by the XDC 250 gwei / Gas50x floor.
+/// a low-fee Ethereum-rules transaction is not rejected by the XDC 250 gwei / Gas50x floor.
 #[test]
 fn ethereum_rules_skip_the_xdc_min_gas_price_floor() {
     let from = who(4);
@@ -636,7 +636,7 @@ fn audit_1983_junk_calldata_to_the_signer_contract_pays_the_minimum_tip() {
     assert_eq!(one(&mut p, &s, &sign), Ok(()));
 }
 
-/// #2489 (geth-XDC #1702): a 0x91 to 0x94 transaction runs the empty route and leaves the sender nonce as it
+/// geth-XDC #1702 parity: a 0x91 to 0x94 transaction runs the empty route and leaves the sender nonce as it
 /// was, so after its block the state never passes it. The second build must not hold it again.
 #[test]
 fn audit_2489_an_included_empty_route_tx_is_not_built_into_the_next_block() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeQL data-flow pass (GAP-1258, #2969): Rust (build mode none) and the GitHub workflows, with the
+# CodeQL data-flow pass: Rust (build mode none) and the GitHub workflows, with the
 # security-extended suites. SARIF goes to target/codeql/; a count per rule is printed. Exit 1 on an
 # error-level result that docs/security/codeql-triage.md does not dismiss.
 #

@@ -9,9 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Sync: the chain manager (XB-13: import, side branches, fork choice, reorg, set-head and restart
-# recovery over the traits of xone-db, xone-state and xone-consensus), bootstrap (XA-09: anchor,
-# retention, pivot plan) and the XB-14 staged pipeline, follow driver and block files. No clock and no
+# Sync: the chain manager (import, side branches, fork choice, reorg, set-head and restart
+# recovery over the traits of xone-db, xone-state and xone-consensus), bootstrap (anchor,
+# retention, pivot plan) and the staged import pipeline, follow driver and block files. No clock and no
 # global state; the only I/O is the reader and writer a caller passes in.
 [dependencies]
 alloy-primitives.workspace = true
@@ -28,13 +28,13 @@ xone-executor.workspace = true
 xone-primitives.workspace = true
 xone-snap.workspace = true
 xone-state.workspace = true
-# The snapshot container compresses each chunk (XB-18); already in the lock for the node and the harness.
+# The snapshot container compresses each chunk; already in the lock for the node and the harness.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# era1 history files (#1509): snappy-framed entries and the SHA-256 SSZ accumulator; both already
+# era1 history files: snappy-framed entries and the SHA-256 SSZ accumulator; both already
 # in the lock (xone-net, xone-node).
 snap = "1"
 sha2.workspace = true
-# Beacon light client (#2087); blst is already in the lock via the KZG stack.
+# Beacon light client; blst is already in the lock via the KZG stack.
 blst = "0.3.17"
 
 [dev-dependencies]

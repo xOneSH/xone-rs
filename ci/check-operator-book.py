@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The operator book (issue #2696) over docs/ops, docs/cli and docs/rpc; `mdbook build` itself is not
+"""The operator book over docs/ops, docs/cli and docs/rpc; `mdbook build` itself is not
 needed. docs/operator/SUMMARY.md is generated from the pages by this script (the groups below order
 the first chapters; every other page follows in name order), so a new page or CLI command cannot be
 left out. Fails when SUMMARY.md is not what the pages generate, or a relative link inside a page

@@ -1,4 +1,4 @@
-"""#727: the browser-wallet guide only uses real flags, no wildcard origin, no admin/debug, loopback only."""
+"""The browser-wallet guide only uses real flags, no wildcard origin, no admin/debug, loopback only."""
 import re, unittest
 from pathlib import Path
 

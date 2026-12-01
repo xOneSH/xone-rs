@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command reproduce of the xbench numbers on a Linux x86_64 host (#3027):
+# One-command reproduce of the xbench numbers on a Linux x86_64 host:
 #   bash bench/xbench/run.sh --xone target/release/xone [--trials 5] [--idle 30]
 # Downloads the clients.toml pins into a temp dir, checks both sha256 values, runs
 # xbench.py local, prints the medians, writes the raw JSON and deletes the binaries.

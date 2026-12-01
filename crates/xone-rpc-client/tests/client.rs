@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #546: the client against a fixture HTTP server answering like an xOneRS node.
+//! the client against a fixture HTTP server answering like an xOneRS node.
 
 use std::{
     io::{Read, Write},

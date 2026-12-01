@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2616: RUSTC_WRAPPER for ci/coverage-select.sh. Instruments only the crates whose regions the
+# RUSTC_WRAPPER for ci/coverage-select.sh. Instruments only the crates whose regions the
 # block set must cover (xone-evm, xone-executor, xone-consensus) plus the selecting test, which
 # also gets --cfg xone_coverage. Every other crate builds as usual.
 rustc=$1; shift

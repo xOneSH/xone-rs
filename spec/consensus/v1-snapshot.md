@@ -47,7 +47,7 @@ Every XDC network with a V1 phase. Apothem has no votes in the sampled windows; 
 
 ## Not covered
 
-- Caches, the disk store, the walk-back from a stored gap snapshot and the bootstrap from the next checkpoint (`xdpos.go:2305-2505`) belong to the runner (XA-05). It must start each epoch from the gap snapshot with `reseed`, never from votes alone (`xdpos.go:2495-2503`, #1505).
+- Caches, the disk store, the walk-back from a stored gap snapshot and the bootstrap from the next checkpoint (`xdpos.go:2305-2505`) belong to the runner. It must start each epoch from the gap snapshot with `reseed`, never from votes alone (`xdpos.go:2495-2503`).
 - `Prepare` proposals (`xdpos.go:1404-1421`) are a producer rule.
 
 The vote reset at a checkpoint (`votes` and `tally` cleared when `number % epoch == 0`) is exercised by the synthetic chains in `conformance/vectors/consensus/v1/snapvotes.jsonl` (epoch 50), which cross block 50 with votes in flight.

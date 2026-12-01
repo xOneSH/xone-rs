@@ -1,4 +1,4 @@
-//! `xone snapshot export` and `xone snapshot import` on a node datadir (XB-18, issue #38). The
+//! `xone snapshot export` and `xone snapshot import` on a node datadir. The
 //! snapshot logic is `xone_sync::bootstrap`; this is the part that knows the files of the node:
 //! the segment files and `head.json`, the state checkpoint with the codes, the V1 snapshot, the gap
 //! pools and the sign transactions, and the anchor file (`services::store`).
@@ -271,7 +271,7 @@ pub fn proof_block(core: &Core) -> Result<u64, String> {
     default_at(&core.spec, &header, head, committed).map_err(|e| e.to_string())
 }
 
-/// #2298: an anchored snapshot of a running node at `at`, written to `out` without holding the
+/// an anchored snapshot of a running node at `at`, written to `out` without holding the
 /// chain lock for the export. A disk-state store is read through one MDBX read transaction; a
 /// memory-state store has the anchor's state rows copied under the lock first (a short hold, and
 /// memory for one copy of the state), then the export runs on the copy.
@@ -348,7 +348,7 @@ pub fn export_datadir(
         Ok(done)
     })();
     if made.is_err() {
-        // a snapshot that cannot be made leaves nothing behind: the streamed export (#1246) may have written
+        // a snapshot that cannot be made leaves nothing behind: the streamed export may have written
         // chunks before it found the missing code or gap
         let _ = fs::remove_file(&part);
     }
@@ -358,7 +358,7 @@ pub fn export_datadir(
 /// Verifies `input` against `pins_file` and installs it as the datadir's whole content. Any
 /// refusal leaves the datadir without `head.json`; an interruption leaves `snapshot.part` for the
 /// next run (in `staging` when given, named for the datadir, so that a large download buffer can sit
-/// on another filesystem; the install itself never reads it again, issue #520).
+/// on another filesystem; the install itself never reads it again).
 /// next run. `max_age_cap` is the verifier's limit on the age of a manifest.
 #[allow(clippy::too_many_arguments)]
 pub fn import_datadir(
@@ -445,7 +445,7 @@ pub fn import_datadir(
 }
 
 /// Refuses a datadir that already holds a chain, the check `import_datadir` makes, for callers
-/// that write into the datadir before the import (`snapshot import --seed`, #3122). It writes no
+/// that write into the datadir before the import (`snapshot import --seed`). It writes no
 /// chunk and installs nothing.
 pub fn ensure_empty_datadir(datadir: &Path) -> Result<(), ImportDatadirError> {
     let dir = datadir.join("xone");
@@ -463,7 +463,7 @@ pub fn ensure_empty_datadir(datadir: &Path) -> Result<(), ImportDatadirError> {
 }
 
 /// Paths currently under `datadir` (files and directories, symlinks not followed). Used to
-/// revert only the files a failed `--seed` into a fresh datadir created (#3122).
+/// revert only the files a failed `--seed` into a fresh datadir created.
 pub fn list_datadir_paths(datadir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     fn walk(p: &Path, out: &mut Vec<PathBuf>) {
@@ -617,7 +617,7 @@ pub fn install(
     ck.gaps.sort();
     save_ckpt(dir, &ck).map_err(|e| InstallError::Io(e.to_string()))?;
     // with disk state the checkpoint holds no codes (above) and `Core::code` reads the store, so
-    // the codes go to the store's code table (#2467); the snap path wrote them already (a re-put)
+    // the codes go to the store's code table; the snap path wrote them already (a re-put)
     if !rows {
         store
             .put_codes(side.codes.iter().map(|(h, c)| (*h, c.clone())))

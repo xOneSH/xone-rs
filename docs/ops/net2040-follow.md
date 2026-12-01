@@ -65,7 +65,7 @@ own `config` block (`ChainSpec::from_genesis_json`; a missing or unknown row is 
 
 ## Verification
 
-Run of 2026-11-12, binary `xOne/v0.1.0-0054e83e-dirty-11112026/linux-x86_64/rustc1.94.0` (branch
+Run of 2026-11-12, binary `xOne/v0.1.0` (built 11 Nov 2026, linux-x86_64, rustc1.94.0, dirty tree) (branch
 `feat/net2040-e2e-opus`), first start at 19:32 UTC from an empty datadir, caught up at 21:57 UTC (the
 first 45,000 blocks with the slower builds of the table above, the remaining 714,000 in 80 minutes; 11 starts in all,
 each resuming at the head it stopped at or at the newest checkpoint). Checked at 2026-11-11T21:57:47Z:
@@ -94,7 +94,7 @@ The SkyNet board (`https://skynet.xdcindia.com/old/stats?net=2040`) a few second
 
 ```
 name "xone-rs-net2040-follow"
-clientVersion "xOne/v0.1.0-0054e83e-dirty-11112026/linux-x86_64/rustc1.94.0"
+clientVersion "`xOne/v0.1.0` (built 11 Nov 2026, linux-x86_64, rustc1.94.0, dirty tree)"
 blockNumber 759751
 blockHash "0x674a0202...07484"      (the archive's block 759,751)
 peers 1  syncing false  active true
@@ -110,7 +110,7 @@ the only refusals in `node.log` are those of the table above (11,699 and 13,499,
 
 ## MDBX store
 
-Run of 2026-11-11/12 on `integration/2026-11-11` (#109 with #110 merged): the node store is `MdbxStore`
+Run of 2026-11-11/12 on `integration/2026-11-11` (the second integration batch change with the net2040 archive-head follower change merged): the node store is `MdbxStore`
 (`chain.mdbx` plus CRC-32C segment chunks, ADR-005). What changed against the run above:
 
 * the history keeps headers, sign transactions and the transaction index; bodies and receipts only for the
@@ -137,8 +137,8 @@ $DATA/xone-net2040/mdbx-xone --network net2040 --datadir $DATA/xone-net2040/mdbx
 ```
 
 (30304 and 18546 were held by outgoing connections of other processes on this host, whose ephemeral range
-is 15000-65000.) First start 22:23 UTC with `xOne/v0.1.0-27ebd217`, one restart at block 22,045 to
-`xOne/v0.1.0-cc644fb0` (checkpoint retention; it replayed 22,001..=22,045 from the checkpoint of 22,000 and
+is 15000-65000.) First start 22:23 UTC with a `xOne/v0.1.0` build of 12 Nov 2026, one restart at block 22,045 to
+a later `xOne/v0.1.0` build of the same day (checkpoint retention; it replayed 22,001..=22,045 from the checkpoint of 22,000 and
 followed on in 77 s), head of the archive reached at 23:58 UTC: genesis to 762,846 in about 95 minutes.
 Checked at 2026-11-11T23:58:30Z, local vs archive (`ssh $XONE_ARCHIVE_SSH curl ... :10071`, read only), whole JSON:
 
@@ -183,7 +183,7 @@ clock. `node.log` was stamped line by line as it was written, giving each single
 minus its header timestamp. The board view (`/api/v1/fleet/status`, lag at each report's `lastSeen`
 against `/api/v1/stats/chain-tip`) has a coarser resolution: one report every 10 to 50 s.
 
-### Before: `46e8769`, the live node, 2026-11-12 02:54-03:09 UTC
+### Before: the Apothem-follow merge, the live node, 2026-11-12 02:54-03:09 UTC
 
 | lag (blocks) | 0 | 1 | 2 | 3-5 | >5 |
 | --- | --- | --- | --- | --- | --- |
@@ -197,7 +197,7 @@ board, 03:13-03:28 UTC, `xone-rs-net2040-follow` sent 28 reports: 17 at 0-1 bloc
 3 above 5, median 0.7, maximum 13.7. `geth-net2040-00ce` sent 18: 14 at 0-1, 1 at 2, 3 at 3-5, maximum
 3.1.
 
-The same 15 minutes on `xone-rs-net2040-archive-b` (192.0.2.13, also `46e8769`, 04:16-04:31 UTC,
+The same 15 minutes on `xone-rs-net2040-archive-b` (192.0.2.13, also the Apothem-follow merge, 04:16-04:31 UTC,
 right after it reached the tip):
 
 | lag (blocks) | 0 | 1 | 2 | 3-5 | >5 |
@@ -228,10 +228,10 @@ their header timestamp. There were 110 and 18 set-asides of 60 s.
   for it. Over 300 calls on the live node it answered in p50 0.5 ms, p99 8 ms, maximum 64 ms; an
   fsync of this disk takes about 10 ms.
 
-The producer branch `6ea75ea` (`b4e2ffe` with the synced guard and branch adoption) already stops
+The producer branch the synced-guard producer branch (the BFT routing fixes with the synced guard and branch adoption) already stops
 the set-aside for a stale announcement. The fix below also covers the other cases.
 
-### Fix (`8a8fa1a`, `services/chain.rs`)
+### Fix (the follow-lag fix, `services/chain.rs`)
 
 * A `NewBlock` whose parent is the head is imported even while a request is in flight.
 * A header poll keeps the hash it was asked from. The answer must start there; a peer that starts
@@ -242,17 +242,17 @@ the set-aside for a stale announcement. The fix below also covers the other case
   from a peer that advertises that head.
 
 Tests: `crates/xone-node/tests/follow.rs` `new_block_is_imported_while_a_poll_is_in_flight` and
-`a_peer_that_is_not_yet_there_is_asked_again_soon`. Both fail on `46e8769`.
+`a_peer_that_is_not_yet_there_is_asked_again_soon`. Both fail on the Apothem-follow merge.
 
 ### After
 
-`8a8fa1a` on `xone-rs-net2040-archive-b`, binary swapped through its loop with the flags unchanged,
-04:32:07-04:47:07 UTC. The live node, still on `46e8769`, was sampled in the same window:
+the follow-lag fix on `xone-rs-net2040-archive-b`, binary swapped through its loop with the flags unchanged,
+04:32:07-04:47:07 UTC. The live node, still on the Apothem-follow merge, was sampled in the same window:
 
 | lag (blocks) | 0 | 1 | 2 | 3-5 | >5 | max |
 | --- | --- | --- | --- | --- | --- | --- |
-| archive node B, `8a8fa1a` (449) | 428 (95.3%) | 16 (3.6%) | 5 (1.1%) | 0 | 0 | 2 |
-| live, `46e8769` (444) | 427 (96.2%) | 7 (1.6%) | 9 (2.0%) | 1 (0.2%) | 0 | 3 |
+| archive node B, the follow-lag fix (449) | 428 (95.3%) | 16 (3.6%) | 5 (1.1%) | 0 | 0 | 2 |
+| live, the Apothem-follow merge (444) | 427 (96.2%) | 7 (1.6%) | 9 (2.0%) | 1 (0.2%) | 0 | 3 |
 
 On archive node B, 98.9% of samples were at 0-1 blocks and none above 2. Head-timestamp lag was p50 1.7 s and
 p95 4.1 s; the maximum, 18.3 s, was the same on both nodes, a slow round of the chain itself. Of the
@@ -261,9 +261,9 @@ maximum 2.28 s. On the board, archive node B sent 36 reports: 35 at 0-1 blocks, 
 sent 20, all at 0-1. `geth-net2040-00ce` sent 17: 16 at 0-1, maximum 1.5.
 
 The old build followed as well in this window, so the comparison shows the failure is episodic. With
-`46e8769`, the 60 s set-asides take all pollable peers in turn, and lag then builds whenever the next
+the Apothem-follow merge, the 60 s set-asides take all pollable peers in turn, and lag then builds whenever the next
 block's sealer is not a direct peer. Both "before" windows show it: 31-32% at lag 0 and a maximum of
-23. With `8a8fa1a`, the same answers set a peer aside for 4 s. Polling never stops: there were 723 such
+23. With the follow-lag fix, the same answers set a peer aside for 4 s. Polling never stops: there were 723 such
 set-asides in the window and no lag above 2.
 
 Restart at the head: SIGTERM at 04:50:53.6 UTC. The node stopped and wrote its checkpoint at once,
@@ -271,14 +271,14 @@ the loop started it 5 s later, and it was following from 770,548 at 04:50:59.0. 
 6.3 s after the SIGTERM, was 770,550, equal to the archive. The next 1 s samples were at lag 0, with
 one at 1.
 
-Still open: `eth_syncing` on `8a8fa1a` stays an object. The caught-up proof needs the polled peer to
-advertise our head, and GP5 peers' stale announcements rarely do. `6ea75ea` accepts an advertised head
+Still open: `eth_syncing` on the follow-lag fix stays an object. The caught-up proof needs the polled peer to
+advertise our head, and GP5 peers' stale announcements rarely do. the synced-guard producer branch accepts an advertised head
 that we already hold; keep that when the branches meet.
 
-## Serving old bodies and receipts (XB-36)
+## Serving old bodies and receipts
 
-The xOneTS follower (TB-09) imported net2040 from genesis and set the local Rust follower (build
-`1676b87`) and the fleet node `462cba59` (build `24e39236`) aside for 60 s each: both timed out on
+The xOneTS follower imported net2040 from genesis and set the local Rust follower (build
+the head-from-history-tip fix) and the fleet node `462cba59` (build the snap-in-node branch build) aside for 60 s each: both timed out on
 `GetBlockBodies` for blocks 897 to 1024, the first dense blocks (448,860 transactions in the 128 blocks; the
 issue reports up to 20,000 in one).
 
@@ -313,7 +313,7 @@ issue reports up to 20,000 in one).
 * `crates/xone-node/tests/follow.rs` `old_bodies_are_served_within_the_deadline_without_the_import_lock`: a
   fake peer feeds 400 blocks; our node is asked for the bodies and receipts of blocks 1 to 128 (below the
   memory window) while it imports, then while a writer holds the import lock and the store for 4 s, then for
-  128 hashes it does not hold and for a known-unknown-known list. On `3268a8e` the second answer took 4.02 s
+  128 hashes it does not hold and for a known-unknown-known list. On the node-type validation merge the second answer took 4.02 s
   (the lock) and the test fails; now it takes 11 ms (bodies) and 9 ms (receipts) with the lock held, 28 ms and
   21 ms while importing (Apothem vector blocks, small).
 * `services::chain::tests::a_peer_that_does_not_hold_the_range_answers_an_empty_list`: empty list, stop at
@@ -325,7 +325,7 @@ Throwaway client: `follow.rs` `live_old_bodies` (`--ignored`), a fresh identity 
 node id from the Pong of a discv4 Ping, dials, asks for the headers 897..1024 and then bodies and receipts of the
 128 blocks, each request naming the hashes still missing. 2026-11-12, host load average 30 to 37 on 20 cores.
 
-Before: the live node (`xone-rs-net2040-follow`, 127.0.0.1:30303, build `1676b87`, not stopped or touched, read
+Before: the live node (`xone-rs-net2040-follow`, 127.0.0.1:30303, build the head-from-history-tip fix, not stopped or touched, read
 through p2p only). Headers 62 ms; the first `GetBlockBodies` for the 128 blocks got **no answer in 120 s**
 (run 1) and none in 25 s (run 2).
 
@@ -345,7 +345,7 @@ release client), kept to show that even so no answer reached the deadline. Heade
 scratch node took 91 ms, against 4.8 s before the `Server` task.
 
 A 128-hash request is answered with the first blocks up to 2 MiB (here 8 to 16 blocks for bodies), so a client
-asks again for the rest, as it does geth. The live node itself has not been updated: it runs `1676b87` until
+asks again for the rest, as it does geth. The live node itself has not been updated: it runs the head-from-history-tip fix until
 the owner replaces it.
 
 ## What is not covered

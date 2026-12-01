@@ -1,4 +1,4 @@
-//! OTLP/HTTP trace export (#179).
+//! OTLP/HTTP trace export.
 //!
 //! Closed tracing spans are queued (bounded, never blocking the recorded thread) and posted as
 //! OTLP JSON to `--tracing.otlp`. A full queue increments `xone_otlp_spans_dropped_total` and

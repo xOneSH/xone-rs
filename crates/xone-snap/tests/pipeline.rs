@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! GAP-1207, GAP-1213: storage, bytecode and heal requests overlap (several in flight, answers out of
+//! storage, bytecode and heal requests overlap (several in flight, answers out of
 //! order), a peer timing out costs only that request, and every proof is checked as before.
 
 use alloy_primitives::{keccak256, Bytes, B256, U256};
@@ -163,7 +163,7 @@ fn overlapping_requests_download_the_exact_state() {
     assert!(p.canceled >= 2, "each phase leaves nothing queued");
 }
 
-/// #2848: with requests in flight, bytecodes are fetched beside the storage (geth fetches both at
+/// with requests in flight, bytecodes are fetched beside the storage (geth fetches both at
 /// once), not only after the last storage answer; every code is still fetched once and checked.
 #[test]
 fn codes_are_fetched_beside_the_storage() {
@@ -195,7 +195,7 @@ fn depth_one_is_the_sequential_run() {
     );
 }
 
-/// GAP-1213: a request that times out is asked again; what the others delivered stays, and the
+/// a request that times out is asked again; what the others delivered stays, and the
 /// run still ends at the exact root.
 #[test]
 fn a_timeout_costs_one_request_and_keeps_the_progress() {

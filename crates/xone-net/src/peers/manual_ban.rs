@@ -1,4 +1,4 @@
-//! Operator peer bans (#867, first part): a bounded set of node identities that an operator banned
+//! Operator peer bans (first part): a bounded set of node identities that an operator banned
 //! by hand. It is separate from the automatic reputation bans in [`super::score`]: unbanning here
 //! removes only the manual entry and never touches a score, and a score ban never appears here.
 //!

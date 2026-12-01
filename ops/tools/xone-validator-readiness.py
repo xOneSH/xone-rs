@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only validator readiness report (#626). It reads; it never signs, mines, sends a transaction or opens a key.
+"""Read-only validator readiness report. It reads; it never signs, mines, sends a transaction or opens a key.
 
   xone-validator-readiness.py [--rpc http://127.0.0.1:8545] [--datadir DIR] [--address 0x...]
 

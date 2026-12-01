@@ -1,4 +1,4 @@
-"""ops/bench/measure-head-lag.sh can report a leading peer (#1224)."""
+"""ops/bench/measure-head-lag.sh can report a leading peer."""
 import importlib.util
 import itertools
 import json

@@ -1,8 +1,8 @@
-//! State layer of xOne (XB-07): the XDC account leaf, the keccak Merkle-Patricia commitment, flat
+//! State layer of xOne: the XDC account leaf, the keccak Merkle-Patricia commitment, flat
 //! account and storage tables, per-block changesets for unwind, and a provider that opens the
 //! post-state of any retained block (or of a side-branch block, on its own parent) without replay.
 //!
-//! The XDC system-contract readers (0x88, 0x89, 0x90) are in [`system_contracts`] (XB-08).
+//! The XDC system-contract readers (0x88, 0x89, 0x90) are in [`system_contracts`].
 //!
 //! Everything here is memory only. The MDBX binding implements [`flat::FlatWrite`] later.
 #![forbid(unsafe_code)]

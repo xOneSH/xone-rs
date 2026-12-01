@@ -1,4 +1,4 @@
-"""ops/bench/el_compare.py (#1498): the pure parts (histogram quantiles, summary, projection, report)."""
+"""ops/bench/el_compare.py: the pure parts (histogram quantiles, summary, projection, report)."""
 import importlib.util
 import unittest
 from pathlib import Path

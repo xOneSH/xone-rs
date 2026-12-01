@@ -1,6 +1,6 @@
 {
  "name": "bls12-g1add-call",
- "coupling": "CALL BLS12_G1ADD (0x0b) with infinity+infinity; slot 0 stores RETURNDATASIZE 0x80; precompile gas 375 (issue 120)",
+ "coupling": "CALL BLS12_G1ADD (0x0b) with infinity+infinity; slot 0 stores RETURNDATASIZE 0x80; precompile gas 375",
  "network": "net2040",
  "block": {
   "number": 18000,

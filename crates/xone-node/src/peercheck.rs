@@ -1,4 +1,4 @@
-//! `xone p2p check` (#660): why a node finds no useful peers. Probes only the peers it is given
+//! `xone p2p check`: why a node finds no useful peers. Probes only the peers it is given
 //! (explicit enodes, a network's built-in seeds, a datadir's static/trusted files), one at a
 //! time with a deadline each, and reports the step that failed: the enode itself, name
 //! resolution, the TCP port, the RLPx handshake, or protocol compatibility. Nothing is scanned,
@@ -34,7 +34,7 @@ pub enum Outcome {
     Handshake(SocketAddr, String),
     /// Handshake done, but the peer speaks no eth version this node does.
     Incompatible(SocketAddr, String),
-    /// A usable peer: its client name, the shared eth version and the caps it offers (#2779: a
+    /// A usable peer: its client name, the shared eth version and the caps it offers (a
     /// snap sync needs a peer that offers snap/1).
     Ok(SocketAddr, String, u64, String),
 }
@@ -63,7 +63,7 @@ impl Outcome {
 }
 
 /// `s` with each control character escaped: the remote peer chooses its client name and
-/// capability names, and they go to the operator's terminal (GAP-1327).
+/// capability names, and they go to the operator's terminal.
 fn printable(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
@@ -177,7 +177,7 @@ async fn next_event(
         .ok_or_else(|| format!("{addr}: the session closed"))
 }
 
-/// #2690: what `xone p2p header` and `xone p2p body` got from one peer.
+/// what `xone p2p header` and `xone p2p body` got from one peer.
 #[derive(Debug)]
 pub struct Fetched {
     pub addr: SocketAddr,
@@ -188,7 +188,7 @@ pub struct Fetched {
     pub millis: u128,
 }
 
-/// #2690 `xone p2p header|body`: dials the peer at `url` with a throwaway key, completes the eth
+/// `xone p2p header|body`: dials the peer at `url` with a throwaway key, completes the eth
 /// Status of the chain `spec`/`genesis`, asks for the header at `origin` (and, with `body`, the
 /// body of that header's hash), and returns what the peer sent. Each step has `deadline`.
 pub fn fetch(
@@ -330,7 +330,7 @@ pub fn fetch(
 mod tests {
     use super::*;
 
-    /// GAP-1327: control characters in remote text are escaped, other text is kept.
+    /// control characters in remote text are escaped, other text is kept.
     #[test]
     fn audit_gap1327_remote_text_is_printable() {
         assert_eq!(printable("Geth/v1.0\u{1b}[2J"), "Geth/v1.0\\u{1b}[2J");
@@ -407,7 +407,7 @@ mod tests {
         });
     }
 
-    /// #2690: a bad enode and a closed port fail fast with the step that failed.
+    /// a bad enode and a closed port fail fast with the step that failed.
     #[test]
     fn fetch_names_the_step_that_failed() {
         let spec = xone_chainspec::Network::Apothem.spec();

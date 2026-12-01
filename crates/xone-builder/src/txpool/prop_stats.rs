@@ -1,4 +1,4 @@
-//! Per-transaction propagation statistics (#1181).
+//! Per-transaction propagation statistics.
 //!
 //! First-seen and last-propagated times, full vs announced counts, retries, and a bounded
 //! per-peer summary. Peer identifiers are the numeric [`super::propagate::PeerId`] values, not

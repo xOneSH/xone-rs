@@ -1,9 +1,9 @@
-"""Before and after measurement of a running xone node (#259, #200). Called by measure-node.sh.
+"""Before and after measurement of a running xone node. Called by measure-node.sh.
 
     measure-node.sh DATADIR RPC_URL MINUTES [--pid PID] [--log FILE] [--out DIR] [--samples N] [--with-host]
 
 Records at the start and at the end of the window: RPC latency percentiles for a fixed read set
-(failed calls are counted with their error reason and kept out of the percentiles, #1222),
+(failed calls are counted with their error reason and kept out of the percentiles),
 I/O counters and memory of the process, and the size of the datadir; and over the window the block
 import time from the node's `Slow block` lines (start the node with `--debug.logslowblock 0` so every
 block is logged). Writes `measure-<unix time>.json` and `.md` in --out. It only reads: it sends read

@@ -1,4 +1,4 @@
-# Research: opt-in sender and deployer allowlists for private XDC networks and subnets (#2607)
+# Research: opt-in sender and deployer allowlists for private XDC networks and subnets
 
 Status: **design for review.** The scope is private networks and subnets only. XDC mainnet
 (chain 50) and Apothem (chain 51) never get this; turning it on there would be a hard fork.

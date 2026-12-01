@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #1494 local devnet: PRINTS the commands, runs nothing. Each needs the owner's grant. Env: ROOT RUN XONE_BIN.
+# Local devnet (CL-grade payload builder): PRINTS the commands, runs nothing. Each needs the owner's grant. Env: ROOT RUN XONE_BIN.
 set -euo pipefail
 ROOT=${ROOT:-$HOME/xone-devnet-1494}
 RUN=${RUN:-$ROOT/run}

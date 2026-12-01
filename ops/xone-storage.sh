@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-storage.sh (#680): check where a datadir would live, and make the node refuse to start
+# xone-storage.sh: check where a datadir would live, and make the node refuse to start
 # when its disk is not mounted (so it never fills the root disk instead).
 #
 #   ops/xone-storage.sh plan  DIR                       # read-only report + mount instructions
@@ -51,7 +51,7 @@ case "$cmd" in
     [ -d "$d" ] || die "no directory $d (mount the disk and create it first)"
     info "$d"; [ "$mnt" != / ] || die "$d is on the root filesystem; nothing to guard" 1
     out="${SYSTEMD_DIR:-/etc/systemd/system}/xone@$inst.service.d/10-storage.conf"
-    body="# xone-storage.sh (#680): do not start xone@$inst unless $mnt is mounted
+    body="# xone-storage.sh: do not start xone@$inst unless $mnt is mounted
 [Unit]
 RequiresMountsFor=$d
 [Service]

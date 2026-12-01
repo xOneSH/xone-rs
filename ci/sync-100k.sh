@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync the first 100,000 Ethereum mainnet blocks and check block 100,000's hash (#2671).
+# Sync the first 100,000 Ethereum mainnet blocks and check block 100,000's hash.
 # Usage: ci/sync-100k.sh <xone-binary> [live|era1] [datadir]
 #   live: full sync from mainnet peers to --synctarget (block 100,000), --exitwhensynced.
 #   era1: download-era of the eras that hold 0..100,000 (checked against the mirror checksums) and

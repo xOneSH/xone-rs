@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reads GitHub's protection flag for main (#593). Exit 1 until it is on.
+# Reads GitHub's protection flag for main. Exit 1 until it is on.
 set -euo pipefail
 repo="${1:-xOneSH/xone-rs}"
 branch="${2:-main}"

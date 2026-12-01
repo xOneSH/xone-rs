@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Per-directory and per-table size breakdown of a node datadir (#149).
+# Per-directory and per-table size breakdown of a node datadir.
 # Does not invent measurements. Pipe the output into the comparison doc.
 set -euo pipefail
 dir=${1:?usage: datadir-breakdown.sh <datadir>}

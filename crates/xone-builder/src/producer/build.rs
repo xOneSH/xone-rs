@@ -55,11 +55,11 @@ pub struct Params {
     pub base_fee: Option<u128>,
     /// `2 * maxMasternodesV2` (`miner/worker.go:123-128`).
     pub max_sign_txs: usize,
-    /// `--dev.order fifo` (#749): account heads in arrival order (`Cand::seen`, then address)
+    /// `--dev.order fifo`: account heads in arrival order (`Cand::seen`, then address)
     /// instead of by tip. Nonce order within an account and every admission check are unchanged.
     /// `false` on every public network.
     pub fifo: bool,
-    /// #2309 `--txpool.priority-senders`: their transactions go after the special ones and before
+    /// `--txpool.priority-senders`: their transactions go after the special ones and before
     /// all others; the base fee check and nonce order stay. Empty: geth order.
     pub priority: BTreeSet<Address>,
 }
@@ -112,7 +112,7 @@ impl PartialOrd for Head {
     }
 }
 
-/// Heads of the accounts' queues in a binary heap (#297): the best is read in O(1), and `pop` and
+/// Heads of the accounts' queues in a binary heap: the best is read in O(1), and `pop` and
 /// `shift` cost O(log n) instead of a scan of every sender.
 struct Heap {
     rest: BTreeMap<Address, VecDeque<Cand>>,
@@ -224,7 +224,7 @@ struct Fill<'a, F> {
     skipped: Skipped,
 }
 
-/// #2608: the pool transactions a selection passed over, by reason.
+/// the pool transactions a selection passed over, by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Skipped {
     /// Their gas limit no longer fit in the block.
@@ -308,7 +308,7 @@ pub fn select<F: FnMut(&PoolTx) -> Commit>(
     select_counted(pending, p, commit).0
 }
 
-/// [`select`], and what it passed over and why (#2608).
+/// [`select`], and what it passed over and why.
 pub fn select_counted<F: FnMut(&PoolTx) -> Commit>(
     pending: BTreeMap<Address, Vec<Cand>>,
     p: &Params,

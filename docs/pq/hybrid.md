@@ -1,4 +1,4 @@
-# Hybrid signatures: interface and size impact (#1956, #1957, #1961)
+# Hybrid signatures: interface and size impact
 
 Groundwork only. Nothing here is active, and no consensus, wire or storage byte changes on XDC, Apothem or Ethereum.
 
@@ -6,7 +6,7 @@ Groundwork only. Nothing here is active, and no consensus, wire or storage byte 
 
 `xone_primitives::verify_hybrid` (in `crates/xone-primitives/src/crypto_hybrid.rs`) checks a `HybridSignature` (a classical secp256k1 signature and a PQ signature over the same digest) against a `HybridKey` (today's 20-byte address and the registered PQ public key).
 
-- **Not active.** The caller passes the activation rule. The only rule in the crate is `never_active`, so every reserved id is refused with `CryptoError::Reserved` until the hard fork of #1961 defines one. `AlgorithmId::from_id` still refuses every reserved id.
+- **Not active.** The caller passes the activation rule. The only rule in the crate is `never_active`, so every reserved id is refused with `CryptoError::Reserved` until the hard fork of the PQ fork activation plan defines one. `AlgorithmId::from_id` still refuses every reserved id.
 - **AND rule.** Both parts must verify, so a hybrid signature is never weaker than ECDSA alone.
 - **Domain binding.** The PQ part gets the `Domain` tag as its context string (FIPS 204 `ctx`).
 - **No implementation.** No PQ code ships: a `PqVerifier` is supplied by the caller (a lab build now, a reviewed crate later).
@@ -37,4 +37,4 @@ These figures are pinned by `crates/xone-primitives/tests/pq_hybrid.rs::size_imp
 | 108-voter round (one vote each) | 7,020 B | 365,580 B | 507,924 B | 856,656 B |
 | 21-signature parent QC per header | 1,365 B | 71,085 B | 98,763 B | 166,572 B |
 
-At one header per 2 s, a 21-signature hybrid ML-DSA-65 QC adds about 3.07 GB a day of header growth. ECDSA today adds 59 MB. See the non-hybrid tables in [bandwidth-model.md](bandwidth-model.md), whose model this follows. Aggregation and a QC carried outside the header are the open design questions of #1957 and #1958. CPU per verify is in [lab-results-2026-11-11.md](lab-results-2026-11-11.md).
+At one header per 2 s, a 21-signature hybrid ML-DSA-65 QC adds about 3.07 GB a day of header growth. ECDSA today adds 59 MB. See the non-hybrid tables in [bandwidth-model.md](bandwidth-model.md), whose model this follows. Aggregation and a QC carried outside the header are the open design questions of the PQ hybrid handshake issue and the PQ masternode signatures issue. CPU per verify is in [lab-results-2026-11-11.md](lab-results-2026-11-11.md).

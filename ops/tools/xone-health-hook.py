@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in health transition webhook (#725), run beside the node; it never touches block import.
+"""Opt-in health transition webhook, run beside the node; it never touches block import.
 
   xone-health-hook.py --instance NAME --url https://host/path [--secret-file F] [--rpc http://127.0.0.1:8545]
                       [--interval 15] [--debounce 3]

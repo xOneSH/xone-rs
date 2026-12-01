@@ -1,4 +1,4 @@
-# Profile-guided release build (#537)
+# Profile-guided release build
 
 `ci/pgo-build.sh` produces an instrumented or PGO-optimized `xone` and writes `dist/pgo/provenance.txt` (commit, rustc version, profile path, workload name). It does not record a speedup figure.
 

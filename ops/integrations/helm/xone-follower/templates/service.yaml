@@ -26,7 +26,7 @@ spec:
       targetPort: metrics
 {{- if ne (.Values.chain | default "") "" }}
 ---
-# Engine API (#2638): ClusterIP only, for the consensus client in the cluster; JWT-guarded.
+# Engine API: ClusterIP only, for the consensus client in the cluster; JWT-guarded.
 apiVersion: v1
 kind: Service
 metadata:

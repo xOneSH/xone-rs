@@ -1,9 +1,9 @@
 # ADR-009: XDCx DEX and lending scope (empty-transaction routing only, as geth-XDC)
 
-* Status: **Proposed -> Accepted (proposal).** The text below is the proposal the owner signs. It stays Proposed until the record in "Owner acceptance record" is signed. Nobody but the owner changes this line. Issue #23 (XB-03).
+* Status: **Proposed -> Accepted (proposal).** The text below is the proposal the owner signs. It stays Proposed until the record in "Owner acceptance record" is signed. Nobody but the owner changes this line. Issue: XDCx scope.
 * Date: 2026-11-14
-* Pins: xOne `origin/main` `a99fcf7290fc9a78be30a700badb7504a931be2a`; geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Every geth line below was read from a tarball of that SHA on 2026-11-14.
-* Related: ADR-008 working scope `spec/rpc/scope-adr-008.md` (no XDCx namespaces); `spec/evm/special-transactions.md` (the routing rule); issue #10 (XA-05 sequential replay).
+* Pins: xOne `main` of 2026-11-14; geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Every geth line below was read from a tarball of that SHA on 2026-11-14.
+* Related: ADR-008 working scope `spec/rpc/scope-adr-008.md` (no XDCx namespaces); `spec/evm/special-transactions.md` (the routing rule); the sequential replay conformance issue.
 
 ## Decision
 
@@ -33,7 +33,7 @@ All `file:line` at geth-XDC `6fc8e8c2`.
 * The `XDCx/` directory has one file, `XDCx/XDCx.go`, 28 lines. Its header says "Decentralized Exchange Stub for geth 1.17 compatibility"; `ProcessOrder` returns `nil` and `GetOrderBook` returns `nil`.
 * No call of `XDCx.New`, `XDCxlending.New` or `xdcx.New` exists under `eth/`, `node/`, `cmd/`, `core/` or `miner/` at the pin.
 * geth-XDC is the oracle the other clients matched on Apothem and mainnet (tracker go-ethereum#1950, reported, not re-run here).
-* The erigon cross-check of the CertiK report marked XDC-01 and XDC-02 (XDCx order and lending, trading-state halt) not applicable because the subsystem was never ported (XDCIndia/xOneGo#407, reported, not re-run here).
+* The erigon cross-check of the CertiK report marked XDC-01 and XDC-02 (XDCx order and lending, trading-state halt) not applicable because the subsystem was never ported (reported in the xOneGo tracker, not re-run here).
 
 **Windows per network (from `crates/xone-chainspec/generated/forks.json`, keys `effective.tipXDCX` and `effective.tipXDCXReceiverDisable`).** The window is `[tipXDCX, tipXDCXReceiverDisable)`.
 
@@ -58,8 +58,8 @@ All `file:line` at geth-XDC `6fc8e8c2`.
 
 ## Not verified, and gaps against the issue's acceptance list
 
-* **Inference (not verified).** Canonical XDPoSChain history before `TIPXDCXReceiver` may contain XDCx transactions whose effect on the main state root is nil. The sequential replay of issue #10 (XA-05) confirms or refutes it.
-* **Vectors per address.** The 8 archive vectors all target `0x92`. There is no vector for `0x91`, `0x93` or `0x94`, and none for the block just before `TIPXDCX` or at `TIPXDCXReceiverDisable` (the window edges are tested by the table test above, not by oracle receipts). Issue #23 asks for one vector per address before and after `TIPXDCXReceiver` (receipt, gas, state root).
+* **Inference (not verified).** Canonical XDPoSChain history before `TIPXDCXReceiver` may contain XDCx transactions whose effect on the main state root is nil. The sequential replay of the sequential replay conformance issue confirms or refutes it.
+* **Vectors per address.** The 8 archive vectors all target `0x92`. There is no vector for `0x91`, `0x93` or `0x94`, and none for the block just before `TIPXDCX` or at `TIPXDCXReceiverDisable` (the window edges are tested by the table test above, not by oracle receipts). The XDCx scope issue asks for one vector per address before and after `TIPXDCXReceiver` (receipt, gas, state root).
 * **Amsterdam.** `crates/xone-executor/src/lib.rs:349` refuses an XDCx empty transaction in an Amsterdam block (`Unsupported`). geth routes it the same way at any height; the refusal is xOne-only and has no evidence for or against it. No built-in network has an XDCx window and an Amsterdam block at the same height (net2040: window ends 11,700, Amsterdam 21,600).
 * **Spec page.** `spec/evm/special-transactions.md` already holds the routing rule. The window values are not copied into `spec/` (README rule: pages do not carry table values); they are in `generated/forks.json` and in the table above.
 * **Mainnet.** No mainnet archive was available, so the mainnet window is the exported constant, not an observed receipt.
@@ -69,7 +69,7 @@ All `file:line` at geth-XDC `6fc8e8c2`.
 Re-open this ADR, with a written choice to the owner, if any of these holds:
 
 1. Any network enables XDCx state (a client that runs the engine on that network, or a chain spec whose `TIPXDCXReceiverDisable` is unset while the engine is expected).
-2. The sequential replay (#10) shows a mismatch at a transaction to `0x91` to `0x94`.
+2. The sequential replay shows a mismatch at a transaction to `0x91` to `0x94`.
 3. geth-XDC starts calling `XDCx.New` or `XDCxlending.New`, or `XDCx/` grows beyond the stub, when the pin moves.
 4. The owner requires XDCx RPC methods or an order book (this would add a multi-month track and a new state trie).
 

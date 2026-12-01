@@ -1,4 +1,4 @@
-//! #2623: era1 / EraE files as a block source of the Engine API backfill (`--era.path`,
+//! era1 / EraE files as a block source of the Engine API backfill (`--era.path`,
 //! `--era.url`).
 //!
 //! The backfill asks for the bodies of walked headers. For a block in an epoch file of the
@@ -56,8 +56,7 @@ pub fn checksum_for(sums: &str, all: &[String], name: &str) -> Option<Checksum> 
     lines.get(i).and_then(|l| parse(l))
 }
 
-/// The largest index page or checksum file read from a mirror; both are read whole into memory
-/// (GAP-1328).
+/// The largest index page or checksum file read from a mirror; both are read whole into memory.
 const MAX_LISTING: u64 = fetch::Kind::Listing.default_max();
 
 /// Names an index page links that `is_file` accepts, sorted, and the mirror's checksums file
@@ -240,7 +239,7 @@ impl EraSource {
                     .ok_or_else(|| format!("{name}: no checksum in the mirror's list"))?;
                 fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
                 let dest = cache.join(name);
-                // GAP-1332: the file is read whole into memory, so the era maximum applies
+                // the file is read whole into memory, so the era maximum applies
                 // even when the mirror declares a length
                 let got = fetch::download_max(
                     &format!("{base}{name}"),

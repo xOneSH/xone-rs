@@ -1,4 +1,4 @@
-# Keystore-v3 intake under hostile input (issue #61)
+# Keystore-v3 intake under hostile input
 
 The happy path and the format are in `keystore-v3.md`. This page is the failure contract of
 `xone_signer::local_keystore::{load, decrypt}` for a file that is not trusted.
@@ -34,7 +34,7 @@ Residual copies: a 32-byte key moved on the stack can leave a stale copy that ze
   IV 0/15/17 bytes, ciphertext 0/31/33, MAC 31/33, scalar 0, n, n+1 and 2^256-1, wrong and
   non-hex address, all KDF number forms.
 - `crates/xone-signer/tests/keys.rs` `hostile_keystores_are_refused_before_any_derivation` (the
-  first slice, PR #111).
+  first slice).
 - Fuzz: `fuzz/fuzz_targets/keystore_decrypt.rs` drives `decrypt` with any bytes and any password.
 
   ```

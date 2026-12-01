@@ -1,4 +1,4 @@
-# Signed client security advisories (#535)
+# Signed client security advisories
 
 `ops/xone-advisory-check.sh <binary> <advisories-dir>` refuses an installed `xone` whose version is listed in a signed advisory.
 

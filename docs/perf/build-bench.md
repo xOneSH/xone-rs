@@ -1,4 +1,4 @@
-# Block-building benchmark (`xone bench build`, #2590)
+# Block-building benchmark (`xone bench build`)
 
 `xone bench build` times what a producer (and `engine_getPayload`) does for one block, on the
 head of a datadir, with nothing committed:

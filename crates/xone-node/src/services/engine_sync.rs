@@ -1,4 +1,4 @@
-//! CL-driven Engine API backfill (refs #1464).
+//! CL-driven Engine API backfill.
 //!
 //! When a consensus client calls `forkchoiceUpdated` / `newPayload` with a hash this node
 //! does not have, the Engine API records that hash with [`Core::engine_request_backfill`] and
@@ -8,7 +8,7 @@
 //! it). Snap sync is not used here.
 //!
 //! The fetched headers go to an append-only journal in the datadir ([`super::engine_journal`],
-//! part of #1495): after a restart the walk resumes from it instead of from the CL head alone.
+//! part of persisting and bounding the backfill): after a restart the walk resumes from it instead of from the CL head alone.
 //! A walk from an empty datadir to a head more than [`FAR_HEAD`] blocks away says once that
 //! `--syncmode snap --snap.beacon` reaches it faster ([`far_head_advice`]). A node started in
 //! full mode with `--snap.beacon` on an empty datadir already switches to snap at start when the
@@ -51,13 +51,13 @@ const HEADER_BATCH: u64 = 192;
 /// Hoodi test backfill to ~18 blocks/s.
 const BODY_BATCH: usize = 128;
 const EXECUTE_BATCH: usize = 64;
-/// #2987: a job with no executed block and no new header this long logs a warning.
+/// a job with no executed block and no new header this long logs a warning.
 const NO_PROGRESS: Duration = Duration::from_secs(60);
 /// Blocks between an empty datadir and the CL head above which the walk advises snap sync:
 /// about two weeks of 12 s slots. At the ~270 headers/s of the Hoodi walk, that is ~6 min of
 /// headers before any execution; mainnet (~24M blocks) is ~25 h.
 pub(crate) const FAR_HEAD: u64 = 100_000;
-/// #1495 / #2398: the most walked headers the in-RAM index holds (about 100 B each: hash, parent,
+/// the most walked headers the in-RAM index holds (about 100 B each: hash, parent,
 /// journal offset), so a walk costs at most ~400 MB. Past it the walk evicts journaled links and
 /// resolves them from the sidecar; it does not stop. Hoodi is already longer than this bound.
 pub(crate) const MAX_WALK: usize = 4_000_000;
@@ -71,7 +71,7 @@ pub struct EngineSyncService {
     era: Option<EraOrigin>,
 }
 
-/// #2623: where the backfill reads era1 / EraE files from (`--era.path` / `--era.url`).
+/// where the backfill reads era1 / EraE files from (`--era.path` / `--era.url`).
 #[derive(Debug, Clone)]
 pub enum EraOrigin {
     Path(std::path::PathBuf),
@@ -116,7 +116,7 @@ impl EngineSyncService {
         }
     }
 
-    /// #2623: read blocks from era1 / EraE files of a directory or mirror before peers.
+    /// read blocks from era1 / EraE files of a directory or mirror before peers.
     #[must_use]
     pub fn with_era(mut self, era: Option<EraOrigin>) -> Self {
         self.era = era;
@@ -272,7 +272,7 @@ struct Job {
     /// journal sidecar holds the rest.
     headers: HashMap<B256, Cached>,
     bodies: HashMap<B256, Body>,
-    /// #1594: the peer each body in `bodies` came from, so a body that fails to import benches
+    /// the peer each body in `bodies` came from, so a body that fails to import benches
     /// the peer that served it and the next fetch of it goes to another peer.
     body_from: HashMap<B256, PeerId>,
     /// The fetched body whose block was refused at the last execute, until its sender is rated.
@@ -285,7 +285,7 @@ struct Job {
     executed: u64,
     /// The far-head advice was checked (once per process, on the first batch from the target).
     advised: bool,
-    /// #2987: the last executed block or cached header, and the last no-progress warning.
+    /// the last executed block or cached header, and the last no-progress warning.
     progress: Instant,
     warned: Instant,
 }
@@ -296,7 +296,7 @@ pub(crate) fn far_head_advice(local: u64, target: u64) -> Option<String> {
     let gap = target.saturating_sub(local);
     (local == 0 && gap > FAR_HEAD).then(|| {
         format!(
-            "engine-sync: the CL head {target} is {gap} blocks above an empty datadir; the header walk and full execution from genesis take long here (#1495). Stop the node, and start it on the empty datadir with --syncmode snap --snap.beacon <beacon API URL> to begin at the finalized block"
+            "engine-sync: the CL head {target} is {gap} blocks above an empty datadir; the header walk and full execution from genesis take long here. Stop the node, and start it on the empty datadir with --syncmode snap --snap.beacon <beacon API URL> to begin at the finalized block"
         )
     })
 }
@@ -619,7 +619,7 @@ fn prepare_step(
     // The walk is complete once the cursor reached a stored block. The run to execute is then
     // computed once per target ([`ensure_path`]), not on every step.
     let connected = j.tip.is_none() && core.engine_has_block(j.cursor);
-    // Path building and execution run off this runtime (#2397).
+    // Path building and execution run off this runtime.
     // While a newer head's walk is still linking down (`tip`), the run computed for the
     // previous target stays valid: keep executing it instead of idling for the walk.
     if connected || j.path.is_some() {
@@ -633,7 +633,7 @@ fn prepare_step(
             Ok(_) => {}
             Err(e) => return StepPlan::Done(Step::Err(e)),
         }
-        // #2987: a newer head came while the walk of the previous one was still linking down,
+        // a newer head came while the walk of the previous one was still linking down,
         // and replaced it: the cached links above the stored head have a hole. Walk it again
         // from the first header that is missing, instead of returning with no work forever.
         if connected && j.path.is_none() {
@@ -663,7 +663,7 @@ fn prepare_step(
                 Err(e) => StepPlan::Done(Step::Err(e)),
             };
         }
-        // #2623: the blocks an era file holds are read from it, not asked of peers
+        // the blocks an era file holds are read from it, not asked of peers
         if let Some(era) = era {
             let wanted: Vec<(u64, B256)> = missing
                 .iter()
@@ -857,7 +857,7 @@ async fn step(
             }
         }
         StepPlan::FetchHeaders(origin) => {
-            // #2448: a payload `newPayload` carried is the origin of its own walk. A peer that only
+            // a payload `newPayload` carried is the origin of its own walk. A peer that only
             // holds its ancestors answers an empty `BlockHeaders` for it.
             let (headers, peer) = if let Some((h, body)) = core.engine_unlinked(origin) {
                 if let Some(j) = job.as_mut() {
@@ -994,7 +994,7 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
         let Some(hash) = job.path.as_ref().and_then(|(_, p)| p.front().copied()) else {
             break;
         };
-        // GAP-1325: the run moves the canonical head (parent made canonical, block imported), as
+        // the run moves the canonical head (parent made canonical, block imported), as
         // `newPayload` and `forkchoiceUpdated` do, so it takes the same lock, one block at a time.
         // Without it a late backfill of an older head unwound the head a `forkchoiceUpdated` had
         // just chosen, and that call's payload build read a head that was no longer canonical:
@@ -1065,7 +1065,7 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
     Ok(n)
 }
 
-/// #1594: the block of a fetched body was refused. The body is already out of `bodies`, so it is
+/// the block of a fetched body was refused. The body is already out of `bodies`, so it is
 /// fetched again; the peer that sent it is benched like a failed request, so `pick` asks another
 /// peer instead of taking the same body from the same peer on every retry.
 fn bench_refused_sender(job: &mut Job, known: &mut HashMap<PeerId, Peer>) {
@@ -1353,7 +1353,7 @@ fn msg_id(msg: &Message) -> Option<u64> {
     }
 }
 
-/// Test hook (#2448): execute `run` (oldest first, bodies in hand) the way the walk does, with the
+/// Test hook: execute `run` (oldest first, bodies in hand) the way the walk does, with the
 /// refusal bookkeeping of [`execute_ready`].
 #[cfg(test)]
 pub(crate) fn execute_run_for_test(core: &Core, run: Vec<(Header, Body)>) -> Result<usize, String> {
@@ -1659,7 +1659,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #2448: the payload a `newPayload` carried is served to the walk from memory, because a
+    /// the payload a `newPayload` carried is served to the walk from memory, because a
     /// peer that holds only its ancestors has no header to give for it.
     #[test]
     fn an_unlinked_payload_is_kept_for_the_walk() {
@@ -1699,7 +1699,7 @@ mod tests {
             parent,
             &err(I::Body(xone_consensus::verify::BodyError::UnclesNotAllowed)),
         );
-        // #2982: a receipts root or bloom that execution disproves is the block's fault
+        // a receipts root or bloom that execution disproves is the block's fault
         let (r, b) = (B256::from([0x51; 32]), B256::from([0x52; 32]));
         core.engine_note_refused(
             r,

@@ -1,8 +1,8 @@
 name: bench
 
-# Import speed of a pull request against its merge base on real mainnet blocks (#2588):
+# Import speed of a pull request against its merge base on real mainnet blocks:
 # ci/bench-replay.sh, ABBA, fails above a 5 % slowdown. The same script runs locally.
-# xbench-nightly (#3027): xOneRS vs the clients.toml pins, results kept as a run artifact only.
+# xbench-nightly: xOneRS vs the clients.toml pins, results kept as a run artifact only.
 # The load guard of nightly.py is off here: a hosted runner is never a quiet, pinned host, so
 # these numbers are a smoke test, not the published series (ops/bench/xbench-nightly.timer).
 on:
@@ -40,7 +40,7 @@ jobs:
           cargo build --release --locked -p xone && cp target/release/xone "$RUNNER_TEMP/xone-base"
           git checkout -
       - run: WORK="$RUNNER_TEMP/bench" ci/bench-replay.sh "$RUNNER_TEMP/xone-base" "$RUNNER_TEMP/xone-head" 3
-      - name: RPC latency (#3026)
+      - name: RPC latency
         run: ci/bench-rpc.sh "$RUNNER_TEMP/xone-base" "$RUNNER_TEMP/xone-head" 3
 
   xbench-nightly:

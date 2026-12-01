@@ -1,4 +1,4 @@
-"""Start templates of xbench (#3028). Run: python3 -m unittest discover -s bench/xbench/tests."""
+"""Start templates of xbench. Run: python3 -m unittest discover -s bench/xbench/tests."""
 import os
 import sys
 import tempfile

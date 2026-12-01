@@ -1,4 +1,4 @@
-//! Issue #39: SIGTERM during sync, import and mining. 100 trials; the process exits within 5 s at the 99th
+//! SIGTERM during sync, import and mining. 100 trials; the process exits within 5 s at the 99th
 //! percentile (and at most 5 s in any trial), and the next start on the same datadir resumes.
 
 use std::{
@@ -131,7 +131,7 @@ fn sigterm_exits_within_5_s_in_100_trials_and_the_next_start_resumes() {
                     .stderr(Stdio::null())
                     .spawn()
                     .unwrap_or_else(|e| panic!("{e}"));
-                // not in the creation of the datadir: a stop there leaves a datadir the next start refuses (issue #772)
+                // not in the creation of the datadir: a stop there leaves a datadir the next start refuses
                 std::thread::sleep(Duration::from_millis(600) + delay / 5);
                 let t = Instant::now();
                 term(&child);

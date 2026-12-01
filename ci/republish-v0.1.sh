@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and qualify musl static v0.1.x assets (#894). Does not upload the release.
+# Build and qualify musl static v0.1.x assets. Does not upload the release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tag="${1:-v0.1.0}"

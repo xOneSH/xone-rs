@@ -1,4 +1,4 @@
-# Heavy blocks from real history (`xone bench big-block`, #2582)
+# Heavy blocks from real history (`xone bench big-block`)
 
 reth ships `reth-bb` for this. `xone bench big-block` merges the transactions of `--merge`
 consecutive stored blocks into one payload, and runs `--count` payloads one after another from

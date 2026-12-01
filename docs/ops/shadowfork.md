@@ -1,4 +1,4 @@
-# Shadow fork (`xone network shadowfork`, #2587)
+# Shadow fork (`xone network shadowfork`)
 
 This command makes a disposable private XDPoS network that starts from the head state of a stopped
 mainnet, Apothem or other datadir. It has a new chain id and local masternode keys, so fork rules,

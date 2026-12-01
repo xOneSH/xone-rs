@@ -4,7 +4,7 @@ Research date: **10 November 2026**. Added to the repository on 11 November 2026
 
 Prepared for Anil Chinchawale, Head of Protocol Engineering, XDC Network.
 
-This advisory review evaluates the [rebuild plan in issue #1](https://github.com/XDCIndia/xOne/issues/1). It proposes changes for review; it does not replace accepted ADRs or authorize production operations. The [skills PR #2](https://github.com/XDCIndia/xOne/pull/2) is separate work. Commands, vectors and Rust modules discussed below are proposed deliverables unless verified at the implementation pin.
+This advisory review evaluates the rebuild plan. It proposes changes for review; it does not replace accepted ADRs or authorize production operations. The rebuild skills change is separate work. Commands, vectors and Rust modules discussed below are proposed deliverables unless verified at the implementation pin.
 
 > **Recommendation:** Keep Rust as the preferred core language, with Go for the reference oracle. Make that choice conditional on wide-balance, revm and networking spikes. Move durability and signer-safety gates before any public producer test. Run post-quantum migration as a separate, coordinated protocol workstream.
 

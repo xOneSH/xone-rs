@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-join-bundle.sh (#667): hand a private network (from `xone network init`) to a new follower
+# xone-join-bundle.sh: hand a private network (from `xone network init`) to a new follower
 # without any private key.
 #
 #   ops/xone-join-bundle.sh export NETDIR BUNDLE [--host IP]   # public files + checksummed manifest

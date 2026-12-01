@@ -1,10 +1,10 @@
 //! The MDBX environment of ADR-005 (section 4) and the safety store of ADR-010 on its own
 //! environment. `libmdbx` holds the FFI `unsafe` for this (the audit row is in `docs/assurance/`).
 //! This module additionally reconstructs a `Table` from a cached DBI so point reads do not
-//! call `mdbx_dbi_open` on every access (#478). A DBI is valid for the life of the environment
+//! call `mdbx_dbi_open` on every access. A DBI is valid for the life of the environment
 //! and may be shared across transactions (libmdbx `open_table`).
 //!
-//! Open mode: `SyncMode::Durable`, WRITEMAP on (#2051; Reth's default): a commit updates the map in
+//! Open mode: `SyncMode::Durable`, WRITEMAP on (Reth's default): a commit updates the map in
 //! place, so the kernel writes a page dirtied by many commits once instead of MDBX writing it per
 //! commit (net 2040 blocks 1..20000: commit 86 s -> 65 s). A commit that returned is on the device, so the
 //! commit is the publication point of a generation. Tables are created once, at open; a table
@@ -51,7 +51,7 @@ pub enum T {
     Bytecodes,
     /// keccak(address) to account RLP: the canonical account state (what snap serves and heals from).
     HashedAccounts,
-    /// Canonical storage state (#523): MDBX DUP_SORT on `keccak(address)`, each duplicate
+    /// Canonical storage state: MDBX DUP_SORT on `keccak(address)`, each duplicate
     /// `keccak(slot) || value`. The `Tx` API still uses the logical key `keccak(address) || keccak(slot)`.
     HashedStorages,
     /// hash to the address (20 bytes) or slot (32 bytes) it came from. Optional: filled by execution
@@ -92,42 +92,46 @@ pub enum T {
     /// `--gcmode archive` only: `keccak(address) || keccak(slot) || block u64 BE` to the prior 32
     /// bytes, read as [`T::AccountHistory`] over `HashedStorages`.
     StorageHistory,
-    /// `--gcmode archive` after histidx publication (#818): sharded change-height lists that locate
+    /// `--gcmode archive` after histidx publication: sharded change-height lists that locate
     /// the prior value in [`T::AccountChangeSets`]. Key `keccak(address) || last block u64 BE`.
     AccountHistIdx,
     /// Storage twin of [`T::AccountHistIdx`]: `keccak(address) || keccak(slot) || last block u64 BE`.
     StorageHistIdx,
     /// block u64 BE to the total difficulty after that canonical block (big-endian, no leading
-    /// zeros), as geth's td rows (#274). Written with each block from the parent's row, so a datadir
+    /// zeros), as geth's td rows. Written with each block from the parent's row, so a datadir
     /// starts the index at genesis or where the node first knew its exact total difficulty.
     TotalDifficulty,
-    /// Address/topic-to-block log index (#333): `0 || address(20) || block u64 BE` or
+    /// Address/topic-to-block log index: `0 || address(20) || block u64 BE` or
     /// `1 || topic(32) || block u64 BE`. Coverage lives in `Meta` key `logindex`.
     LogIndex,
-    /// Receipts kept below the receipt floor for selected contracts (#515):
+    /// Receipts kept below the receipt floor for selected contracts:
     /// `block u64 BE || index u32 BE` to the receipt's `MarshalBinary` bytes.
     SelectiveReceipts,
-    /// Derived jumpdest analysis keyed by code hash (#863). Raw `Bytecodes` stay authoritative;
+    /// Derived jumpdest analysis keyed by code hash. Raw `Bytecodes` stay authoritative;
     /// a stale or damaged row is ignored and the code is analysed again.
     CodeAnalysis,
-    /// Optional per-transaction state diffs of a canonical block (#547). Key: block u64 BE.
+    /// Optional per-transaction state diffs of a canonical block. Key: block u64 BE.
     /// Value: versioned list of incremental `StateDiff`s, one per transaction. Absent when
     /// `--history.tx-state` is off. Dropped when the block is unwound.
     TxStateHist,
-    /// Raw consensus-RLP block access list (EIP-7928) of an executed Amsterdam block (#2080).
+    /// Raw consensus-RLP block access list (EIP-7928) of an executed Amsterdam block.
     /// Key: `block u64 BE || block hash`. Created empty by schema 3; dropped with the block on
     /// an unwind and with the state window on a prune.
     BlockAccessLists,
-    /// `--witness.keep` (#2614): the execution witnesses of the last heads, in the RPC form
+    /// `--witness.keep`: the execution witnesses of the last heads, in the RPC form
     /// (`WIT1 ||` the JSON of `debug_executionWitness`). Key: `block u64 BE || block hash`. Created
     /// empty on open, so an older datadir gets it on its first open with this build (no schema
     /// change; an older build ignores the table). A cache keyed by block hash: each write drops
     /// the rows above its height and those below its window; no unwind or prune touches it.
     Witnesses,
+    /// `--store-reward`: epoch-switch block u64 BE to `block hash || JSON` of the reward record
+    /// (geth `--store-reward` file; amounts as decimal strings). Written after the block's state is
+    /// final, dropped with the block on an unwind, kept by history pruning.
+    Rewards,
 }
 
 impl T {
-    pub const ALL: [T; 35] = [
+    pub const ALL: [T; 36] = [
         T::Meta,
         T::CanonicalHeaders,
         T::HeaderNumbers,
@@ -163,6 +167,7 @@ impl T {
         T::TxStateHist,
         T::BlockAccessLists,
         T::Witnesses,
+        T::Rewards,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -206,6 +211,7 @@ impl T {
             T::TxStateHist => "TxStateHist",
             T::BlockAccessLists => "BlockAccessLists",
             T::Witnesses => "Witnesses",
+            T::Rewards => "Rewards",
         }
     }
 }
@@ -239,7 +245,7 @@ fn capacity_hint(e: &libmdbx::Error) -> &'static str {
     }
 }
 
-/// Reader slots of the environment (#508): an explicit bound instead of MDBX's CPU-derived default.
+/// Reader slots of the environment: an explicit bound instead of MDBX's CPU-derived default.
 /// RPC workers, the follower, snap serving and the scrape each hold one per open read.
 pub const MAX_READERS: u32 = 1024;
 /// A read transaction open longer than this is reported by [`Env::long_readers`] and logged once.
@@ -263,15 +269,15 @@ pub struct ReaderStats {
     pub max: u32,
     /// Age of the oldest open read transaction.
     pub oldest: Option<Duration>,
-    /// Newest transaction id minus the oldest snapshot a reader of this process holds (#2689).
+    /// Newest transaction id minus the oldest snapshot a reader of this process holds.
     pub lag_txns: u64,
-    /// Reader slots in use in the environment, other processes included (#2689).
+    /// Reader slots in use in the environment, other processes included.
     pub slots_all: usize,
-    /// Bytes of free pages that `xone db compact` would give back (#2687); 0 when unreadable.
+    /// Bytes of free pages that `xone db compact` would give back; 0 when unreadable.
     pub freelist_bytes: u64,
 }
 
-/// Lag in transactions at which a reader is logged as one that blocks page reuse (#2689).
+/// Lag in transactions at which a reader is logged as one that blocks page reuse.
 pub const READER_LAG_WARN: u64 = 10_000;
 
 /// Deregisters a read transaction when it drops.
@@ -293,7 +299,7 @@ impl Drop for ReaderGuard {
 // The MDBX map geometry (`--db.max-size`, `--db.growth-step`): the largest the database may grow
 // to and the step it grows by. Durability (`SyncMode`) is independent of it.
 
-/// MDBX kernel readahead policy (#479).
+/// MDBX kernel readahead policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadAhead {
     /// Random-read default: disable kernel readahead. An explicit [`Env::hint_range`] still prefetches.
@@ -336,7 +342,7 @@ impl ReadAhead {
 pub struct Geometry {
     pub max_size: usize,
     pub growth_step: usize,
-    /// `--db.page-size` (#507): the MDBX page size of a database created by this open; `None` is
+    /// `--db.page-size`: the MDBX page size of a database created by this open; `None` is
     /// MDBX's default (4 KiB). It is fixed at creation: an existing database keeps its own, and a
     /// request for another one is refused by [`Geometry::check_existing`].
     pub page_size: Option<usize>,
@@ -446,7 +452,7 @@ fn hs_record(tx: &Transaction<'_, RW, WriteMap>) -> R<()> {
 }
 
 /// The layout of `TrieNodes`: a database created by this version keeps it DUP_SORT by owner
-/// (GAP-1224) and records so here, in the transaction that creates the table. A database without
+/// and records so here, in the transaction that creates the table. A database without
 /// the record (made by an older version) keeps its unique-key table and is read as such.
 const TN_LAYOUT_TABLE: &str = "_TrieNodesLayout";
 
@@ -540,9 +546,9 @@ fn wide(n: usize) -> u64 {
 pub struct Env {
     db: Database<WriteMap>,
     readers: Arc<Mutex<Readers>>,
-    /// Cached MDBX table handles (#478). Valid for the life of this environment.
+    /// Cached MDBX table handles. Valid for the life of this environment.
     dbis: RwLock<HashMap<String, u32>>,
-    /// `--db.readahead` (#479).
+    /// `--db.readahead`.
     pub readahead: ReadAhead,
     /// The layout of `HashedStorages`: true for DUP_SORT. Recorded in the `Meta` row [`HS_LAYOUT`] because
     /// libmdbx `table_flags` fails with `InvalidValue` on a table opened in a fresh write transaction.
@@ -557,7 +563,7 @@ pub struct Tx<'e, K: TransactionKind> {
     /// Set for a read transaction: its entry in [`Env::readers`]. Declared after `tx`, so the
     /// transaction ends before the entry goes.
     _reader: Option<ReaderGuard>,
-    /// Environment-scoped DBI cache (#478).
+    /// Environment-scoped DBI cache.
     dbis: &'e RwLock<HashMap<String, u32>>,
     /// [`Env::hs_dup`].
     hs_dup: &'e std::sync::atomic::AtomicBool,
@@ -584,7 +590,7 @@ impl Env {
         Self::open_geometry_with(path, tables, durable, g, ReadAhead::Auto)
     }
 
-    /// [`Env::open_geometry`] with a measured readahead policy (#479).
+    /// [`Env::open_geometry`] with a measured readahead policy.
     pub fn open_geometry_with(
         path: &Path,
         tables: &[&str],
@@ -597,7 +603,7 @@ impl Env {
 
     /// [`Env::open`], creating a missing `TrieNodes` in the unique-key layout of older versions: a
     /// copy of an older database keeps its layout (its rows may have legacy keys), and tests open
-    /// such a database (GAP-1224). An existing table keeps its layout either way.
+    /// such a database. An existing table keeps its layout either way.
     pub fn open_unique_trie_nodes(path: &Path, tables: &[&str]) -> R<Env> {
         Self::open_layout(
             path,
@@ -675,7 +681,7 @@ impl Env {
     }
 
     /// Rewrites a unique-key `HashedStorages` table to DUP_SORT account keys plus slot
-    /// subkeys (#523). A datadir already in that layout is left alone. The logical 64-byte
+    /// subkeys. A datadir already in that layout is left alone. The logical 64-byte
     /// keys and slot values are unchanged, so the state root is preserved.
     #[allow(unsafe_code)]
     fn migrate_hashed_storages(&self) -> R<()> {
@@ -811,7 +817,7 @@ impl Env {
         })
     }
 
-    /// Whether `TrieNodes` is the DUP_SORT layout of this version (GAP-1224); false for a database
+    /// Whether `TrieNodes` is the DUP_SORT layout of this version; false for a database
     /// made by an older version, read in its unique-key layout.
     pub fn trie_nodes_dup(&self) -> bool {
         self.tn_dup.load(std::sync::atomic::Ordering::Relaxed)
@@ -882,7 +888,7 @@ impl Env {
         })
     }
 
-    /// Prefetch up to `limit` rows of `table` starting at `from` so those pages are in cache (#479).
+    /// Prefetch up to `limit` rows of `table` starting at `from` so those pages are in cache.
     /// A no-op when the policy is [`ReadAhead::Off`]. Returns the number of rows touched.
     pub fn hint_range(&self, table: &str, from: &[u8], limit: usize) -> R<usize> {
         if matches!(self.readahead, ReadAhead::Off) || limit == 0 {
@@ -905,7 +911,7 @@ impl Env {
         Ok(n)
     }
 
-    /// The read transactions this process holds (#508).
+    /// The read transactions this process holds.
     pub fn readers(&self) -> ReaderStats {
         let g = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         ReaderStats {
@@ -921,7 +927,7 @@ impl Env {
         }
     }
 
-    /// Free pages in the database (#2687).
+    /// Free pages in the database.
     pub fn freelist_pages(&self) -> R<usize> {
         Ok(self.db.freelist()?)
     }
@@ -957,26 +963,26 @@ impl Env {
 }
 
 /// Copies every table of the environment at `src` into a new environment at `dst`, omitting
-/// free pages (#176 `xone db compact`). The node must not be using `dst`.
+/// free pages (`xone db compact`). The node must not be using `dst`.
 pub fn compact(src: &Path, dst: &Path) -> R<u64> {
     compact_with(src, dst, COMPACT_BATCH, COMPACT_COMMIT_ROWS).map(|(written, _)| written)
 }
 
 /// Rows read from the source per range read in [`compact`].
 const COMPACT_BATCH: usize = 1024;
-/// Rows written per destination transaction in [`compact`] (#1587).
+/// Rows written per destination transaction in [`compact`].
 const COMPACT_COMMIT_ROWS: u64 = 10_000;
 
 /// [`compact`] with its batch and commit sizes; returns the rows written and the commits made.
 /// The commit counts rows since the last commit, not a multiple of the total, so it runs every
-/// `commit_rows` rows whatever the batch length (#1587).
+/// `commit_rows` rows whatever the batch length.
 fn compact_with(src: &Path, dst: &Path, batch_rows: usize, commit_rows: u64) -> R<(u64, u64)> {
     let src = Env::open_read_only(src)?;
     let rd = src.read()?;
     compact_rd(&rd, dst, batch_rows, commit_rows)
 }
 
-/// #2691: [`compact`] from a read transaction the caller holds, so the copy is the database as
+/// [`compact`] from a read transaction the caller holds, so the copy is the database as
 /// of that transaction (a hot copy beside a running node; erigon `backup.Kv2kv` in one `BeginRo`).
 pub fn compact_from(rd: &Rd<'_>, dst: &Path) -> R<u64> {
     compact_rd(rd, dst, COMPACT_BATCH, COMPACT_COMMIT_ROWS).map(|(written, _)| written)
@@ -984,7 +990,7 @@ pub fn compact_from(rd: &Rd<'_>, dst: &Path) -> R<u64> {
 
 fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R<(u64, u64)> {
     let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
-    // the copy keeps the layout of TrieNodes: an older database may hold legacy keys (GAP-1224)
+    // the copy keeps the layout of TrieNodes: an older database may hold legacy keys
     let dst = if rd.trie_nodes_dup()? {
         Env::open(dst, &names)?
     } else {
@@ -1022,7 +1028,7 @@ fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R
     Ok((written, commits))
 }
 
-/// Up to `limit` rows of `table` whose key starts with `prefix` (#176 `xone db inspect`).
+/// Up to `limit` rows of `table` whose key starts with `prefix` (`xone db inspect`).
 pub fn inspect(env: &Env, table: &str, prefix: &[u8], limit: usize) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     let t = T::from_name(table).ok_or(libmdbx::Error::NotFound)?;
     let to = prefix_end(prefix);
@@ -1074,7 +1080,7 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     /// Whether `TrieNodes` is the DUP_SORT layout of this version ([`Env::trie_nodes_dup`]).
-    /// `TrieNodes` as stored (#2851): rows, packed branches, and the bytes of the stored values.
+    /// `TrieNodes` as stored: rows, packed branches, and the bytes of the stored values.
     pub fn trie_nodes_stored(&self) -> R<(u64, u64, u64)> {
         let tb = self.table(T::TrieNodes.name())?;
         let dup = self.dup_of(T::TrieNodes, &tb)?.is_some();
@@ -1113,7 +1119,7 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     /// Runs `f` on the value of `key` while it is still borrowed from the database page, and returns what
-    /// `f` made of it: a decoded row needs no owned copy of its bytes first (#822). The result type `R` cannot
+    /// `f` made of it: a decoded row needs no owned copy of its bytes first. The result type `R` cannot
     /// carry the borrow out of the transaction:
     ///
     /// ```compile_fail
@@ -1241,7 +1247,7 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     /// At most `limit` rows of the named table with `from <= key < to`, lowest key first; the
-    /// cursor stops after `limit` rows (#2663 paging of a hot address).
+    /// cursor stops after `limit` rows (paging of a hot address in the `--ots.index`).
     pub fn range_limit_in(
         &self,
         table: &str,
@@ -1266,7 +1272,7 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     /// At most `limit` rows of the named table with `from <= key < to`, highest key first: the
-    /// cursor starts below `to` and walks down (#2663).
+    /// cursor starts below `to` and walks down.
     pub fn range_rev_limit_in(
         &self,
         table: &str,
@@ -1294,7 +1300,7 @@ impl<K: TransactionKind> Tx<'_, K> {
         Ok(out)
     }
 
-    /// The last row with key `< to`, if any (#818 shard appends).
+    /// The last row with key `< to`, if any (history shard appends).
     pub fn last_below(&self, t: T, to: &[u8]) -> R<Option<(Vec<u8>, Vec<u8>)>> {
         let tb = self.table(t.name())?;
         let mut cur = self.tx.cursor(&tb)?;
@@ -1381,7 +1387,7 @@ impl Tx<'_, RW> {
         Ok(out)
     }
 
-    /// Writes `rows` in key order into `t` (issue #504). The keys must rise strictly: the first
+    /// Writes `rows` in key order into `t`. The keys must rise strictly: the first
     /// key that does not is refused with [`libmdbx::Error::KeyMismatch`] and writes nothing more
     /// (the caller drops the transaction). When every key lies above the last key of the table,
     /// each row goes in with `MDBX_APPEND` (no page search, packed pages); when the input overlaps
@@ -1481,7 +1487,7 @@ impl Tx<'_, RW> {
     }
 }
 
-/// #474: write-transaction commits of this process (every environment), for the metrics: how
+/// write-transaction commits of this process (every environment), for the metrics: how
 /// many, their total time and the slowest. Counted at the commit itself, so reading them takes no
 /// transaction.
 pub mod commit_stats {
@@ -1593,7 +1599,7 @@ mod tests {
         d
     }
 
-    /// #1287: an environment that lists `HashedStorages` opens, reopens, and keeps a logical 64-byte key readable:
+    /// an environment that lists `HashedStorages` opens, reopens, and keeps a logical 64-byte key readable:
     /// libmdbx `table_flags` fails with `InvalidValue` on a table opened in a fresh write transaction, so the layout
     /// is recorded when the table is made and read from there.
     #[test]
@@ -1615,7 +1621,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// A datadir written before #1258 keeps HashedStorages as a plain table of 64-byte keys.
+    /// A datadir written before DUP_SORT hashed storage keeps HashedStorages as a plain table of 64-byte keys.
     fn legacy_hs(d: &Path, rows: &[([u8; 64], &[u8])], dropped: bool) {
         let db = Database::<WriteMap>::open_with_options(
             d,
@@ -1642,7 +1648,7 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    /// A pre-#1258 datadir opens (it aborted with MDBX_PROBLEM) and keeps every slot, and so does
+    /// A datadir from before DUP_SORT hashed storage opens (it aborted with MDBX_PROBLEM) and keeps every slot, and so does
     /// one whose migration stopped after the old table was dropped.
     #[test]
     fn legacy_hashed_storages_migrates_and_resumes() {
@@ -1666,9 +1672,9 @@ mod tests {
         }
     }
 
-    /// #822: `get_with` hands the stored bytes to the closure inside the transaction; the answer equals `get`
+    /// `get_with` hands the stored bytes to the closure inside the transaction; the answer equals `get`
     /// for present, empty and absent rows, and only what the closure returns leaves.
-    /// A `TrieNodes` key in the variable-length packed layout (`xone_state::pathpack`, #2851): the
+    /// A `TrieNodes` key in the variable-length packed layout (`xone_state::pathpack`): the
     /// owner, the version byte, 2-byte chunks of 3 nibbles, then a last chunk of 0 to 2.
     fn tn_key(owner: &[u8], nibs: &[u8]) -> Vec<u8> {
         const S: [u16; 3] = [1, 17, 273];
@@ -1689,7 +1695,7 @@ mod tests {
         k
     }
 
-    /// #2851: branches of hashes are stored packed, and the same rows in fewer value bytes and
+    /// branches of hashes are stored packed, and the same rows in fewer value bytes and
     /// leaf pages than rows of the same length the packing does not take.
     #[test]
     fn packed_branches_take_fewer_bytes_and_pages() {
@@ -1767,7 +1773,7 @@ mod tests {
         assert!(pages < pages2, "{pages} leaf pages packed, {pages2} not");
     }
 
-    /// #2851: the length of a packed path is read from the duplicate itself, for every depth.
+    /// the length of a packed path is read from the duplicate itself, for every depth.
     #[test]
     fn trie_path_lengths_are_read_from_the_bytes() {
         for n in 0..=64usize {
@@ -1797,7 +1803,7 @@ mod tests {
         assert_eq!(hsdup::path_len(&fixed), None);
     }
 
-    /// GAP-1224: every `Tx` operation on `TrieNodes` gives the same answers in the DUP_SORT layout
+    /// every `Tx` operation on `TrieNodes` gives the same answers in the DUP_SORT layout
     /// of this version as in the unique-key layout of older ones: point reads, ranges from every kind
     /// of bound, prefixes, pages, first and last, deletes (a legacy key or an owner alone deletes
     /// nothing in either), ordered writes that append and that do not, range deletes, counts.
@@ -2005,7 +2011,7 @@ mod tests {
         .trie_nodes_dup());
     }
 
-    /// GAP-1224 import benchmark (`cargo test --release -p xone-db -- --ignored trie_layout_import
+    /// Trie-layout import benchmark (`cargo test --release -p xone-db -- --ignored trie_layout_import
     /// --nocapture`): a TrieNodes table of 2,000 storage tries (3 M rows), then 200 "blocks", each
     /// what a block commit writes: 1,500 node rows put (each with the delete of its legacy key, as
     /// `write_flush` does) and 200 deleted, then 20,000 point reads. Both layouts, same rows.
@@ -2148,7 +2154,7 @@ mod tests {
         );
     }
 
-    /// #478: a cached DBI opens the same table as `open_table`, and point reads go through it.
+    /// a cached DBI opens the same table as `open_table`, and point reads go through it.
     #[test]
     fn table_handles_are_cached_and_reusable() {
         let d = tmp("dbi-cache");
@@ -2174,7 +2180,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// #504: sorted input appends, overlapping input falls back to upserts, both leave the same
+    /// sorted input appends, overlapping input falls back to upserts, both leave the same
     /// rows; unsorted or repeated keys are refused and an aborted transaction leaves no row.
     #[test]
     fn ordered_puts_append_fall_back_and_refuse_disorder() {
@@ -2230,7 +2236,7 @@ mod tests {
         let _ = fs::remove_dir_all(&ref_dir);
     }
 
-    /// #508: readers are counted and aged while open and gone when dropped; past the slot bound a
+    /// readers are counted and aged while open and gone when dropped; past the slot bound a
     /// read fails with ReadersFull and an actionable message, and the slots come back once the
     /// holders drop their transactions.
     #[test]
@@ -2272,7 +2278,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// #2687, #2689: the freelist grows after deletes; a reader pinned in an old snapshot is
+    /// the freelist grows after deletes; a reader pinned in an old snapshot is
     /// behind by the transactions committed since, and the lag is gone when it ends.
     #[test]
     fn freelist_and_reader_lag_are_reported() {
@@ -2308,7 +2314,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// #504: throughput and file size of sorted installation by `put_ordered` against one-by-one
+    /// throughput and file size of sorted installation by `put_ordered` against one-by-one
     /// `put`, on the same rows. Run with `--ignored --nocapture`; the numbers are the ones the PR
     /// reports. The rows must be identical.
     #[test]
@@ -2633,7 +2639,7 @@ mod page_size_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #176: compact copies every row into a fresh environment; inspect and get see the same keys.
+    /// compact copies every row into a fresh environment; inspect and get see the same keys.
     #[test]
     fn compact_copies_rows_and_inspect_lists_a_prefix() {
         let d = tmp("compact");
@@ -2660,7 +2666,7 @@ mod page_size_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// #1587: compact commits every `commit_rows` rows, whatever the batch length.
+    /// compact commits every `commit_rows` rows, whatever the batch length.
     #[test]
     fn compact_commits_on_rows_since_the_last_commit() {
         let d = tmp("compact-cadence");

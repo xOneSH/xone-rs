@@ -1,4 +1,4 @@
-//! EIP-7805 inclusion lists for the Bogota Engine API (#2086, `execution-apis` `bogota.md`):
+//! EIP-7805 inclusion lists for the Bogota Engine API (`execution-apis` `bogota.md`):
 //! the list the node offers from its pool (`engine_getInclusionListV1`), the lists it keeps for the
 //! payloads it has seen, and whether a payload satisfies a list (`inclusionListSatisfied`).
 //! Everything here is behind the Bogota fork gate of the Engine methods; none of it runs before the

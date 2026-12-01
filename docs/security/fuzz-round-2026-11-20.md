@@ -1,4 +1,4 @@
-# Fuzzing round, 2026-11-20 (XOR-AUD-05)
+# Fuzzing round, 2026-11-20
 
 Built from `main` as it was when the run started (17:42, UTC+4, 2026-11-20). Toolchain nightly, ASan, `ci/fuzz-nightly.sh 420` with two targets in parallel on a shared 8-core box (load average 16 at times, so the run counts are lower than an idle run would give). Every target ran 420 s from the committed seed corpus.
 
@@ -25,7 +25,7 @@ Built from `main` as it was when the run started (17:42, UTC+4, 2026-11-20). Too
 
 Result: no crash, no timeout and no out-of-memory in 18 of 18 targets. libFuzzer saved one `slow-unit` for `consensus_header` (27 s); it runs in 0.07 s when replayed, so it was a stall of the loaded box and not an input.
 
-Added in the same pass: `net_discv4` (1,784,762 runs in 300 s, clean; XOR-INT-46) and `txpool_special` (165,230 runs in 300 s, clean; XOR-INT-36). Both ran after this table was taken.
+Added in the same pass: `net_discv4` (1,784,762 runs in 300 s, clean) and `txpool_special` (165,230 runs in 300 s, clean). Both ran after this table was taken.
 
 ## Coverage reading
 

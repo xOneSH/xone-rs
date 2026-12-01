@@ -1,4 +1,4 @@
-//! `xone-replay`: sequential replay of Apothem on xOne's own persisted state (XA-05).
+//! `xone-replay`: sequential replay of Apothem on xOne's own persisted state.
 //! Test tool, not shipped. The archive is read only: blocks are fetched once into a cache, and the
 //! replay itself is offline.
 #![forbid(unsafe_code)]

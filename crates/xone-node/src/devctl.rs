@@ -1,4 +1,4 @@
-//! Development mining control for `--dev` (#672): pause automatic block production and mint
+//! Development mining control for `--dev`: pause automatic block production and mint
 //! blocks on request from test code. Only a `--dev` node (chain 1337, the in-memory key) has one;
 //! no other chain registers these methods, so a public node can never be paused or driven.
 //!
@@ -14,19 +14,19 @@
 //! * `evm_setNextBlockTimestamp(unix seconds)`: the next block gets exactly this time; later
 //!   blocks continue from it. It must be at least the minimum gap (the mine period) after the
 //!   head; the clock never goes back.
-//! * `anvil_dropTransaction(hash)` (#744): removes a transaction from the pool and returns its
+//! * `anvil_dropTransaction(hash)`: removes a transaction from the pool and returns its
 //!   hash; `null` when the pool does not hold it; an error for a mined transaction, which stays.
 //!   Later pending transactions of the same sender go back to the queue (as for a replacement).
-//! * `anvil_dropAllTransactions()` (#744): empties the pool; returns how many went.
-//! * `evm_snapshot()` (#669): records the head and returns its id (`"0x1"`, `"0x2"`, ...).
-//! * `evm_revert(id)` (#669): takes the chain back to that head and returns `true`; the snapshot
+//! * `anvil_dropAllTransactions()`: empties the pool; returns how many went.
+//! * `evm_snapshot()`: records the head and returns its id (`"0x1"`, `"0x2"`, ...).
+//! * `evm_revert(id)`: takes the chain back to that head and returns `true`; the snapshot
 //!   and every later one are used up. `false` for an unknown id. Blocks above it, with their
 //!   transactions, are gone (they do not return to the pool). Only while the chain is V1 (below
 //!   the V2 switch, block 2700 of a dev chain) and within the retained state window.
-//! * `anvil_impersonateAccount` / `anvil_stopImpersonatingAccount` (#737, also `hardhat_*`): a local test transaction can use the selected account without its key; stopping restores normal admission. Public profiles never register these methods.
-//! * `eth_sendTransaction` (#737): admit a local unsigned transaction as `from` after `impersonate::admit`; only registered on `--dev`.
-//! * `anvil_setBalance`, `anvil_setNonce`, `anvil_setCode`, `anvil_setStorageAt` (#739, also `hardhat_*`), `anvil_addBalance` and `evm_setAccountNonce`: set a local fixture on a `--dev` node only, applied to the state of the next block (#2257, `arm_fixtures`). Wide balances stay exact. Public profiles never register these methods.
-//! * `anvil_reset()` (#745): back to the genesis fixture: the chain to block 0, the pool emptied,
+//! * `anvil_impersonateAccount` / `anvil_stopImpersonatingAccount` (also `hardhat_*`): a local test transaction can use the selected account without its key; stopping restores normal admission. Public profiles never register these methods.
+//! * `eth_sendTransaction`: admit a local unsigned transaction as `from` after `impersonate::admit`; only registered on `--dev`.
+//! * `anvil_setBalance`, `anvil_setNonce`, `anvil_setCode`, `anvil_setStorageAt` (also `hardhat_*`), `anvil_addBalance` and `evm_setAccountNonce`: set a local fixture on a `--dev` node only, applied to the state of the next block (`arm_fixtures`). Wide balances stay exact. Public profiles never register these methods.
+//! * `anvil_reset()`: back to the genesis fixture: the chain to block 0, the pool emptied,
 //!   snapshots, time offset and next timestamp cleared, automine on. Same limits as `evm_revert`.
 //! * `xone_devMiningStatus()`: `{automine, pending, sealed, timeOffset, nextTimestamp}`.
 //!
@@ -65,13 +65,13 @@ use xone_rpc::{
 pub const MAX_MINE: u64 = 1000;
 
 pub struct DevControl {
-    /// The pool, for the drop controls (#744); `None` in unit tests.
+    /// The pool, for the drop controls; `None` in unit tests.
     pool: Option<Arc<crate::services::pool::PoolShared>>,
     automine: AtomicBool,
     pending: AtomicU64,
     /// Blocks this node sealed since the start.
     sealed: AtomicU64,
-    /// Seconds added to the wall clock for block times (#738).
+    /// Seconds added to the wall clock for block times.
     offset: AtomicU64,
     /// The exact time of the next block; 0 when none is set.
     next: AtomicU64,
@@ -79,12 +79,12 @@ pub struct DevControl {
     min_gap: AtomicU64,
     /// `anvil_setBlockTimestampInterval`: seconds between block times; 0 when none is set.
     interval: AtomicU64,
-    /// `evm_snapshot` ids to the head they recorded (#669).
+    /// `evm_snapshot` ids to the head they recorded.
     snapshots: Mutex<BTreeMap<u64, (u64, B256)>>,
     next_id: AtomicU64,
-    /// Local fixture mutations (#739); empty until a dev RPC writes one.
+    /// Local fixture mutations; empty until a dev RPC writes one.
     pub fixtures: crate::fixtures::FixtureSet,
-    /// Impersonated test accounts (#737). Shared with the pool.
+    /// Impersonated test accounts. Shared with the pool.
     pub impersonate: std::sync::Arc<crate::impersonate::Impersonation>,
     /// A head the producer is asked to go back to, and its answer.
     rewind: Mutex<Option<(u64, B256)>>,
@@ -556,7 +556,7 @@ pub fn register(reg: &mut Registry, dev: &Arc<DevControl>) {
     };
     add_bal("anvil_setBalance");
     add_bal("hardhat_setBalance");
-    // #2257: added to the balance the account has when the next block applies the fixtures
+    // added to the balance the account has when the next block applies the fixtures
     let mut add_more = |name: &'static str| {
         let d = dev.clone();
         reg.add(name, Cost::C1, move |_, p| {
@@ -683,7 +683,7 @@ pub(crate) fn mine(d: &DevControl, c: &xone_rpc::server::Ctx, n: u64) -> Result<
     Ok(())
 }
 
-/// The pending fixtures (#2257) become the patch of the block `number` on `parent` that the
+/// The pending fixtures become the patch of the block `number` on `parent` that the
 /// producer is building; `xone_executor::dev_patch` applies it before the block's first
 /// transaction when it is built, imported and executed again.
 pub(crate) fn arm_fixtures(d: &DevControl, number: u64, parent: alloy_primitives::B256) {
@@ -780,7 +780,7 @@ fn patch_of(v: &Value) -> Option<xone_executor::dev_patch::DevPatch> {
 }
 
 /// Write every installed patch to `dir` (the producer's directory), so a `--dev.seed` resume
-/// executes the patched blocks the same way (#2257). One small file, written whole.
+/// executes the patched blocks the same way. One small file, written whole.
 pub(crate) fn save_patches(dir: &std::path::Path) -> Result<(), String> {
     let list: Vec<Value> = xone_executor::dev_patch::all()
         .iter()
@@ -801,7 +801,7 @@ pub(crate) fn save_patches(dir: &std::path::Path) -> Result<(), String> {
 
 const SENDER_FILE: &str = "dev_senders.json";
 
-/// Record the impersonated senders (#2270) a resumed dev chain was made with.
+/// Record the impersonated senders a resumed dev chain was made with.
 fn load_senders(dir: &std::path::Path) -> Result<(), String> {
     let Ok(raw) = std::fs::read(dir.join(SENDER_FILE)) else {
         return Ok(());

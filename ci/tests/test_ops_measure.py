@@ -1,4 +1,4 @@
-"""ops/bench/measure-node.sh against a stub RPC server, a fake /proc and a fixture log (#259, #200)."""
+"""ops/bench/measure-node.sh against a stub RPC server, a fake /proc and a fixture log."""
 import importlib.util
 import json
 import os

@@ -39,7 +39,7 @@ pub struct Genesis {
     /// EIP-7843 `slotNumber` of an Amsterdam genesis; absent means 0.
     pub slot_number: Option<u64>,
     /// EIP-4844 `excessBlobGas` and `blobGasUsed` of a Cancun-or-later genesis; absent means 0,
-    /// as geth `Genesis.toBlockWithRoot` (#2982).
+    /// as geth `Genesis.toBlockWithRoot`.
     pub excess_blob_gas: Option<u64>,
     pub blob_gas_used: Option<u64>,
     pub alloc: BTreeMap<Address, GenesisAccount>,
@@ -105,8 +105,8 @@ struct RawAccount {
     storage: BTreeMap<String, String>,
 }
 
-/// A genesis storage key or value: hex of up to 32 bytes, left-padded, as geth's `storageJSON`
-/// (#1974). An odd digit count is padded by one nibble.
+/// A genesis storage key or value: hex of up to 32 bytes, left-padded, as geth's `storageJSON`.
+/// An odd digit count is padded by one nibble.
 fn storage_word(s: &str) -> Result<B256, Error> {
     let bad = || Error::InvalidValue {
         field: "alloc storage",
@@ -227,7 +227,7 @@ pub(crate) const GENESIS_KEYS: &[&str] = &[
 const ACCOUNT_KEYS: &[&str] = &["balance", "nonce", "code", "storage"];
 
 /// Go's `encoding/json` gives an object key to the field of the same name, else to a field whose
-/// name differs only in case (#1576). Rename each such key of `obj` to the name in `fields`. A key
+/// name differs only in case. Rename each such key of `obj` to the name in `fields`. A key
 /// that exactly names a field wins; two keys that differ only in case and name the same field are an
 /// error, so no value is dropped without notice.
 pub(crate) fn fold_keys(
@@ -411,8 +411,8 @@ impl Genesis {
             nonce: BlockNonce::from_u64(self.nonce),
             base_fee: if spec.xdpos.subnet { None } else { base_fee },
             // Ethereum-rules genesis (short extraData, or Clique+TTD Engine API
-            // genesis) must hash as a public Ethereum header (refs #1463).
-            // A subnet genesis always uses the official XDC-Subnet layout (#2376).
+            // genesis) must hash as a public Ethereum header.
+            // A subnet genesis always uses the official XDC-Subnet layout.
             ethereum_layout: !spec.xdpos.subnet
                 && (spec.ethereum_rules || self.extra_data.len() < 32 + 65),
             // geth `toBlockWithRoot`: Shanghai genesis includes the empty withdrawals root.
@@ -576,7 +576,7 @@ mod tests {
         let h7 = g7.to_header(&spec).unwrap();
         assert_eq!(h7.slot_number, Some(7));
         assert_ne!(h7.hash(), h.hash());
-        // excessBlobGas and blobGasUsed are taken from the file (geth toBlockWithRoot, #2982)
+        // excessBlobGas and blobGasUsed are taken from the file (geth toBlockWithRoot)
         assert_eq!((h.excess_blob_gas, h.blob_gas_used), (Some(0), Some(0)));
         file["excessBlobGas"] = "0x2a0000".into();
         file["blobGasUsed"] = "0x20000".into();

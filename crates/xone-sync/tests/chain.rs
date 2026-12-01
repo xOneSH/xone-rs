@@ -256,7 +256,7 @@ fn reorg_above_the_committed_block_goes_through() {
     assert!(chain.reader().header(t.hash("m9")).is_some());
 }
 
-/// #1564: a branch that cannot be committed (one record lost) is refused before the unwind, so the
+/// a branch that cannot be committed (one record lost) is refused before the unwind, so the
 /// head, the canonical index and the state stay on the old branch; with every record it goes through.
 #[test]
 fn reorg_with_a_missing_record_keeps_the_old_head() {
@@ -512,7 +512,7 @@ fn corrupted(f: impl FnOnce(&mut xone_sync::testkit::Disk, &Tree)) -> ResumeErro
 
 #[test]
 fn a_corrupted_datadir_is_refused_naming_the_missing_record() {
-    // the xOneGo#720 shape: the manifest says #10, the canonical index has no hash for it
+    // the xOneGo head-0 shape: the manifest says block 10, the canonical index has no hash for it
     assert_eq!(
         corrupted(|d, _| d.damage_canonical(10)),
         ResumeError::MissingCanonical { number: 10 }
@@ -609,7 +609,7 @@ fn planted_bugs_are_caught() {
     assert!(matches!(r, Err(InsertError::Store(_))), "{r:?}");
 }
 
-/// #825: a block that failed its state root is refused again without executing, and so is its
+/// a block that failed its state root is refused again without executing, and so is its
 /// child; a missing parent and a body that does not match its header are not recorded.
 #[test]
 fn proven_invalid_blocks_and_their_children_are_not_executed_again() {
@@ -700,7 +700,7 @@ fn a_block_the_executor_cannot_place_is_not_recorded_invalid() {
     assert_eq!(chain.invalid_blocks().0, 0);
 }
 
-// ---- #2356: executed Engine API payloads held in memory (VALID from memory)
+// ---- executed Engine API payloads held in memory (VALID from memory)
 
 #[test]
 fn engine_payload_is_valid_from_memory_and_commits_on_forkchoice() {
@@ -832,7 +832,7 @@ fn a_crash_loses_only_held_payloads_and_the_restart_opens_the_durable_head() {
     t.assert_state(&chain, "m2");
 }
 
-/// XOR-AUD-09: a refused `stages::unwind` below the committed block cuts no stage row.
+/// a refused `stages::unwind` below the committed block cuts no stage row.
 #[test]
 fn stage_unwind_below_the_committed_block_deletes_nothing() {
     use xone_sync::{
@@ -851,7 +851,7 @@ fn stage_unwind_below_the_committed_block_deletes_nothing() {
     assert_eq!(chain.head().0, 10);
 }
 
-/// #2881: a pre-Merge Ethereum block's ommers are checked against the stored ancestors before the
+/// a pre-Merge Ethereum block's ommers are checked against the stored ancestors before the
 /// block runs: one whose parent is not a recent ancestor is dangling, and one whose parent is
 /// stored is checked as a header against that parent.
 #[test]

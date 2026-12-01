@@ -1,8 +1,8 @@
-//! Rule B7 (#1604): the signer gate of block import against geth-XDC `MakeSigner`
+//! Rule B7: the signer gate of block import against geth-XDC `MakeSigner`
 //! (`core/types/transaction_signing.go:41-60` at `conformance/PIN`, 6fc8e8c2). On an XDC chain the
 //! London signer starts at `Eip1559Block`; before it the EIP-155 signer refuses every typed
 //! transaction. So between `londonBlock` and `Eip1559Block` (mainnet 76,321,000 to 98,800,200)
-//! geth-XDC has no type 1 or 2 transaction to price, and the 12.5 gwei BASEFEE price that #1604
+//! geth-XDC has no type 1 or 2 transaction to price, and the 12.5 gwei BASEFEE price that the London-to-EIP-1559 window fix
 //! describes is unreachable on a chain geth accepts. xOne refuses those blocks the same way.
 
 use xone_chainspec::{ChainSpec, ForkBlock, Network};

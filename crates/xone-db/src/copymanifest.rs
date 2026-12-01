@@ -1,4 +1,4 @@
-//! Manifest of a physical chain-data copy (#844, first part). The copy itself (MDBX copy plus the
+//! Manifest of a physical chain-data copy (first part). The copy itself (MDBX copy plus the
 //! matching immutable-segment generation) is not here. This module fixes what a finished copy must
 //! carry and how a reader proves it complete: a versioned, checksummed list of files with their
 //! lengths and keccak256 digests, the chain identity, the head and the schema. The manifest is

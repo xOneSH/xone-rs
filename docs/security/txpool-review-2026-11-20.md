@@ -1,4 +1,4 @@
-# Transaction pool and special-transaction pass (XOR-AUD-12, #2126)
+# Transaction pool and special-transaction pass
 
 Commit reviewed: see the merge commit of this file. Local only; no fleet host and no geth process were used.
 
@@ -13,4 +13,4 @@ Commit reviewed: see the merge commit of this file. Local only; no fleet host an
 
 - A live differential of a special-transaction block against a running geth-XDC. The fork is private and the box has no read access to it, so no geth binary can be built here. The archive-derived vectors above are the oracle that exists.
 - A spam run through the RPC and wire of a running node. The in-process flood test covers the pool bounds and memory; the connection and request floods are in `docs/security/rpc-limits-matrix-2026-11-20.md` and `docs/security/p2p-hostile-peer-2026-11-20.md`.
-- The named items of the issue were not re-derived from the geth side in this pass. The tests that the issue lists as missing exist on `main`: `audit_f20638_a_stale_signing_nonce_does_not_drop_the_senders_later_special_transactions`, `audit_xdc06_a_refused_transaction_takes_no_block_gas`, `audit_xdc31_a_promoted_transaction_cut_by_the_pending_cap_is_not_announced`, `audit_xdc32_expiry_cycles_keep_one_peer_within_its_cap`, the reset-failure test (XOR-INT-33), the sign-slot test (XOR-INT-34), and the `BlockOversized` and `TooManySigningTxs` branches in `verify/body.rs`. All pass in the run above. The rest is in `docs/security/audit-map.md`. This pass found no defect.
+- The named items of the issue were not re-derived from the geth side in this pass. The tests that the issue lists as missing exist on `main`: `audit_f20638_a_stale_signing_nonce_does_not_drop_the_senders_later_special_transactions`, `audit_xdc06_a_refused_transaction_takes_no_block_gas`, `audit_xdc31_a_promoted_transaction_cut_by_the_pending_cap_is_not_announced`, `audit_xdc32_expiry_cycles_keep_one_peer_within_its_cap`, the reset-failure test, the sign-slot test, and the `BlockOversized` and `TooManySigningTxs` branches in `verify/body.rs`. All pass in the run above. The rest is in `docs/security/audit-map.md`. This pass found no defect.

@@ -1,4 +1,4 @@
-//! Stable identifiers for common startup failures (#721). The message itself is printed as
+//! Stable identifiers for common startup failures. The message itself is printed as
 //! before; a second line names the identifier and the section of docs/ops/errors.md with the
 //! recovery steps. Exit statuses do not change. Identifiers are never renamed or reused.
 

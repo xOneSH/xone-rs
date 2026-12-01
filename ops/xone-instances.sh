@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-instances.sh (#633): a registry of the xone instances on this host, so several (for
+# xone-instances.sh: a registry of the xone instances on this host, so several (for
 # example two Apothem followers) coexist without sharing a service name, a port or a datadir.
 #
 #   ops/xone-instances.sh list

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! Minimal mode (XB-18, issue #38) on the committed Apothem vectors, blocks 0..=1800 (V1: the
+//! Minimal mode on the committed Apothem vectors, blocks 0..=1800 (V1: the
 //! V2 window vectors need the 294 MB pivot state, which is not in the tree). A full node makes the
 //! snapshot at block 100 and the state of block 100 is imported into an empty datadir. That node
 //! then follows 101..=1800 from a fake peer only (the net and chain services, no other source): the
@@ -229,7 +229,7 @@ fn a_minimal_node_follows_two_checkpoints_and_a_reward_from_a_fake_peer_only() {
     let _ = std::fs::remove_dir_all(&min);
 }
 
-/// #119: an anchored datadir whose install carried the pivot's total difficulty (what
+/// an anchored datadir whose install carried the pivot's total difficulty (what
 /// `--syncmode snap` derives from the source's Status) reports the td of a full node at the same
 /// head, before and after a restart. The Status td is `hist.td` (`services::build`, `chain.rs`).
 #[test]
@@ -270,7 +270,7 @@ fn an_anchored_node_with_the_pivot_td_reports_the_td_of_a_full_node() {
     let _ = std::fs::remove_dir_all(&min);
 }
 
-/// #121: the refusal names the block the datadir was installed at, not the head, and keeps it
+/// the refusal names the block the datadir was installed at, not the head, and keeps it
 /// while the head moves and across a restart.
 #[test]
 fn the_refusal_pivot_is_the_anchor_and_does_not_move_with_the_head() {
@@ -310,7 +310,7 @@ fn a_minimal_node_prunes_to_its_floor_restarts_and_answers_for_the_rest_with_the
     }
     assert_eq!(core.head(), (1800, blocks[1800].header.hash()));
     // the floor of head 1800 is 1 for headers and 2 for bodies and receipts (windows 1,800 and 1,799),
-    // and 1 for all of them with what a snap client pivoting 128 blocks lower reads (#2840)
+    // and 1 for all of them with what a snap client pivoting 128 blocks lower reads
     let held = core.held().unwrap();
     assert_eq!((held.headers_from, held.records_from), (1, 1));
     assert!(held.is_within(Class::Header, 1).is_ok());
@@ -355,7 +355,7 @@ fn a_minimal_node_prunes_to_its_floor_restarts_and_answers_for_the_rest_with_the
     let _ = std::fs::remove_dir_all(&min);
 }
 
-/// #519: `verify_snapshot` runs the import checks and installs nothing: it accepts the exported
+/// `verify_snapshot` runs the import checks and installs nothing: it accepts the exported
 /// file with its pins, refuses a wrong pin and a damaged file, and leaves no staging file and no
 /// datadir behind.
 #[test]
@@ -389,7 +389,7 @@ fn verify_only_checks_a_snapshot_and_installs_nothing() {
     let _ = std::fs::remove_dir_all(&full);
 }
 
-/// #520: with a staging directory the buffer of checked chunks is there, not in the datadir; a cut
+/// with a staging directory the buffer of checked chunks is there, not in the datadir; a cut
 /// file leaves it in the staging directory for the next run, and a complete run removes it.
 #[test]
 fn import_staging_sits_in_the_given_directory_and_resumes_from_it() {
@@ -425,7 +425,7 @@ fn import_staging_sits_in_the_given_directory_and_resumes_from_it() {
     let _ = std::fs::remove_dir_all(&full);
 }
 
-/// #274: every committed block has its exact total difficulty, by number and hash, through a
+/// every committed block has its exact total difficulty, by number and hash, through a
 /// restart; an anchored datadir knows it from the pivot when the install carried it, and an
 /// anchored one without (a snapshot file) answers unknown, never a value counted from its start.
 #[test]

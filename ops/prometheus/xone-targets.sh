@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prometheus scrape targets for several xone instances on one host or fleet (#663).
+# Prometheus scrape targets for several xone instances on one host or fleet.
 # Each instance is one file in ops/prometheus/targets/ (file_sd, picked up without a restart);
 # removing the file stops its scrape.
 #

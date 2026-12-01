@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# OS packages (issue #228). Called by ci/release.sh after the tarballs exist; also runnable alone:
+# OS packages. Called by ci/release.sh after the tarballs exist; also runnable alone:
 #
-#   XONE_DIST=dist [XONE_RELEASE_KEY=<gpg key id>] ci/package.sh
+#   XONE_DIST=dist ci/package.sh   (XONE_RELEASE_KEY is ignored: packager GPG signing is deferred)
 #
 # For each xone-<version>-linux-<arch>-musl.tar.gz in XONE_DIST: xone_<version>_<deb arch>.deb (dpkg-deb)
 # and xone-<version>.<rpm arch>.rpm (nfpm, ops/packaging/nfpm.yaml; skipped with a warning if nfpm is
@@ -14,7 +14,9 @@ cd "$(dirname "$0")/.."
 root=$PWD
 DIST=$(cd "${XONE_DIST:-$root/dist}" && pwd)
 SDE=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
-KEY="${XONE_RELEASE_KEY:-}"
+# Packager GPG is deferred: the apt Release file (and yum metadata) stay unsigned in v0.2.11 even when
+# XONE_RELEASE_KEY is set. Release integrity comes from SHA256SUMS.minisig (ci/release.sh).
+KEY=""
 made=()
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 warn() { echo "package: WARNING: $*" >&2; }
@@ -32,7 +34,7 @@ for tgz in "$DIST"/xone-*-linux-*-musl.tar.gz; do
   install -Dm755 "$src/xone" "$s/usr/bin/xone"
   install -Dm755 "$src/run-xone.sh" "$s/usr/lib/xone/run-xone.sh"
   # the packaged unit differs from the tarball's in paths only; its default DATADIR is under
-  # /var/lib/xone, which postinst creates for the xone user (#688). DATADIR in
+  # /var/lib/xone, which postinst creates for the xone user. DATADIR in
   # /etc/xone/<net>.env still wins: EnvironmentFile= overrides Environment=.
   mkdir -p "$s/usr/lib/systemd/system"
   sed -e 's#/opt/xone/xone#/usr/bin/xone#' -e 's#/opt/xone/run-xone.sh#/usr/lib/xone/run-xone.sh#' \
@@ -68,7 +70,7 @@ Priority: optional
 Installed-Size: $(du -sk "$s/usr" | cut -f1)
 Depends: bash, coreutils, grep, passwd, libc-bin
 Recommends: python3
-Homepage: https://github.com/XDCIndia/xOne
+Homepage: https://github.com/xOneSH/xone-rs
 Description: xOneRS, a Rust XDC Network client
  Static binary, the xone@.service template, the bootnode lists and the
  launcher. Installing never starts a node: enable xone@<network> yourself.
@@ -105,7 +107,11 @@ if [ -n "$KEY" ]; then
   gpg --batch --yes --local-user "$KEY" --clearsign -o "$repo/apt/dists/stable/InRelease" "$repo/apt/dists/stable/Release"
   gpg --batch --yes --export --armor "$KEY" > "$repo/xone-release.pub"
 else
-  warn "XONE_RELEASE_KEY is not set: the apt Release file is not signed"
+  if [ -n "${XONE_RELEASE_KEY:-}" ]; then
+    warn "XONE_RELEASE_KEY is ignored: packager GPG signing is deferred, the apt Release file is not signed"
+  else
+    warn "the apt Release file is not signed (packager GPG signing is deferred)"
+  fi
 fi
 if ls "$DIST"/*.rpm >/dev/null 2>&1; then
   cp "$DIST"/*.rpm "$repo/yum/"

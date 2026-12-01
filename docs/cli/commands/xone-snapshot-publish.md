@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Stream an authenticated snapshot of the datadir to object storage, verify the uploaded bytes, then write catalog metadata and a latest pointer (#712). Importers must still pass the immutable archive URL and --checksum plus --pins; do not trust latest alone.
+Stream an authenticated snapshot of the datadir to object storage, verify the uploaded bytes, then write catalog metadata and a latest pointer. Importers must still pass the immutable archive URL and --checksum plus --pins; do not trust latest alone.
 
 Usage: xone snapshot publish [OPTIONS] --datadir <dir> --endpoint <url> --bucket <name>
 

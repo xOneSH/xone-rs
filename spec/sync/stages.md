@@ -20,7 +20,7 @@ The pipeline imports blocks in five stages. Each stage has one durable checkpoin
 6. **Execution is `Chain::insert`.** Header check, body check, execution on the parent's own state, receipts, bloom, gas, access list hash and state root, then the commit (`spec/chain/insert.md`). The pipeline has no other way to advance the head, no flag, and no "skip" or "trusted" path (xOneGo `243b2112`: never fall back to full execution on an anchored chain; here there is nothing to fall back from). An outcome other than `Extended` is `Unexpected`.
 7. **Finish** moves the `finish` checkpoint to the head and deletes the consumed rows, so the store holds at most the Q8 window of staged rows.
 8. **Unwind (reorg, set-head).** `stages::unwind(chain, to)` first deletes the staged rows above `to` and cuts every stage checkpoint to `to`, then `Chain::set_head(to)` unwinds the head (U1-U5). A crash between the two leaves the stages cut and the head where it was; the next run repeats. `Store::unwind_to` also cuts the `finish` checkpoint, which never stands above the head.
-9. **The executor context.** `XdcExecutor` (real `execute_block`, V1) keeps what a header cannot give: deployed code, sign transactions with their receipt status, the V1 snapshot after the gap reseed, accounts above 2^256. Each block's share travels in `Execution::aux` and is stored in the block's commit (`Record::aux`). `XdcExecutor::restore` rebuilds the context from those rows after a restart or an unwind. A block joins the context only when its child arrives, so a block that failed to commit is never part of it. Above the V2 switch block it returns a typed error: the V2 header context belongs to the follower (XB-11).
+9. **The executor context.** `XdcExecutor` (real `execute_block`, V1) keeps what a header cannot give: deployed code, sign transactions with their receipt status, the V1 snapshot after the gap reseed, accounts above 2^256. Each block's share travels in `Execution::aux` and is stored in the block's commit (`Record::aux`). `XdcExecutor::restore` rebuilds the context from those rows after a restart or an unwind. A block joins the context only when its child arrives, so a block that failed to commit is never part of it. Above the V2 switch block it returns a typed error: the V2 header context belongs to the follower.
 
 ## Source
 
@@ -46,5 +46,5 @@ All. The executor runs V1 blocks (Apothem to its switch block, mainnet likewise)
 - The senders stage does not feed the executor (a `BlockExecutor` change).
 - `MemStore` is the only store: staged rows and checkpoints are modelled with the ADR-005 transaction and kill points, the MDBX tables are the storage work item. The executor's code table, today inside `Record::aux`, becomes a table there.
 - A snapshot with votes in flight cannot be stored (`XdcExecutor` refuses it; Apothem V1 has none).
-- Receipts are not fetched: a full sync executes the blocks. Receipt batches (Q9) belong to fast and snap sync (XB-17).
+- Receipts are not fetched: a full sync executes the blocks. Receipt batches (Q9) belong to fast and snap sync.
 - Header consensus verification for V2 blocks, and the 10M-block RSS gate.

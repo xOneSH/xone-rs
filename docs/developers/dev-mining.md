@@ -1,4 +1,4 @@
-# Controlling block production on `xone --dev` (#672)
+# Controlling block production on `xone --dev`
 
 A `--dev` node (chain 1337) serves these methods on each RPC transport it has enabled. Other nodes
 do not register them.
@@ -7,10 +7,10 @@ do not register them.
 |---|---|---|
 | `evm_setAutomine` | `[false]` or `[true]` | `true`. `false` stops the node from proposing blocks on its own. |
 | `evm_mine` | `[]` or `[count]` (1..=1000, number or hex) | `"0x0"` once `count` new blocks of this node are on the head. |
-| `evm_increaseTime` | `[seconds]` (at most one year per call) | the total offset in seconds; every later block time moves forward by it (#738). |
-| `evm_setNextBlockTimestamp` | `[unix seconds]` | `true`; the next block gets exactly this time and later blocks continue from it. It must be at least the mine period after the head (#738). |
-| `anvil_dropTransaction` | `[hash]` | the hash when the pool held it, `null` when not; an error for a mined transaction, which stays (#744). Later nonces of the same sender become queued. |
-| `anvil_dropAllTransactions` | `[]` | how many transactions were removed from the pool (#744). |
+| `evm_increaseTime` | `[seconds]` (at most one year per call) | the total offset in seconds; every later block time moves forward by it. |
+| `evm_setNextBlockTimestamp` | `[unix seconds]` | `true`; the next block gets exactly this time and later blocks continue from it. It must be at least the mine period after the head. |
+| `anvil_dropTransaction` | `[hash]` | the hash when the pool held it, `null` when not; an error for a mined transaction, which stays. Later nonces of the same sender become queued. |
+| `anvil_dropAllTransactions` | `[]` | how many transactions were removed from the pool. |
 | `xone_devMiningStatus` | `[]` | `{automine, pending, sealed, timeOffset, nextTimestamp}` |
 
 ```sh
@@ -75,7 +75,7 @@ is V1 (below block 2700) and within the retained state window.
 `--dev.alloc` and funded accounts as at start), the pool emptied, snapshots, time offset and
 next timestamp cleared, automine on. Fork options are refused. Same limits as `evm_revert`.
 
-## Anvil and Hardhat names (#2240)
+## Anvil and Hardhat names
 
 The same dev registry also answers the Anvil and Hardhat names of these controls.
 
@@ -99,12 +99,12 @@ The same dev registry also answers the Anvil and Hardhat names of these controls
 | `anvil_dealERC20` / `anvil_setERC20Balance` | `[owner, token, amount]`: finds the balance mapping slot (probe with a state override, Solidity and Vyper layouts, base slots 0-127) and writes it for the next block; error, nothing written, when no slot answers |
 | `anvil_setERC20Allowance` | `[owner, spender, token, amount]`: the same for the allowance mapping |
 | `anvil_setMiningPaused` / `anvil_getMiningPaused` | `[bool]`: automine off / on |
-| `hardhat_dumpState`, `hardhat_loadState`, `hardhat_autoImpersonateAccount`, `anvil_setNextBlockPrevRandao` | aliases of the `anvil_*` methods and of `hardhat_setPrevRandao` (#2600) |
+| `hardhat_dumpState`, `hardhat_loadState`, `hardhat_autoImpersonateAccount`, `anvil_setNextBlockPrevRandao` | aliases of the `anvil_*` methods and of `hardhat_setPrevRandao` |
 | `anvil_metadata`, `hardhat_metadata` | `{clientVersion, chainId, instanceId, latestBlockNumber, latestBlockHash, forkedNetwork}`; Anvil's also has `snapshots` |
 | `anvil_nodeInfo` | head number, time and hash, and `environment` `{baseFee, chainId, gasLimit, gasPrice}` |
 | `anvil_setMinGasPrice`, `hardhat_setMinGasPrice` | the pool's minimum tip; `null` |
 | `anvil_setBlockGasLimit`, `evm_setBlockGasLimit` | sets the producer's gas floor and ceiling; `true` |
-| `anvil_mine_detailed` | `[count?]`: as `anvil_mine`, answering the new blocks with full transactions (#2269) |
+| `anvil_mine_detailed` | `[count?]`: as `anvil_mine`, answering the new blocks with full transactions |
 | `anvil_dumpState` | the head state as Anvil's `SerializableState` (`accounts` with `nonce`, `balance`, `code`, `storage`), gzip, hex. At most 10,000 accounts. |
 | `anvil_loadState` | `[bytes]`: a dump (gzip or plain JSON) queued as state fixtures, so it is in the next block (see below); `true` |
 | `anvil_autoImpersonateAccount` | `[bool]`: every `eth_sendTransaction` sender is impersonated; `anvil_reset` turns it off. |
@@ -115,7 +115,7 @@ The same dev registry also answers the Anvil and Hardhat names of these controls
 `eth_sendTransaction` (impersonated senders): an omitted `gas` is estimated on the head, an omitted
 price is the suggested price (`eth_gasPrice`). The node signs nothing: the transaction carries the dummy
 signature `r = s = 1`, and the dev chain records its signing hash with the impersonated account,
-so it executes, and is shown and traced, as that account (#2270). The record is saved with the
+so it executes, and is shown and traced, as that account. The record is saved with the
 fixture patches (`producer/dev_senders.json`), so a chain resumed with `--dev.seed` reads the same
 senders. No other node records or reads one.
 
@@ -126,7 +126,7 @@ Refused with a reason, because an XDPoS dev chain fixes them at start: `anvil_se
 (the fork source is fixed by `--dev.fork`), and `hardhat_setPrevRandao` (XDPoS headers carry no
 randomness).
 
-## State fixtures (#2257)
+## State fixtures
 
 `anvil_setBalance`, `anvil_setNonce` (also `evm_setAccountNonce`), `anvil_setCode` and
 `anvil_setStorageAt` (and the `hardhat_*` names) change chain state in the **next block**. The
@@ -142,7 +142,7 @@ resume loads them, so patched blocks trace and execute again the same way. `evm_
 `anvil_rollback` and `anvil_reset` drop the patches of the blocks they take away. The patches exist
 only on the dev node that made them, and nothing applies them on any other node.
 
-## Fork at a transaction (`--dev.fork-tx`, #2602)
+## Fork at a transaction (`--dev.fork-tx`)
 
 `xone --dev --dev.fork <url> --dev.fork-tx <hash>` pins the parent of the transaction's block.
 At start, xone runs the earlier transactions of that block on the pinned state, with the source chain's rules (XDC fee routing, special transactions and precompiles) and the block's own environment.

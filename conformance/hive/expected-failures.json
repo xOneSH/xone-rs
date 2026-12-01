@@ -1,6 +1,6 @@
 {
   "hive": "9a8517a3a0d97123806bfed57890d81d658145d8",
-  "note": "Ethereum-rules Hive baseline (#1508): ethereum/rpc-compat, ethereum/engine, ethereum/sync, devp2p, ethereum/eels/consume-engine (tests/osaka and tests/amsterdam, Osaka and Amsterdam, strict exception matching off for xoners, #2982) at the pinned Hive commit, xoners built from main, --sim.parallelism 2 --client.checktimelimit 300s. Each expected failure is one exact case name (with the ' (xoners)' suffix) and its open issue. A failure not listed, or a passed count below the baseline, fails the gate; a listed case that now passes is only reported. Refresh with gate.py <logs> --update, then edit the entries by hand.",
+  "note": "Ethereum-rules Hive baseline: ethereum/rpc-compat, ethereum/engine, ethereum/sync, devp2p, ethereum/eels/consume-engine (tests/osaka and tests/amsterdam, Osaka and Amsterdam, strict exception matching off for xoners) at the pinned Hive commit, xoners built from main, --sim.parallelism 2 --client.checktimelimit 300s. Each expected failure is one exact case name (with the ' (xoners)' suffix) and its open issue. A failure not listed, or a passed count below the baseline, fails the gate; a listed case that now passes is only reported. Refresh with gate.py <logs> --update, then edit the entries by hand.",
   "suites": {
     "discv4": {
       "passed": 16,
@@ -59,12 +59,12 @@
       "expected": [
         {
           "match": "35_graphql_pending (xoners)",
-          "issue": "#3083",
-          "why": "expects the queued, nonce-gapped transaction of case 34 as pending and estimateGas 0x5208 for an empty create from Homestead (EIP-2) (53000); geth fails it too"
+          "issue": "GraphQL estimateGas returns the lowest working gas limit",
+          "why": "expects the queued, nonce-gapped transaction of case 34 as pending and estimateGas 0x5208 for an empty create after London (53000); geth fails it too"
         },
         {
           "match": "38_eth_sendRawTransaction_transferEther (xoners)",
-          "issue": "#3083",
+          "issue": "GraphQL estimateGas returns the lowest working gas limit",
           "why": "same sender and nonce as test 36 at +1 wei; the 10% replacement bump refuses it when 36 runs first, as geth"
         }
       ]

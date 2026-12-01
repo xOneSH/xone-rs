@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Write the state at --at as a reusable XDC genesis JSON for a new private chain (#1203). Requires a new --chain-id and --validators. The source state root is recomputed and checked before writing. The fork table is written next to the genesis file, or to --forks-out.
+Write the state at --at as a reusable XDC genesis JSON for a new private chain. Requires a new --chain-id and --validators. The source state root is recomputed and checked before writing. The fork table is written next to the genesis file, or to --forks-out.
 
 Usage: xone snapshot export-genesis [OPTIONS] --datadir <dir> --out <file> --chain-id <id> --validators <addr,addr>
 

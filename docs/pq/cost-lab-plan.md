@@ -1,19 +1,19 @@
 # PQ cost lab plan: the contract-compliant run
 
-Work item: #18 (XA-13), post-quantum track A. Research only. No activation, no security claim implied. Lab code stays in `labs/pq` (non-shipping, `labs/pq/tests/no_ship.rs`).
+Work item: the PQ standards register and cost lab issue, post-quantum track A. Research only. No activation, no security claim implied. Lab code stays in `labs/pq` (non-shipping, `labs/pq/tests/no_ship.rs`).
 
 This is a plan. It runs nothing. The existing measurement is [`lab-results-2026-11-11.md`](lab-results-2026-11-11.md), a single shared-host run that its own text says is "not a target and not a requirement". This plan lists what is missing from it, what each missing piece costs to measure, and the decisions only the owner can make before the run.
 
 ## 1. What exists and what is open
 
-| Item of #18 | State | Where |
+| Item of the PQ standards register and cost lab issue | State | Where |
 | --- | --- | --- |
 | Standards table with revision, parameter sets, errata | Done, re-checked on 2026-11-14 (section 5) | `standards.md` |
 | Implementation register (version, licence, audit, constant time, entropy, platforms, unsafe) | Done for R1-R12; no library reviewed by a person, no NIST vectors run by this work | `implementations.md` section 8 |
 | Lab results ML-DSA-44/65/87, SLH-DSA, valid and invalid verify, sizes | Measured once on a busy shared host (load average 14 to 72, 41 of 51 rows over tolerance) | `lab-results-2026-11-11.md` sections 2, 4, 5 |
 | Bandwidth model for tx, vote and QC fan-out | Arithmetic from the lab sizes; no network measured | `bandwidth-model.md` section 4 |
-| Lab code in a non-shipping crate | Done | `labs/pq`, `crates` default members exclude it (PR 213) |
-| Run under the XA-08 contract (`docs/perf.md`) on a host that meets it | **Open** | this plan |
+| Lab code in a non-shipping crate | Done | `labs/pq`, `crates` default members exclude it |
+| Run under the measurement contract (`docs/perf.md`) on a host that meets it | **Open** | this plan |
 
 ## 2. Workloads still to measure
 
@@ -31,7 +31,7 @@ Each row names the gap in the 2026-11-11 results (section and note number), the 
 | Q8 | No memory or stack figure (section 8) | Peak RSS and stack depth per operation (`/usr/bin/time -v` per process, and the smallest thread stack that still passes) | RSS and stack per scheme | A figure per scheme, recorded with the three memory definitions of `docs/perf.md` |
 | Q9 | No library run against NIST vectors (`implementations.md` section 8) | Run NIST ACVP vectors for ML-DSA, ML-KEM, SLH-DSA through each library in the lab | Pass or fail per library and parameter set | A column "ACVP vectors: pass, n of n" in the register; a fail marks the library lab-only |
 | Q10 | No constant-time test (`implementations.md` section 8) | Statistical timing test (dudect-style) on sign and decapsulate for R1, R2, R4, R5, R6, R11, R12, with the threshold and sample count written down | t-statistic per function | Reported as "no leak detected at n samples" or "leak detected"; never as "constant time" |
-| Q11 | No network (bandwidth model section 4) | Not in this lab. Needs a multi-client devnet and the track B proposals (#19, #20); listed so the gap stays visible | none here | none here |
+| Q11 | No network (bandwidth model section 4) | Not in this lab. Needs a multi-client devnet and the track B proposals; listed so the gap stays visible | none here | none here |
 
 Q9 and Q10 test the libraries, not the schemes. They settle whether a library may be used in a later lab step, not whether a scheme is acceptable.
 
@@ -46,7 +46,7 @@ Q9 and Q10 test the libraries, not the schemes. They settle whether a library ma
 
 ## 4. Owner decisions before the run
 
-- **Hardware tier and host.** `docs/perf.md` needs a tier label and a host that meets its rules. The 2026-11-11 host had no tier. Issue #135 sets the rule "no benchmark on a host that holds a seated validator" and records that several fleet hosts are at 98 to 99 percent disk; this lab is CPU-only but the same host rule is the safe default. Name a host or approve a cloud instance.
+- **Hardware tier and host.** `docs/perf.md` needs a tier label and a host that meets its rules. The 2026-11-11 host had no tier. The storage architecture decision issue sets the rule "no benchmark on a host that holds a seated validator" and records that several fleet hosts are at 98 to 99 percent disk; this lab is CPU-only but the same host rule is the safe default. Name a host or approve a cloud instance.
 - **Scope.** Run all of Q1 to Q10, or only Q1, Q3, Q4, Q6 (the ones that change a bandwidth or CPU figure). Q9 and Q10 cost the most engineering and decide library eligibility.
 - **Where results go.** `labs/pq/results/<date>/` as before, with a new results document in `docs/pq/`.
 

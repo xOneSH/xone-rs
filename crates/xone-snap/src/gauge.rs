@@ -1,17 +1,28 @@
-//! Process-wide snap-sync progress for the Prometheus exporter (#2083): what the run has
+//! Process-wide snap-sync progress for the Prometheus exporter: what the run has
 //! stored, the phase and the pivot. Plain atomics; the exporter reads them, the client writes.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static PHASE: AtomicU64 = AtomicU64::new(0);
-static ACCOUNTS: AtomicU64 = AtomicU64::new(0);
-static SLOTS: AtomicU64 = AtomicU64::new(0);
-static CODES: AtomicU64 = AtomicU64::new(0);
-static HEAL_NODES: AtomicU64 = AtomicU64::new(0);
-static PIVOT: AtomicU64 = AtomicU64::new(0);
-static MOVES: AtomicU64 = AtomicU64::new(0);
-static PEERS: AtomicU64 = AtomicU64::new(0);
-static PROGRESS_AT: AtomicU64 = AtomicU64::new(0);
+/// The process-wide counters; the free functions below act on [`G`]. Tests build their own.
+struct Gauge {
+    phase: AtomicU64,
+    accounts: AtomicU64,
+    slots: AtomicU64,
+    codes: AtomicU64,
+    heal_nodes: AtomicU64,
+    pivot: AtomicU64,
+    moves: AtomicU64,
+    peers: AtomicU64,
+    progress_at: AtomicU64,
+    /// The counters when the current download started or the phase that counts them first began,
+    /// moved up by what a re-pivot counted; see [`progress`].
+    base: [AtomicU64; 4],
+    /// The furthest phase this download has reached: a run after a pivot move goes through the
+    /// earlier phases again over the same store, and they mark nothing.
+    high: AtomicU64,
+}
+
+static G: Gauge = Gauge::new();
 
 /// Phase names in the order of [`crate::client::sync`]; the gauge is the 1-based index, 0 is idle.
 pub const PHASES: [&str; 7] = [
@@ -49,72 +60,223 @@ fn wide(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-fn touch() {
-    PROGRESS_AT.store(now(), Relaxed);
-}
+impl Gauge {
+    const fn new() -> Self {
+        Self {
+            phase: AtomicU64::new(0),
+            accounts: AtomicU64::new(0),
+            slots: AtomicU64::new(0),
+            codes: AtomicU64::new(0),
+            heal_nodes: AtomicU64::new(0),
+            pivot: AtomicU64::new(0),
+            moves: AtomicU64::new(0),
+            peers: AtomicU64::new(0),
+            progress_at: AtomicU64::new(0),
+            base: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            high: AtomicU64::new(0),
+        }
+    }
 
-/// A phase of the run begins; a name outside [`PHASES`] (progress lines) is ignored.
-pub fn phase(name: &str) {
-    if let Some(i) = PHASES.iter().position(|p| *p == name) {
-        PHASE.store(wide(i).saturating_add(1), Relaxed);
-        touch();
+    fn touch(&self) {
+        self.progress_at.store(now(), Relaxed);
+    }
+
+    fn phase(&self, name: &str) {
+        if let Some(i) = PHASES.iter().position(|p| *p == name) {
+            let next = wide(i).saturating_add(1);
+            self.phase.store(next, Relaxed);
+            let high = self.high.fetch_max(next, Relaxed);
+            self.mark(phase_marks(high, next));
+            self.touch();
+        }
+    }
+
+    fn fresh(&self) {
+        self.high.store(0, Relaxed);
+        self.mark([true; 4]);
+    }
+
+    fn mark(&self, which: [bool; 4]) {
+        let s = self.snapshot();
+        for ((b, v), on) in self
+            .base
+            .iter()
+            .zip([s.accounts, s.slots, s.codes, s.heal_nodes])
+            .zip(which)
+        {
+            if on {
+                b.store(v, Relaxed);
+            }
+        }
+    }
+
+    fn counters(&self) -> [u64; 4] {
+        let s = self.snapshot();
+        [s.accounts, s.slots, s.codes, s.heal_nodes]
+    }
+
+    fn uncounted<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.counters();
+        let out = f();
+        for ((b, now), was) in self.base.iter().zip(self.counters()).zip(before) {
+            b.fetch_add(now.saturating_sub(was), Relaxed);
+        }
+        out
+    }
+
+    fn idle(&self) {
+        self.phase.store(0, Relaxed);
+        self.high.store(0, Relaxed);
+    }
+
+    fn add(&self, c: &AtomicU64, n: usize) {
+        c.fetch_add(wide(n), Relaxed);
+        self.touch();
+    }
+
+    fn pivot(&self, number: u64) {
+        self.pivot.store(number, Relaxed);
+        self.touch();
+    }
+
+    fn moved(&self) {
+        self.moves.fetch_add(1, Relaxed);
+        self.touch();
+    }
+
+    fn progress(&self) -> Progress {
+        let base = self.base.each_ref().map(|b| b.load(Relaxed));
+        progress_of(&self.snapshot(), base)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            phase: self.phase.load(Relaxed),
+            accounts: self.accounts.load(Relaxed),
+            slots: self.slots.load(Relaxed),
+            codes: self.codes.load(Relaxed),
+            heal_nodes: self.heal_nodes.load(Relaxed),
+            pivot: self.pivot.load(Relaxed),
+            moves: self.moves.load(Relaxed),
+            peers: self.peers.load(Relaxed),
+            progress_at: self.progress_at.load(Relaxed),
+        }
     }
 }
 
-/// The run ended (done or failed): the phase gauge is idle again.
+/// A phase of the run begins; a name outside [`PHASES`] (progress lines) is ignored. A phase this
+/// download reaches for the first time marks the counters it starts (see [`phase_marks`]).
+pub fn phase(name: &str) {
+    G.phase(name);
+}
+
+/// Which of the [`Progress`] counters (accounts, slots, codes, heal nodes) entering phase `next`
+/// starts again when the download had reached phase `high`: only a phase reached for the first
+/// time marks anything (the accounts phase all four; storage, codes and heal their own). A run
+/// after a pivot move goes through the phases again over the same store and marks nothing, and
+/// the codes pass after heal goes on counting codes.
+fn phase_marks(high: u64, next: u64) -> [bool; 4] {
+    if next <= high {
+        return [false; 4];
+    }
+    match next {
+        1 => [true; 4],
+        3 => [false, true, false, false],
+        4 => [false, false, true, false],
+        5 => [false, false, false, true],
+        _ => [false; 4],
+    }
+}
+
+/// A fresh download starts (a new store, or one opened again for a new run): every counter is
+/// marked and the phases start over. A pivot move over the same store does not call this.
+pub fn fresh() {
+    G.fresh();
+}
+
+/// Runs `f` (a re-pivot over the same store: the new pivot's headers and gap walk) without
+/// counting what it stores toward [`progress`]; the exporter's counters still count it.
+pub fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    G.uncounted(f)
+}
+
+/// The run ended (done or failed): the phase gauge is idle again, and the next run starts over.
 pub fn idle() {
-    PHASE.store(0, Relaxed);
+    G.idle();
 }
 
 pub fn add_accounts(n: usize) {
-    ACCOUNTS.fetch_add(wide(n), Relaxed);
-    touch();
+    G.add(&G.accounts, n);
 }
 
 pub fn add_slots(n: usize) {
-    SLOTS.fetch_add(wide(n), Relaxed);
-    touch();
+    G.add(&G.slots, n);
 }
 
 pub fn add_codes(n: usize) {
-    CODES.fetch_add(wide(n), Relaxed);
-    touch();
+    G.add(&G.codes, n);
 }
 
 pub fn add_heal_nodes(n: usize) {
-    HEAL_NODES.fetch_add(wide(n), Relaxed);
-    touch();
+    G.add(&G.heal_nodes, n);
 }
 
-/// A pivot block is chosen.
+/// A pivot block is chosen. It marks nothing: a fresh download is marked by [`fresh`], and a move
+/// to a new pivot keeps the rows already stored, so [`progress`] keeps counting them.
 pub fn pivot(number: u64) {
-    PIVOT.store(number, Relaxed);
-    touch();
+    G.pivot(number);
 }
 
 /// The pivot moved after the download had started (a re-pivot).
 pub fn moved() {
-    MOVES.fetch_add(1, Relaxed);
-    touch();
+    G.moved();
 }
 
 /// Peers that serve snap, as last counted by the driver.
 pub fn peers(n: usize) {
-    PEERS.store(wide(n), Relaxed);
+    G.peers.store(wide(n), Relaxed);
+}
+
+/// Rows stored for the current pivot (the sync-status RPC of a snap download).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub accounts: u64,
+    pub slots: u64,
+    pub codes: u64,
+    pub heal_nodes: u64,
+}
+
+/// What the current download stored, each counter since the phase that counts it first began and
+/// across pivot moves: zero while there is no pivot, and no healed nodes before the heal phase. The
+/// exporter's counters ([`snapshot`]) stay monotonic.
+pub fn progress() -> Progress {
+    G.progress()
+}
+
+fn progress_of(s: &Snapshot, base: [u64; 4]) -> Progress {
+    if s.pivot == 0 {
+        return Progress::default();
+    }
+    Progress {
+        accounts: s.accounts.saturating_sub(base[0]),
+        slots: s.slots.saturating_sub(base[1]),
+        codes: s.codes.saturating_sub(base[2]),
+        // heal, codes after heal, verify
+        heal_nodes: if s.phase >= 5 {
+            s.heal_nodes.saturating_sub(base[3])
+        } else {
+            0
+        },
+    }
 }
 
 pub fn snapshot() -> Snapshot {
-    Snapshot {
-        phase: PHASE.load(Relaxed),
-        accounts: ACCOUNTS.load(Relaxed),
-        slots: SLOTS.load(Relaxed),
-        codes: CODES.load(Relaxed),
-        heal_nodes: HEAL_NODES.load(Relaxed),
-        pivot: PIVOT.load(Relaxed),
-        moves: MOVES.load(Relaxed),
-        peers: PEERS.load(Relaxed),
-        progress_at: PROGRESS_AT.load(Relaxed),
-    }
+    G.snapshot()
 }
 
 #[cfg(test)]
@@ -143,5 +305,121 @@ mod tests {
         assert!(s.progress_at > 0);
         idle();
         assert_eq!(snapshot().phase, 0);
+    }
+
+    /// Without a pivot nothing is reported; with one, each counter is counted from its base, and
+    /// healed nodes only from the heal phase on.
+    #[test]
+    fn progress_counts_only_the_current_pivot() {
+        let gap_walk = Snapshot {
+            slots: 0x1612,
+            codes: 2,
+            heal_nodes: 0x33,
+            ..Snapshot::default()
+        };
+        assert_eq!(progress_of(&gap_walk, [0; 4]), Progress::default());
+        let reconcile = Snapshot {
+            phase: 2,
+            pivot: 1000,
+            accounts: 50,
+            slots: 0x1612 + 7,
+            codes: 2,
+            heal_nodes: 0x33,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            progress_of(&reconcile, [0, 0x1612, 2, 0]),
+            Progress {
+                accounts: 50,
+                slots: 7,
+                codes: 0,
+                heal_nodes: 0
+            }
+        );
+        let heal = Snapshot {
+            phase: 5,
+            ..reconcile
+        };
+        assert_eq!(progress_of(&heal, [0, 0x1612, 2, 0x30]).heal_nodes, 3);
+        // a base above the counters (a test reset elsewhere) is never a wrap
+        assert_eq!(progress_of(&heal, [u64::MAX; 4]), Progress::default());
+    }
+
+    /// A phase reached for the first time marks its counters (the accounts phase all four); an
+    /// earlier or repeated phase, and the codes pass after heal, mark nothing.
+    #[test]
+    fn a_phase_change_marks_the_counters_it_starts() {
+        assert_eq!(phase_marks(0, 1), [true; 4]);
+        assert_eq!(phase_marks(1, 2), [false; 4]);
+        assert_eq!(phase_marks(2, 3), [false, true, false, false]);
+        assert_eq!(phase_marks(3, 4), [false, false, true, false]);
+        assert_eq!(phase_marks(4, 5), [false, false, false, true]);
+        assert_eq!(phase_marks(5, 6), [false; 4]);
+        assert_eq!(phase_marks(3, 3), [false; 4]);
+        // a run after a move goes through the earlier phases again
+        assert_eq!(phase_marks(3, 1), [false; 4]);
+        assert_eq!(phase_marks(7, 3), [false; 4]);
+    }
+
+    /// The run of `client::sync` up to the codes phase, storing as it goes.
+    fn run_to_codes(g: &Gauge, rows: [usize; 3]) {
+        g.phase("accounts");
+        g.add(&g.accounts, rows[0]);
+        g.phase("reconcile");
+        g.phase("storage");
+        g.add(&g.slots, rows[1]);
+        g.phase("codes");
+        g.add(&g.codes, rows[2]);
+    }
+
+    /// A pivot move keeps what the store kept: the run after it goes through the phases again and
+    /// the new pivot's gap walk is not counted. A fresh download starts every counter again.
+    #[test]
+    fn a_pivot_move_keeps_the_counters_and_a_fresh_start_resets_them() {
+        let g = Gauge::new();
+        g.add(&g.slots, 0x1612); // a gap walk before the first pivot
+        g.pivot(1000);
+        g.fresh();
+        run_to_codes(&g, [10, 5, 2]);
+        let first = Progress {
+            accounts: 10,
+            slots: 5,
+            codes: 2,
+            heal_nodes: 0,
+        };
+        assert_eq!(g.progress(), first);
+
+        // pivot moved ... kept: the same store, a new pivot and its gap walk
+        g.moved();
+        g.uncounted(|| {
+            g.add(&g.slots, 0x1612);
+            g.pivot(1064);
+        });
+        assert_eq!(g.progress(), first);
+        run_to_codes(&g, [1, 1, 1]);
+        assert_eq!(
+            g.progress(),
+            Progress {
+                accounts: 11,
+                slots: 6,
+                codes: 3,
+                heal_nodes: 0
+            }
+        );
+        g.phase("heal");
+        g.add(&g.heal_nodes, 4);
+        assert_eq!(g.progress().heal_nodes, 4);
+
+        // a fresh download (a new store) counts from zero
+        g.pivot(2000);
+        g.fresh();
+        assert_eq!(g.progress(), Progress::default());
+        run_to_codes(&g, [3, 0, 0]);
+        assert_eq!(g.progress().accounts, 3);
+        assert_eq!(g.snapshot().moves, 1);
+
+        // the run ended: the next one starts its phases over
+        g.idle();
+        assert_eq!(g.high.load(Relaxed), 0);
     }
 }

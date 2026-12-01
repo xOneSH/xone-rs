@@ -1,5 +1,5 @@
-//! `perm_*` node-permissioning methods (Besu `perm_getNodesAllowlist` and siblings, issue #199)
-//! and the account allowlist (`perm_getAccountsAllowlist` and siblings, #2240).
+//! `perm_*` node-permissioning methods (Besu `perm_getNodesAllowlist` and siblings)
+//! and the account allowlist (`perm_getAccountsAllowlist` and siblings).
 //! Admin-class: served only where the `perm` namespace is enabled (IPC by default, never on
 //! public HTTP unless `--http.api` names `perm`).
 
@@ -54,7 +54,7 @@ fn accounts(p: &crate::types::Params<'_>) -> Result<Vec<String>, RpcError> {
 /// Besu `ALLOWLIST_RELOAD_ERROR`.
 const RELOAD_ERROR: &str = "Error reloading permissions file. Please use perm_getAccountsAllowlist and perm_getNodesAllowlist to review the current state of the allowlists";
 
-/// #2240: the account allowlist of `--permissions.accounts`, enforced at pool admission only. A
+/// the account allowlist of `--permissions.accounts`, enforced at pool admission only. A
 /// change answers `"Success"`, as Besu does; without the flag each method answers Besu's
 /// "not enabled" error.
 fn register_accounts(r: &mut Registry) {

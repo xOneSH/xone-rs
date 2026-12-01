@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Edited by hand at each release (#687). A release may be in channel stable only with a qualification link; ops/xone-channel.py refuses anything else.",
+  "note": "Edited by hand at each release. A release may be in channel stable only with a qualification link; ops/xone-channel.py refuses anything else.",
   "releases": [
     {
       "version": "0.1.0",
@@ -9,7 +9,7 @@
       "platforms": {"linux-x86_64": "xone-v0.1.0-linux-amd64"},
       "qualification": null,
       "notes": "https://xone.sh/releases/",
-      "caveat": "glibc build, not the musl static binary the release gate requires (#894)"
+      "caveat": "glibc build, not the musl static binary the release gate requires"
     }
   ]
 }

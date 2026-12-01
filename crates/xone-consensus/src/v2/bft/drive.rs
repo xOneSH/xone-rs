@@ -10,7 +10,7 @@ use xone_primitives::{SyncInfo, Timeout, Vote};
 
 use super::{Bft, Effect, Offence, Outbound, Peer};
 
-/// One vote equivocation: signer, round, the two block hashes and both signed votes (#2606).
+/// One vote equivocation: signer, round, the two block hashes and both signed votes.
 pub type Equivocated = (
     Address,
     u64,

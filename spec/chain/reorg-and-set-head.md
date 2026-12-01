@@ -13,7 +13,7 @@
 
 **`set-head N`.** Rewinds to `N`: state, receipts, canonical index and consensus rows in one atomic step (the same unwind as a reorg). The blocks above `N` are **deleted** (geth `delFn`), so importing them again executes them again and must give the same roots. The consensus caches are then dropped (`InvalidateCaches`). `N == head` is a no-op. Refused with a typed error: `N` above the head; `N` below the committed block; no state retained at `N`.
 
-Differences from geth, all refusals: geth's `SetHead` has no committed floor (the in-memory floor is nil after a restart, and the operator rewinds as far as needed) and rewinds below the target to the nearest block with state; xOne refuses both. A deeper operator rewind than the floor allows needs an owner decision (see the report of XB-13).
+Differences from geth, all refusals: geth's `SetHead` has no committed floor (the in-memory floor is nil after a restart, and the operator rewinds as far as needed) and rewinds below the target to the nearest block with state; xOne refuses both. A deeper operator rewind than the floor allows needs an owner decision (see the reorg and set-head report).
 
 ## Source
 
@@ -41,5 +41,5 @@ V2 networks above their switch block (floor). `set-head` and reorg on all.
 
 ## Not covered
 
-- Signer safety across a rollback (XA-07).
+- Signer safety across a rollback.
 - `MAX_ATOMIC_UNWIND` (ADR-005 open question 5): the unwind is one transaction of any depth here.

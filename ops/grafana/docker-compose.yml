@@ -1,4 +1,4 @@
-# Local Prometheus + Grafana for one xOne node (issue #627: private by default).
+# Local Prometheus + Grafana for one xOne node (private by default).
 #   install -m 600 /dev/null ops/grafana/grafana_admin_password
 #   openssl rand -base64 24 > ops/grafana/grafana_admin_password   # or your own unique password
 #   docker compose -f ops/grafana/docker-compose.yml up -d
@@ -12,7 +12,7 @@
 services:
   prometheus:
     image: prom/prometheus:v2.53.0
-    # #662: metrics persist in the prometheus-data volume and are bounded by age and size
+    # metrics persist in the prometheus-data volume and are bounded by age and size
     # (whichever is reached first); change both to suit the disk.
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -28,14 +28,14 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:9090:9090"
-  # Host filesystem metrics for the disk alerts (#666). Read-only view of the host root.
+  # Host filesystem metrics for the disk alerts. Read-only view of the host root.
   node-exporter:
     image: prom/node-exporter:v1.8.2
     command: ["--path.rootfs=/host"]
     pid: host
     volumes:
       - /:/host:ro,rslave
-  # #661: opt-in (`--profile alerts`); delivers nothing until a receiver is chosen in
+  # opt-in (`--profile alerts`); delivers nothing until a receiver is chosen in
   # ops/alertmanager/alertmanager.yml. Loopback only. v0.28+: v0.27.0 panics when a url_file
   # webhook answers with an error.
   alertmanager:
@@ -61,8 +61,10 @@ services:
       - grafana-data:/var/lib/grafana
       - ./provisioning:/etc/grafana/provisioning:ro
       - ./xone-overview.json:/var/lib/grafana/dashboards/xone-overview.json:ro
-      # the dashboard pack (#2084): sync and snap, database, p2p, RPC and Engine, state growth
+      # the dashboard pack: sync and snap, database, p2p, RPC and Engine, state growth
       - ./dashboards:/var/lib/grafana/dashboards/pack:ro
+      # xone beside other execution clients (docs/ops/client-comparison.md)
+      - ./client-comparison.json:/var/lib/grafana/dashboards/client-comparison.json:ro
     ports:
       - "127.0.0.1:3000:3000"
 secrets:

@@ -1,4 +1,4 @@
-//! Runtime validator-key manager (#1189): list, import, disable, enable, and rotate
+//! Runtime validator-key manager: list, import, disable, enable, and rotate
 //! without exposing secret material. Changes go through the keystore and a disabled-set
 //! file; production is paused on an unsafe transition.
 
@@ -36,7 +36,7 @@ pub fn has_safety_history(datadir: &Path) -> bool {
 }
 
 /// The disabled set. A missing file is an empty set; an unreadable or damaged file is an error,
-/// never "nothing disabled" (#1635).
+/// never "nothing disabled".
 fn load_disabled(datadir: &Path) -> Result<BTreeSet<Address>, String> {
     let p = state_path(datadir);
     let raw = match std::fs::read(&p) {
@@ -60,7 +60,7 @@ fn load_disabled(datadir: &Path) -> Result<BTreeSet<Address>, String> {
 }
 
 /// Written to a temporary file, synced, renamed over the state file, and the directory synced,
-/// so a crash leaves the old or the new set, never a truncated one (#1635).
+/// so a crash leaves the old or the new set, never a truncated one.
 fn store_disabled(datadir: &Path, set: &BTreeSet<Address>) -> Result<(), String> {
     use std::io::Write;
     let dir = datadir.join("xone");
@@ -84,12 +84,12 @@ fn store_disabled(datadir: &Path, set: &BTreeSet<Address>) -> Result<(), String>
 }
 
 /// Whether `address` is in the disabled set of `datadir`. The node checks it before it builds
-/// the producer's signer and before `miner_start` resumes production (#1570).
+/// the producer's signer and before `miner_start` resumes production.
 pub fn is_disabled(datadir: &Path, address: Address) -> Result<bool, String> {
     Ok(load_disabled(datadir)?.contains(&address))
 }
 
-/// The datadir of a store directory (`<datadir>/xone`), which the admin RPC holds (#1570).
+/// The datadir of a store directory (`<datadir>/xone`), which the admin RPC holds.
 pub fn datadir_of(store: &Path) -> &Path {
     match store.file_name() {
         Some(n) if n == "xone" => store.parent().unwrap_or(store),
@@ -202,7 +202,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #1635: a damaged state file is an error and is not rewritten; a missing one is empty;
+    /// a damaged state file is an error and is not rewritten; a missing one is empty;
     /// a store leaves no temporary file.
     #[test]
     fn a_damaged_state_file_fails_closed() {
@@ -221,7 +221,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #1570: the admin RPC's store dir maps to the datadir, so the state, safety and keystore
+    /// the admin RPC's store dir maps to the datadir, so the state, safety and keystore
     /// paths are the ones the node uses; the disabled set is readable for the producer.
     #[test]
     fn the_store_dir_maps_to_the_datadir_and_disabled_is_seen() {

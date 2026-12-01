@@ -60,9 +60,9 @@ geth-XDC ([XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain)) is th
 | CLI | geth-style flags; `XONE_*`, with `GETH_*` fallback | geth flags |
 | JSON-RPC | `eth`, `xdc`, `net`, `web3`, `txpool`, `admin`, `perm`, `debug`, `xdpos`, `ots`, `trace` on HTTP, WS and IPC | geth JSON-RPC plus XDC extensions |
 | GraphQL | EIP-1767 at `/graphql` (`--graphql`) | geth GraphQL |
-| Hive `rpc-compat` | **325/325** on `main` at `0bbbb978`, Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at `755d821` on an older Hive) | not recorded here |
-| Hive `devp2p` | **60/62** on `main` at `755d821`: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
-| Hive `graphql` | **48/52** on `main` at `0bbbb978`, Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at `166104de`) | **40/52** at `166104de` |
+| Hive `rpc-compat` | **325/325** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at the 16 Nov 2026 `main` build on an older Hive) | not recorded here |
+| Hive `devp2p` | **60/62** on the 16 Nov 2026 `main` build: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
+| Hive `graphql` | **48/52** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at the 16 Nov 2026 GraphQL fix build) | **40/52** at the 16 Nov 2026 GraphQL fix build |
 | EEST state tests | Under `xone evm statetest --state.eth`: Cancun **11,568**, Prague **13,919**, Osaka **14,665**, Amsterdam **16,908**, all passed ([RUNS.md](conformance/statetest/RUNS.md)). One Cancun case is skipped, never passed: the fixture omits the block-0 hash | not recorded here |
 | Mainnet (chain 50) | Not qualified; `--mine` refused | Production client |
 | Apothem (chain 51) | Follow and RPC qualified on `main` | Production testnet client |
@@ -151,7 +151,7 @@ Or, in the Nix development shell: `nix develop -c cargo build --locked -p xone`.
 ./target/release/xone --network apothem --datadir ./apothem-data --http
 ```
 
-The node uses the built-in Apothem bootnodes when `--bootnodes` is omitted (every XDC network's list starts with its `seed.xdc.dev` nodes, #2961), imports every block on its own state, and serves JSON-RPC on `127.0.0.1:8545` (APIs `eth,net,web3`). To pin the bootnode list yourself: `--bootnodes "$(grep ^enode ops/bootnodes/apothem.txt | paste -sd,)"`. The [Apothem guide](docs/ops/apothem-follow.md) covers ports, metrics and the SkyNet report. For net2040 use [net2040-follow](docs/ops/net2040-follow.md).
+The node uses the built-in Apothem bootnodes when `--bootnodes` is omitted (every XDC network's list starts with its `seed.xdc.dev` nodes), imports every block on its own state, and serves JSON-RPC on `127.0.0.1:8545` (APIs `eth,net,web3`). To pin the bootnode list yourself: `--bootnodes "$(grep ^enode ops/bootnodes/apothem.txt | paste -sd,)"`. The [Apothem guide](docs/ops/apothem-follow.md) covers ports, metrics and the SkyNet report. For net2040 use [net2040-follow](docs/ops/net2040-follow.md).
 
 In another terminal:
 
@@ -213,11 +213,11 @@ Counts below are from recorded runs, not reconstructions. EEST tables live in [c
 
 | Suite | Result | Commit |
 | --- | --- | --- |
-| Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | `0bbbb978` |
-| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | `755d821`. The two discv5 failures also fail on geth under Docker SNAT |
-| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at `166104de`) | `0bbbb978` |
-| Hive `ethereum/engine` (`engine-api`) | 119/119 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`). The earlier 117/119 failures, `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10, came from a disk guard `df` child that timed out on a loaded host and stopped block import; fixed in #3185. | [conformance/hive](conformance/hive/README.md) |
-| EEST `state_tests` `--state.eth` | Cancun 11,568/11,568, Prague 13,919/13,919, Osaka 14,665/14,665, Amsterdam 16,908/16,908 | [RUNS.md](conformance/statetest/RUNS.md) (after #1439) |
+| Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | the 28 Nov 2026 `main` build |
+| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | the 16 Nov 2026 `main` build. The two discv5 failures also fail on geth under Docker SNAT |
+| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at the 16 Nov 2026 GraphQL fix build) | the 28 Nov 2026 `main` build |
+| Hive `ethereum/engine` (`engine-api`) | 119/119 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`). The earlier 117/119 failures, `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10, came from a disk guard `df` child that timed out on a loaded host and stopped block import; fixed in the statvfs disk guard change. | [conformance/hive](conformance/hive/README.md) |
+| EEST `state_tests` `--state.eth` | Cancun 11,568/11,568, Prague 13,919/13,919, Osaka 14,665/14,665, Amsterdam 16,908/16,908 | [RUNS.md](conformance/statetest/RUNS.md) (after the EIP-8037 transaction caps change) |
 
 One Cancun state-test is skipped (never counted as a pass): `blockhash_zero_in_window_control.json` omits `env.blockHashes`, so the executor does not invent the hash of block 0.
 

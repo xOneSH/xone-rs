@@ -1,5 +1,5 @@
 //! `XDPoS_getConfig` (XinFinOrg/XDPoSChain `params/chainconfigview`, EIP-7910 shape
-//! with `activationBlock`). #2252, pinned at `cb1ef79`.
+//! with `activationBlock`). XDPoSChain master methods, pinned at `cb1ef79`.
 
 use crate::json::{addr, hex, q};
 use alloy_primitives::{address, Address};

@@ -1,8 +1,8 @@
 # Proposal B3: bridges, governance and upgrade keys, custody, and release and snapshot signing
 
-Issue #20 (XA-15), track B research. **Research only. No change to the network, no code in shipping crates.** The release-signing part has a **compatible** step that needs no network decision; it is flagged below. Gate for everything else: [governance-activation.md](governance-activation.md).
+The PQ transport, history, bridges and release research issue, track B research. **Research only. No change to the network, no code in shipping crates.** The release-signing part has a **compatible** step that needs no network decision; it is flagged below. Gate for everything else: [governance-activation.md](governance-activation.md).
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14. Rows `T..`, `P..` from [`../inventory.md`](../inventory.md).
 
 ## 1. What exists today
 
@@ -19,7 +19,7 @@ Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a
 
 ## 2. Assumptions
 
-1. A chain upgrade cannot secure a third-party bridge alone (issue #20, Why): a bridge secured by ECDSA multisig stays forgeable after any chain rule change unless its owners migrate.
+1. A chain upgrade cannot secure a third-party bridge alone (Why): a bridge secured by ECDSA multisig stays forgeable after any chain rule change unless its owners migrate.
 2. A release signature is verified offline by an operator; it can use a scheme the chain does not support. So release signing can move before, and independently of, any consensus change.
 3. A release signature is replayable by nature: a signature over an old artifact stays valid forever (threat model section 3 row for release signatures). Rotation and revocation need an explicit design.
 4. No PQ scheme or library is chosen. All candidate libraries are lab input until reviewed; none has a stated audit (`../implementations.md`).
@@ -36,7 +36,7 @@ Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a
 | Alternative | ML-DSA-65 (FIPS 204) | signature 3,309 B, public key 1,952 B, fast | lattice assumptions; larger key to publish |
 | Not for releases | Stateful LMS or XMSS (SP 800-208) | a signing key that must never reuse state is a poor fit for a release pipeline that may restore or rebuild hosts (`xone-rs-pq-readiness` rule 6) | state reservation burden |
 
-The choice is the owner's. The libraries behind either option are lab input; a release signer would first need a reviewed implementation and the NIST vectors run against it (`docs/pq/cost-lab-plan.md` (PR 281) Q9). Until then the PQ signature is an additional, non-gating artifact.
+The choice is the owner's. The libraries behind either option are lab input; a release signer would first need a reviewed implementation and the NIST vectors run against it (`docs/pq/cost-lab-plan.md` Q9). Until then the PQ signature is an additional, non-gating artifact.
 
 **Key ceremony and custody (to write, not done here).** Offline key generation; published key id and fingerprint in the release notes, as the GPG key id is today (`docs/ops/install.md` step 2); a threshold or two-person rule for the signing host; the signing key never on a build host or a validator host; stored encrypted (the keystore pattern, T23) and backed up offline.
 

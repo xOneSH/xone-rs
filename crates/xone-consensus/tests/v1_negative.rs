@@ -8,7 +8,7 @@
 //! The V1 rules reject what they must, with the typed error that names the rule: the pairs of
 //! `conformance/vectors/consensus/v1/negative.jsonl` (written by
 //! `cargo run -p xone-negative-gen --bin xone-negative-gen-v1`), the typed error of every missing
-//! input, and the genesis `XDPoS.period` of the timestamp check (xOneGo #682).
+//! input, and the genesis `XDPoS.period` of the timestamp check.
 
 #[path = "../../../conformance/negative-gen/src/v1case.rs"]
 #[allow(dead_code)]
@@ -191,7 +191,7 @@ fn verify_with_period(v: &vector::Vector, period: u64) -> Result<(), HeaderError
     )
 }
 
-/// xOneGo #682: the minimum gap to the parent is the genesis `XDPoS.period`, whatever it is, and
+/// the minimum gap to the parent is the genesis `XDPoS.period`, whatever it is, and
 /// not a constant: a block of a fast chain (period 1) is valid 1 s after its parent.
 #[test]
 fn the_v1_timestamp_check_uses_the_genesis_period() {

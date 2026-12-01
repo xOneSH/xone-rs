@@ -7,7 +7,7 @@
 //! As in the oracle, a target without `--exitwhensynced` leaves the node running, idle at the
 //! target. Neither flag is accepted together with `--mine`.
 //!
-//! `--halt.block <n>` and `--halt.time <unix>` (#2299, Cosmos SDK `halt-height` / `halt-time`, Agave
+//! `--halt.block <n>` and `--halt.time <unix>` (Cosmos SDK `halt-height` / `halt-time`, Agave
 //! `--dev-halt-at-slot`): the importer takes no block above `n` and no block whose header time is
 //! at or after the given time ([`Halt::allows`]); the node then stops through the same shutdown
 //! path (exit 0). A restart without the flags continues from there. Not with `--mine`.
@@ -209,7 +209,7 @@ impl Service for SyncStop {
 mod tests {
     use super::*;
 
-    /// #2299: the halt refuses blocks above the height or at and after the time, and is done once
+    /// the halt refuses blocks above the height or at and after the time, and is done once
     /// the head is there or a block was refused.
     #[test]
     fn the_halt_refuses_blocks_past_the_height_or_the_time() {

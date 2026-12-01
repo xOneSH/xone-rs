@@ -1,4 +1,4 @@
-//! `--syncmode snap` (XB-17): an empty datadir is filled from peers at a pivot block and installed
+//! `--syncmode snap`: an empty datadir is filled from peers at a pivot block and installed
 //! through the snapshot install path, then the node starts as an anchored node and executes from
 //! pivot + 1 (`spec/snap/pivot.md`, `spec/bootstrap/snap-install.md`).
 //!
@@ -6,7 +6,7 @@
 //!
 //! 1. Peers: the node's own net service on its own runtime. State comes from a peer that shares
 //!    snap/1 (geth-XDC included: the store is keyed by hash like snap/1, no preimages are needed);
-//!    until one connects the sync waits ([`until_snap_peer`], #2779), never a fall back to full sync.
+//!    until one connects the sync waits ([`until_snap_peer`]), never a fall back to full sync.
 //! 2. Pivot: the head of the best snap/1 peer minus 64 (geth `fsMinFullBlocks`,
 //!    `eth/downloader/downloader.go`), lowered to the first block whose anchor proof verifies
 //!    (`verify_anchor`: the epoch-switch header's masternodes certify the pivot by the 3-chain).
@@ -22,7 +22,7 @@
 //!    ([`repivot`]).
 //! 6. `snapshot::install`: the state checkpoint, then `Store::install_snapshot` in one commit.
 //!
-//! Account ranges are split across snap/1 peers and fetched together (#530); a stop or a crash before the
+//! Account ranges are split across snap/1 peers and fetched together; a stop or a crash before the
 //! install starts again from the durable per-range cursors (or from nothing if the datadir is still empty).
 //! A persisted
 //! `StateStore` when a network's state outgrows memory. A move fetches the header window and the gap
@@ -101,10 +101,10 @@ const BODIES: usize = 128;
 pub enum SnapSyncError {
     #[error("stopped before the install; the datadir is still empty")]
     Stopped,
-    /// SEC-1302 (#3070): XDC mainnet takes the trust root of the pivot from the operator only.
+    /// XDC mainnet takes the trust root of the pivot from the operator only.
     #[error("XDC mainnet snap sync needs --snap.pins <file>: one line `<number> <0x hash>` with the most recent epoch-switch block, read from a node or explorer you trust just before the start (docs/ops/snapshot.md, \"Trust: the pins file\"). Without a pin, use --syncmode full or `xone snapshot import --pins`")]
     PinsRequired,
-    /// GAP-1342: a pins file with no entries is no trust root.
+    /// a pins file with no entries is no trust root.
     #[error("XDC mainnet snap sync: the --snap.pins file has no entries (only blank, comment or `chunk` lines); add one line `<number> <0x hash>` with the most recent epoch-switch block, read from a node or explorer you trust (docs/ops/snapshot.md, \"Trust: the pins file\")")]
     PinsEmpty,
     #[error("no peer after {0:?}")]
@@ -146,7 +146,7 @@ pub enum SnapSyncError {
     V1(u64),
     #[error("gap block {number}: {why}")]
     Gap { number: u64, why: String },
-    /// #2868: the `--snap.gap-rpc` node answered that it has no state at the gap block (a pruned
+    /// the `--snap.gap-rpc` node answered that it has no state at the gap block (a pruned
     /// node), on a network whose rules read the 0x88 candidate pool, so no header list can stand in.
     #[error("gap block {number} ({below} blocks below the head): the --snap.gap-rpc node {host} has no state at that block (a pruned node keeps only recent state; it answered: {why}). This network reads the 0x88 candidate pool at gap blocks, so a snap sync needs that state. Point --snap.gap-rpc at an archive node (geth --gcmode archive) or a node whose state history reaches {below} blocks back, or connect an xOne peer that holds it, or use --syncmode full")]
     GapRpcPruned {
@@ -178,7 +178,7 @@ struct Peer {
     inbound: bool,
 }
 
-/// #2869: the sessions of a finished snap sync, for the follower. geth refuses a new inbound
+/// the sessions of a finished snap sync, for the follower. geth refuses a new inbound
 /// connection from an address that tried one in the last 30 s (`inboundThrottleTime`), so peers
 /// closed at the install and dialled again at once stay away for up to 30 s.
 pub struct Handover {
@@ -218,10 +218,10 @@ struct Drv<'a> {
     stop: &'a Shutdown,
     /// Faults per peer: the source is the snap/1 peer with the fewest.
     faults: HashMap<PeerId, u32>,
-    /// Peers whose pivot failed, not asked again before the instant (#2726).
+    /// Peers whose pivot failed, not asked again before the instant.
     cooling: HashMap<PeerId, Instant>,
     n: Counts,
-    /// The requests of the last `exchange_many`, by position, to find the peer each went to (#1628).
+    /// The requests of the last `exchange_many`, by position, to find the peer each went to.
     shard_ids: Vec<u64>,
     /// Who gets which snap request: the queue, the deadlines, the peers' measured speeds.
     sched: Sched,
@@ -229,22 +229,22 @@ struct Drv<'a> {
     root: Option<B256>,
     /// The last requests with their answers, shown with a proof fault.
     recent: VecDeque<(Snap, Snap)>,
-    /// Answers taken from each peer, the empty ones among them, and their bytes (#2840).
+    /// Answers taken from each peer, the empty ones among them, and their bytes.
     served: BTreeMap<PeerId, (u64, u64, u64)>,
     /// Where a proof fault writes that request and answer in full.
     dump: std::path::PathBuf,
-    /// Set while the sync waits for its first snap/1 peer: discovery then looks for one harder (GAP-1216).
+    /// Set while the sync waits for its first snap/1 peer: discovery then looks for one harder.
     want_snap: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The pools of gap blocks already proven, by block and state root: a pivot that moves has the
-    /// same gap blocks in its window again and its setup does not ask for them again (GAP-1208).
+    /// same gap blocks in its window again and its setup does not ask for them again.
     gap_pools: HashMap<(u64, B256), Vec<Address>>,
-    /// #2743: the bodies, receipts and sign rows of the last pivot window by block hash, each
+    /// the bodies, receipts and sign rows of the last pivot window by block hash, each
     /// already checked against its header: a pivot that moves asks only for the blocks it adds.
     window_kept: HashMap<B256, (Body, Vec<Bytes>, Vec<SignRow>)>,
-    /// #2743: the switch headers already witnessed by the peers, and by whom: a pivot that moves
+    /// the switch headers already witnessed by the peers, and by whom: a pivot that moves
     /// under the same switch does not ask every peer for it again.
     witnessed: HashMap<(u64, B256), String>,
-    /// #2743: the root of the pivot and the unix second from which geth peers may have dropped it
+    /// the root of the pivot and the unix second from which geth peers may have dropped it
     /// ([`root_deadline`]); requests for it from then on are answered "no data" here, which moves
     /// the pivot at once instead of waiting for peers that went quiet on it.
     root_until: Option<(B256, u64)>,
@@ -252,7 +252,7 @@ struct Drv<'a> {
     root_moved: Option<B256>,
 }
 
-/// Blocks before geth drops a pivot root at which the pivot moves (#2743): geth keeps
+/// Blocks before geth drops a pivot root at which the pivot moves: geth keeps
 /// [`SNAP_SERVE_DEPTH`] layers, and a root whose block is older than that is answered empty, or
 /// not at all by a peer still busy with an earlier request.
 const ROOT_MARGIN: u64 = 8;
@@ -381,7 +381,7 @@ impl Drv<'_> {
         let until = began + PEER_WAIT;
         let snap = |d: &Self| d.known.keys().any(|p| d.has(p, Sub::Snap));
         let ready = |d: &Self| snap(d) && d.known.len() > others;
-        // the first snap/1 peer and the end of the wait for the pin's peers are two times (#2779)
+        // the first snap/1 peer and the end of the wait for the pin's peers are two times
         let mut first = snap(self).then(|| began.elapsed());
         // a snap peer that cannot give a pivot (it has no headers, or its pivot failed and it cools)
         // is no peer to stop looking for
@@ -458,7 +458,7 @@ impl Drv<'_> {
         }
     }
 
-    /// #2743: whether `root` is the pivot root and past [`root_deadline`] while a geth peer (a snap
+    /// whether `root` is the pivot root and past [`root_deadline`] while a geth peer (a snap
     /// peer that is not xOne, which keeps only [`SNAP_SERVE_DEPTH`] layers) serves the download.
     /// Logs the first time.
     fn root_expired(&mut self, root: B256) -> bool {
@@ -487,7 +487,7 @@ impl Drv<'_> {
         self.source().ok_or(SnapSyncError::NoSnap(Duration::ZERO))
     }
 
-    /// The peer whose head a pivot is taken from (#2726): a snap peer that is not cooling down,
+    /// The peer whose head a pivot is taken from: a snap peer that is not cooling down,
     /// the best head by Status rank first (see [`pivot_pick`]).
     fn pivot_src(&self) -> Option<PeerId> {
         let now = Instant::now();
@@ -555,7 +555,7 @@ impl Drv<'_> {
         Err(bad(&peer, "eth request timed out"))
     }
 
-    /// The hash of block `number` from each of `peers`, asked of all of them at once (#2743) and
+    /// The hash of block `number` from each of `peers`, asked of all of them at once and
     /// awaited together for [`ETH_TIMEOUT`]. A peer that sends no header is left out; one that
     /// does not answer in time takes a fault, as with [`Self::eth`].
     fn header_of_all(&mut self, peers: &[PeerId], number: u64) -> R<Vec<(PeerId, B256)>> {
@@ -885,7 +885,7 @@ impl PeerSource for Src<'_, '_> {
             .collect()
     }
 
-    /// Strike the peer the failed shard went to, not the current pick (#1628).
+    /// Strike the peer the failed shard went to, not the current pick.
     fn report_shard(&mut self, shard: usize, fault: &Fault) {
         match self.0.shard_ids.get(shard).copied() {
             Some(id) => self.report_request(id, fault),
@@ -1049,12 +1049,12 @@ pub fn is_fresh(datadir: &Path) -> Result<bool, String> {
 /// XDC mainnet.
 const XDC_MAINNET: u64 = 50;
 
-/// SEC-1302 (#3070): the pin rule of snap sync on `chain_id`, checked before any peer is dialled.
+/// the pin rule of snap sync on `chain_id`, checked before any peer is dialled.
 /// XDC mainnet refuses to start without a pins file. The other XDC networks keep the header the
 /// peers serve, and the answer is the warning to log. Under Ethereum rules the pivot comes from the
 /// consensus client (`--snap.beacon`), so no pin applies.
 /// `pins` is the number of entries in the `--snap.pins` file, `None` without the flag. A file with
-/// no entries (empty, or only comments, blank lines and `chunk` lines) counts as no pins file (GAP-1342).
+/// no entries (empty, or only comments, blank lines and `chunk` lines) counts as no pins file.
 pub(crate) fn pin_policy(
     chain_id: u64,
     ethereum_rules: bool,
@@ -1098,7 +1098,7 @@ pub fn run(
     view: &super::snapview::Handle,
 ) -> R<()> {
     let io = |e: String| SnapSyncError::Io(e);
-    // #2869: on XDC chains the runtime and sessions go on to the follower, with the node's own
+    // on XDC chains the runtime and sessions go on to the follower, with the node's own
     // runtime size and peer settings
     let hand_over = !spec.ethereum_rules;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1212,7 +1212,7 @@ pub fn run(
 fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R<()> {
     let t0 = Instant::now();
     let pins = read_pins(cfg)?;
-    // GAP-1342: the rule again on the entries this run uses
+    // the rule again on the entries this run uses
     pin_policy(
         spec.chain_id,
         spec.ethereum_rules,
@@ -1229,8 +1229,8 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
     } else {
         cfg
     };
-    // no snap peer yet is not the end either: peers take minutes to find (#2726), and on a network
-    // whose public peers serve eth only there is none until the operator names one (#2779)
+    // no snap peer yet is not the end either: peers take minutes to find, and on a network
+    // whose public peers serve eth only there is none until the operator names one
     let others = if pins.is_empty() { 1 } else { 0 };
     let began = Instant::now();
     until_snap_peer(
@@ -1253,7 +1253,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
     let disk = cfg.state_disk();
     let dir = cfg.datadir.join("xone");
     std::fs::create_dir_all(&dir).map_err(|e| SnapSyncError::Io(e.to_string()))?;
-    // #1496: under --snap.beacon a re-pivot waits for the consensus client to finalize a newer
+    // under --snap.beacon a re-pivot waits for the consensus client to finalize a newer
     // block; asking again at once gave the same root 64 times in 0 s and ended the sync
     let mut last_root = None;
     let tries = if spec.ethereum_rules {
@@ -1299,7 +1299,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
     // (`SnapState`), with their cursors, so that the download holds no state in memory and a crash
     // resumes it; the install then writes the rest. Otherwise the state is held in memory.
     let (pivoted, rows, rows_in_tables, wide, codes, mut store, got) = if disk {
-        // no fsync per commit while the state downloads (GAP-1219): a crash of the process loses
+        // no fsync per commit while the state downloads: a crash of the process loses
         // nothing, a crash of the system rolls back to a steady commit whose rows and cursors agree;
         // the install below makes it steady and durable first
         let store = store::open(&dir, RETENTION, Some(SNAP_UNSYNCED), true)
@@ -1334,7 +1334,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         );
         let wide = st.wide_accounts().map_err(io)?;
         // the codes and their analysis are in the store's tables already (`put_codes` of the
-        // download): none is read back into memory or written again at the install (GAP-1228)
+        // download): none is read back into memory or written again at the install
         let codes = BTreeMap::new();
         (pivoted, StateRows::default(), true, wide, codes, store, got)
     } else {
@@ -1498,7 +1498,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
 }
 
 /// The rows of a downloaded state, taken out of `st` (the storage roots are rebuilt from the slots
-/// at the install). Shared with the Ethereum snap testkit case (#1496).
+/// at the install). Shared with the Ethereum snap testkit case.
 pub(crate) fn rows_of(st: &mut StateStore) -> StateRows {
     let mut rows = StateRows {
         accounts: std::mem::take(&mut st.accounts)
@@ -1564,11 +1564,11 @@ const SAME_ROOT_WAIT: Duration = Duration::ZERO;
 
 /// Most re-pivots in a row that kept nothing new (the counts of the store did not change): each is a
 /// fresh pivot for a download the peers' state window outran. A move after progress starts the count
-/// again, so a state that takes hours (Hoodi: a pivot lasts ~11 min) is not cut off (#1496).
+/// again, so a state that takes hours (Hoodi: a pivot lasts ~11 min) is not cut off.
 const MAX_REPIVOTS: u32 = 64;
 /// Most peer failures in a row (a disconnect or a timeout of the source) without progress before
 /// the download gives up. Each one takes a fresh pivot, so the next request goes to the peer with
-/// the fewest faults; the rows already proven stay (#1496: on Hoodi the two snap peers dropped
+/// the fewest faults; the rows already proven stay (on Hoodi the two snap peers dropped
 /// the session once each, and the whole sync stopped at the first drop).
 const MAX_PEER_FAILURES: u32 = 8;
 
@@ -1584,7 +1584,8 @@ fn repivot<C, T>(
 }
 
 /// [`repivot`] over any [`Backend`]: `mk` opens it at the first pivot's root (a store on disk resumes
-/// the cursors of an earlier run there).
+/// the cursors of an earlier run there). The progress gauge starts at that store
+/// (`xone_snap::gauge::fresh`); a move to a new pivot over the same store keeps its counts.
 fn repivot_with<C, T, B: Backend>(
     c: &mut C,
     mut pivot: impl FnMut(&mut C) -> R<(T, B256)>,
@@ -1595,6 +1596,8 @@ fn repivot_with<C, T, B: Backend>(
     let (mut p, root) = pivot(c)?;
     let mut setup = t.elapsed().as_secs_f64();
     let mut st = mk(root)?;
+    // a fresh download: `eth_syncing` counts from here; a move below keeps the store and its counts
+    xone_snap::gauge::fresh();
     let (mut moves, mut idle, mut kept) = (0, 0, st.summary());
     let (mut peer_fails, mut peer_kept) = (0u32, st.summary());
     loop {
@@ -1612,7 +1615,7 @@ fn repivot_with<C, T, B: Backend>(
                 xone_snap::gauge::moved();
                 let down = t.elapsed().as_secs_f64();
                 t = Instant::now();
-                let (np, root) = pivot(c)?;
+                let (np, root) = xone_snap::gauge::uncounted(|| pivot(c))?;
                 let next = t.elapsed().as_secs_f64();
                 eprintln!(
                     "snap: no peer serves root {}: pivot moved to root {root} (move {moves}); kept {}; last pivot: {setup:.1} s to set up, {down:.1} s of download; next: {next:.1} s to set up",
@@ -1635,7 +1638,7 @@ fn repivot_with<C, T, B: Backend>(
                     "snap: source peer failed ({e}); fresh pivot and source (failure {peer_fails} of {MAX_PEER_FAILURES} in a row); kept {}",
                     st.summary()
                 );
-                let (np, root) = pivot(c)?;
+                let (np, root) = xone_snap::gauge::uncounted(|| pivot(c))?;
                 p = np;
                 st.set_root(root)
                     .map_err(|e| SnapSyncError::Io(e.to_string()))?;
@@ -1645,7 +1648,7 @@ fn repivot_with<C, T, B: Backend>(
     }
 }
 
-/// [`client::sync_with`] over either store (memory or `--state.disk` tables). snap/2 (#2081): a
+/// [`client::sync_with`] over either store (memory or `--state.disk` tables). snap/2: a
 /// finished download whose pivot moved from `first` to `cur` (hash `tip`) is caught up with the
 /// access lists of the blocks in `(first, cur]` instead of healing; the root is checked, and a
 /// missing or wrong list falls back to the snap/1 heal over the same rows.
@@ -1782,7 +1785,7 @@ struct Pivoted {
     td: U256,
     pin_source: String,
     win: Vec<Header>,
-    /// Headers `pivot+1..=head`, already linked, for the optional BAL catch-up (#826).
+    /// Headers `pivot+1..=head`, already linked, for the optional BAL catch-up.
     catchup: Vec<Header>,
     records: Vec<Record>,
     side: Side,
@@ -1800,8 +1803,8 @@ fn pivot_window(
     // a peer that answered "no data" at the last pivot may serve the next one
     d.faults.clear();
     // a peer that is at genesis, on an old chain or does not answer is a fault of that peer: the
-    // next pivot asks another, and the sync waits for a usable one instead of ending (#2726)
-    // #2779: a pivot that fails only because no snap/1 peer is left waits for one, as the first wait
+    // next pivot asks another, and the sync waits for a usable one instead of ending
+    // a pivot that fails only because no snap/1 peer is left waits for one, as the first wait
     // does; any other fault ends after PIVOT_WAIT
     let began = Instant::now();
     let r = until_snap_peer(
@@ -1813,14 +1816,14 @@ fn pivot_window(
                 |d| pivot_once(d, cfg, spec, pins),
                 |d, e| {
                     // the peer that failed cools down, not the pivot source when another peer failed
-                    // (GAP-1218: a peer without the window's bodies cooled the only snap/1 peer for 300 s)
+                    // (a peer without the window's bodies cooled the only snap/1 peer for 300 s)
                     if let Some(p) = blamed(d.known.keys(), e).or_else(|| d.pivot_src()) {
                         d.cool(&p);
                     }
                 },
                 |d| {
                     // while no peer can give a pivot, discovery and the redial of boot nodes look for one
-                    // (GAP-1216)
+                    //
                     let none = d.pivot_src().is_none();
                     d.want_snap
                         .store(none, std::sync::atomic::Ordering::Relaxed);
@@ -1900,9 +1903,21 @@ const PIVOT_LOG: Duration = Duration::from_secs(30);
 fn retry_on_peer_fault<C, T>(
     c: &mut C,
     wait: Duration,
+    once: impl FnMut(&mut C) -> R<T>,
+    fault: impl FnMut(&mut C, &SnapSyncError),
+    pause: impl FnMut(&mut C) -> R<()>,
+) -> R<T> {
+    retry_on_peer_fault_saying(c, wait, once, fault, pause, |l| eprintln!("snap: {l}"))
+}
+
+/// [`retry_on_peer_fault`], with the waiting line given to `say`.
+fn retry_on_peer_fault_saying<C, T>(
+    c: &mut C,
+    wait: Duration,
     mut once: impl FnMut(&mut C) -> R<T>,
     mut fault: impl FnMut(&mut C, &SnapSyncError),
     mut pause: impl FnMut(&mut C) -> R<()>,
+    mut say: impl FnMut(&str),
 ) -> R<T> {
     let mut until: Option<Instant> = None;
     let mut told: Option<Instant> = None;
@@ -1918,21 +1933,18 @@ fn retry_on_peer_fault<C, T>(
         if now >= until {
             return Err(e);
         }
-        // a new fault is said at once (each peer's own reason, #2840); the same one every PIVOT_LOG
+        // a new fault is said at once (each peer's own reason); the same one every PIVOT_LOG
         let said = e.to_string();
         if said != last || told.is_none_or(|t| now.duration_since(t) >= PIVOT_LOG) {
             told = Some(now);
             last = said;
-            eprintln!(
-                "snap: no usable peer for a pivot ({e}); trying another and waiting for a better one (gives up in {} s)",
-                (until - now).as_secs()
-            );
+            say(&no_pivot_hint(&e, until - now));
         }
         pause(c)?;
     }
 }
 
-/// #2779: a wait for a snap/1 peer has no end. Public discovery on XDC mainnet rarely finds a
+/// a wait for a snap/1 peer has no end. Public discovery on XDC mainnet rarely finds a
 /// snap/1 server: nearly every public peer shares eth only, no public bootnode was usable, and a
 /// crawl from the built-in bootnodes got no answer to an ENR request (EIP-868), so no node can be
 /// picked for `snap` before it is dialled. A cold start can take far longer than [`PIVOT_WAIT`]. Until one connects, the sync waits and says how to
@@ -1962,25 +1974,47 @@ fn hint_network(chain_id: u64) -> &'static str {
     }
 }
 
-/// The line a sync without a snap/1 peer logs after each [`PEER_WAIT`] (#2779). It names the
-/// node's own network, and says that the HTTP/WS RPC is closed until the state download ends.
+/// The line a sync without a snap/1 peer logs after each [`PEER_WAIT`]. It names the
+/// node's own network, says that the HTTP RPC answers only sync status until the state
+/// download ends, and lists what an operator can do: test the snap server it named (a firewall or
+/// a resolver that rewrites the seed name leaves it unreachable while eth peers connect), name
+/// another, or start over in full mode.
 fn no_server_hint(chain_id: u64, connected: usize, waited: Duration, e: &SnapSyncError) -> String {
     let now = match e {
         SnapSyncError::NoPeers(_) => "no peer connected".to_owned(),
         _ => format!("{connected} peer(s) connected, none serves snap/1 with a usable head"),
     };
     format!(
-        "no snap/1 server after {} s ({now}); still waiting, and the HTTP/WS RPC stays closed until \
-         the state download ends. Public discovery on {} rarely finds one (most public peers serve \
-         eth only): name a snap server with --bootnodes, static-nodes.json or a peers.json from a \
-         node that synced (`xone p2p check <enode>` tests one)",
+        "no snap/1 server after {} s ({now}); still waiting. Until the state download ends the HTTP \
+         RPC answers only {} (state methods return an error) and WS stays closed. Public discovery \
+         on {} rarely finds a snap server (most public peers serve eth only). {SNAP_FIXES}",
         waited.as_secs(),
+        super::snaprpc::served_list(),
         hint_network(chain_id)
     )
 }
 
+/// What an operator can do when no peer gives a usable snap/1 pivot: the same list whether no peer
+/// is connected ([`no_server_hint`]) or peers are connected and none serves a pivot that works
+/// ([`no_pivot_hint`]).
+const SNAP_FIXES: &str = "To fix: (1) test the snap server you named with `xone p2p check \
+     <enode>`; if it is unreachable while eth peers connect, outbound TCP to its port is blocked or \
+     the seed name resolves to a wrong address; (2) name a reachable snap server with --bootnodes, \
+     static-nodes.json or a peers.json from a node that synced; or (3) stop and start with \
+     --syncmode full on a new datadir, which needs no snap server but executes from genesis";
+
+/// The line a pivot wait logs while peers are connected but none gives a usable pivot (a snap/1
+/// peer whose pivot failed, peers at genesis or on an old chain): the fault, the time left, and
+/// the fixes of [`SNAP_FIXES`].
+fn no_pivot_hint(e: &SnapSyncError, left: Duration) -> String {
+    format!(
+        "no usable peer for a pivot ({e}); trying another and waiting for a better one (gives up in {} s). {SNAP_FIXES}",
+        left.as_secs()
+    )
+}
+
 /// The group-commit interval of the store a `--state.disk` download writes: MDBX runs `SafeNoSync`
-/// (a commit is not flushed) until the install calls `set_durable` (GAP-1219). No block is
+/// (a commit is not flushed) until the install calls `set_durable`. No block is
 /// committed meanwhile, so the interval itself is never used.
 const SNAP_UNSYNCED: Duration = Duration::from_secs(60);
 
@@ -2002,7 +2036,7 @@ fn pivot_eth(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec) -> R<Pivoted> {
     let src = d.src()?;
     let (pivot, hash) = match fin {
         gaprpc::Finalized::At(n, h) => (n, h),
-        // GAP-1278: the Gloas envelope is missing; the bid names the parent by hash only, so its
+        // the Gloas envelope is missing; the bid names the parent by hash only, so its
         // number comes from the peer's header for that hash (checked against the hash)
         gaprpc::Finalized::Hash(h) => {
             let x = d
@@ -2251,7 +2285,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     let plan = plan_at(spec, pivot).map_err(|e| SnapSyncError::Io(e.to_string()))?;
     let floor = |c: Class| plan.of(c).next().map(|n| n.first);
     // every header the plan reads, the gap blocks included: what this node holds is also what a node
-    // that snap-syncs from it reads from it (#2840), and the downloaded window starts there or lower
+    // that snap-syncs from it reads from it, and the downloaded window starts there or lower
     let headers_first = plan
         .needs
         .iter()
@@ -2279,14 +2313,14 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     let mut records = Vec::new();
     let mut side = Side::default();
     let wanted: Vec<&Header> = win.iter().filter(|h| h.number >= records_first).collect();
-    // #2743: the blocks the last window already holds are not asked for again
+    // the blocks the last window already holds are not asked for again
     let (mut got_of, mut todo) = split_kept(&d.window_kept, wanted);
     let reused = got_of.len();
     let mut chunk_faults = 0u32;
     let pivot_src = src;
     while !todo.is_empty() {
         // the pivot source served the headers to its head, so it holds the window; another peer is
-        // asked after it served a chunk that does not match (GAP-1218)
+        // asked after it served a chunk that does not match
         let src = if chunk_faults == 0 {
             pivot_src
         } else {
@@ -2392,7 +2426,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
                         side.header_gaps.insert(g);
                         hp.masternodes
                     }
-                    // #2868: the pool itself, walked back from the pivot's 0x88 state
+                    // the pool itself, walked back from the pivot's 0x88 state
                     Err(why) => {
                         eprintln!(
                             "snap: gap block {g}: state not available and no header fallback ({why}); walking the pivot's 0x88 state back to it"
@@ -2415,7 +2449,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
                         )
                         .map_err(|r| {
                             eprintln!("snap: gap block {g}: the walk back failed: {r}");
-                            // #2779: the source left during the walk, or no longer serves the
+                            // the source left during the walk, or no longer serves the
                             // pivot's root: a fault of that peer, so a fresh pivot is tried (with
                             // another peer, or this one after its cool-down) instead of ending the
                             // sync; the message keeps what would end it ({e})
@@ -2491,7 +2525,7 @@ fn check_chunk<'a>(
         .collect()
 }
 
-/// #2868: what the walk back of the 0x88 state keeps across the gap blocks of one pivot.
+/// what the walk back of the 0x88 state keeps across the gap blocks of one pivot.
 #[derive(Default)]
 struct Replay {
     /// The pivot's 0x88 account and storage, proven over snap/1 against the pivot's state root.
@@ -2753,7 +2787,7 @@ fn gap_pool_proven(
             top.saturating_sub(g)
         );
     } else if d.pick(true).is_some() {
-        // #2870: with an RPC to fall back to, one failed request of the xOne peer is enough; a
+        // with an RPC to fall back to, one failed request of the xOne peer is enough; a
         // silent peer otherwise holds the sync for `max_failures` rounds of timeouts
         let xcfg = if cfg.sync.snap_gap_rpc.is_some() {
             client::Config {
@@ -2804,7 +2838,7 @@ fn gap_pool_proven(
     Ok(pool)
 }
 
-/// #2868: on a network whose rules read the 0x88 candidate pool, ask the `--snap.gap-rpc` node for
+/// on a network whose rules read the 0x88 candidate pool, ask the `--snap.gap-rpc` node for
 /// the 0x88 state one epoch below its head before any download. The gap blocks of a pivot are about
 /// three epochs below the head, so a node without state one epoch back cannot serve them and is not
 /// asked again: true when it answers "state not available", and the gap phase then takes
@@ -2844,7 +2878,7 @@ fn gap_rpc_preflight(cfg: &Config, spec: &ChainSpec) -> bool {
 const WINDOW_MARGIN: u64 = 32;
 
 /// Whether an xOne peer on disk state still serves the state of block `g` from its window when the
-/// head is `top` (#2748): a root past it is answered empty, and each such ask counts as a no-data
+/// head is `top`: a root past it is answered empty, and each such ask counts as a no-data
 /// answer of the download.
 fn in_xone_window(top: u64, g: u64) -> bool {
     top.saturating_sub(g) + WINDOW_MARGIN <= super::snap::DISK_WINDOW
@@ -2929,7 +2963,7 @@ fn check_required_run(
 }
 
 /// The blocks of `wanted` that `kept` holds by hash (checked against that same header before), by
-/// number, and the rest, still to fetch, in order (#2743).
+/// number, and the rest, still to fetch, in order.
 fn split_kept<'a>(
     kept: &HashMap<B256, (Body, Vec<Bytes>, Vec<SignRow>)>,
     wanted: Vec<&'a Header>,
@@ -2947,7 +2981,7 @@ fn split_kept<'a>(
     (got, todo)
 }
 
-/// The value of `key` in `cache`, else `make`'s, kept for the next ask (#2743).
+/// The value of `key` in `cache`, else `make`'s, kept for the next ask.
 fn cached<K: std::hash::Hash + Eq, V: Clone>(
     cache: &mut HashMap<K, V>,
     key: K,
@@ -2961,7 +2995,7 @@ fn cached<K: std::hash::Hash + Eq, V: Clone>(
     Ok((v, false))
 }
 
-/// [`witness`], once per switch header: a pivot that moves under the same switch (#2743) reuses the
+/// [`witness`], once per switch header: a pivot that moves under the same switch reuses the
 /// vote taken for it.
 fn witness_kept(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>, String)> {
     let mut seen = std::mem::take(&mut d.witnessed);
@@ -2983,7 +3017,7 @@ fn witness(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>, Str
     // and one may be a stranger) get a minute to join the vote
     let give_up = Instant::now() + PEER_WAIT / 2;
     loop {
-        // every peer is asked at once (#2743): a vote costs one round trip, not one per peer
+        // every peer is asked at once: a vote costs one round trip, not one per peer
         let ids: Vec<PeerId> = d.known.keys().copied().collect();
         let votes: Vec<(String, B256)> = d
             .header_of_all(&ids, number)?
@@ -3057,7 +3091,7 @@ fn tally(number: u64, hash: B256, votes: &[(String, B256)]) -> R<Vec<String>> {
     Ok(agree)
 }
 
-/// Optional post-pivot catch-up (#826): apply verified BAL deltas when a source
+/// Optional post-pivot catch-up: apply verified BAL deltas when a source
 /// is configured (`--snap.gap-rpc`) and the header commits a BAL. Pre-fork
 /// headers, a missing source, or a refused delta leave the existing
 /// execute-from-pivot+1 path in place. Full body and receipt checks stay.
@@ -3198,7 +3232,7 @@ fn window_records(d: &mut Drv<'_>, spec: &ChainSpec, headers: &[Header]) -> R<Ve
 mod tests {
     use super::*;
 
-    /// #2743: a moved pivot asks only for the window blocks the last window did not hold, by hash:
+    /// a moved pivot asks only for the window blocks the last window did not hold, by hash:
     /// a block whose header changed (another branch) is asked for again.
     #[test]
     fn a_moved_window_asks_only_for_the_blocks_it_adds() {
@@ -3237,7 +3271,7 @@ mod tests {
         assert_eq!(todo.len(), 10);
     }
 
-    /// #2743: the switch vote asks every peer at once; each answer is matched to its peer and
+    /// the switch vote asks every peer at once; each answer is matched to its peer and
     /// request id, an empty one counts as no vote, and a stray message changes nothing.
     #[test]
     fn a_parallel_vote_matches_each_answer_to_its_peer_and_id() {
@@ -3287,7 +3321,7 @@ mod tests {
         assert_eq!(take_header(&mut wait, &a, &answer(Some(7), vec![h])), None);
     }
 
-    /// #2743: a switch header is witnessed once; a failed vote is not kept and is asked again.
+    /// a switch header is witnessed once; a failed vote is not kept and is asked again.
     #[test]
     fn a_switch_is_witnessed_once_and_a_failed_vote_is_asked_again() {
         let mut cache: HashMap<(u64, B256), String> = HashMap::new();
@@ -3320,7 +3354,7 @@ mod tests {
         assert_eq!(asks, 3);
     }
 
-    /// #2748: the gap blocks of a mainnet sync (heads and switch blocks of two fresh runs) are asked
+    /// the gap blocks of a mainnet sync (heads and switch blocks of two fresh runs) are asked
     /// of xOne peers only inside their snap/1 window; the older ones go to `--snap.gap-rpc` at once.
     #[test]
     fn an_xdpos_pivot_root_moves_eight_blocks_before_geth_drops_it_and_never_on_ethereum_rules() {
@@ -3347,7 +3381,7 @@ mod tests {
         assert!(!in_xone_window(417, 0));
     }
 
-    /// #2081: `--snap.v2` decides whether the hello offers snap/2.
+    /// `--snap.v2` decides whether the hello offers snap/2.
     #[test]
     fn snap_v2_flag_decides_the_snap2_offer() {
         let mut cfg = Config::default();
@@ -3371,7 +3405,7 @@ mod tests {
 
     use alloy_rlp::Encodable;
 
-    /// #119: the pivot's total difficulty is the Status td less the difficulty above the pivot
+    /// the pivot's total difficulty is the Status td less the difficulty above the pivot
     /// (or plus the difficulty up to it, for a Status older than the pivot).
     #[test]
     fn the_pivot_td_is_the_status_td_through_the_linked_headers() {
@@ -3491,7 +3525,7 @@ mod tests {
             why: why.into(),
         };
         assert!(state_missing(&SnapSyncError::GapSource { number: 7 }));
-        // #2868: the pruned-RPC error still lets a network with a header fallback use it
+        // the pruned-RPC error still lets a network with a header fallback use it
         assert!(state_missing(&SnapSyncError::GapRpcPruned {
             number: 7,
             below: 2700,
@@ -3562,7 +3596,7 @@ mod tests {
         assert!(matches!(e, SnapSyncError::Block { number: 11, .. }), "{e}");
     }
 
-    /// SEC-1302 (#3070): XDC mainnet snap sync refuses to start without a pins file; the other
+    /// XDC mainnet snap sync refuses to start without a pins file; the other
     /// XDC networks start with a warning; a pins file or Ethereum rules need neither.
     #[test]
     fn audit_sec1302_mainnet_snap_sync_needs_a_pins_file() {
@@ -3583,7 +3617,7 @@ mod tests {
         assert!(matches!(pin_policy(1, true, None), Ok(None)));
     }
 
-    /// GAP-1342: a pins file with no entries does not meet the XDC mainnet pin rule; the other
+    /// a pins file with no entries does not meet the XDC mainnet pin rule; the other
     /// XDC networks start with a warning that names the empty file.
     #[test]
     fn audit_gap1342_a_pins_file_with_no_entries_is_refused_on_mainnet() {
@@ -3705,7 +3739,7 @@ mod tests {
         assert!(check_required_run(&[(5, want)], 20, &BTreeMap::new(), |_| Ok(Some(r.1))).is_err());
     }
 
-    /// #2726: the pivot is taken from the best head. A peer at genesis (rank = the genesis
+    /// the pivot is taken from the best head. A peer at genesis (rank = the genesis
     /// difficulty) and a peer on a chain that stopped at an old V1 height (69.5M of 109.7M) are not
     /// asked while a tip peer is connected; with no better peer they still are the answer, and their
     /// fault is then retried, not fatal. A peer whose pivot failed is not asked again while another
@@ -3747,7 +3781,7 @@ mod tests {
         assert_eq!(pivot_pick(std::iter::empty()), None);
     }
 
-    /// #2726: head 0, a V1-height head and an empty header answer are faults of the peer asked; the
+    /// head 0, a V1-height head and an empty header answer are faults of the peer asked; the
     /// pivot is tried again and takes the usable peer when it connects. The sync ends only when the
     /// wait is over, with the last fault.
     #[test]
@@ -3847,7 +3881,48 @@ mod tests {
         assert!(matches!(e, SnapSyncError::Stopped) && tries == 1);
     }
 
-    /// #2779: a missing snap/1 peer is waited out for as long as it takes, with a hint after each
+    /// Peers connected, but none gives a usable pivot (a snap/1 peer whose pivot failed): the
+    /// waiting line names the same three fixes as the line of a sync with no peer at all.
+    #[test]
+    fn a_failed_pivot_with_peers_connected_names_the_fixes() {
+        let mut lines = vec![];
+        let mut tries = 0u32;
+        let r = retry_on_peer_fault_saying(
+            &mut (),
+            Duration::from_secs(60),
+            |_| {
+                tries += 1;
+                match tries {
+                    1 => Err(bad(&PeerId::repeat_byte(9), "no headers from 109700550")),
+                    2 => Err(SnapSyncError::NoPivot {
+                        from: 0,
+                        last: "the chain is shorter than the pivot depth".into(),
+                    }),
+                    _ => Ok(tries),
+                }
+            },
+            |_, _| {},
+            |_| Ok(()),
+            |l| lines.push(l.to_owned()),
+        );
+        assert_eq!(r.unwrap(), 3);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let fixes = no_server_hint(51, 0, PEER_WAIT, &SnapSyncError::NoPeers(PEER_WAIT));
+        for l in &lines {
+            assert!(l.starts_with("no usable peer for a pivot ("), "{l}");
+            assert!(l.contains("gives up in "), "{l}");
+            for fix in [
+                "(1) test the snap server you named with `xone p2p check <enode>`",
+                "(2) name a reachable snap server with --bootnodes",
+                "(3) stop and start with --syncmode full on a new datadir",
+            ] {
+                assert!(l.contains(fix), "{l}");
+                assert!(fixes.contains(fix), "{fixes}");
+            }
+        }
+    }
+
+    /// a missing snap/1 peer is waited out for as long as it takes, with a hint after each
     /// wait; a stop or any other error ends the wait at once.
     #[test]
     fn the_first_snap_peer_is_waited_for_without_end() {
@@ -3897,8 +3972,18 @@ mod tests {
             h.contains("--bootnodes") && h.contains("still waiting"),
             "{h}"
         );
+        // the RPC answers sync status meanwhile, and the line says what to do
         assert!(
-            h.contains("RPC stays closed until the state download ends"),
+            h.contains("HTTP RPC answers only eth_syncing") && !h.contains("stays closed until"),
+            "{h}"
+        );
+        // all served methods, from the stub's own table
+        assert!(
+            h.contains("net_peerCount, net_listening and web3_clientVersion"),
+            "{h}"
+        );
+        assert!(
+            h.contains("xone p2p check <enode>") && h.contains("--syncmode full"),
             "{h}"
         );
         // the hint names the network the node runs: Apothem is not "XDC mainnet"
@@ -3924,7 +4009,7 @@ mod tests {
         }
     }
 
-    /// GAP-1218: the peer a pivot fault names is the one that cools down; a fault that names no
+    /// the peer a pivot fault names is the one that cools down; a fault that names no
     /// connected peer leaves the choice to the caller (the pivot source).
     #[test]
     fn a_pivot_fault_blames_the_peer_it_names() {
@@ -4015,7 +4100,7 @@ mod tests {
             e,
             Err(SnapSyncError::State(SyncError::Unavailable))
         ));
-        // a download that keeps gaining rows is not cut off at MAX_REPIVOTS moves (#1496)
+        // a download that keeps gaining rows is not cut off at MAX_REPIVOTS moves
         let mut k = 0u8;
         let (_, st) = repivot(
             &mut (),
@@ -4040,7 +4125,7 @@ mod tests {
                 Err(SyncError::Peer(xone_snap::client::PeerError::Timeout))
             },
         );
-        // #1496: a peer failure takes a fresh pivot and source, up to MAX_PEER_FAILURES in a row
+        // a peer failure takes a fresh pivot and source, up to MAX_PEER_FAILURES in a row
         assert!(e.is_err() && n == MAX_PEER_FAILURES + 1, "{n}");
         let mut n = 0;
         let (_, st) = repivot(

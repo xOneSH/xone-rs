@@ -263,7 +263,7 @@ fn byte_codes(s: &Snapshot, req: &GetByteCodes) -> ByteCodes {
 }
 
 /// `ServiceGetByteCodesQuery` over any content-addressed code source: a bytecode request names no
-/// root, so it needs no state snapshot (#298). At most `MAX_LOOKUPS` hashes, the response stops
+/// root, so it needs no state snapshot. At most `MAX_LOOKUPS` hashes, the response stops
 /// once it passes the byte budget, an unknown hash is skipped, the empty-code hash answers empty
 /// code, and a code whose hash does not match its key is never sent.
 pub fn byte_codes_from(req: &GetByteCodes, code: impl Fn(&B256) -> Option<Bytes>) -> ByteCodes {
@@ -471,7 +471,7 @@ impl Server {
             return Handled::Disconnect;
         };
         if let Err(why) = self.admit(peer, now_ms) {
-            // #2530: a peer that strikes once and leaves is never removed, so the map is capped.
+            // a peer that strikes once and leaves is never removed, so the map is capped.
             // ponytail: a full map is cleared, which forgives every strike once; an LRU if that matters.
             if self.strikes.len() >= MAX_STRIKE_PEERS && !self.strikes.contains_key(&peer) {
                 self.strikes.clear();

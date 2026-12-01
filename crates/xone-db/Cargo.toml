@@ -12,7 +12,7 @@ libmdbx.workspace = true
 thiserror.workspace = true
 xone-primitives.workspace = true
 zstd = "0.14"
-sha3 = "0.10"
+sha3 = "0.12"
 memmap2 = "0.9"
 
 [features]

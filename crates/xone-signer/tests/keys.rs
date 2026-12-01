@@ -216,7 +216,7 @@ fn remote_refuses_a_stale_fencing_token() {
     );
 }
 
-/// Hostile keystore-v3 files (#61): each is refused with its typed error, quickly (no KDF runs for the
+/// Hostile keystore-v3 files: each is refused with its typed error, quickly (no KDF runs for the
 /// shape and cost refusals) and without a signer.
 #[test]
 fn hostile_keystores_are_refused_before_any_derivation() {
@@ -308,7 +308,7 @@ fn hostile_keystores_are_refused_before_any_derivation() {
     );
 }
 
-/// #1956: the PQ node-key container names its algorithm; the node still uses only `nodekey`.
+/// the PQ node-key container names its algorithm; the node still uses only `nodekey`.
 #[test]
 fn pq_nodekey_container_names_its_algorithm_and_is_optional() {
     use xone_signer::keystore_dir::Kdf;
@@ -337,7 +337,7 @@ fn pq_nodekey_container_names_its_algorithm_and_is_optional() {
     assert_eq!(k.node_id().len(), 64);
 }
 
-/// #2439: `LocalSigner`'s `Debug` names the type and the address and nothing else.
+/// `LocalSigner`'s `Debug` names the type and the address and nothing else.
 #[test]
 fn local_signer_debug_shows_the_address_only() {
     let s = xone_signer::LocalSigner::generate().unwrap();
@@ -346,7 +346,7 @@ fn local_signer_debug_shows_the_address_only() {
     assert!(d.contains(&format!("{:?}", s.address())), "{d}");
 }
 
-/// #2439: an in-process signer has no public key list to announce (the trait default).
+/// an in-process signer has no public key list to announce (the trait default).
 #[test]
 fn an_in_process_signer_lists_no_accounts() {
     let remote = InProcessSigner::new(LocalSigner::generate().unwrap());

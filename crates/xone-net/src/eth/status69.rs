@@ -70,7 +70,7 @@ impl Status69 {
             genesis,
             version,
         )?;
-        // the same rule as BlockRangeUpdate (#1626)
+        // the same rule as BlockRangeUpdate
         if self.earliest > self.latest {
             return Err(StatusError::BlockRange {
                 earliest: self.earliest,
@@ -139,7 +139,7 @@ mod tests {
     use alloy_primitives::b256;
     use alloy_rlp::Decodable;
 
-    /// #1626: a Status with earliest > latest or a zero latest hash is refused.
+    /// a Status with earliest > latest or a zero latest hash is refused.
     #[test]
     fn status69_refuses_an_empty_range_and_a_zero_latest_hash() {
         let g = B256::repeat_byte(1);

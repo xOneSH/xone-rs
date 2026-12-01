@@ -1,4 +1,4 @@
-//! #2310 `--vmtrace supply`: a live supply tracer, as geth `--vmtrace supply`.
+//! `--vmtrace supply`: a live supply tracer, as geth `--vmtrace supply`.
 //!
 //! For each block the node executes, the executor compares the parent state with the block's new
 //! account values and hands one record to [`SupplyTracer::record`]. A bounded queue feeds a writer
@@ -85,7 +85,7 @@ impl SupplyConfig {
     }
 }
 
-/// Check a `--vmtrace` name: `supply` and `firehose` (#2665) are built in.
+/// Check a `--vmtrace` name: `supply` and `firehose` are built in.
 pub fn check_name(name: &str) -> Result<(), String> {
     match name {
         "supply" | "firehose" => Ok(()),

@@ -1,4 +1,4 @@
-# Adversarial opcode and precompile performance corpus (#483)
+# Adversarial opcode and precompile performance corpus
 
 Deterministic fixtures for `xone evm opcode-perf`. Each fixture has a correctness
 oracle (expected output, gas used, and success). The command times cold and warm

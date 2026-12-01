@@ -1,6 +1,6 @@
 # ADR-007: Operations limits (bounded queues, priority isolation, budgets, logs, disk)
 
-Status: proposed (Gate C design). Issue: XDCIndia/xOne#16 (XA-11). Plan: issue #1 ADR-007 line, R3, K2, A4. Budgets: `docs/perf.md` section 6. Storage: `docs/adr/ADR-005-storage-and-publication.md` section 9.
+Status: proposed (Gate C design). Issue: operations limits (Gate C). Plan: the rebuild plan ADR-007 line, R3, K2, A4. Budgets: `docs/perf.md` section 6. Storage: `docs/adr/ADR-005-storage-and-publication.md` section 9.
 Code: `crates/xone-primitives/src/limits/` (the primitives, re-exported by `crates/xone-node/`) and `crates/xone-node/src/services/` (the wiring). Tests: `tests/ops/PLAN.md`.
 
 Tags: **[D]** a decision of this ADR, a proposal, no test has run. **[U]** unverified. Every number is a **proposal for the owner**, not a measured value. Nothing here is tuned (issue non-goal).
@@ -13,7 +13,7 @@ Tags: **[D]** a decision of this ADR, a proposal, no test has run. **[U]** unver
 4. Low disk stops import with one alarm, then exits cleanly. It never reaches a torn write.
 5. A peer that sends bad or oversized messages is dropped and banned.
 
-Evidence behind each: an INFO line on served `xdpos2` header requests flooded syslog (go-ethereum#1953, fixed by logging at debug); a full disk halted a network (plan A4.8); xOneGo's miner waited 80 s on a state re-execution and lost 40% of the slots on net5151 (plan A5, K2; PRs 674, 708, 732); unbounded queues and lost wake-ups are named in K2.
+Evidence behind each: an INFO line on served `xdpos2` header requests flooded syslog (go-ethereum#1953, fixed by logging at debug); a full disk halted a network (plan A4.8); xOneGo's miner waited 80 s on a state re-execution and lost 40% of the slots on net5151 (plan A5, K2, and three xOneGo PRs); unbounded queues and lost wake-ups are named in K2.
 
 ## 2. Queue inventory
 
@@ -169,7 +169,7 @@ Rules:
 
 The ENOSPC path does not exit; the watermark `Exit` does. A failed `fsync` is still fail-stop (ADR-005) and is not changed by this ADR. **Proposal for ADR-005's open "reserve" value:** use the resume threshold as the free-space level above which `NoSpace` retries, so the two mechanisms agree and do not alternate. One alarm per cause: the watermark alarm and the `no_space` alarm are different lines and each fires once per transition.
 
-**Implemented (issue #16).** `crates/xone-node/src/diskguard.rs`: the `disk-guard` service samples the datadir filesystem every `limits.disk_sample_secs` (default 5, `df -P -k`: `unsafe` is forbidden in `xone-node` and a statvfs binding is a new dependency), closes the `ImportGate` below the stop line with one `xone-node: disk_low` line, reopens it above the resume line (`disk_ok`), and after two samples below the exit line logs `disk_full`, stops the services in reverse and returns `NodeError::DiskFull` (exit code 4). The chain follower reads the gate before each block and before each request for more headers, so import stops at a block boundary and no peer is blamed. The six thresholds are `limits.disk_{stop,resume,exit}_{pct,min_bytes}` in the config file `[limits]` table; each line is the larger of its percent and its byte floor; `exit < stop < resume` is checked at start and a misordered set refuses to start. The producer reads the same gate: while it is closed `Worker::seal` returns "disk low: block production paused" and signs nothing (PR #385; `crates/xone-node/src/services/producer.rs:1129-1132`; `with_gate`, `producer.rs:1411`). Not done: the ENOSPC `Degraded(NoSpace)` second line is in `xone-db`, not here. The defaults are 2% or 2 GiB (stop), 3% or 3 GiB (resume), 1% or 1 GiB (exit), not the proposals of the table above: the build host had 41 GB free of 420 GB and the proposed 10% line stopped every follower test. The owner sets the fleet values in `[limits]`.
+**Implemented.** `crates/xone-node/src/diskguard.rs`: the `disk-guard` service samples the datadir filesystem every `limits.disk_sample_secs` (default 5, `df -P -k`: `unsafe` is forbidden in `xone-node` and a statvfs binding is a new dependency), closes the `ImportGate` below the stop line with one `xone-node: disk_low` line, reopens it above the resume line (`disk_ok`), and after two samples below the exit line logs `disk_full`, stops the services in reverse and returns `NodeError::DiskFull` (exit code 4). The chain follower reads the gate before each block and before each request for more headers, so import stops at a block boundary and no peer is blamed. The six thresholds are `limits.disk_{stop,resume,exit}_{pct,min_bytes}` in the config file `[limits]` table; each line is the larger of its percent and its byte floor; `exit < stop < resume` is checked at start and a misordered set refuses to start. The producer reads the same gate: while it is closed `Worker::seal` returns "disk low: block production paused" and signs nothing (`crates/xone-node/src/services/producer.rs:1129-1132`; `with_gate`, `producer.rs:1411`). Not done: the ENOSPC `Degraded(NoSpace)` second line is in `xone-db`, not here. The defaults are 2% or 2 GiB (stop), 3% or 3 GiB (resume), 1% or 1 GiB (exit), not the proposals of the table above: the build host had 41 GB free of 420 GB and the proposed 10% line stopped every follower test. The owner sets the fleet values in `[limits]`.
 
 ## 8. Safe defaults
 
@@ -204,7 +204,7 @@ Rollback (issue): every limit is config with a safe default; a bad value is fixe
 
 1. Confirm the P0 budgets: round timer p99 lag at or under 50 ms, vote path p99 at or under 100 ms, flood p99 at most 1.25 times idle. `docs/perf.md` has no vote-path line.
 2. Confirm the watchdog levels (100 ms, 2 s, 10 s) and that 10 s fail-stop is acceptable for a node that holds a validator key.
-3. Disk: are 10%/20 GiB, 15%/30 GiB and 2%/4 GiB right for the target hosts? Needs the daily growth and the largest commit write set (Gate B, XA-06).
+3. Disk: are 10%/20 GiB, 15%/30 GiB and 2%/4 GiB right for the target hosts? Needs the daily growth and the largest commit write set (Gate B).
 4. Should the ADR-005 NoSpace "reserve" equal the resume threshold?
 5. Trusted and static peers: exempt from ban? Which peers count as trusted?
 6. Is a public RPC listener in scope for the default build, or are traces off and C3 absent there?

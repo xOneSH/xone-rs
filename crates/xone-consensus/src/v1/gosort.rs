@@ -276,7 +276,7 @@ mod tests {
         }
     }
 
-    /// #2439: the order geth-XDC's own `common/sort.Slice` leaves on keyed inputs with many ties
+    /// the order geth-XDC's own `common/sort.Slice` leaves on keyed inputs with many ties
     /// (`conformance/vectors/gosort`, written by `gen/main.go` from a geth-XDC checkout).
     #[test]
     fn equals_geth_sort_slice_on_ties() {

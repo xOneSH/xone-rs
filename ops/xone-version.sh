@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-version.sh (#689): does the running node run the installed release?
+# xone-version.sh: does the running node run the installed release?
 #
 #   ops/xone-version.sh apothem                      # systemd instance xone@apothem
 #   ops/xone-version.sh --pid 1234 --rpc http://127.0.0.1:8545

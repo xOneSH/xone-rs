@@ -464,7 +464,7 @@ fn ask_old(
     ((bodies, tb), (per_block, tr))
 }
 
-/// XB-36: 128 old bodies and receipts are answered within the deadline while imports continue, and
+/// 128 old bodies and receipts are answered within the deadline while imports continue, and
 /// also while the import lock and the store's write lock are held (a long commit): the serving path
 /// reads the segment files and one MDBX read transaction only. A range the peer does not hold is
 /// answered with an empty list at once (geth-XDC `eth/protocols/eth/handlers.go:260-277`).
@@ -536,7 +536,7 @@ fn old_bodies_are_served_within_the_deadline_without_the_import_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// XB-36, the live measurement (ignored: it needs a node). A fresh client, with a throwaway identity
+/// the live measurement (ignored: it needs a node). A fresh client, with a throwaway identity
 /// and no datadir, asks the node at `XONE_LIVE_ADDR` (host:port, TCP and UDP) for the headers 897 to 1024
 /// of net2040 and then, in order, for their bodies and their receipts, one 128-block batch each, and
 /// prints the time of every answer (`XONE_LIVE_ROUNDS` body and receipt rounds, default 1). The node id comes from the Pong of a discv4 Ping to the same port.
@@ -942,7 +942,7 @@ fn hashes_or_origin(ev: &Event, hash: alloy_primitives::B256) -> bool {
     }
 }
 
-/// #1649: an `adopt` whose branch fails after its first block takes our own blocks back. The rollback
+/// an `adopt` whose branch fails after its first block takes our own blocks back. The rollback
 /// imports the unwound canonical block again; it must not fail for a missing execution record.
 #[test]
 fn a_failed_adopt_restores_the_old_head() {

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #588: a block the store refuses leaves one evidence entry (`block.rlp`, `error.txt`) under
+//! a block the store refuses leaves one evidence entry (`block.rlp`, `error.txt`) under
 //! `<datadir>/xone/invalid/`, and the import error is the same as before.
 
 mod common;

@@ -1,4 +1,4 @@
-//! The compact binary form of a state checkpoint (issue #503): `state/ckpt-<number>.bin`.
+//! The compact binary form of a state checkpoint: `state/ckpt-<number>.bin`.
 //!
 //! Layout, all integers little endian: the magic `XCK` and a version byte (1); the fixed fields
 //! (number, hash, signs_from, td as 32 big-endian bytes); then each list as a `u32` count followed

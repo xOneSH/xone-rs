@@ -96,7 +96,7 @@ impl StateRead for Flat<'_> {
 }
 
 proptest! {
-    /// #1463: one composed diff (`then`) is two applies in a row: the same flat state and root,
+    /// one composed diff (`then`) is two applies in a row: the same flat state and root,
     /// so a payload on a side parent gets the root its parent's commit would have given.
     #[test]
     fn composed_diff_equals_two_applies(base in diff(), d1 in diff(), d2 in diff()) {

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2337 `--p2p.maxupload` on the serving path: a full Apothem node (blocks 0..=40, built through
+//! `--p2p.maxupload` on the serving path: a full Apothem node (blocks 0..=40, built through
 //! `services::build` with a 64 KiB budget) and a fake peer on an in-memory link. Block bodies and a
 //! snap request are answered while budget is left. Once it is spent, bodies, receipts and snap
 //! requests get the protocol's empty answer, but headers are still served, a new block from the peer

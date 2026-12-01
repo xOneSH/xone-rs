@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Export or import the address and slot preimages (#511), independently of chain data: a versioned file of length-prefixed records, each checked against its keccak.
+Export or import the address and slot preimages, independently of chain data: a versioned file of length-prefixed records, each checked against its keccak.
 
 Usage: xone db preimages <COMMAND>
 

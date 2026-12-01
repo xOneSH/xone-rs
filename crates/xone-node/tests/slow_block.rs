@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--debug.logslowblock` (#226): threshold 0 logs every imported block, a threshold no block
+//! `--debug.logslowblock`: threshold 0 logs every imported block, a threshold no block
 //! reaches and the default (off) log none; the import result is the same either way.
 
 mod common;

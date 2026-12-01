@@ -42,6 +42,6 @@ All four.
 
 ## Not covered
 
-- `gasUsed`, `stateRoot`, `requestsHash` and the block access list contents are results of execution (XB-06 and later). `ValidateState` checks them after the receipts.
+- `gasUsed`, `stateRoot`, `requestsHash` and the block access list contents are results of execution (the executor and later). `ValidateState` checks them after the receipts.
 - A blob transaction is read for its blob hash count only. No vector has one.
 - The size of a block with a non-empty withdrawal list follows `extblock`'s optional tail as written here; no vector has a non-empty list.

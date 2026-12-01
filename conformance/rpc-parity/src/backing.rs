@@ -482,7 +482,7 @@ impl NetApi for N {
             head: B256::ZERO,
             listener_port: 0,
             discovery_port: 0,
-            // geth-XDC speaks eth/100 and eth/101 (#2037)
+            // geth-XDC speaks eth/100 and eth/101
             eth_version: 101,
         }
     }

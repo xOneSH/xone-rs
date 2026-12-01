@@ -1,4 +1,4 @@
-# Research: outside block content on an XDC masternode (#2610)
+# Research: outside block content on an XDC masternode
 
 Status: **research, opt-in, no protocol change.** Today an xOneRS masternode builds every block
 from its own pool only:

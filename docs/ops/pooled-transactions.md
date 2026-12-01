@@ -1,4 +1,4 @@
-# Pooled transactions over eth/100 and eth/101 (#1205)
+# Pooled transactions over eth/100 and eth/101
 
 A peer may request transactions from this node's pool with `GetPooledTransactions` (message code
 0x09). The node answers `PooledTransactions` (0x0a) with the exact consensus bytes it stored when

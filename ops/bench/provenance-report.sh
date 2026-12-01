@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provenance and drift report of deployed artifacts, plus 0x88/0x89/0x90
-# code hash, size and selectors at a named block (#594).
+# code hash, size and selectors at a named block.
 #
 #   ops/bench/provenance-report.sh [artifact...]
 #

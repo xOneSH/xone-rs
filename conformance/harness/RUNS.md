@@ -2,7 +2,7 @@
 
 Sequential replay on xOne's own state (`xone-replay run`): genesis built from the chainspec alloc, each block executed on the persisted state of its parent (`StateProvider::commit_block`), compared with the canonical header on hash (every 100th block and the last, from the archive's own `eth_getBlockByNumber`), gasUsed, receiptsRoot, logsBloom, transactionsRoot, stateRoot, and, at V1 checkpoints, the masternode list in extraData derived from the snapshot. The first difference stops the run and writes `conformance/divergences/<network>-<block>.md`.
 
-Oracle: Apothem archive on $XONE_ARCHIVE_SSH (read only, 4 requests per second, 5 calls per request); geth-XDC pin `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Blocks come from `debug_getRawBlock`, cached by `xone-replay fetch`; the replay itself is offline. Host: the build host of the 2026-11-11 session, release build, one thread. Commit: base `bd1b9ca4475cc76f2fbef8fba797abefdd642949` plus the uncommitted XA-05 tree.
+Oracle: Apothem archive on $XONE_ARCHIVE_SSH (read only, 4 requests per second, 5 calls per request); geth-XDC pin `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). Blocks come from `debug_getRawBlock`, cached by `xone-replay fetch`; the replay itself is offline. Host: the build host of the 2026-11-11 session, release build, one thread. Commit: main of 11 Nov 2026 plus the uncommitted replay-gate tree.
 
 | date | network | range | mismatches | blocks executed | wall time | note |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -14,7 +14,7 @@ Oracle: Apothem archive on $XONE_ARCHIVE_SSH (read only, 4 requests per second, 
 
 Block cache: `conformance/harness/cache/apothem.jsonl` (28 MB for 0..=20000, gitignored). Committed vectors: `conformance/vectors/replay/apothem-0-1800.jsonl.gz` (390 KB), read by `tests/replay.rs`.
 
-## XA-05 slice 2
+## Replay gate, slice 2
 
 ### Incremental state root
 
@@ -29,9 +29,9 @@ Replay 0..=20,000 of Apothem, same binary and flags as the first row, back to ba
 
 Per-block cost no longer grows with the state: 0..=20,000 in 23.2 s and 0..=50,000 in 57.4 s on the quiet host (1.16 and 1.15 ms per block), 0..=432,000 below.
 
-### Gate runs, XA-05 slice 2
+### Gate runs, replay gate slice 2
 
-Host: the shared build host (load average 20 to 25, other tenants), release build, one thread; wall times include that load. Oracle and pin as above. Base commit `5e99b97abc72677e658a0f01b0ec3e84c3d8fa3e` plus the XA-05 slice 2 tree.
+Host: the shared build host (load average 20 to 25, other tenants), release build, one thread; wall times include that load. Oracle and pin as above. Base: main of 11 Nov 2026 plus the replay gate slice 2 tree.
 
 | date | network | range | mismatches | blocks executed | wall time | note |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ Tests: `crates/xone-state/tests/incremental.rs` (10,000 random diffs and unwinds
 
 ### DIAGNOSTIC-PIVOT notes
 
-`xone-replay pivot --network apothem --block N --to M --source CACHE` loads the archive's post-state of block N and refuses it unless the rebuilt root equals the header's `stateRoot`, then replays N+1..=M on xOne's own state. The state is archive-sourced until XA-09 authenticates anchors: it proves execution and consensus rules, not bootstrap trust. Sources: `debug_accountRange` (with the preimage of every address), `eth_getCode`, `debug_storageRangeAt` on block N+1 at transaction 0 (with the preimage of every slot), and the account leaf from `eth_getProof` for the accounts that can be above 2^256 (the `balance` of `debug_accountRange` and of `eth_getProof` is modulo 2^256: 0xa650...c5 is wide at 56,826,900). Downloads are resumable (`<state>.stage1`, `<state>.storage`), batched (at most 4 requests per second). Download time of a full state at this size is 1.5 to 2 hours, which exceeds the budget; so an account with more than 100,000 slots is held as its storage root only (`Dump::opaque`, `StateProvider::with_opaque`): the root of the whole state is still checked against the header, and a block that reads or writes such an account no longer matches (that happened twice in the 84,729,000 window, at blocks 84,729,112 and 84,729,811, until the contracts the window calls were downloaded in full). The pivot is not a gate for bootstrap: 56,826,900 is the start two epochs before the V2 switch block (the budget did not force a later pivot).
+`xone-replay pivot --network apothem --block N --to M --source CACHE` loads the archive's post-state of block N and refuses it unless the rebuilt root equals the header's `stateRoot`, then replays N+1..=M on xOne's own state. The state is archive-sourced until the snapshot anchor work authenticates anchors: it proves execution and consensus rules, not bootstrap trust. Sources: `debug_accountRange` (with the preimage of every address), `eth_getCode`, `debug_storageRangeAt` on block N+1 at transaction 0 (with the preimage of every slot), and the account leaf from `eth_getProof` for the accounts that can be above 2^256 (the `balance` of `debug_accountRange` and of `eth_getProof` is modulo 2^256: 0xa650...c5 is wide at 56,826,900). Downloads are resumable (`<state>.stage1`, `<state>.storage`), batched (at most 4 requests per second). Download time of a full state at this size is 1.5 to 2 hours, which exceeds the budget; so an account with more than 100,000 slots is held as its storage root only (`Dump::opaque`, `StateProvider::with_opaque`): the root of the whole state is still checked against the header, and a block that reads or writes such an account no longer matches (that happened twice in the 84,729,000 window, at blocks 84,729,112 and 84,729,811, until the contracts the window calls were downloaded in full). The pivot is not a gate for bootstrap: 56,826,900 is the start two epochs before the V2 switch block (the budget did not force a later pivot).
 
 Divergences found and fixed during this work, none a consensus-rule bug of a crate:
 
@@ -60,7 +60,7 @@ Divergences found and fixed during this work, none a consensus-rule bug of a cra
 
 ## net2040 (chain 2040)
 
-Oracle: the net2040 archive on $XONE_ARCHIVE_SSH (geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21`, port 10071, read only, at most 4 requests per second, answers above its size limit are retried in smaller batches). Pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Genesis hash equal to the archive's block 0: `0x8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714`. Head when the cache was started: 753,105 (0xb81d1). Fetch: `xone-replay fetch --network net2040`, cache `conformance/harness/cache/net2040.jsonl` (gitignored; 5.4 GB at block 114,000, because blocks 900-1,000, 2,000-3,000, 10,000-11,000, 13,000-14,000, 15,000-16,000, 17,000-18,000, 19,000-21,000 and the ranges 42,000-46,000 and 185,000 carry thousands of transfers each). Host: the shared build host, release build, one thread. Base: `812cc0c` plus the net2040 slice.
+Oracle: the net2040 archive on $XONE_ARCHIVE_SSH (geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21`, port 10071, read only, at most 4 requests per second, answers above its size limit are retried in smaller batches). Pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Genesis hash equal to the archive's block 0: `0x8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714`. Head when the cache was started: 753,105 (0xb81d1). Fetch: `xone-replay fetch --network net2040`, cache `conformance/harness/cache/net2040.jsonl` (gitignored; 5.4 GB at block 114,000, because blocks 900-1,000, 2,000-3,000, 10,000-11,000, 13,000-14,000, 15,000-16,000, 17,000-18,000, 19,000-21,000 and the ranges 42,000-46,000 and 185,000 carry thousands of transfers each). Host: the shared build host, release build, one thread. Base: main of 11 Nov 2026 plus the net2040 slice.
 
 | date | range | mismatches | blocks executed | wall time | note |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Oracle: the net2040 archive on $XONE_ARCHIVE_SSH (geth-XDC `XDC/net2040-geth-arc
 | 2026-11-12 | resume 21,599, 21,600..=21,700 | 0 | 101 | 5.4 s | Amsterdam: block access list hash computed and equal to the header's at every block, empty blocks, 2D gas |
 | 2026-11-12 | resume 21,599, 21,600..=22,408 | 1 at 22,409 | 809 | 1,745 s | harness: the checkpoint did not hold the V2 gap snapshots, so the first epoch switch after a resume could not read its gap block. Fixed (`replay::Ckpt::gaps`); a resume now needs a checkpoint written by this build |
 | 2026-11-12 | 0..=32,000 and running (`--to 100000`, checkpoints every 5,000 in `state/net2040c`, log `e2e-run7.log` of the session scratchpad) | 0 so far | 32,000 | 2,495 s at block 32,000 | genesis start with the fixed checkpoint format. Passes the epoch switch at 22,409 that stopped the previous run, and 24 V2 epoch switches in all; every Amsterdam block from 21,600 on (millions of plain value transfers, sign transactions, empty blocks) has its block access list hash, gas used (2D), receipts root, bloom, transactions root and state root equal to the archive's. Not reached: the head 753,105; the cache holds about 600,000 blocks when this was written, the fetch continues. The replay of the heavy bursts (42,000-46,000, 185,000) is the cost: about 13,000 transactions per second on one thread |
-| 2026-11-12 | resume 30,000 (the checkpoint of the genesis run above), 30,001..=754,336 (the cache head), in 9 chunks each resuming from the last (`--checkpoint-every 5000`, nice 10, state `state/net2040-full`) | 0 | 724,336 | 52 min in all (18.6 min for 30,001..=70,000 with the 42,000-46,000 burst, 10.1 min for 180,001..=240,000 with the 185,000-230,000 bursts, 2 to 5 min per 100,000 light blocks) | build `0054e83` plus the `feat/net2040-e2e-opus` tree (threaded and verify-free sender recovery, EIP-7928 from recorded reads). 7,244 archive hash checks, 809 V2 epoch switches with `Validators` and `Penalties` derived by the runner and equal to the header at each, 805 gap snapshots from state, 3-chain commit to 754,333 (round 747,633). Covers the contract calls of the Amsterdam era, all to the validator contract 0x88 (`propose(address)` with 10,000,000 XDC at 177,963-180,004 and 521,291-528,313, `resign(address)` at 521,528 and 525,514, and `uploadKYC(string)` (seven calls, 521,280-528,312)): their block access lists (storage reads and writes of 0x88, balance and nonce changes), 2D gas, receipts and state root equal to the archive's. The plain-transfer access list of `0054e83` refuses 177,963 (`Unsupported`) |
+| 2026-11-12 | resume 30,000 (the checkpoint of the genesis run above), 30,001..=754,336 (the cache head), in 9 chunks each resuming from the last (`--checkpoint-every 5000`, nice 10, state `state/net2040-full`) | 0 | 724,336 | 52 min in all (18.6 min for 30,001..=70,000 with the 42,000-46,000 burst, 10.1 min for 180,001..=240,000 with the 185,000-230,000 bursts, 2 to 5 min per 100,000 light blocks) | build of main of 12 Nov 2026 plus the `feat/net2040-e2e-opus` tree (threaded and verify-free sender recovery, EIP-7928 from recorded reads). 7,244 archive hash checks, 809 V2 epoch switches with `Validators` and `Penalties` derived by the runner and equal to the header at each, 805 gap snapshots from state, 3-chain commit to 754,333 (round 747,633). Covers the contract calls of the Amsterdam era, all to the validator contract 0x88 (`propose(address)` with 10,000,000 XDC at 177,963-180,004 and 521,291-528,313, `resign(address)` at 521,528 and 525,514, and `uploadKYC(string)` (seven calls, 521,280-528,312)): their block access lists (storage reads and writes of 0x88, balance and nonce changes), 2D gas, receipts and state root equal to the archive's. The plain-transfer access list of that build refuses 177,963 (`Unsupported`) |
 
 Divergences found and fixed in this slice, none a consensus-rule bug of a block the archive disagrees with: the checkpoint signers of the V1 checkpoint at 900 (harness: `Chain::checkpoint_signers`, geth `checkSignersOnCheckpoint` `consensus/XDPoS/xdpos.go:1028-1130`, penalties taken from the header, their derivation from state is not repeated); the missing fee-cap exemption between London and `Eip1559Block` (above); the Amsterdam body carries a withdrawals list (`cache::decode`); the checkpoint without gap snapshots (above); EIP-2780 intrinsic gas (`xone-evm` `gas::eip2780`, found by the oracle vectors of `conformance/vectors/evm`, which now include net2040: a zero-value call is 15,000 in geth-XDC, 21,000 before the fix; no block of the replay carries one).
 
@@ -78,18 +78,18 @@ Divergences found and fixed in this slice, none a consensus-rule bug of a block 
 Not replays: the node itself (`xone`, MDBX store) following a live network from genesis, every block
 executed on its own state and its roots compared with the header before it is committed. Oracle for the
 spot checks: the archives on $XONE_ARCHIVE_SSH (net2040 port 10071, Apothem port 21105; read only, at most 4 requests
-per second). Build `xOne/v0.1.0-af707ce7-dirty-12112026`. Transcript: `docs/ops/apothem-follow.md`.
+per second). Build: v0.1.0 of 12 Nov 2026 with local changes. Transcript: `docs/ops/apothem-follow.md`.
 
 | date | network | range | refused blocks | wall time | note |
 | --- | --- | --- | --- | --- | --- |
 | 2026-11-12 | net2040 | 0..=767,009 (head) | 0 | 108 min to the head | second instance from genesis, history bounded to a window (headers from the store, `TxLookup`, `ConsensusEpoch`, `ConsensusSnapshot`): RssAnon 1.41 GB at 200,794, 502,077 and the head; VmRSS 3.85, 4.19 and 4.21 GB (the file part is the `chain.mdbx` mapping); 8 heights and 9 transactions equal to the archive, 7 of the lookups below the window; restart at the head opens in 1.5 s (120 s before) |
 | 2026-11-12 | apothem | 0..=1,066,000 and following | 0 | 83 min to 1,064,000 (214 blocks per second) | V1 from genesis, sign transactions in the EVM, V1 checkpoint rewards and lists; 7 heights and 2 transactions equal to the archive; SIGTERM restart resumed at the committed head 1,066,000; on SkyNet as `xone-rs-apothem-follow` |
 
-## Official execution-spec fixtures (#10)
+## Official execution-spec fixtures
 
 The pin and XDC skip list live in `conformance/eest/`. The fixture archive is not vendored until `fetch.sh` records a sha256 in `PIN`. A missing hash cannot mark a gate green. Oracle-prestate replay remains diagnostic.
 
-## Public RPC compare (#10, #120)
+## Public RPC compare
 
 Public XDC endpoints were probed and compared as a possible stand-in for the K11 archive. The methods, the hosts, and the limits are in `public-rpc.md`. The compare row is diagnostic: it cannot mark the sequential-replay gate.
 

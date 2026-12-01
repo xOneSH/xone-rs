@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback JSON-RPC latency of one `xone --dev` node (#3026).
+"""Loopback JSON-RPC latency of one `xone --dev` node.
 
 One keep-alive HTTP connection on 127.0.0.1, `--n` sequential calls per method after a warm-up,
 the RPC token bucket lifted. Prints one JSON object: p50 and p99 in milliseconds per method.

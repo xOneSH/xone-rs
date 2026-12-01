@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use alloy_primitives::{hex, keccak256, Address, B256, B512};
 use ctr::cipher::{KeyIvInit, StreamCipher};
-use k256::ecdsa::SigningKey;
+use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, Secp256k1, SecretKey, SignOnly};
 use serde::Deserialize;
 use sha2::Sha256;
 use thiserror::Error;
@@ -95,9 +95,19 @@ struct KdfParams {
 }
 
 /// The validator or node key behind [`xone_primitives::Signer`]. Prints its address only.
+///
+/// Signing runs on libsecp256k1 (constant-time scalar and point arithmetic, the same library as
+/// the ecrecover path), not on the RustCrypto k256 0.13 stack. The key is overwritten on drop.
 pub struct LocalSigner {
-    key: SigningKey,
+    ctx: Secp256k1<SignOnly>,
+    key: SecretKey,
     address: Address,
+}
+
+impl Drop for LocalSigner {
+    fn drop(&mut self) {
+        self.key.non_secure_erase();
+    }
 }
 
 impl std::fmt::Debug for LocalSigner {
@@ -110,12 +120,13 @@ impl std::fmt::Debug for LocalSigner {
 
 impl LocalSigner {
     pub(crate) fn from_key_bytes(k: &KeyBytes) -> Result<Self, KeystoreError> {
-        let key = SigningKey::from_slice(k.as_bytes()).map_err(|_| {
+        let key = SecretKey::from_slice(k.as_bytes()).map_err(|_| {
             KeystoreError::Malformed("private key is zero or not below the curve order")
         })?;
-        let point = key.verifying_key().to_encoded_point(false);
-        let address = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
-        Ok(Self { key, address })
+        let ctx = Secp256k1::signing_only();
+        let point = PublicKey::from_secret_key(&ctx, &key).serialize_uncompressed();
+        let address = Address::from_slice(&keccak256(&point[1..])[12..]);
+        Ok(Self { ctx, key, address })
     }
 
     /// A fresh random key that lives in memory only (`xone --dev`). Nothing is written.
@@ -130,7 +141,7 @@ impl LocalSigner {
         }
     }
 
-    /// A key derived from a public test seed (`xone --dev --dev.seed`, #743): the same seed gives
+    /// A key derived from a public test seed (`xone --dev --dev.seed`): the same seed gives
     /// the same key and address on every run. keccak256 of a domain tag, a counter and the seed;
     /// the counter moves on in the (practically impossible) case of an invalid scalar. A test key,
     /// never for value: anyone with the seed has the key.
@@ -159,8 +170,8 @@ impl LocalSigner {
 
     /// The 64-byte uncompressed public key without the 0x04 prefix (the devp2p node id form).
     pub fn public_key(&self) -> B512 {
-        let point = self.key.verifying_key().to_encoded_point(false);
-        B512::from_slice(&point.as_bytes()[1..])
+        let point = PublicKey::from_secret_key(&self.ctx, &self.key).serialize_uncompressed();
+        B512::from_slice(&point[1..])
     }
 }
 
@@ -169,15 +180,17 @@ impl Signer for LocalSigner {
         AlgorithmId::Secp256k1Keccak
     }
 
-    /// RFC 6979 deterministic, low-S, `r || s || v` (the geth `crypto.Sign` layout).
+    /// RFC 6979 deterministic, low-S, `r || s || v` (the geth `crypto.Sign` layout), on libsecp256k1 as
+    /// geth: byte for byte the k256 signer it replaced for every digest below the group order.
     fn sign(&self, domain: Domain, digest: &B256) -> Result<Signature, CryptoError> {
         tracing::trace!(?domain, %digest, "local sign");
-        let (sig, id) = self
-            .key
-            .sign_prehash_recoverable(digest.as_slice())
-            .map_err(|_| CryptoError::Sign)?;
-        let mut bytes = sig.to_bytes().to_vec();
-        bytes.push(id.to_byte());
+        let sig: RecoverableSignature = self
+            .ctx
+            .sign_ecdsa_recoverable(&Message::from_digest(digest.0), &self.key);
+        let (id, rs) = sig.serialize_compact();
+        let v = u8::try_from(i32::from(id)).map_err(|_| CryptoError::Sign)?;
+        let mut bytes = rs.to_vec();
+        bytes.push(v);
         Ok(Signature {
             algorithm: self.algorithm(),
             bytes: bytes.into(),
@@ -225,7 +238,7 @@ fn hex_field(s: &str, what: &'static str) -> Result<Vec<u8>, KeystoreError> {
 }
 
 /// Web3 Secret Storage MAC, `keccak256(dk[16..32] || ciphertext)`, with the input in a zeroizing
-/// buffer: half of the derived key must not stay in freed heap memory (#1619).
+/// buffer: half of the derived key must not stay in freed heap memory.
 pub(crate) fn keystore_mac(dk_mac_half: &[u8], ct: &[u8]) -> B256 {
     let mut input = Zeroizing::new(Vec::with_capacity(dk_mac_half.len() + ct.len()));
     input.extend_from_slice(dk_mac_half);
@@ -370,5 +383,79 @@ mod tests {
         let shown = format!("{s:?}");
         assert!(shown.starts_with("LocalSigner"), "{shown}");
         assert!(shown.contains(&format!("{:?}", s.address())), "{shown}");
+    }
+
+    /// The k256 0.13 `LocalSigner` this replaced: RFC 6979, low-S, `r || s || v`.
+    fn k256_reference(key: &[u8; 32], digest: &B256) -> (Vec<u8>, Address, B512) {
+        let sk = k256::ecdsa::SigningKey::from_slice(key).unwrap();
+        let (sig, id) = sk.sign_prehash_recoverable(digest.as_slice()).unwrap();
+        let mut bytes = sig.to_bytes().to_vec();
+        bytes.push(id.to_byte());
+        let point = sk.verifying_key().to_encoded_point(false);
+        let address = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
+        (bytes, address, B512::from_slice(&point.as_bytes()[1..]))
+    }
+
+    #[test]
+    fn signs_byte_for_byte_as_the_k256_signer() {
+        // secp256k1 group order n; RFC 6979 bits2octets reduces a digest at or above it
+        let half_n = hex!("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0");
+        let n = hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+        let n1 = hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142");
+        // n - 1 is the largest valid key
+        let n_minus_1 = hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140");
+        let mut keys = vec![[1u8; 32], [7u8; 32], n_minus_1, [0x11; 32]];
+        let mut digests = vec![
+            B256::ZERO,
+            B256::repeat_byte(0xff),
+            B256::from(n),
+            B256::from(n1),
+        ];
+        for i in 0u8..60 {
+            keys.push(keccak256([b"key".as_slice(), &[i]].concat()).0);
+            digests.push(keccak256([b"digest".as_slice(), &[i]].concat()));
+        }
+        let mut count = 0;
+        for k in &keys {
+            let s = LocalSigner::from_key_bytes(&KeyBytes::from_slice(k).unwrap()).unwrap();
+            for d in &digests {
+                let (want, address, public) = k256_reference(k, d);
+                let got = s.sign(Domain::TxTyped, d).unwrap();
+                assert_eq!(got.algorithm, AlgorithmId::Secp256k1Keccak);
+                if d.0 < n {
+                    assert_eq!(
+                        got.bytes.as_ref(),
+                        want.as_slice(),
+                        "key {k:02x?} digest {d}"
+                    );
+                } else {
+                    // A digest at or above n (about 2^-128 of Keccak outputs): libsecp256k1, like
+                    // geth's crypto.Sign, seeds RFC 6979 with the raw digest where k256 reduces it
+                    // first, so the nonce differs. Both are valid low-S signatures of that digest.
+                    assert_ne!(got.bytes.as_ref(), want.as_slice());
+                    assert!(got.bytes[32..64] <= half_n[..], "high s");
+                }
+                assert_eq!(s.address(), address);
+                assert_eq!(s.public_key(), public);
+                // and the node's ecrecover gives the signer back
+                let sig: [u8; 65] = got.bytes.as_ref().try_into().unwrap();
+                assert_eq!(xone_primitives::ecrecover(d, &sig).unwrap(), address);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 64 * 64);
+    }
+
+    #[test]
+    fn refuses_zero_and_out_of_range_keys_as_before() {
+        let n = hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+        for k in [[0u8; 32], n, [0xff; 32]] {
+            assert!(k256::ecdsa::SigningKey::from_slice(&k).is_err());
+            let e = LocalSigner::from_key_bytes(&KeyBytes::from_slice(&k).unwrap()).unwrap_err();
+            assert!(
+                matches!(e, KeystoreError::Malformed(m) if m.contains("curve order")),
+                "{e:?}"
+            );
+        }
     }
 }

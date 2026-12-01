@@ -78,7 +78,7 @@ impl List {
             if o.is_special() && !tx.is_special() {
                 return Add::Rejected;
             }
-            // #1500, geth blobpool: a blob transaction and a non-blob one never replace each
+            // geth blobpool: a blob transaction and a non-blob one never replace each
             // other, and a blob replacement raises every fee cap, the blob fee cap included, by
             // at least BLOB_PRICE_BUMP percent (`blobpool.go` `validateTx`, default 100).
             let blob = (o.tx.ty == BLOB_TX_TYPE, tx.tx.ty == BLOB_TX_TYPE);
@@ -282,7 +282,7 @@ mod tests {
         matches!(l.add(new, bump), Add::Inserted(Some(_)))
     }
 
-    /// #1500: geth blobpool replacement rules on top of the legacy 10 % bump.
+    /// geth blobpool replacement rules on top of the legacy 10 % bump.
     #[test]
     fn a_blob_replacement_doubles_every_fee_cap_and_never_crosses_types() {
         let old = tx(3, 100, 10, Some(50));

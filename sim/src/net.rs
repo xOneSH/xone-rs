@@ -364,7 +364,7 @@ struct Node {
     head: B256,
     /// Blocks waiting for their parent, by parent hash.
     pending: HashMap<B256, Vec<(Arc<HeaderFacts>, usize)>>,
-    /// Rounds this leader sealed (the producer's own guard, XB-23).
+    /// Rounds this leader sealed (the producer's own guard).
     proposed: HashSet<u64>,
     committed: u64,
     /// The block voted at each height, for the count of sibling votes.
@@ -754,7 +754,7 @@ impl Sim {
                     }
                     let key = (id, kind_idx(i.kind), i.round);
                     if let Some(old) = self.emitted.insert(key, i.digest) {
-                        // #1294: a timeout is signed again when its gap changes (geth sendTimeout)
+                        // a timeout is signed again when its gap changes (geth sendTimeout)
                         if old != i.digest && i.kind != Kind::Timeout {
                             return Err(format!(
                                 "node {id} signed {:?} of round {} twice with different digests",
@@ -762,7 +762,7 @@ impl Sim {
                             ));
                         }
                     }
-                    // geth G11 (#1281): a late proposal of the timed-out round may be voted; never an older round
+                    // geth G11: a late proposal of the timed-out round may be voted; never an older round
                     if i.kind == Kind::Vote && i.round < self.nodes[id].max_timeout {
                         return Err(format!(
                             "node {id} voted in round {} after a timeout of round {}",
@@ -818,7 +818,7 @@ impl Sim {
                     }
                 }
                 Effect::Commit(link) => self.on_commit(id, link)?,
-                // #2479: equivocation evidence is logged by the producer; the simulator checks safety itself.
+                // equivocation evidence is logged by the producer; the simulator checks safety itself.
                 Effect::Equivocation { .. } => {}
                 Effect::Store(si) => {
                     // per field, the certificate of the higher round: a restart seeds a lower one first
@@ -949,7 +949,7 @@ impl Sim {
 
     // ------------------------------------------------------------ blocks
 
-    /// The header check a block passes before the engine sees it (XB-11): the leader of its round,
+    /// The header check a block passes before the engine sees it: the leader of its round,
     /// a QC of its parent with a quorum, a round above the QC's, the next height.
     fn valid_block(&self, h: &HeaderFacts, proposer: usize) -> bool {
         let Some(qc) = &h.qc else {

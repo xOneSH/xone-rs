@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2983 lab run: leanXMSS sign/verify (this crate) and leanVM aggregation proofs for 8, 21, 73 and
+# Lab run: leanXMSS sign/verify (this crate) and leanVM aggregation proofs for 8, 21, 73 and
 # 108 signers, both at the pq-devnet-0 leanVM pin. Needs Rust >= 1.95 (leanVM uses cfg_select); the
 # repo toolchain is older, so run it with RUSTUP_TOOLCHAIN=stable.
 # Usage: labs/pq/leanvm/run.sh <out-dir> [leanVM checkout]   (the checkout is cloned if absent)

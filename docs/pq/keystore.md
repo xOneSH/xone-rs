@@ -1,4 +1,4 @@
-# PQ keystore format, backup path and TLS plan (#1960)
+# PQ keystore format, backup path and TLS plan
 
 Groundwork only. `crates/xone-signer/src/pq_keystore.rs` can encrypt and decrypt a labelled PQ secret, and its tests do. No node command writes or loads one yet, and no PQ id is active (`never_active`). Existing v3 secp256k1 keystores are unchanged and still open (`pq_and_v3_files_are_not_interchangeable`, plus the existing v3 vectors).
 
@@ -28,7 +28,7 @@ Groundwork only. `crates/xone-signer/src/pq_keystore.rs` can encrypt and decrypt
 ## 2. Backup path
 
 - A PQ key file is backed up exactly like a v3 keystore: the file plus the password, kept apart. Nothing else is needed, because the public key and the algorithm are in the file.
-- **Validators:** the PQ masternode key must be backed up **before** its registration transaction (#1961 section 3). A key lost after registration means the masternode must register a new one in a later epoch. The safety record (ADR-010) is never restored from a backup that is behind it; this holds for the PQ key state too.
+- **Validators:** the PQ masternode key must be backed up **before** its registration transaction (the PQ fork activation plan section 3). A key lost after registration means the masternode must register a new one in a later epoch. The safety record (ADR-010) is never restored from a backup that is behind it; this holds for the PQ key state too.
 - **Rotation:** a new key is a new file and a new registration. Old files are kept until the new registration is final, then destroyed as the operator's v3 policy says.
 - `xone account` will gain `--pq <id>` for new, import and export only at activation. Until then, no command reads this format.
 
@@ -42,11 +42,11 @@ Groundwork only. `crates/xone-signer/src/pq_keystore.rs` can encrypt and decrypt
   
   It is not done in this change.
 
-## 4. Left for activation (#1961)
+## 4. Left for activation
 
 - Commands to create, import and export a PQ key file, and the signer path that uses it.
 - Vectors for the format in a second client (Gate Q-4), and wallet and remote-signer support (Q-6).
 
-## Node-key container (#1956)
+## Node-key container
 
-A future PQ node identity (for example the ML-KEM-768 key of the hybrid RLPx handshake, #1957) lives in `<datadir>/nodekey.pq`, an `xone-pq-1` file as above, mode 0600. It names its algorithm id, and the id is bound into the MAC. `nodekey::load_pq` reads it and returns nothing when the file is absent. Nothing in the node calls it: the devp2p identity stays the geth-format secp256k1 `nodekey`, and every PQ id is refused by `AlgorithmId::from_id` until activation.
+A future PQ node identity (for example the ML-KEM-768 key of the hybrid RLPx handshake) lives in `<datadir>/nodekey.pq`, an `xone-pq-1` file as above, mode 0600. It names its algorithm id, and the id is bound into the MAC. `nodekey::load_pq` reads it and returns nothing when the file is absent. Nothing in the node calls it: the devp2p identity stays the geth-format secp256k1 `nodekey`, and every PQ id is refused by `AlgorithmId::from_id` until activation.

@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Build a block on the datadir's head many times and print p50/p99 build time, gas and transactions per block, and the time in pool selection, execution and state root (#2590). The pool is filled with signed transactions from generated senders funded in a read overlay; nothing is committed, so every iteration builds on the same parent from the same pool.
+Build a block on the datadir's head many times and print p50/p99 build time, gas and transactions per block, and the time in pool selection, execution and state root. The pool is filled with signed transactions from generated senders funded in a read overlay; nothing is committed, so every iteration builds on the same parent from the same pool.
 
 Usage: xone bench build [OPTIONS]
 

@@ -7,7 +7,7 @@
 mod wide_balance;
 pub use wide_balance::{WideBalance, WideBalanceError, MAX_WIDE_BITS};
 
-/// #2697: the CPU count every compute pool uses (`--cpu-cores`).
+/// the CPU count every compute pool uses (`--cpu-cores`).
 pub mod cpus;
 mod crypto;
 mod crypto_hybrid;
@@ -17,7 +17,7 @@ mod header;
 #[allow(
     clippy::as_conversions,
     clippy::expect_used,
-    reason = "moved unchanged from xone-node, which does not opt into the workspace lints; the typed-cast rewrite is tracked under #9"
+    reason = "moved unchanged from xone-node, which does not opt into the workspace lints; the typed-cast rewrite is tracked with exact validation"
 )]
 pub mod limits;
 pub mod pq_tx;

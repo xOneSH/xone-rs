@@ -1,4 +1,4 @@
-# `eth_getMultiProof` (#789 / GAP-0353)
+# `eth_getMultiProof`
 
 Class C2. One Merkle proof of several accounts at one block, from a single state-trie walk
 (and one storage-trie walk per distinct account that named slots). The XDC account leaf

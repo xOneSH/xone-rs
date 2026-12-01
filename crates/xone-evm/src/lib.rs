@@ -7,7 +7,7 @@
 //! * [`gas`]: revm `GasParams` and the intrinsic gas that geth-XDC charges;
 //! * [`precompiles`]: the precompile set per fork row;
 //! * [`handler`]: the revm `Handler` override and the instruction overrides;
-//! * [`route`], [`special`], [`fees`], [`basefee`]: the XDC rules around the EVM (XB-08): which handler
+//! * [`route`], [`special`], [`fees`], [`basefee`]: the XDC rules around the EVM: which handler
 //!   a transaction goes to, the non-EVM sign and empty transactions and the `TIPSigning` block rule,
 //!   the fee recipient and the fixed base-fee tiers;
 //! * [`journal`]: the journal wrapper that gives revm geth-XDC wide-balance semantics.

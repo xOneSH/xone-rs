@@ -5,7 +5,7 @@
     clippy::disallowed_methods,
     reason = "test code: the sources are trusted inputs and a panic is the failure signal"
 )]
-//! Mutation check of the producer (XB-23): change one rule at a time in the source, run the test that must
+//! Mutation check of the producer: change one rule at a time in the source, run the test that must
 //! notice, require it to fail, restore the files. One build per mutant, so it runs on request:
 //!
 //!     PRODUCER_MUTANT_TARGET=<scratch dir> cargo test -p xone-builder --test producer_mutants -- --ignored --nocapture

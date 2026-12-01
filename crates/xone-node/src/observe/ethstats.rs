@@ -1,4 +1,4 @@
-//! ethstats client (XB-21). Wire format of geth-XDC `ethstats/ethstats.go` at the pin
+//! ethstats client. Wire format of geth-XDC `ethstats/ethstats.go` at the pin
 //! (see spec/ops/ethstats.md): `{"emit":[event,payload]}` text frames, newline-terminated like
 //! gorilla's `WriteJSON`, hello then ready, then `node-ping`/`latency`, `block`, `pending`,
 //! `stats` and `history`. Key order is the Go struct order, or sorted for Go maps.
@@ -24,7 +24,7 @@ use crate::{
 const HISTORY_MAX: usize = 50; // geth historyUpdateRange
 const FULL_REPORT: Duration = Duration::from_secs(15); // geth fullReport ticker
 const TICK: Duration = Duration::from_millis(500);
-/// A session that receives no frame for this long is ended and redialled (#1571). A live server
+/// A session that receives no frame for this long is ended and redialled. A live server
 /// answers every `node-ping` (sent with each full report), so it is a few report periods.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -70,7 +70,7 @@ struct Parsed {
     target: wire::Target,
 }
 
-/// The checks a start makes on `--ethstats`, shared with `xone checkconfig` (#1581). The error
+/// The checks a start makes on `--ethstats`, shared with `xone checkconfig`. The error
 /// never echoes the URL, which carries the stats secret.
 pub fn check_url(url: &str, allow_plaintext: bool) -> Result<(), String> {
     let p = parse(url)?;
@@ -340,7 +340,7 @@ impl Session<'_> {
 }
 
 /// The blocks a `history` request is answered with: the last [`HISTORY_MAX`] up to the head for an
-/// empty list, else the first [`HISTORY_MAX`] of the list. GAP-1322: a stats server cannot make the
+/// empty list, else the first [`HISTORY_MAX`] of the list. A stats server cannot make the
 /// node read and send an unbounded number of blocks.
 fn history_numbers(list: Vec<u64>, head: impl FnOnce() -> u64) -> Vec<u64> {
     if list.is_empty() {
@@ -425,7 +425,7 @@ fn session(
             Err(e) if is_idle(&e) => {}
             Err(e) => return Err(e.to_string()),
         }
-        // a silent path (no FIN, no RST) never errors: end the session so it is redialled (#1571)
+        // a silent path (no FIN, no RST) never errors: end the session so it is redialled
         if last_rx.elapsed() > idle_limit {
             return Err(format!("no traffic for {} s", idle_limit.as_secs()));
         }
@@ -621,7 +621,7 @@ mod tests {
         );
         let e = svc.start().unwrap_err();
         assert!(!e.0.contains("topsecret"), "{}", e.0);
-        // the refusal names the flag the operator can set (#1572)
+        // the refusal names the flag the operator can set
         assert!(e.0.contains("--ethstats.allow-plaintext"), "{}", e.0);
     }
 
@@ -701,7 +701,7 @@ mod tests {
         assert!(f.iter().any(|x| x.contains("\"number\":12346")));
     }
 
-    /// GAP-1322: a history request names at most HISTORY_MAX blocks.
+    /// a history request names at most HISTORY_MAX blocks.
     #[test]
     fn audit_gap1322_history_requests_are_capped() {
         let many: Vec<u64> = (0..1_000_000).collect();
@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(history_numbers(vec![7, 9], || 0), vec![7, 9]);
     }
 
-    /// #1571: a server that goes silent after ready (no FIN, no RST) is redialled.
+    /// a server that goes silent after ready (no FIN, no RST) is redialled.
     #[test]
     fn a_silent_session_is_redialled() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

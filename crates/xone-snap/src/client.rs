@@ -26,27 +26,27 @@ pub type StorageBatch = (B256, Vec<(B256, B256)>);
 /// (`None`: to the end), and the accounts with their storage roots.
 type StorageJob = (B256, Option<B256>, Vec<(B256, B256)>);
 
-/// A request of the storage phase: storage, or bytecodes fetched beside it (#2848).
+/// A request of the storage phase: storage, or bytecodes fetched beside it.
 enum Work {
     Storage(StorageJob),
     Codes(Vec<B256>),
 }
 
-/// Answers of one account, still part way, after which the rest of it is split (GAP-1223).
+/// Answers of one account, still part way, after which the rest of it is split.
 const CHUNK_AFTER: u32 = 4;
 
-/// The rest of a large account, split into chunks several peers fetch at once (GAP-1223): each
+/// The rest of a large account, split into chunks several peers fetch at once: each
 /// `(cursor, limit, held)`, the cursor `None` once the chunk is done, `held` while a request has it.
 struct Chunked {
     root: B256,
     parts: Vec<(Option<B256>, B256, bool)>,
     /// The proven slots of each part not yet given to the store. A part is given only when every
     /// part below it is done, so the store takes the account in key order and appends it (full
-    /// pages; a slot put between two stored ones splits pages half full: GAP-1232, #2851).
+    /// pages; a slot put between two stored ones splits pages half full).
     early: Vec<Vec<(B256, U256)>>,
     /// The slots in `early`.
     held: usize,
-    /// The key span one full answer of this account covered last (#2848): the width of the narrow
+    /// The key span one full answer of this account covered last: the width of the narrow
     /// parts the lowest open part is cut into once `early` is at its bound.
     width: Option<U256>,
     /// The memory bound was reached (and said) at least once.
@@ -55,7 +55,7 @@ struct Chunked {
 
 /// Most slots the parts above the lowest open part of one account keep in memory (about 64 B
 /// each), the default of [`Config::chunk_early_slots`]. Past it the lowest open part is cut into
-/// narrow parts of about one answer each that the peers fetch at once (#2848); the other wide parts
+/// narrow parts of about one answer each that the peers fetch at once; the other wide parts
 /// wait until those slots let them go.
 pub const CHUNK_EARLY_SLOTS: usize = 4_000_000;
 
@@ -104,7 +104,7 @@ impl Chunked {
     }
 
     /// Cuts the open, idle part `i` into up to `k` narrow parts of one answer's width, followed by
-    /// the rest of it (#2848). Nothing changes when the width is unknown, the part is in flight or
+    /// the rest of it. Nothing changes when the width is unknown, the part is in flight or
     /// done, or it is at most two answers wide. Returns the narrow parts made.
     fn refine(&mut self, i: usize, k: usize) -> usize {
         let (Some(c), limit, false) = self.parts[i] else {
@@ -141,7 +141,7 @@ impl Chunked {
     }
 
     /// Which parts may be asked for now. Below the bound every open part; at it the lowest open part
-    /// and the open narrow parts just above it, at most `depth` of them in all (#2848), so the slots
+    /// and the open narrow parts just above it, at most `depth` of them in all, so the slots
     /// held above the lowest part grow by at most `depth` answers past the bound.
     fn window(&self, bound: usize, depth: usize) -> Vec<bool> {
         let mut ok = vec![false; self.parts.len()];
@@ -289,18 +289,18 @@ pub trait PeerSource {
     fn exchange(&mut self, req: Message) -> Result<Message, PeerError>;
     /// A bad answer, for scoring. The default ignores it.
     fn report(&mut self, _fault: &Fault) {}
-    /// A bad answer to request `shard` of the last [`PeerSource::exchange_many`] (#1628), for
+    /// A bad answer to request `shard` of the last [`PeerSource::exchange_many`], for
     /// scoring the peer that request went to. The default is [`PeerSource::report`].
     fn report_shard(&mut self, _shard: usize, fault: &Fault) {
         self.report(fault)
     }
-    /// Several requests at once, each to a distinct peer when the source can (#530).
+    /// Several requests at once, each to a distinct peer when the source can.
     /// The default runs them one after another.
     fn exchange_many(&mut self, reqs: Vec<Message>) -> Vec<Result<Message, PeerError>> {
         reqs.into_iter().map(|r| self.exchange(r)).collect()
     }
     /// Requests the source keeps in flight at once with [`PeerSource::submit`] and
-    /// [`PeerSource::poll`] (GAP-1207: one per idle snap peer, geth `sync.go` assigns every idle
+    /// [`PeerSource::poll`] (one per idle snap peer, geth `sync.go` assigns every idle
     /// peer). 1 (the default) means one request after another through [`PeerSource::exchange`].
     fn depth(&self) -> usize {
         1
@@ -328,18 +328,18 @@ pub struct Config {
     /// `bytes` of account and storage requests: geth's server answers up to 2 MiB
     /// (`softResponseLimit`, `handler.go:32`; geth's own client asks 512 KiB of each of many peers).
     /// With one request in flight per peer and few snap peers, the larger answer pays the round trip
-    /// and the proof a quarter as often (GAP-1222).
+    /// and the proof a quarter as often.
     pub request_bytes: u64,
     /// Accounts in one storage request (geth: `cap / 1024`, `sync.go:1328`).
     pub storage_accounts: usize,
     /// Chunks the rest of a large account is split into, so several peers fetch it at once (geth
-    /// `storageConcurrency`, 16; GAP-1223). 1 fetches it in one run of answers.
+    /// `storageConcurrency`, 16). 1 fetches it in one run of answers.
     pub storage_chunks: usize,
     /// Slots of a split account held above its lowest open part before only narrow parts next to it
-    /// are fetched ([`CHUNK_EARLY_SLOTS`], GAP-1232, #2848).
+    /// are fetched ([`CHUNK_EARLY_SLOTS`]).
     pub chunk_early_slots: usize,
     /// Hashes in one bytecode request: what geth's server looks up at most (`maxCodeLookups`,
-    /// `handler.go:36`), within `request_bytes` (GAP-1222).
+    /// `handler.go:36`), within `request_bytes`.
     pub codes: usize,
     /// Paths in one heal request (geth `maxTrieRequestCount`, `sync.go:72`).
     pub nodes: usize,
@@ -352,7 +352,7 @@ pub struct Config {
     /// servers (nethermind) drop a client that keeps asking for a root they no longer hold.
     pub max_empty: u32,
     pub max_heal_rounds: usize,
-    /// Independent account ranges in flight at once (#530).
+    /// Independent account ranges in flight at once.
     pub range_workers: usize,
 }
 
@@ -388,7 +388,7 @@ pub struct Progress {
     /// The pivot moved after data was downloaded: the accounts must be reconciled with the new
     /// root before storage is fetched for them.
     pub stale: bool,
-    /// Disjoint remaining account ranges `(origin, limit)` downloaded in parallel (#530).
+    /// Disjoint remaining account ranges `(origin, limit)` downloaded in parallel.
     /// Empty until [`Backend::ensure_account_tasks`] fills it from [`Self::next_account`].
     pub account_ranges: Vec<(B256, B256)>,
 }
@@ -401,7 +401,7 @@ pub struct StateStore {
     pub storage: BTreeMap<B256, BTreeMap<B256, U256>>,
     pub codes: BTreeMap<B256, Bytes>,
     pub progress: Progress,
-    /// Verified trie nodes and missing-node frontier of the current pivot (#529).
+    /// Verified trie nodes and missing-node frontier of the current pivot.
     heal_nodes: HashMap<B256, Bytes>,
     heal_front: Vec<(Option<B256>, Nibbles, B256)>,
 }
@@ -508,7 +508,7 @@ pub trait Backend {
         accounts: BTreeMap<B256, Account>,
         storage: BTreeMap<B256, BTreeMap<B256, U256>>,
     ) -> Result<(), StoreError>;
-    /// snap/2 catch-up (#2081): apply block access lists (each already checked against its header)
+    /// snap/2 catch-up: apply block access lists (each already checked against its header)
     /// to the held rows and check the state root against the store's root. `Ok(Some(n))`: `n`
     /// accounts changed and the rows are the state at the root; `Ok(None)`: this store cannot
     /// (the default) or the root did not match and the rows are as they were, so heal instead.
@@ -536,7 +536,7 @@ pub trait Backend {
     /// The held rows hash to `root`.
     fn set_verified(&mut self, root: B256) -> Result<(), StoreError>;
     /// Fill [`Progress::account_ranges`] from the remaining account cursor, splitting a fresh
-    /// download into `n` disjoint shards (#530).
+    /// download into `n` disjoint shards.
     fn ensure_account_tasks(&mut self, n: usize) -> Result<(), StoreError> {
         let _ = n;
         Ok(())
@@ -555,7 +555,7 @@ pub trait Backend {
         let _ = (origin, limit, others_done);
         self.put_accounts(accounts, next)
     }
-    /// Persist verified heal nodes and the missing-node frontier for `root` (#529).
+    /// Persist verified heal nodes and the missing-node frontier for `root`.
     fn put_heal(
         &mut self,
         _root: B256,
@@ -584,15 +584,15 @@ pub trait Backend {
     fn leaf_root(&self, _acct: Option<B256>, _under: &Nibbles) -> Result<B256, StoreError> {
         Err(StoreError("bounded heal: not a disk store".into()))
     }
-    /// A heal pass starts: a store drops what it kept from the checks of an earlier pass (#2767),
+    /// A heal pass starts: a store drops what it kept from the checks of an earlier pass,
     /// since the leaves may have changed since.
     fn heal_pass_start(&self) {}
-    /// What the store says about the checks of this heal pass, for its last log line (#2767).
+    /// What the store says about the checks of this heal pass, for its last log line.
     fn heal_check_note(&self) -> String {
         String::new()
     }
     /// [`Self::leaf_root`] of each path, in order. A store may hash them on several threads
-    /// (#2767: one heal pass checked 1.2 M paths in 62 s on one thread).
+    /// (one heal pass checked 1.2 M paths in 62 s on one thread).
     fn leaf_roots(&self, paths: &[(Option<B256>, Nibbles)]) -> Result<Vec<B256>, StoreError> {
         paths.iter().map(|(a, p)| self.leaf_root(*a, p)).collect()
     }
@@ -609,7 +609,7 @@ pub trait Backend {
         Err(StoreError("bounded heal: not a disk store".into()))
     }
     /// Many [`Backend::set_leaves`] of one heal round, in order. A disk store writes them in one
-    /// transaction (GAP-1215: one durable commit per fetched node was 90 s of 129 k nodes); the result
+    /// transaction (one durable commit per fetched node was 90 s of 129 k nodes); the result
     /// is the one the calls one by one give, as the changed paths of a round do not overlap.
     fn set_leaves_many(&mut self, sets: Vec<LeafSet>) -> Result<(), StoreError> {
         for (acct, under, keep, leaves) in sets {
@@ -913,7 +913,7 @@ struct Walked {
     missing: Vec<(Option<B256>, Nibbles, B256)>,
 }
 
-/// On-disk frontier of the heal pass (#529), keyed by pivot root.
+/// On-disk frontier of the heal pass, keyed by pivot root.
 pub fn enc_heal_front(root: B256, front: &[(Option<B256>, Nibbles, B256)]) -> Vec<u8> {
     let mut v = root.to_vec();
     let n = u32::try_from(front.len()).unwrap_or(u32::MAX);
@@ -939,7 +939,7 @@ pub fn dec_heal_front(b: &[u8]) -> Option<(B256, HealFront)> {
     let root = B256::try_from(b.get(..32)?).ok()?;
     let n = u32::from_be_bytes(b.get(32..36)?.try_into().ok()?);
     let mut at = 36;
-    // GAP-1308: an entry takes at least 34 bytes (tag, path length, hash), so a corrupt count
+    // an entry takes at least 34 bytes (tag, path length, hash), so a corrupt count
     // cannot reserve more than the record holds
     let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(b.len() / 34));
     for _ in 0..n {
@@ -986,7 +986,7 @@ pub fn sync<P: PeerSource, B: Backend>(
 }
 
 /// The blocks between the oldest row a store holds and its root, in order, as (block hash,
-/// `blockAccessListHash` of its header): what snap/2 catch-up fetches (EIP-8189, #2081).
+/// `blockAccessListHash` of its header): what snap/2 catch-up fetches (EIP-8189).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessPlan {
     pub blocks: Vec<(B256, B256)>,
@@ -1100,7 +1100,7 @@ fn inc(h: B256) -> Option<B256> {
         .map(|v| B256::from(v.to_be_bytes::<32>()))
 }
 
-/// Even splits of the 256-bit account-hash space into at most 8 inclusive `[origin, limit]` ranges (#530).
+/// Even splits of the 256-bit account-hash space into at most 8 inclusive `[origin, limit]` ranges.
 pub fn split_account_space(n: usize) -> Vec<(B256, B256)> {
     let n = n.clamp(1, 8).next_power_of_two();
     if n <= 1 {
@@ -1135,7 +1135,7 @@ pub fn enc_account_ranges(ranges: &[(B256, B256)]) -> Vec<u8> {
 pub fn dec_account_ranges(b: &[u8]) -> Option<Vec<(B256, B256)>> {
     let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?);
     let mut at = 4;
-    // GAP-1308: an entry takes 64 bytes, so a corrupt count cannot reserve more than the record holds
+    // an entry takes 64 bytes, so a corrupt count cannot reserve more than the record holds
     let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(b.len() / 64));
     for _ in 0..n {
         let o = B256::try_from(b.get(at..at + 32)?).ok()?;
@@ -1311,7 +1311,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         }
     }
 
-    // ---- the request pipeline (GAP-1207)
+    // ---- the request pipeline
 
     /// Requests in flight at once: what the source offers, 1 for a source that answers one at a time.
     fn depth(&self) -> usize {
@@ -1433,7 +1433,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         }
     }
 
-    /// One or more disjoint `GetAccountRange` requests, issued together when the source can (#530).
+    /// One or more disjoint `GetAccountRange` requests, issued together when the source can.
     fn account_steps(&mut self, tasks: &[(B256, B256)]) -> Result<(), Fault> {
         if tasks.len() == 1 {
             return self.account_step(tasks[0].0, tasks[0].1);
@@ -1473,7 +1473,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                 Ok(_) => Fault::Bad("not an AccountRange"),
                 Err(e) => e.into(),
             };
-            // a local store or balance fault ends the sync whatever the other shards did (#1628)
+            // a local store or balance fault ends the sync whatever the other shards did
             if matches!(fault, Fault::Balance(..) | Fault::Store(_)) {
                 return Err(fault);
             }
@@ -1486,7 +1486,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                 .map_or(Fault::Bad("no account range"), |(_, f)| f));
         }
         // the round goes on with the committed shards; each failed one is still charged to its
-        // peer (#1628)
+        // peer
         for (shard, f) in &failed {
             self.src.report_shard(*shard, f);
         }
@@ -1605,12 +1605,12 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
 
     /// Storage requests, up to one per idle peer at once; each answer is proven and stored on its
     /// own, and a request that failed leaves its accounts unstarted for the next one. The rest of a
-    /// large account is split into chunks that several peers fetch at once (GAP-1223, geth
+    /// large account is split into chunks that several peers fetch at once (geth
     /// `storageConcurrency`); the store's cursor of that account is the start of its lowest chunk
     /// still open, so a restart, or the storage trie built below the cursor, never misses a slot.
     ///
     /// Beside them, a quarter of the requests in flight (at least one) fetch the bytecodes, which the
-    /// accounts already name (#2848; geth fetches both at once): the code phase after it only asks
+    /// accounts already name (geth fetches both at once): the code phase after it only asks
     /// for what is still missing. A source with one request at a time keeps the phases apart.
     fn storage_flight(&mut self, f: &mut Flight<Work>) -> Result<(), SyncError> {
         let mut streak = Streak::default();
@@ -1654,7 +1654,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             // the chunks first: they are what the end of the phase waits for
             for (acct, c) in &mut chunked {
                 // past the memory bound the lowest open part is cut into narrow parts that the
-                // peers fetch at once; the wide parts above it wait (GAP-1232, #2848)
+                // peers fetch at once; the wide parts above it wait
                 if c.held >= bound {
                     if let Some(lowest) = c.parts.iter().position(|p| p.0.is_some()) {
                         let made = c.refine(lowest, depth);
@@ -1888,7 +1888,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         let Some(c) = chunked.get_mut(&acct) else {
             return Ok(());
         };
-        // a full answer (more to come) says how wide one answer of this account is (#2848)
+        // a full answer (more to come) says how wide one answer of this account is
         if let (true, Some(l)) = (more, keys.last()) {
             let span = U256::from_be_bytes(l.0) - U256::from_be_bytes(origin.0) + U256::from(1u8);
             c.width = Some(span);
@@ -1917,7 +1917,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     /// peer left out of its answer, are asked for again, first.
     fn codes_flight(&mut self, f: &mut Flight<Vec<B256>>) -> Result<(), SyncError> {
         let mut need: VecDeque<B256> = self.store.missing_codes()?.into();
-        // a phase that runs for hours says how far it is (#1496): held, still missing and the rate
+        // a phase that runs for hours says how far it is: held, still missing and the rate
         let (total, start) = (need.len(), std::time::Instant::now());
         let mut said = start;
         let mut streak = Streak::default();
@@ -1955,7 +1955,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     let n = got.len();
                     // what the answer gave is held now; the rest is asked for again, first. The
                     // chunk holds only codes the store lacked (`missing_codes`), so the answer says
-                    // which are held: the store is not asked, and a store that writes behind (GAP-1228)
+                    // which are held: the store is not asked, and a store that writes behind
                     // is not waited for
                     let gave: HashSet<B256> = got.iter().map(|(h, _)| *h).collect();
                     self.store.put_codes(got)?;
@@ -2138,7 +2138,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             .map_err(SyncError::from)
     }
 
-    /// Incremental heal or reconcile (#529): seed a frontier once, then fetch and expand only
+    /// Incremental heal or reconcile: seed a frontier once, then fetch and expand only
     /// those missing nodes. A restart reloads verified nodes and the frontier for this pivot.
     fn heal_loop(&mut self, storage: bool) -> Result<Walked, SyncError> {
         let root = self.store.progress().root;
@@ -2207,14 +2207,14 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     ///
     /// Missing nodes are kept as a frontier and expanded after each fetch, so a small
     /// gap is not a full rescan of every stored leaf. Verified nodes and the frontier are
-    /// persisted for this pivot so a restart continues (#529).
+    /// persisted for this pivot so a restart continues.
     fn heal(&mut self) -> Result<(), SyncError> {
         if self.store.bounded() {
             let root = self.store.progress().root;
             self.heal_top_down(vec![(None, Nibbles::default(), root)])?;
             // The storage tries of every dirty account go in one queue: a request carries the paths of
             // many accounts, and the requests of a level overlap across peers. One walk per account
-            // was four to six round trips each, for thousands of contracts (GAP-1214).
+            // was four to six round trips each, for thousands of contracts.
             let dirty = self.store.dirty()?;
             if !dirty.is_empty() {
                 let start: HealFront = dirty
@@ -2242,7 +2242,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     /// A leaf, an absent branch child and the part an extension skips are written to the store.
     /// Memory: the queue and one batch of nodes.
     ///
-    /// A disk store keeps the roots it computes for the upper paths (#1496), so a pivot that moves
+    /// A disk store keeps the roots it computes for the upper paths, so a pivot that moves
     /// or a restart re-hashes only the subtrees whose leaves changed since.
     fn heal_top_down(&mut self, start: HealFront) -> Result<(), SyncError> {
         self.store.heal_pass_start();
@@ -2303,7 +2303,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             let t = std::time::Instant::now();
             let got = std::mem::take(&mut self.healed);
             // the leaves of the whole round are written at once: nothing reads them before the
-            // next round, and a commit of a disk store is durable (GAP-1215)
+            // next round, and a commit of a disk store is durable
             let mut sets = Vec::new();
             for (acct, path, h) in differ {
                 match got.get(&h) {
@@ -2568,7 +2568,7 @@ mod chunk_window {
         B256::from(U256::from(v).to_be_bytes::<32>())
     }
 
-    /// #2848: at the memory bound the lowest open part is cut into narrow parts of one answer's
+    /// at the memory bound the lowest open part is cut into narrow parts of one answer's
     /// width that are fetched at once, not one request after another; the wide part above waits.
     #[test]
     fn at_the_bound_the_lowest_part_is_cut_into_parts_fetched_at_once() {
@@ -2647,7 +2647,7 @@ mod chunk_window {
 mod disk_lengths {
     use super::*;
 
-    /// GAP-1308: a corrupt count in a stored cursor is refused without reserving memory for it.
+    /// a corrupt count in a stored cursor is refused without reserving memory for it.
     #[test]
     fn audit_gap1308_a_corrupt_count_reserves_nothing_and_is_refused() {
         let mut b = vec![0u8; 32];

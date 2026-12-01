@@ -1,4 +1,4 @@
-# Stateless verification (`xone verify stateless`, #2613)
+# Stateless verification (`xone verify stateless`)
 
 Check a range of blocks from RPC endpoints without holding the state. The tool needs no datadir and no sync.
 
@@ -211,7 +211,7 @@ xone verify stateless --network apothem --rpc http://127.0.0.1:<port> --anchor <
 - `--state witness` was not run on Apothem. On a `--state.disk` node `debug_executionWitness` answered
   `no state for block hash` for the head and for six older blocks that were tried. It re-executes on the parent's state
   rows, which that node does not hold for an imported block. `--witness.precompute <n>` and `--witness.keep <n>`
-  (#2614) make the witness through the same path, so by the same reading they cannot work on a `--state.disk` node
+ make the witness through the same path, so by the same reading they cannot work on a `--state.disk` node
   either (inferred from the code, not tested). Witness mode needs an endpoint that holds memory state; none was run.
 
 A block that needs more than 1,024 fetches (`ROUNDS`) is `missing_witness`; before 2026-11-26 the limit was 64, and the

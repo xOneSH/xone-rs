@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2333 `--rpc.txforward` end to end through the packaged entry point: a `--dev` node with its HTTP
+//! `--rpc.txforward` end to end through the packaged entry point: a `--dev` node with its HTTP
 //! server, and a stub upstream on loopback. With `--rpc.txforward.local=false` an accepted
 //! transaction reaches the upstream and the upstream hash comes back, but the local pool stays empty.
 //! A transaction the pool refuses never reaches the upstream. With the default (local=true) the

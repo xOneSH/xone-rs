@@ -1,4 +1,4 @@
-//! The shipped Grafana dashboards and Prometheus alert rules (#184, #2084) name only metric
+//! The shipped Grafana dashboards and Prometheus alert rules name only metric
 //! families the node exports: every `xone_*` name in `ops/grafana/xone-overview.json`,
 //! `ops/grafana/dashboards/*.json` and `ops/prometheus/alerts.yml` must have a `# TYPE` line in
 //! [`encode`]'s output.
@@ -131,8 +131,8 @@ fn dashboard_is_valid_json_with_panels() {
     assert_eq!(v.get("uid").and_then(|u| u.as_str()), Some("xone-overview"));
 }
 
-/// #2084: the pack has the five dashboards, each with panels, a unique uid and the two variables,
-/// and every uid is the file name; the xone_snap_* series of #2083 are on a panel.
+/// the pack has the five dashboards, each with panels, a unique uid and the two variables,
+/// and every uid is the file name; the xone_snap_* series are on a panel.
 #[test]
 fn dashboard_pack_has_five_dashboards_with_snap_panels() {
     let files = dashboards();
@@ -183,4 +183,41 @@ fn alerts_cover_head_age_peers_and_missed_turns() {
     ] {
         assert!(names_in(&a).contains(m), "alerts.yml lacks {m}");
     }
+}
+
+/// The client-comparison dashboard parses, uses no `xone_*` series, and every series it queries is
+/// named in `docs/ops/client-comparison.md`.
+#[test]
+fn client_comparison_dashboard_uses_only_documented_series() {
+    let text = read("ops/grafana/client-comparison.json");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("client-comparison.json");
+    assert_eq!(v["uid"].as_str(), Some("client-comparison"));
+    let doc = read("docs/ops/client-comparison.md");
+    let mut n = 0;
+    for expr in v["panels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+        .filter_map(|t| t["expr"].as_str())
+    {
+        assert!(!expr.contains("xone_"), "{expr}");
+        for tok in expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if ["eth_exe_", "execution_layer_", "namedprocess_", "node_"]
+                .iter()
+                .any(|p| tok.starts_with(p))
+            {
+                n += 1;
+                // `_bucket`, `_sum` and `_count` are documented once, on the histogram family
+                let base = tok
+                    .strip_suffix("_bucket")
+                    .or_else(|| tok.strip_suffix("_sum"))
+                    .or_else(|| tok.strip_suffix("_count"))
+                    .filter(|b| *b == "execution_layer_request_times")
+                    .unwrap_or(tok);
+                assert!(doc.contains(base), "{tok} is not named in the doc");
+            }
+        }
+    }
+    assert!(n >= 10, "only {n} series found");
 }

@@ -79,7 +79,7 @@ use crate::{
 /// Side blocks this far below the head are dropped when the consensus client sends no finalized block.
 const SIDE_KEEP: u64 = 512;
 
-/// #2713: the `(safe, finalized)` numbers saved by the last run, if their blocks are canonical now.
+/// the `(safe, finalized)` numbers saved by the last run, if their blocks are canonical now.
 /// Safe is finalized when only that one was saved (geth).
 fn saved_choice(core: &Core) -> (Option<u64>, Option<u64>) {
     let (safe, fin) = core.chain.with_store(|s| s.engine_tags());
@@ -97,15 +97,15 @@ struct RpcChain {
     progress: Arc<Progress>,
     peers: xone_net::peers::Peers,
     pool: Arc<PoolShared>,
-    /// Operator mining control (#1187): `debug_setHead` is refused while this node is producing.
+    /// Operator mining control: `debug_setHead` is refused while this node is producing.
     mining: std::sync::Arc<super::producer::MiningCtl>,
-    /// Engine-API `safe` and `finalized` numbers after a valid `forkchoiceUpdated` (#1367).
+    /// Engine-API `safe` and `finalized` numbers after a valid `forkchoiceUpdated`.
     engine_choice: Mutex<(Option<u64>, Option<u64>)>,
-    /// #1558: payloads refused by `newPayload`, and their descendants, with the latest valid
+    /// payloads refused by `newPayload`, and their descendants, with the latest valid
     /// ancestor (geth `invalidTipsets`).
     engine_invalid: Mutex<InvalidTips>,
-    /// Payloads built after `forkchoiceUpdated` with attributes, keyed by payload id (refs #1463,
-    /// #1494).
+    /// Payloads built after `forkchoiceUpdated` with attributes, keyed by payload id
+    /// (the CL-grade payload builder).
     builder: EngineBuilder,
 }
 
@@ -131,7 +131,7 @@ impl ChainApi for RpcChain {
         // A store commit precedes its history entry; keep `latest` readable through `header` too.
         let h = self.core.hist.read();
         let n = h.tip_number();
-        // #2051: a tip whose commit is in flight is not served yet
+        // a tip whose commit is in flight is not served yet
         if n > 0 && self.core.hist.unpublished(n) {
             if let Some(below) = h.hash_at(n - 1) {
                 return (n - 1, below);
@@ -169,7 +169,7 @@ impl ChainApi for RpcChain {
     }
     fn block(&self, hash: B256) -> Option<BlockView> {
         let header = self.header(hash)?;
-        // the body only: a block read does not load its receipts (#489)
+        // the body only: a block read does not load its receipts
         let mut body = self.core.body(header.number, hash)?;
         // a datadir initialised earlier stored a Shanghai genesis without its empty
         // withdrawals list; geth counts it in `size`
@@ -209,6 +209,10 @@ impl ChainApi for RpcChain {
             return None;
         }
         Some(self.core.records(n, hash)?.1)
+    }
+    fn selective_receipts(&self, hash: B256) -> Option<Vec<xone_sync::store::SelectiveReceipt>> {
+        let n = self.core.hist.read().number_of(hash)?;
+        self.core.chain.with_store(|s| s.selective_receipts(n))
     }
     fn tx_location(&self, tx: B256) -> Option<(B256, u64)> {
         let h = self.core.hist.read();
@@ -262,7 +266,7 @@ impl ChainApi for RpcChain {
         }
         // A node that followed from genesis holds every block until pruning raises the
         // manifest floors. A pruned or minimal node answers below its floor with the typed
-        // error, never an empty list (#177).
+        // error, never an empty list.
         self.core
             .held()
             .map_or(Ok(()), |h| h.is_within(class, block))
@@ -322,12 +326,12 @@ impl ChainApi for RpcChain {
         if let Some(n) = safe {
             g.0 = Some(n);
         }
-        // #2705: the finalized number never moves backward
+        // the finalized number never moves backward
         if let Some(n) = finalized {
             g.1 = Some(g.1.map_or(n, |old| old.max(n)));
             self.pool.finalize(g.1.unwrap_or(n));
         }
-        // #2713: the tags go to the store when they change, under the engine lock
+        // the tags go to the store when they change, under the engine lock
         if *g != old {
             let hash = |n: Option<u64>| n.and_then(|n| self.core.hist.read().hash_at(n));
             let (s, f) = (hash(g.0), hash(g.1));
@@ -339,7 +343,7 @@ impl ChainApi for RpcChain {
                 tracing::warn!("engine: safe/finalized tags not saved: {e}");
             }
         }
-        // #2712: side blocks that cannot become canonical: at or below finalized, else outside
+        // side blocks that cannot become canonical: at or below finalized, else outside
         // the retained window
         let below = g.1.unwrap_or_else(|| {
             self.core
@@ -374,6 +378,9 @@ impl ChainApi for RpcChain {
         self.core.engine_request_backfill(hash);
     }
     fn engine_new_payload(&self, p: EngineNewPayload) -> Result<EngineStatus, RpcError> {
+        self.core
+            .import_tallies
+            .seen(p.claimed_hash, crate::observe::metrics::unix_ms());
         let r = self.new_payload_status(p);
         self.core
             .engine_tallies
@@ -457,7 +464,7 @@ impl ChainApi for RpcChain {
     fn bad_blocks(&self) -> Vec<(B256, u64, String)> {
         self.core.chain.bad_blocks()
     }
-    /// #2281: `wasProcessed` is whether the store holds the block's execution record (false below
+    /// `wasProcessed` is whether the store holds the block's execution record (false below
     /// a snapshot anchor or a pruned floor, and for a side block stored without state).
     fn chain_level(&self, number: u64) -> Result<Option<Vec<xone_rpc::api::LevelBlock>>, RpcError> {
         let canonical = self.core.hist.read().hash_at(number);
@@ -723,14 +730,14 @@ pub struct RpcState {
     pool: Option<Arc<PoolShared>>,
     /// `--rpc.gascap`: the ceiling of `eth_estimateGas` (0: none).
     gas_cap: u64,
-    /// #2614 `--witness.precompute`: the execution witnesses of the last blocks, made when each
+    /// `--witness.precompute`: the execution witnesses of the last blocks, made when each
     /// became the head. `None` when off.
     witnesses: Option<Arc<WitnessCache>>,
-    /// #2614 `--witness.keep`: how many witnesses the datadir keeps; 0 when it keeps none.
+    /// `--witness.keep`: how many witnesses the datadir keeps; 0 when it keeps none.
     witness_keep: u64,
 }
 
-/// #2614: execution witnesses by block number, of the canonical block at that number when made,
+/// execution witnesses by block number, of the canonical block at that number when made,
 /// at most `cap` (ethrex `--precompute-witnesses`). A reorg drops the entries whose hash is no
 /// longer canonical; the head moving on drops the oldest.
 pub struct WitnessCache {
@@ -804,7 +811,7 @@ impl WitnessCache {
 }
 
 impl RpcState {
-    /// #2071: an archive proves a block below its state window from the rows of its history tables.
+    /// an archive proves a block below its state window from the rows of its history tables.
     fn archived_rows(
         &self,
         block: B256,
@@ -850,7 +857,7 @@ impl RpcState {
     }
 }
 
-/// #1512: the [`crate::observe::metrics::ENGINE_STATUSES`] index of an Engine API outcome.
+/// the [`crate::observe::metrics::ENGINE_STATUSES`] index of an Engine API outcome.
 fn engine_status_index(r: &Result<EngineStatus, RpcError>) -> usize {
     match r {
         Ok(EngineStatus::Valid { .. }) => 0,
@@ -862,7 +869,7 @@ fn engine_status_index(r: &Result<EngineStatus, RpcError>) -> usize {
 }
 
 impl RpcChain {
-    /// #1463: after the Engine API moves the canonical head, the eth `Status` this node sends
+    /// after the Engine API moves the canonical head, the eth `Status` this node sends
     /// to a new peer names that head (geth reads `CurrentBlock` per handshake). The chain
     /// service does this after its own imports; the Engine API path did not.
     fn announce_head(&self) {
@@ -893,15 +900,15 @@ impl RpcChain {
             }
         }
         let parent = p.header.parent_hash;
-        // #2710: one payload at a time (geth `newPayloadLock`): a retry of a block that still
+        // one payload at a time (geth `newPayloadLock`): a retry of a block that still
         // runs waits for it, then sees its record or its refusal.
         let _serial = self.core.engine_new_payload_lock();
-        // #1558: a payload refused before, or a child of one, is INVALID again without a run
+        // a payload refused before, or a child of one, is INVALID again without a run
         // (geth `checkInvalidAncestor`), and never VALID or SYNCING.
         if let Some(st) = self.invalid_tips().status_of(p.claimed_hash, parent) {
             return Ok(st);
         }
-        // #2710: VALID only for a block that ran. A header without an execution record (ACCEPTED
+        // VALID only for a block that ran. A header without an execution record (ACCEPTED
         // before) goes on to the insert below, which executes it or answers ACCEPTED again.
         if self.core.engine_is_executed(p.claimed_hash) {
             return Ok(EngineStatus::Valid {
@@ -921,7 +928,7 @@ impl RpcChain {
             return Ok(EngineStatus::Syncing);
         }
         let header = p.header;
-        // #2088: the list the payload carries names every account and slot the block touches; the
+        // the list the payload carries names every account and slot the block touches; the
         // executor warms them before the first transaction. A list that is not the header's is dropped.
         if let Some(raw) = &p.block_access_list {
             xone_executor::offer_hint(&header, raw);
@@ -967,7 +974,7 @@ impl RpcChain {
         finalized: B256,
         attrs: Option<EngineAttrs>,
     ) -> Result<(EngineStatus, Option<[u8; 8]>), RpcError> {
-        // #2711: one engine call at a time with newPayload (geth `forkchoiceLock`/`newPayloadLock`)
+        // one engine call at a time with newPayload (geth `forkchoiceLock`/`newPayloadLock`)
         let _serial = self.core.engine_new_payload_lock();
         if head.is_zero() {
             return Ok((
@@ -985,7 +992,7 @@ impl RpcChain {
             self.core.engine_request_backfill(head);
             return Ok((EngineStatus::Syncing, None));
         }
-        // #2705: a canonical head below the finalized block is a no-op, no unwind, no build
+        // a canonical head below the finalized block is a no-op, no unwind, no build
         // (paris.md rule 2, geth "Skipping beacon update to finalized ancestor")
         let finalized_n = self.engine_choice.lock().ok().and_then(|g| g.1);
         if let Some(f) = finalized_n {
@@ -1004,7 +1011,7 @@ impl RpcChain {
         if let Err(e) = self.core.engine_set_canonical(head, super::core::now()) {
             use super::core::CoreError as C;
             return match &e {
-                // #2706: a valid head we cannot adopt is never INVALID
+                // a valid head we cannot adopt is never INVALID
                 C::TooDeep(_) => Err(RpcError::new(-38006, "Too deep reorg")),
                 C::Missing(_) => Ok((EngineStatus::Syncing, None)),
                 C::Insert { number, error } if super::core::is_block_verdict(error) => {
@@ -1057,7 +1064,7 @@ impl RpcChain {
                 None,
             ));
         };
-        // #2356 durable-head contract: `safe` and `finalized` are reported only once on disk. A
+        // Durable-head contract: `safe` and `finalized` are reported only once on disk. A
         // deferred group commit at or below either is synced first (a consensus client's safe and
         // finalized blocks are far below the head, so this sync is rare outside replay benches).
         if let Err(e) = self.core.chain.ensure_durable_through(safe_n.max(final_n)) {
@@ -1087,7 +1094,7 @@ impl RpcState {
         }
     }
 
-    /// #2614: [`Self::new`] keeping the witnesses of the last `cap` heads made with
+    /// [`Self::new`] keeping the witnesses of the last `cap` heads made with
     /// [`Self::precompute_witness`].
     #[must_use]
     pub fn with_witness_cache(mut self, cap: u64) -> Self {
@@ -1095,7 +1102,7 @@ impl RpcState {
         self
     }
 
-    /// #2614: also keep the witnesses of the last `keep` heads in the datadir (`--witness.keep`).
+    /// also keep the witnesses of the last `keep` heads in the datadir (`--witness.keep`).
     /// Needs the witness cache, whose window is then at least 1.
     #[must_use]
     pub fn with_witness_keep(mut self, keep: u64) -> Self {
@@ -1109,8 +1116,8 @@ impl RpcState {
 
 /// geth `rlp.DecodeBytes(blob, &types.Block{})`.
 /// `eth_getProof` on `--state.disk`: from the trie rows of the head state, or, for a block of the
-/// state window below it, from the head's rows with the retained changesets undone in memory
-/// (#2729). A block the rows cannot give is refused as the memory state refuses one it does not hold.
+/// state window below it, from the head's rows with the retained changesets undone in memory.
+/// A block the rows cannot give is refused as the memory state refuses one it does not hold.
 fn disk_proof(
     core: &Core,
     block: B256,
@@ -1171,9 +1178,9 @@ const INVALID_TIPS: usize = 512;
 /// Hits on one refused payload before it runs again (geth `invalidBlockHitEviction`).
 const INVALID_TIP_HITS: u32 = 128;
 
-/// #1558: refused Engine API payloads and the payloads that build on them, each with the latest
+/// refused Engine API payloads and the payloads that build on them, each with the latest
 /// valid ancestor, the reason and the refused payload it descends from, oldest dropped first
-/// (geth `invalidTipsets`). #2709: a refused payload is run again after [`INVALID_TIP_HITS`] hits.
+/// (geth `invalidTipsets`). A refused payload is run again after [`INVALID_TIP_HITS`] hits.
 #[derive(Default)]
 struct InvalidTips {
     by_hash: HashMap<B256, (Option<B256>, String, B256)>,
@@ -1235,7 +1242,7 @@ fn engine_insert_status(
     if let super::core::CoreError::Insert { error, .. } = err {
         match error {
             InsertError::UnknownParent { number, parent: p } => {
-                // #1463 (Hive `Invalid NewPayload, Number, Syncing=False`): the parent is
+                // (Hive `Invalid NewPayload, Number, Syncing=False`): the parent is
                 // known, and the payload's number does not follow it. That is an invalid
                 // payload, not a missing ancestor (geth answers INVALID).
                 if let Some(ph) = core.engine_header(*p) {
@@ -1261,14 +1268,14 @@ fn engine_insert_status(
             }
             InsertError::InvalidAncestor { ancestor, .. } => {
                 // Post-merge: latestValidHash is the parent of the first invalid
-                // ancestor, not zero (refs #1463).
+                // ancestor, not zero.
                 let latest = core.engine_header(*ancestor).map(|h| h.parent_hash);
                 return Ok(EngineStatus::Invalid {
                     latest_valid: latest,
                     error: err.to_string(),
                 });
             }
-            // #2709: not a verdict on the block (disk full, map full, I/O): an error object, never
+            // not a verdict on the block (disk full, map full, I/O): an error object, never
             // INVALID and never cached, so the same payload runs again once the fault clears.
             e if !super::core::is_block_verdict(e) => {
                 return Err(RpcError::new(-32000, err.to_string()));
@@ -1296,7 +1303,7 @@ fn engine_build_payload(
 }
 
 /// `fill`: `None` builds the empty first version (withdrawals and system calls only, no pool
-/// transaction); `Some(deadline)` is the full build, which gives up at the deadline (#2708).
+/// transaction); `Some(deadline)` is the full build, which gives up at the deadline.
 fn engine_build_payload_with(
     st: &EngineBuilder,
     parent_hash: B256,
@@ -1368,7 +1375,7 @@ fn engine_build_payload_with(
     header.bloom = Default::default();
     header.difficulty = U256::ZERO;
     header.number = number;
-    // #1494: geth `CalcGasLimit(parent, GasCeil)`: one parent/1024 step toward `--miner.gaslimit`.
+    // geth `CalcGasLimit(parent, GasCeil)`: one parent/1024 step toward `--miner.gaslimit`.
     // `PayloadAttributesV4.targetGasLimit` replaces the ceiling when the CL sends one.
     header.gas_limit = xone_builder::producer::gaslimit::calc_gas_limit(
         parent.gas_limit,
@@ -1387,7 +1394,7 @@ fn engine_build_payload_with(
     header.withdrawals_hash = wd_hash;
     header.blob_gas_used = cancun.then_some(0);
     header.excess_blob_gas = cancun.then(|| {
-        // #3142: the importer's rule (blob schedule + EIP-7918 reserve price), so the payload is valid
+        // the importer's rule (blob schedule + EIP-7918 reserve price), so the payload is valid
         xone_consensus::verify::next_excess_blob_gas(&spec, &parent, number, attrs.timestamp)
     });
     header.parent_beacon_root = attrs
@@ -1479,12 +1486,12 @@ fn engine_build_payload_with(
     ))
 }
 
-/// The body of an Engine API payload (#1494): pool transactions by effective tip within the gas
+/// The body of an Engine API payload: pool transactions by effective tip within the gas
 /// limit and the blob budget (`max_blobs`), each blob transaction only with the full sidecar the
 /// CL publishes (one proof per blob, 128 cell proofs from Osaka). A transaction the execution
 /// refuses is dropped with the later ones of its sender and the body is executed again, so one
 /// bad pool transaction never fails `forkchoiceUpdated`. Once a body has executed, the selection
-/// is made again charging what each executed transaction really used (the producer's #485): the
+/// is made again charging what each executed transaction really used (as the producer packs by executed gas): the
 /// room the declared limits left is filled, and a larger body that fails is dropped.
 #[allow(clippy::too_many_arguments)]
 fn engine_fill(
@@ -1509,7 +1516,7 @@ fn engine_fill(
         None => Default::default(),
     };
     let late = || fill.is_some_and(|d| std::time::Instant::now() >= d);
-    // EIP-7934 (#2629): from Osaka the body stays below the RLP cap minus geth's buffer
+    // EIP-7934: from Osaka the body stays below the RLP cap minus geth's buffer
     let budget = if osaka {
         Some(
             xone_consensus::verify::SizeBudget::new(header, withdrawals.as_deref())
@@ -1614,7 +1621,7 @@ fn engine_fill(
                     | ExecError::Special { index, .. },
                 ),
             ) if index < picked.len() => {
-                // #2708: past the deadline the build fails; the caller keeps its earlier payload
+                // past the deadline the build fails; the caller keeps its earlier payload
                 if late() {
                     return Err(RpcError::server("payload fill deadline"));
                 }
@@ -1767,11 +1774,11 @@ fn include_listed(
 
 /// geth `miner.payloadQueue` keeps this many payloads (`maxTrackedPayloads`).
 const PAYLOADS_KEPT: usize = 10;
-/// How often a payload is built again until the CL asks for it (#1494; geth `--miner.recommit`).
+/// How often a payload is built again until the CL asks for it (geth `--miner.recommit`).
 const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// A payload is not improved after one slot: the CL asked for it or the slot is gone.
 const REBUILD_FOR: std::time::Duration = std::time::Duration::from_secs(12);
-/// #2708: one full build stops refusal rounds after this long.
+/// one full build stops refusal rounds after this long.
 const FILL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A payload of `forkchoiceUpdated` and whether `getPayload` delivered it.
@@ -1781,7 +1788,7 @@ struct PayloadJob {
     delivered: bool,
 }
 
-/// The Engine API payload builder (#1494): what `engine_build_payload` reads, and the payloads.
+/// The Engine API payload builder: what `engine_build_payload` reads, and the payloads.
 #[derive(Clone)]
 struct EngineBuilder {
     core: Arc<Core>,
@@ -1823,7 +1830,7 @@ impl EngineBuilder {
         if self.jobs().contains_key(&id) {
             return Ok(id);
         }
-        // #2708: the first version has no pool transaction, so it is quick and cannot fail on one;
+        // the first version has no pool transaction, so it is quick and cannot fail on one;
         // the full build runs in the thread below and replaces it when it is better.
         let (_, built) = engine_build_payload_with(self, parent, attrs.clone(), None)?;
         {
@@ -1954,7 +1961,7 @@ fn testing_build(
     header.withdrawals_hash = shanghai.then_some(EMPTY_WITHDRAWALS_HASH);
     header.blob_gas_used = cancun.then_some(0);
     header.excess_blob_gas = cancun.then(|| {
-        // #3142: the importer's rule (blob schedule + EIP-7918 reserve price), so the payload is valid
+        // the importer's rule (blob schedule + EIP-7918 reserve price), so the payload is valid
         xone_consensus::verify::next_excess_blob_gas(&spec, &parent, number, attrs.timestamp)
     });
     header.parent_beacon_root = cancun.then_some(attrs.parent_beacon_root);
@@ -2044,7 +2051,7 @@ fn testing_build(
 }
 
 impl RpcState {
-    /// #1507, #2283: re-execute `header`/`body` on the parent state, then prove every account and
+    /// re-execute `header`/`body` on the parent state, then prove every account and
     /// slot it read against the parent state root and carry the headers back to the lowest
     /// BLOCKHASH read.
     fn witness_for(
@@ -2072,7 +2079,7 @@ impl RpcState {
         let targets = xone_rpc::exec_witness::proof_targets(&w);
         let disk = self.core.chain.with_store(|s| s.disk_state());
         let proofs = if disk {
-            // #2612: on --state.disk the parent's rows are not copied to memory; the proofs are
+            // on --state.disk the parent's rows are not copied to memory; the proofs are
             // read from the trie rows as eth_getProof reads them, for a parent in the state window
             self.core
                 .chain
@@ -2117,7 +2124,7 @@ impl RpcState {
             cur = h;
         }
         let mut out = xone_rpc::exec_witness::assemble(&w, &proofs, headers);
-        // #2612: the XDPoS reads of the re-execution ride in the `xdpos` object
+        // the XDPoS reads of the re-execution ride in the `xdpos` object
         out.xdpos = (!spec.ethereum_rules).then(|| xone_executor::witness::XdposInputs::from(&w));
         Ok(out)
     }
@@ -2146,7 +2153,7 @@ impl RpcState {
 }
 
 impl RpcState {
-    /// #2614: make and keep the witness of the head block `hash`, unless it is kept already.
+    /// make and keep the witness of the head block `hash`, unless it is kept already.
     pub fn precompute_witness(&self, number: u64, hash: B256) -> Result<bool, RpcError> {
         let Some(c) = self.witnesses.as_ref() else {
             return Ok(false);
@@ -2202,7 +2209,7 @@ impl StateApi for RpcState {
         // window while it is read
         match self.core.with_fork_state(block, f) {
             Ok(()) => return Ok(()),
-            // #460: the answers `f` saw may be defaults of a failed read: refuse them
+            // the answers `f` saw may be defaults of a failed read: refuse them
             Err(xone_state::Missing::ReadFailed) => {
                 let why = if self.core.fork.is_some() {
                     format!("unavailable historical state of block {block}")
@@ -2490,7 +2497,7 @@ impl StateApi for RpcState {
         .map_err(|e| RpcError::server(format!("tracing failed: {e}")))?;
         Ok(out.into_iter().map(xone_rpc::exec::trace_out).collect())
     }
-    /// `overlay_getLogs` (#2577): the block re-executes like [`Self::trace_reexec`], with the
+    /// `overlay_getLogs`: the block re-executes like [`Self::trace_reexec`], with the
     /// override applied before its first transaction.
     fn overlay_logs(
         &self,
@@ -2576,7 +2583,7 @@ impl StateApi for RpcState {
         cancel: &AtomicBool,
     ) -> Result<Option<Bytes>, RpcError> {
         // a list kept from execution counts only if it still matches the header commitment
-        // memory first (the last 256 blocks), then the stored table (#2080), then re-execution
+        // memory first (the last 256 blocks), then the stored table, then re-execution
         let head = self
             .core
             .hist
@@ -2739,7 +2746,7 @@ impl StateApi for RpcState {
         std::fs::write(&path, body).map_err(|e| RpcError::server(e.to_string()))?;
         Ok(path.display().to_string())
     }
-    /// #1507: re-execute `block` on its parent state, then prove every account and slot it read
+    /// re-execute `block` on its parent state, then prove every account and slot it read
     /// against the parent state root and carry the headers back to the lowest BLOCKHASH read.
     fn execution_witness(
         &self,
@@ -2877,6 +2884,7 @@ impl StateApi for RpcState {
             recipient_before: wide(before)?,
             recipient_after: wide(after)?,
             statuses: out.receipts.iter().map(|r| r.success).collect(),
+            changed: out.diff.accounts.keys().copied().collect(),
         })
     }
     fn payload_witness(
@@ -3344,15 +3352,15 @@ struct RpcNet {
     listeners: Arc<ListenerCtl>,
     gas: std::sync::Arc<super::producer::GasTargets>,
     mining: std::sync::Arc<super::producer::MiningCtl>,
-    /// The `/metrics` source, for `debug_metrics` (#2235) and `health_nodeStatus` (#2240).
+    /// The `/metrics` source, for `debug_metrics` and `health_nodeStatus`.
     metrics: Option<Arc<dyn crate::observe::metrics::MetricsSource>>,
     /// `--metrics.readyz.maxheadage`, the stale-head rule `/readyz` and `health_nodeStatus` share.
     max_head_age: u64,
-    /// The effective config by dotted key, secrets redacted (`debug_getConfigValue`, #2235).
+    /// The effective config by dotted key, secrets redacted (`debug_getConfigValue`).
     config: Arc<std::collections::BTreeMap<String, serde_json::Value>>,
-    /// An `admin_verifyTrie` check is running (#2278).
+    /// An `admin_verifyTrie` check is running.
     verifying: Arc<AtomicBool>,
-    /// An `admin_exportHistory` / `admin_exportEraHistory` or import task is running (#2278, #2377).
+    /// An `admin_exportHistory` / `admin_exportEraHistory` or import task is running.
     exporting: Arc<AtomicBool>,
     importing: Arc<AtomicBool>,
     /// The era1 file name's network (`mainnet`, `sepolia`, ...).
@@ -3590,7 +3598,7 @@ impl NetApi for RpcNet {
         self.gas.set_ceil(ceil).map_err(RpcError::invalid_params)
     }
     fn miner_start(&self) -> Result<bool, RpcError> {
-        // a key disabled through the key manager never resumes production (#1570)
+        // a key disabled through the key manager never resumes production
         if let Some(a) = self.mining.signer() {
             let datadir = crate::keyman::datadir_of(&self.core.dir);
             if crate::keyman::is_disabled(datadir, a).map_err(RpcError::server)? {
@@ -3767,7 +3775,7 @@ impl NetApi for RpcNet {
         self.net.peers.peer_count()
     }
     fn listening(&self) -> bool {
-        // no listener runs with `--maxpeers 0` (#451, #497) or after admin_stopNetwork (#1188)
+        // no listener runs with `--maxpeers 0` or after admin_stopNetwork
         self.net.online()
     }
     fn node_info(&self) -> NodeInfo {
@@ -3803,7 +3811,7 @@ impl NetApi for RpcNet {
                 .net
                 .discovery_port
                 .load(std::sync::atomic::Ordering::Relaxed),
-            // XDC peers speak eth/101 first; an Ethereum network the public set (#2037)
+            // XDC peers speak eth/101 first; an Ethereum network the public set
             eth_version: if self.core.spec.ethereum_rules {
                 xone_net::eth::PUBLIC_VERSIONS[0]
             } else {
@@ -4039,6 +4047,48 @@ impl RpcConsensus {
 }
 
 impl ConsensusApi for RpcConsensus {
+    fn reward_by_hash(&self, hash: B256) -> Option<serde_json::Value> {
+        let n = self.number_of(hash).ok()?;
+        let row = self
+            .core
+            .chain
+            .with_store(|s| s.consensus(xone_db::mdbx::T::Rewards, n))?;
+        // a row of a displaced block of the same height is not this hash's
+        serde_json::from_slice(row.strip_prefix(hash.as_slice())?).ok()
+    }
+    fn reward_rows(&self, begin: u64, end: u64) -> Result<Vec<(u64, serde_json::Value)>, RpcError> {
+        use xone_db::mdbx::T;
+        // an empty table is a node without `--store-reward`, or one that has stored nothing yet
+        let store = |from, to| {
+            self.core
+                .chain
+                .with_store(|s| s.consensus_range(T::Rewards, from, to))
+                .map_err(|e| RpcError::server(e.to_string()))
+        };
+        if store(0, u64::MAX)?.is_empty() {
+            return Err(RpcError::server(
+                "reward folder not configured; start node with --store-reward to enable reward history",
+            ));
+        }
+        let rows = store(begin, end)?;
+        let mut out = Vec::new();
+        for (n, row) in rows {
+            let (Some(h), Some(json)) = (row.get(..32), row.get(32..)) else {
+                continue;
+            };
+            // the reward of a chain that was rolled back names a block that is gone: skipped
+            let Ok(number) = self.number_of(B256::from_slice(h)) else {
+                continue;
+            };
+            if number != n {
+                return Err(RpcError::server("reward file block number mismatch"));
+            }
+            if let Ok(v) = serde_json::from_slice(json) {
+                out.push((n, v));
+            }
+        }
+        Ok(out)
+    }
     fn snapshot(&self, hash: B256) -> Result<Snapshot, RpcError> {
         let n = self.number_of(hash)?;
         if self.is_v2(n) {
@@ -4104,23 +4154,37 @@ impl ConsensusApi for RpcConsensus {
         ))
     }
     fn epoch_info(&self, epoch: u64) -> Result<EpochInfo, RpcError> {
-        let h = self.core.hist.read();
-        let i = h
-            .switches
-            .iter()
-            .position(|w| w.epoch == epoch)
-            .ok_or_else(|| RpcError::server("epoch not found"))?;
+        let all = self.core.hist.read().all_switches();
+        let Some(i) = all.iter().position(|w| w.epoch == epoch) else {
+            // below the first known epoch the history is pruned or not backfilled yet (not "not found")
+            return Err(if all.first().is_some_and(|w| epoch < w.epoch) {
+                RpcError::new(4444, "Pruned history unavailable")
+            } else if let Some(cur) = all.last().filter(|w| epoch > w.epoch) {
+                // geth-XDC engine_v2/utils.go:454
+                RpcError::server(format!(
+                    "input epoch number > current epoch number, targetEpochNum:{epoch}, epochNum:{}",
+                    cur.epoch
+                ))
+            } else {
+                RpcError::server("epoch not found")
+            });
+        };
         Ok(EpochInfo {
-            hash: h.switches[i].hash,
-            round: h.switches[i].round,
-            first_block: h.switches[i].number,
-            last_block: h.switches.get(i + 1).map(|w| w.number - 1),
+            hash: all[i].hash,
+            round: all[i].round,
+            first_block: all[i].number,
+            last_block: all.get(i + 1).map(|w| w.number - 1),
         })
     }
     fn epoch_switches_between(&self, begin: B256, end: B256) -> Result<Vec<u64>, RpcError> {
         let (b, e) = (self.number_of(begin)?, self.number_of(end)?);
         Ok(numbers_between(
-            self.core.hist.read().switches.iter().map(|w| w.number),
+            self.core
+                .hist
+                .read()
+                .all_switches()
+                .into_iter()
+                .map(|w| w.number),
             b,
             e,
         ))
@@ -4246,6 +4310,46 @@ fn key_info(k: crate::keyman::KeyInfo) -> ValidatorKeyInfo {
 /// geth `node.engineAPIBodyLimit`: the request and response size the Engine API port accepts.
 const ENGINE_BODY_BYTES: usize = 128 << 20;
 
+/// A warning when the socket's directory is group- or other-writable without the sticky bit. The
+/// socket mode (0600) controls `connect`, not rename or unlink: in such a directory another local
+/// user can move the socket away and put their own in its place.
+fn ipc_parent_warning(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mode = std::fs::metadata(parent).ok()?.permissions().mode();
+    (mode & 0o022 != 0 && mode & 0o1000 == 0).then(|| {
+        format!(
+            "{}: directory {} is group- or other-writable (mode {:o}) without the sticky bit; \
+             another local user could replace the socket. Use a directory only the node user can write.",
+            path.display(),
+            parent.display(),
+            mode & 0o7777
+        )
+    })
+}
+
+/// Connections the engine IPC socket takes. A consensus client needs one or two; with the 128 MiB
+/// engine body cap each connection's frame buffer can reach that size, so the cap stays small.
+const ENGINE_IPC_CONNECTIONS: usize = 4;
+
+/// The Engine API limits, shared by the JWT port and the engine IPC socket. A consensus client is
+/// a single trusted caller: the public bucket (burst 400, 2 in-flight C3) 429s Lighthouse during
+/// newPayload/FCU bursts (Hoodi follow, 16 Nov 2026), and geth `node.engineAPIBodyLimit` (128 MiB)
+/// takes a payload near the EIP-7934 block RLP limit, above the 5 MiB public body cap.
+fn engine_limits(lim: &Limits) -> Limits {
+    let mut e = lim.clone();
+    e.bucket_burst = 1_000_000;
+    e.bucket_per_sec = 1_000_000;
+    e.class_concurrency = [usize::MAX >> 4, 1024, 256, 256];
+    e.body_bytes = e.body_bytes.max(ENGINE_BODY_BYTES);
+    e.response_bytes = e.response_bytes.max(ENGINE_BODY_BYTES);
+    e.ipc_connections = e.ipc_connections.min(ENGINE_IPC_CONNECTIONS);
+    e
+}
+
 fn limits(l: &NodeLimits, cache_mb: u32) -> Limits {
     let d = Limits::default();
     Limits {
@@ -4299,7 +4403,7 @@ fn rpc_for(
     methods: &Arc<xone_rpc::method_stats::MethodStats>,
     graphql: bool,
 ) -> Result<Arc<Rpc>, String> {
-    // #1520: an installed extension namespace is served where the list names it
+    // an installed extension namespace is served where the list names it
     let (builtin, extensions) = crate::exex::split_namespaces(namespaces);
     let mut reg = registry(&builtin).map_err(|e| e.to_string())?;
     if !extensions.is_empty() {
@@ -4320,7 +4424,7 @@ fn rpc_for(
         if let Some(d) = dev {
             crate::devctl::register(&mut r.reg, d);
         }
-        // #2235: real CPU profiles over RPC in a `profiling` build; else the refusal stays
+        // real CPU profiles over RPC in a `profiling` build; else the refusal stays
         #[cfg(feature = "profiling")]
         if r.reg.get("debug_cpuProfile").is_some() {
             crate::observe::pprof::register_rpc(&mut r.reg);
@@ -4332,23 +4436,29 @@ fn rpc_for(
 /// `--rpc.jwtsecret`: the file holds 32 bytes in hex, `0x` optional (geth `node.ObtainJWTSecret`).
 /// A missing, unreadable or malformed file stops the start; nothing is generated, so a typo never
 /// leaves the endpoint open. The secret and the file content never reach an error message.
+/// On Unix, a file that the group or other users can read or write is refused.
 pub fn load_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
-    let meta = std::fs::metadata(path)
+    // Open once, then fstat and read that same fd, so a path swap cannot
+    // bypass the mode check. File::open follows a symlink, as metadata +
+    // read_to_string did; a linked JWT path still works.
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("--rpc.jwtsecret {}: {}", path.display(), e.kind()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("--rpc.jwtsecret {}: {}", path.display(), e.kind()))?;
     #[cfg(unix)]
-    if let Some(w) = jwt_mode_warning(
+    jwt_mode_ok(
         path,
         std::os::unix::fs::PermissionsExt::mode(&meta.permissions()),
-    ) {
-        warn_once(path, &w);
-    }
+    )?;
     if meta.len() > 256 {
         return Err(format!(
             "--rpc.jwtsecret {}: not a 32-byte hex secret",
             path.display()
         ));
     }
-    let text = std::fs::read_to_string(path)
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
         .map_err(|e| format!("--rpc.jwtsecret {}: {}", path.display(), e.kind()))?;
     let t = text.trim();
     let t = t.strip_prefix("0x").unwrap_or(t);
@@ -4363,34 +4473,22 @@ pub fn load_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
         })
 }
 
-/// GAP-1341: a JWT secret file that the group or other users can access is still loaded (geth
-/// and the consensus clients accept it), but the operator is told. Only the path and mode are
-/// named, never the content.
-fn jwt_mode_warning(path: &Path, mode: u32) -> Option<String> {
-    (mode & 0o077 != 0).then(|| {
-        format!(
-            "JWT secret {} has mode {:o}: users other than its owner can access it; run chmod 600 on it",
-            path.display(),
-            mode & 0o7777
-        )
-    })
-}
-
-/// Prints `msg` once per `path` for the life of the process (the secret is loaded by the HTTP,
-/// WS and authrpc listeners and again when one restarts).
-fn warn_once(path: &Path, msg: &str) {
-    static WARNED: Mutex<std::collections::BTreeSet<PathBuf>> =
-        Mutex::new(std::collections::BTreeSet::new());
-    let mut seen = WARNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.insert(path.to_path_buf()) {
-        eprintln!("WARN rpc: {msg}");
-        tracing::warn!("{msg}");
+/// on Unix, a JWT secret file that the group or other users can read or write is
+/// refused. The error names the path and mode and the fix (`chmod 600`), never the content.
+/// Other platforms have no equivalent file mode and skip the check.
+#[cfg(unix)]
+fn jwt_mode_ok(path: &Path, mode: u32) -> Result<(), String> {
+    if mode & 0o077 == 0 {
+        return Ok(());
     }
+    Err(format!(
+        "--rpc.jwtsecret {} has mode {:o}: users other than its owner can read or write it; run chmod 600 on it",
+        path.display(),
+        mode & 0o7777
+    ))
 }
 
-/// #2643: the `extraData` of built Engine API payloads. `--builder.extradata` wins (an explicit
+/// the `extraData` of built Engine API payloads. `--builder.extradata` wins (an explicit
 /// empty value stays empty); under Ethereum rules the default names the client as geth
 /// (`geth/v1.x/linux`) and reth (`reth/v1.x/linux`) do, so block explorers and client-diversity
 /// trackers count xone proposals. At most 32 bytes (the yellow paper `Hx` limit).
@@ -4420,6 +4518,34 @@ pub fn authrpc_jwt_path(cfg: &crate::Config, ethereum_rules: bool) -> Option<Pat
         .or_else(|| ethereum_rules.then(|| cfg.datadir.join("jwt.hex")))
 }
 
+/// [`load_jwt_secret`] for `--authrpc.jwtsecret` (or `<datadir>/jwt.hex`): the error names that flag.
+pub fn load_authrpc_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
+    load_jwt_secret(path).map_err(|e| e.replacen("--rpc.jwtsecret", "--authrpc.jwtsecret", 1))
+}
+
+/// JWT secret mode check before anything starts: every JWT secret this start will load is loaded once, so a
+/// file others can read (or a missing or malformed one) stops the start at once, not hours later
+/// when the RPC server starts after a snap download. The error names the flag that gave the file:
+/// `--rpc.jwtsecret` for HTTP and WS (checked only when that listener is enabled),
+/// `--authrpc.jwtsecret` for the Engine API (`<datadir>/jwt.hex` by default under Ethereum rules;
+/// a missing one there is created at start, so only an existing one is checked).
+pub fn jwt_preflight(cfg: &crate::Config, ethereum_rules: bool) -> Result<(), String> {
+    let rpc = [
+        (cfg.http.enabled, &cfg.http.jwt_secret),
+        (cfg.ws.enabled, &cfg.ws.jwt_secret),
+    ];
+    for (_, path) in rpc.iter().filter(|(on, _)| *on) {
+        if let Some(p) = path {
+            load_jwt_secret(p)?;
+        }
+    }
+    if let Some(p) = authrpc_jwt_path(cfg, ethereum_rules).filter(|p| !ethereum_rules || p.exists())
+    {
+        load_authrpc_jwt_secret(&p)?;
+    }
+    Ok(())
+}
+
 /// [`load_jwt_secret`] for the authrpc secret of an Ethereum chain: a missing file is created with 32 random
 /// bytes in hex and mode 0600 (geth `ObtainJWTSecret`). Only the path is logged, never the secret.
 pub fn load_or_create_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
@@ -4445,14 +4571,14 @@ pub fn load_or_create_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
             Err(e) => return Err(err(e.kind().to_string())),
         }
     }
-    load_jwt_secret(path).map_err(|e| e.replacen("--rpc.jwtsecret", "--authrpc.jwtsecret", 1))
+    load_authrpc_jwt_secret(path)
 }
 
 /// `--rpc.record`: one file's size before it rotates, and the files kept.
 const RECORD_FILE_BYTES: u64 = 64 << 20;
 const RECORD_FILES: usize = 4;
 
-/// Runtime start/stop of HTTP and WS (#163). Shared with `admin_*` handlers.
+/// Runtime start/stop of HTTP and WS. Shared with `admin_*` handlers.
 struct ListenerCtl {
     rt: Handle,
     http_cfg: Http,
@@ -4486,7 +4612,7 @@ impl ListenerCtl {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(be);
     }
 
-    /// Live HTTP and WebSocket URLs; `None` when that listener is stopped (#1177).
+    /// Live HTTP and WebSocket URLs; `None` when that listener is stopped.
     fn rpc_urls(&self) -> (Option<String>, Option<String>) {
         let url = |kind: &str, addr: std::net::SocketAddr, tls: bool| {
             let scheme = match (kind, tls) {
@@ -4617,7 +4743,7 @@ impl ListenerCtl {
             tls,
             ctl,
         ));
-        // the one server task lives on the HTTP slot; WS on/off is the SharedCtl flag (#1143)
+        // the one server task lives on the HTTP slot; WS on/off is the SharedCtl flag
         h.task = Some(task);
         Ok(())
     }
@@ -4892,12 +5018,13 @@ impl ListenerCtl {
 pub struct RpcService {
     rt: Handle,
     listeners: Arc<ListenerCtl>,
-    /// The extra listeners of `rpc_endpoints` (#492): kind, address, and their own `Rpc`.
+    /// The extra listeners of `rpc_endpoints`: kind, address, and their own `Rpc`.
     extra: Vec<(&'static str, SocketAddr, Arc<Rpc>)>,
-    ipc: Option<(PathBuf, Arc<Rpc>)>,
-    /// This service bound the IPC socket: only then does `stop` remove its path, so a stop after a
-    /// failed start never removes the socket of another running node (#446).
-    ipc_bound: bool,
+    /// The regular IPC socket, then the Engine API one (`--authrpc.ipc`).
+    ipc: Vec<(PathBuf, Arc<Rpc>)>,
+    /// This service bound the IPC sockets: only then does `stop` remove their paths, so a stop after
+    /// a failed start never removes the socket of another running node.
+    ipc_bound: Vec<PathBuf>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -4919,6 +5046,10 @@ impl RpcService {
     ) -> Result<Self, String> {
         let mut lim = limits(&cfg.limits, cfg.sync.cache_mb);
         lim.ws_compression = cfg.ws.compression;
+        if let Some(path) = &cfg.builder_disallow {
+            lim.builder_disallow = xone_rpc::flashbots::load_disallow(path)?;
+        }
+        lim.xdc_prefix = cfg.limits.rpc_xdc_prefix && !core.spec.ethereum_rules;
         if let Some(url) = &cfg.rpc_historical {
             lim.historical = xone_rpc::historical::Historical(Some(Arc::new(
                 super::historical::Archive::new(url)?,
@@ -4988,30 +5119,6 @@ impl RpcService {
                 .then(|| Arc::new(WitnessCache::new(cfg.sync.witness_precompute.max(1)))),
             witness_keep: cfg.sync.witness_keep,
         });
-        let mut witness_task = None;
-        if rpc_state.witnesses.is_some() {
-            // #2614: each new head's witness is made off the runtime threads, newest head only
-            let st = rpc_state.clone();
-            let mut head = core.head.subscribe();
-            witness_task = Some(rt.spawn(async move {
-                while head.changed().await.is_ok() {
-                    let (n, h) = *head.borrow_and_update();
-                    let st = st.clone();
-                    let r = tokio::task::spawn_blocking(move || st.precompute_witness(n, h)).await;
-                    if let Ok(Err(e)) = r {
-                        eprintln!("rpc: witness of block {n} not precomputed: {}", e.message);
-                    }
-                }
-            }));
-            eprintln!(
-                "rpc: precomputing the execution witness of each new head, keeping the last {} in memory{}",
-                cfg.sync.witness_precompute.max(1),
-                match cfg.sync.witness_keep {
-                    0 => String::new(),
-                    n => format!(" and the last {n} in the datadir"),
-                }
-            );
-        }
         let be = Backend {
             chain: Arc::new(RpcChain {
                 core: core.clone(),
@@ -5052,6 +5159,58 @@ impl RpcService {
                 bft_pool,
             }),
         };
+        let mut witness_task = None;
+        if rpc_state.witnesses.is_some() {
+            // each new head's witness is made off the runtime threads, newest head only
+            let st = rpc_state.clone();
+            let be = be.clone();
+            let hubs_core = core.clone();
+            let mut head = core.head.subscribe();
+            witness_task = Some(rt.spawn(async move {
+                while head.changed().await.is_ok() {
+                    let (n, h) = *head.borrow_and_update();
+                    let st = st.clone();
+                    let be = be.clone();
+                    let hubs_core = hubs_core.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        st.precompute_witness(n, h)?;
+                        // the `executionWitnesses` stream: the input of the head just made
+                        let hubs = hubs_core
+                            .hubs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if !hubs.iter().any(|h| h.has_witness_subs()) {
+                            return Ok(());
+                        }
+                        let Some(b) = be.chain.block(h) else {
+                            return Ok(());
+                        };
+                        // a block the input does not cover (before Amsterdam) is not an error
+                        if let Ok(serde_json::Value::String(hex)) =
+                            xone_rpc::stateless_input::build(&be, &b, &AtomicBool::new(false))
+                        {
+                            for hub in &hubs {
+                                hub.publish_witness(n, &hex);
+                            }
+                        }
+                        Ok::<(), RpcError>(())
+                    })
+                    .await;
+                    if let Ok(Err(e)) = r {
+                        eprintln!("rpc: witness of block {n} not precomputed: {}", e.message);
+                    }
+                }
+            }));
+            eprintln!(
+                "rpc: precomputing the execution witness of each new head, keeping the last {} in memory{}",
+                cfg.sync.witness_precompute.max(1),
+                match cfg.sync.witness_keep {
+                    0 => String::new(),
+                    n => format!(" and the last {n} in the datadir"),
+                }
+            );
+        }
         listeners.set_backend(be.clone());
         // `set_backend` closes ListenerCtl ↔ Backend ↔ RpcNet. If this constructor
         // returns Err after that, break the cycle so the datadir lock can be released.
@@ -5128,7 +5287,7 @@ impl RpcService {
                 ))
             })
             .transpose()?;
-        // #492: each extra listener is its own `Rpc`, so its namespaces, hosts, origins and quota
+        // each extra listener is its own `Rpc`, so its namespaces, hosts, origins and quota
         // buckets are its own: a saturated one takes nothing from another
         let mut extra = vec![];
         for (i, e) in cfg.rpc_endpoints.iter().enumerate() {
@@ -5181,7 +5340,7 @@ impl RpcService {
                 )?,
             ));
         }
-        // #1351: Engine API on authrpc when a JWT secret is set. Hive rpc-compat
+        // Engine API on authrpc when a JWT secret is set. Hive rpc-compat
         // talks to :8551. A live consensus client (Lighthouse) also calls
         // eth_syncing on this port for its execution-engine upcheck; geth serves
         // `eth,engine` here too.
@@ -5191,11 +5350,13 @@ impl RpcService {
                     .into(),
             );
         }
+        // One set of Engine API limits for the JWT port and the engine IPC socket.
+        let engine_lim = engine_limits(&lim);
         if let Some(path) = authrpc_jwt_path(cfg, core.spec.ethereum_rules) {
             let jwt = if core.spec.ethereum_rules {
                 load_or_create_jwt_secret(&path)?
             } else {
-                load_jwt_secret(&path)?
+                load_authrpc_jwt_secret(&path)?
             };
             let at = addr("authrpc.addr", &cfg.authrpc.addr, cfg.authrpc.port)?;
             let policy = Policy {
@@ -5207,21 +5368,10 @@ impl RpcService {
                 acl: acl.clone(),
                 engine: true,
             };
-            // A consensus client is a single JWT caller. The public HTTP bucket
-            // (burst 400, 2 in-flight C3) 429s Lighthouse during newPayload/FCU
-            // bursts (Hoodi follow, 16 Nov 2026).
-            let mut engine_lim = lim.clone();
-            engine_lim.bucket_burst = 1_000_000;
-            engine_lim.bucket_per_sec = 1_000_000;
-            engine_lim.class_concurrency = [usize::MAX >> 4, 1024, 256, 256];
-            // geth `node.engineAPIBodyLimit` (128 MiB): a payload near the EIP-7934 block RLP limit
-            // is above the 5 MiB public body cap, so the engine port takes it (#2982).
-            engine_lim.body_bytes = engine_lim.body_bytes.max(ENGINE_BODY_BYTES);
-            engine_lim.response_bytes = engine_lim.response_bytes.max(ENGINE_BODY_BYTES);
             if let Some(url) = &cfg.debug_rpc_consensus_url {
                 crate::rpc_follow::spawn(url, at, jwt)?;
             }
-            // #2641: HTTP and WebSocket on the one Engine API port, both behind the JWT, as geth
+            // HTTP and WebSocket on the one Engine API port, both behind the JWT, as geth
             // (`node/node.go` initAuth) and reth (`rpc-builder/src/auth.rs`) do: Nimbus and
             // Lodestar accept a `ws://` execution URL
             extra.push((
@@ -5239,14 +5389,14 @@ impl RpcService {
                 )?,
             ));
         }
-        let ipc = (!cfg.ipc.disabled)
+        let mut ipc: Vec<(PathBuf, Arc<Rpc>)> = (!cfg.ipc.disabled)
             .then(|| {
                 Ok::<_, String>((
                     cfg.ipc
                         .path
                         .clone()
                         .unwrap_or_else(|| cfg.datadir.join("xone.ipc")),
-                    // the IPC endpoint is local (socket mode 0600); `--ipc.api` (#2578) replaces
+                    // the IPC endpoint is local (socket mode 0600); `--ipc.api` replaces
                     // the default list, and an unknown namespace is a startup error as on HTTP
                     rpc_for(
                         &be,
@@ -5267,19 +5417,53 @@ impl RpcService {
                     )?,
                 ))
             })
-            .transpose()?;
+            .transpose()?
+            .into_iter()
+            .collect();
+        // Engine API over IPC, off by default. No JWT: the socket is mode 0600 (`bind_ipc`), as reth
+        // `--auth-ipc` (`rpc-builder/src/auth.rs`); the path differs from the regular socket
+        // (`Config::check_values`).
+        if cfg.authrpc.ipc {
+            // also checked here, not only in `Config::check_values`: a caller of `build` that skips
+            // it must not open the engine socket on an XDC chain
+            if !core.spec.ethereum_rules {
+                return Err(
+                    "--authrpc.ipc is for Ethereum-rules chains; XDC chains use XDPoS".into(),
+                );
+            }
+            ipc.push((
+                cfg.authrpc.engine_ipc_path(&cfg.datadir),
+                rpc_for(
+                    &be,
+                    &engine_lim,
+                    &["engine".to_owned(), "eth".to_owned()],
+                    Policy {
+                        engine: true,
+                        ..Policy::default()
+                    },
+                    ("engine-ipc", &rec),
+                    None,
+                    &methods,
+                    false,
+                )?,
+            ));
+        }
         // every transport's hub receives the canonical blocks: WebSocket and IPC push them to
         // subscriptions, and the polling filters of all three read them (`xone_rpc::filters`)
+        let new_hubs: Vec<_> = http
+            .iter()
+            .map(|(_, r)| r.hub.clone())
+            .chain(ws.iter().map(|(_, r)| r.hub.clone()))
+            .chain(extra.iter().map(|(_, _, r)| r.hub.clone()))
+            .chain(ipc.iter().map(|(_, r)| r.hub.clone()))
+            .collect();
+        if cfg.sync.witness_precompute > 0 {
+            new_hubs.iter().for_each(|h| h.enable_witness_stream());
+        }
         core.hubs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(
-                http.iter()
-                    .map(|(_, r)| r.hub.clone())
-                    .chain(ws.iter().map(|(_, r)| r.hub.clone()))
-                    .chain(extra.iter().map(|(_, _, r)| r.hub.clone()))
-                    .chain(ipc.iter().map(|(_, r)| r.hub.clone())),
-            );
+            .extend(new_hubs);
         listeners.seed(http, ws);
         cycle.1 = false;
         drop(cycle);
@@ -5288,7 +5472,7 @@ impl RpcService {
             listeners,
             extra,
             ipc,
-            ipc_bound: false,
+            ipc_bound: Vec::new(),
             tasks: witness_task.into_iter().collect(),
         })
     }
@@ -5335,9 +5519,12 @@ impl Service for RpcService {
                     .spawn(serve_ws_tls(rpc.clone(), l, self.listeners.ws_tls.clone()))
             });
         }
-        if let Some((path, rpc)) = self.ipc.clone() {
+        for (path, rpc) in self.ipc.clone() {
             // Bound here, not in the task: an unusable path fails the start, and the listeners
             // already started are stopped, so no partial RPC service reports success.
+            if let Some(w) = ipc_parent_warning(&path) {
+                eprintln!("rpc: warning: {w}");
+            }
             let bound = {
                 let _rt = self.rt.enter();
                 bind_ipc(&path)
@@ -5352,12 +5539,14 @@ impl Service for RpcService {
                     return Err(err(format!("ipc listen {}: {e}", path.display())));
                 }
             };
-            self.ipc_bound = true;
-            eprintln!("rpc: ipc listening on {}", path.display());
-            crate::endpoints::record("ipc", path.display());
+            self.ipc_bound.push(path.clone());
+            // `ipc` or `engine-ipc`, so the start summary tells the two sockets apart
+            let kind = rpc.transport;
+            eprintln!("rpc: {kind} listening on {}", path.display());
+            crate::endpoints::record(kind, path.display());
             self.tasks.push(self.rt.spawn(async move {
                 if let Err(e) = serve_ipc_on(rpc, l).await {
-                    eprintln!("rpc: ipc stopped: {e}");
+                    eprintln!("rpc: {kind} stopped: {e}");
                 }
             }));
         }
@@ -5370,16 +5559,14 @@ impl Service for RpcService {
             t.abort();
         }
         self.extra.clear();
-        if let Some((path, _)) = &self.ipc {
-            if std::mem::take(&mut self.ipc_bound) {
-                let _ = std::fs::remove_file(path);
-            }
+        for path in self.ipc_bound.drain(..) {
+            let _ = std::fs::remove_file(path);
         }
-        self.ipc = None;
+        self.ipc.clear();
     }
 }
 
-/// The `admin_peers` entry for one connected peer (#497, geth `p2p.PeerInfo`).
+/// The `admin_peers` entry for one connected peer (geth `p2p.PeerInfo`).
 fn peer_info(p: xone_net::peers::PeerSnapshot) -> PeerInfo {
     let id = alloy_primitives::hex::encode(p.id);
     PeerInfo {
@@ -5400,10 +5587,10 @@ fn peer_info(p: xone_net::peers::PeerSnapshot) -> PeerInfo {
     }
 }
 
-/// The listen address of an RPC listener (#681): an IPv4 or IPv6 literal, bracketed or not
+/// The listen address of an RPC listener: an IPv4 or IPv6 literal, bracketed or not
 /// (`::1`, `[::1]`), or `localhost` (IPv4 loopback, as before). Anything else is refused before a
 /// listener is created.
-fn listen_addr(a: &str, port: u16) -> Result<SocketAddr, String> {
+pub(crate) fn listen_addr(a: &str, port: u16) -> Result<SocketAddr, String> {
     if a == "localhost" {
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
@@ -5487,7 +5674,7 @@ fn parse_ancient_kind(kind: &str) -> Result<xone_db::Segment, RpcError> {
     }
 }
 
-/// Apply incremental per-transaction diffs onto hashed parent rows (#547).
+/// Apply incremental per-transaction diffs onto hashed parent rows.
 fn apply_tx_hist(rows: &mut StateRows, diffs: &[StateDiff]) {
     use alloy_primitives::U256;
     for d in diffs {
@@ -5617,7 +5804,7 @@ mod invalid_tips_tests {
         }
     }
 
-    /// #1558: a refused payload sent again, and a child of it, are INVALID with the latest
+    /// a refused payload sent again, and a child of it, are INVALID with the latest
     /// valid ancestor; an unrelated payload is not touched.
     #[test]
     fn a_refused_payload_and_its_descendants_stay_invalid() {
@@ -5653,7 +5840,7 @@ mod jwt_tests {
 
     use super::*;
 
-    /// #1502: a missing authrpc secret is created (32 bytes hex, 0600) under Ethereum rules; the default path is
+    /// a missing authrpc secret is created (32 bytes hex, 0600) under Ethereum rules; the default path is
     /// `<datadir>/jwt.hex` there and unset on XDC chains.
     #[test]
     fn builder_extradata_defaults_to_the_client_stamp_under_ethereum_rules() {
@@ -5676,11 +5863,65 @@ mod jwt_tests {
         assert!(builder_extra(None, false).is_empty(), "XDC unchanged");
     }
 
-    /// GAP-1341: a secret readable by the group or others is loaded, never refused, and the
-    /// warning names the path and mode but not the secret.
+    /// JWT secret mode check up front: the start checks every secret it will load before anything opens, and
+    /// the refusal names the flag that gave the file.
     #[cfg(unix)]
     #[test]
-    fn audit_gap1341_a_wide_jwt_secret_loads_with_a_warning() {
+    fn jwt_preflight_names_the_flag_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xone-jwt-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jwt.hex");
+        std::fs::write(&path, "55".repeat(32)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut cfg = crate::Config {
+            datadir: dir.join("data"),
+            ..crate::Config::default()
+        };
+        // --rpc.jwtsecret: refused only when HTTP or WS will load it
+        cfg.http.jwt_secret = Some(path.clone());
+        cfg.ws.jwt_secret = Some(path.clone());
+        jwt_preflight(&cfg, false).expect("HTTP and WS off: the secret is not loaded");
+        cfg.http.enabled = true;
+        let e = jwt_preflight(&cfg, false).expect_err("0644 --rpc.jwtsecret");
+        assert!(
+            e.starts_with("--rpc.jwtsecret ") && e.contains("chmod 600"),
+            "{e}"
+        );
+        cfg.http.enabled = false;
+        cfg.ws.enabled = true;
+        let e = jwt_preflight(&cfg, false).expect_err("0644 --rpc.jwtsecret on WS");
+        assert!(e.starts_with("--rpc.jwtsecret "), "{e}");
+        cfg.ws.enabled = false;
+        // --authrpc.jwtsecret, on an XDC chain and under Ethereum rules
+        cfg.authrpc.jwt_secret = Some(path.clone());
+        for eth in [false, true] {
+            let e = jwt_preflight(&cfg, eth).expect_err("0644 --authrpc.jwtsecret");
+            assert!(
+                e.starts_with("--authrpc.jwtsecret ") && e.contains("644"),
+                "{e}"
+            );
+        }
+        // the default <datadir>/jwt.hex of an Ethereum chain is created at start when missing
+        cfg.authrpc.jwt_secret = None;
+        jwt_preflight(&cfg, true).expect("a missing default secret is created later");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.http.enabled = true;
+        cfg.authrpc.jwt_secret = Some(path.clone());
+        jwt_preflight(&cfg, false).expect("0600 loads");
+        assert!(load_authrpc_jwt_secret(&dir.join("missing"))
+            .unwrap_err()
+            .starts_with("--authrpc.jwtsecret "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a secret readable or writable by the group or others is refused, with a
+    /// clear error that names the path, the mode, and `chmod 600`, never the secret.
+    /// Mode 0600 and 0400 still load.
+    #[cfg(unix)]
+    #[test]
+    fn audit_gap1341_a_wide_jwt_secret_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("xone-gap1341-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5689,20 +5930,47 @@ mod jwt_tests {
         let hex = "11".repeat(32);
         std::fs::write(&path, &hex).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            load_jwt_secret(&path).unwrap(),
-            [0x11u8; 32],
-            "a wide file still loads"
-        );
-        let w = jwt_mode_warning(&path, 0o100644).expect("0644 warns");
-        assert!(w.contains("644") && w.contains("jwt.hex"), "{w}");
-        assert!(!w.contains(&hex), "the secret is never printed");
-        for m in [0o100640, 0o100604, 0o100620, 0o100660] {
-            assert!(jwt_mode_warning(&path, m).is_some(), "{m:o}");
+        let err = load_jwt_secret(&path).expect_err("0644 must be refused");
+        assert!(err.contains("644") && err.contains("jwt.hex"), "{err}");
+        assert!(err.contains("chmod 600"), "{err}");
+        assert!(!err.contains(&hex), "the secret is never printed");
+        for m in [0o100640, 0o100604, 0o100620, 0o100660, 0o100222] {
+            let e = jwt_mode_ok(&path, m).expect_err("wide mode");
+            assert!(e.contains("chmod 600"), "{m:o}: {e}");
+            assert!(!e.contains(&hex), "{m:o}: {e}");
         }
         for m in [0o100600, 0o100400] {
-            assert!(jwt_mode_warning(&path, m).is_none(), "{m:o}");
+            jwt_mode_ok(&path, m).unwrap_or_else(|e| panic!("{m:o}: {e}"));
         }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_jwt_secret(&path).unwrap(), [0x11u8; 32]);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(load_jwt_secret(&path).unwrap(), [0x11u8; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink is followed, as before: the mode check is on the opened
+    /// target fd, not on the link. A 0600 target still loads; a 0644 target
+    /// is refused.
+    #[cfg(unix)]
+    #[test]
+    fn audit_gap1341_a_symlink_to_the_secret_uses_the_opened_fd() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xone-gap1341-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("jwt.hex");
+        let link = dir.join("jwt.link");
+        let hex = "11".repeat(32);
+        std::fs::write(&target, &hex).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(load_jwt_secret(&link).unwrap(), [0x11u8; 32]);
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_jwt_secret(&link).expect_err("0644 target must be refused");
+        assert!(err.contains("644") && err.contains("jwt.link"), "{err}");
+        assert!(err.contains("chmod 600"), "{err}");
+        assert!(!err.contains(&hex), "the secret is never printed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5778,7 +6046,7 @@ mod witness_cache_tests {
         }
     }
 
-    /// #2614: the cache keeps the last `cap` heads, answers only for the hash it holds at a
+    /// the cache keeps the last `cap` heads, answers only for the hash it holds at a
     /// number, and a lower head (a reorg) drops what is above it.
     #[test]
     fn keeps_the_last_heads_and_drops_reorged_ones() {
@@ -5799,5 +6067,49 @@ mod witness_cache_tests {
         assert_eq!(c.get(3, h(3)), Some(w(3)));
         assert_eq!(c.hits.load(Ordering::Relaxed), 3);
         assert_eq!(c.made.load(Ordering::Relaxed), 6);
+    }
+}
+
+#[cfg(test)]
+mod engine_ipc_tests {
+    use super::*;
+
+    /// The engine IPC socket and the JWT port share one set of limits: the public bucket and C3
+    /// concurrency are lifted, the body and response caps are the Engine API's, and the socket
+    /// takes only a few connections.
+    #[test]
+    fn engine_limits_lift_the_public_caps() {
+        let public = Limits::default();
+        let e = engine_limits(&public);
+        assert!(e.body_bytes >= ENGINE_BODY_BYTES && e.body_bytes > public.body_bytes);
+        assert!(e.response_bytes >= ENGINE_BODY_BYTES);
+        assert!(e.bucket_burst > public.bucket_burst);
+        assert!(e.bucket_per_sec > public.bucket_per_sec);
+        assert!(e.class_concurrency[3] > public.class_concurrency[3]);
+        assert_eq!(
+            e.ipc_connections,
+            ENGINE_IPC_CONNECTIONS.min(public.ipc_connections)
+        );
+    }
+
+    /// A group- or other-writable directory without the sticky bit is warned about; an owner-only
+    /// or sticky one is not.
+    #[test]
+    fn ipc_parent_warning_flags_an_open_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("xone-ipcdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let set =
+            |m: u32| std::fs::set_permissions(&base, std::fs::Permissions::from_mode(m)).unwrap();
+        let sock = base.join("engine.ipc");
+        set(0o700);
+        assert!(ipc_parent_warning(&sock).is_none());
+        set(0o777);
+        assert!(ipc_parent_warning(&sock).unwrap().contains("sticky"));
+        set(0o1777);
+        assert!(ipc_parent_warning(&sock).is_none());
+        set(0o700);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

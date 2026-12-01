@@ -151,8 +151,8 @@ fn unknown_type_is_refused() {
     assert_eq!(decode(&[0x7f, 0xc0], 51), Err(TxError::Type(0x7f)));
 }
 
-/// #1959: the reserved PQ transaction type is refused like every unassigned type, on XDC and on
-/// Ethereum chain ids alike, whatever its payload; nothing decodes it until the fork of #1961.
+/// the reserved PQ transaction type is refused like every unassigned type, on XDC and on
+/// Ethereum chain ids alike, whatever its payload; nothing decodes it until the PQ hard fork.
 #[test]
 fn the_reserved_pq_type_is_refused_as_unknown() {
     let t = xone_primitives::pq_tx::PQ_TX_TYPE;

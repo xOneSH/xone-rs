@@ -1,4 +1,4 @@
-//! On-disk journal of the CL-driven header backfill (part of #1495).
+//! On-disk journal of the CL-driven header backfill (part of persisting and bounding it).
 //!
 //! [`super::engine_sync`] walks headers backward from the consensus client's head. Without
 //! this journal a restart lost every fetched header. The journal is one append-only file in
@@ -34,7 +34,7 @@ const IDX_REC: usize = 72;
 const MAX_HEADER: usize = 1 << 16;
 
 /// One journaled header, kept in RAM without its body of fields: its hash, its parent and the
-/// offset of its record, from which [`Journal::read_at`] reads it back (#1495: the walk's memory
+/// offset of its record, from which [`Journal::read_at`] reads it back (the walk's memory
 /// stays a small index instead of every header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -320,7 +320,7 @@ fn parse_idx_rec(rec: &[u8]) -> Option<(B256, B256, u64)> {
 
 /// Binary search of the sorted sidecar with one 72-byte positional read per probe. A whole-file
 /// read per lookup cost 340 MB on a 4.7 M-header walk; the walk looks up one parent per header,
-/// so a Hoodi node read 487 TB and the engine-sync loop took ~14 min per step (#2392).
+/// so a Hoodi node read 487 TB and the engine-sync loop took ~14 min per step.
 fn search_sorted(path: PathBuf, want: B256) -> Option<(B256, u64)> {
     let f = File::open(path).ok()?;
     let len = usize::try_from(f.metadata().ok()?.len()).ok()?;
@@ -392,7 +392,7 @@ mod tests {
         }
     }
 
-    /// GAP-1308: a record length above `MAX_HEADER` is refused before its buffer is allocated.
+    /// a record length above `MAX_HEADER` is refused before its buffer is allocated.
     #[test]
     fn audit_gap1308_an_oversized_record_length_is_refused() {
         let d = dir("oversized");

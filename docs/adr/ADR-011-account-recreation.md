@@ -1,9 +1,9 @@
 # ADR-011: Account recreation after deletion in one block (a wipe marker in the state diff)
 
-* Status: **Proposed.** A draft for the owner, implemented on the branch of the PR that carries this text (the code follows the proposal; the owner's acceptance is still open). Nobody but the owner changes this line. Issue #443 (GAP-0120).
+* Status: **Proposed.** A draft for the owner, implemented on the branch of the PR that carries this text (the code follows the proposal; the owner's acceptance is still open). Nobody but the owner changes this line. Issue: account recreation within one block.
 * Date: 2026-11-15
 * Pins: geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`). The geth lines below were read from `core/state/statedb.go` at that SHA on 2026-11-15.
-* Related: ADR-005 (storage and publication), `spec/state/changesets.md` ("Legacy" section), `spec/execution/block-processing-order.md` (line 31), ADR-009 (replay gates), issues #10 (replay), #11 (restart and unwind).
+* Related: ADR-005 (storage and publication), `spec/state/changesets.md` ("Legacy" section), `spec/execution/block-processing-order.md` (line 31), ADR-009 (replay gates), the sequential replay conformance issue (replay), the crash-safe storage publication and recovery issue (restart and unwind).
 
 ## Problem
 
@@ -40,7 +40,7 @@ geth-XDC `core/state/statedb.go` at `6fc8e8c2`:
 
 ## Alternatives
 
-**B. Net diff with explicit zeros (keep `StateDiff` as it is).** The executor lists a zero for every base slot of the deleted account that the recreated account does not write. Cost: the executor must enumerate the base storage of the account with **raw** slot keys. `StateRead` (`crates/xone-state/src/provider.rs`) has only point reads, and a snap-synced or minimal datadir has hashed slot keys and no preimages, so the raw keys are not available. Making them available means preimage retention for every account that can be deleted (#331) or a trait change to enumerate hashed slots and a diff keyed by hash for this case, which is the wipe marker with extra steps. The cost grows with the size of the deleted storage (a block diff with millions of zero rows).
+**B. Net diff with explicit zeros (keep `StateDiff` as it is).** The executor lists a zero for every base slot of the deleted account that the recreated account does not write. Cost: the executor must enumerate the base storage of the account with **raw** slot keys. `StateRead` (`crates/xone-state/src/provider.rs`) has only point reads, and a snap-synced or minimal datadir has hashed slot keys and no preimages, so the raw keys are not available. Making them available means preimage retention for every account that can be deleted or a trait change to enumerate hashed slots and a diff keyed by hash for this case, which is the wipe marker with extra steps. The cost grows with the size of the deleted storage (a block diff with millions of zero rows).
 
 **C. Keep refusing.** Leave `OverlayError::Recreated`. Cost: zero code, but the node halts on the first such block on any network, and a halted validator is penalised. It is a correct refusal only while no chain we follow has such a block; the replay and the net2040 and Apothem archives cannot show that for future blocks. Not acceptable for mainnet follow.
 

@@ -61,9 +61,9 @@ How this list was made: grep of the pinned tree (not tests, not `cmd/`) for `IsX
 
 ## Gaps (not exported yet)
 
-- ~~G1~~ closed by XB-08: `TIPXDCXReceiverDisable` is exported as `effective.tip_xdcx_receiver_disable`.
+- ~~G1~~ closed by the special-transaction work: `TIPXDCXReceiverDisable` is exported as `effective.tip_xdcx_receiver_disable`.
 - G2: `consensus/XDPoS.TIPIncreaseMasternodes` and the other `NetworkConstants` fields (A10), including `BlackListHFNumber` and the V2 switch constants at `network_constants.go:86-97`.
-- G3: chain-id branches C3 and C4 have no `ChainSpec` method yet. They belong with the XA-04 and XA-05 consensus items.
+- G3: chain-id branches C3 and C4 have no `ChainSpec` method yet. They belong with the header-verification and replay consensus items.
 - G4: `IgnoreSignerCheckBlocks` maps (C5).
 - Networks 5151, 5050 and 99999 have `CopyXDCConstants` cases but are not built-in networks here.
 

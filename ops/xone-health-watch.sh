@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-health-watch.sh (#725): opt-in watcher that posts one webhook event per health transition
+# xone-health-watch.sh: opt-in watcher that posts one webhook event per health transition
 # (healthy -> unhealthy -> healthy), without a monitoring stack. It runs beside the node as its own
 # process and only reads /readyz, so it can never slow block import.
 #

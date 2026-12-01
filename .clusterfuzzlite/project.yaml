@@ -1,2 +1,2 @@
-# ClusterFuzzLite fallback (GAP-1261, #2970): the same build as fuzz/oss-fuzz/
+# ClusterFuzzLite fallback: the same build as fuzz/oss-fuzz/
 language: rust

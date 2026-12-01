@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::as_conversions)] // test code
-//! #2080: the block access list of a block is stored with the block in `BlockAccessLists`, comes back after
+//! the block access list of a block is stored with the block in `BlockAccessLists`, comes back after
 //! a restart, goes with an unwind, and a datadir written before the table (schema 2) opens with all its rows.
 
 use alloy_primitives::{Bytes, B256};
@@ -137,7 +137,7 @@ fn a_stored_access_list_survives_a_restart_and_an_unwind_removes_it() {
     let s = open(&dir);
     assert_eq!(s.head().0, 12);
     assert_eq!(s.bal(12, h).unwrap(), Some(raw(12)), "after a restart");
-    // a datadir made by this version: TrieNodes DUP_SORT (GAP-1224), variable-length paths and packed branches (#2851)
+    // a datadir made by this version: TrieNodes DUP_SORT, variable-length paths and packed branches
     assert_eq!(schema(&s), 6);
     let _ = std::fs::remove_dir_all(d0);
     let _ = std::fs::remove_dir_all(dir);
@@ -154,7 +154,7 @@ fn a_datadir_of_schema_2_opens_with_its_rows_and_gets_the_table() {
         .map(|t| t.name())
         .collect();
     {
-        // and its TrieNodes in the unique-key layout (GAP-1224)
+        // and its TrieNodes in the unique-key layout
         let env = Env::open_unique_trie_nodes(&dir.join("chain.mdbx"), &names).unwrap();
         let tx = env.write().unwrap();
         tx.put(T::Meta, b"schema", &2u64.to_le_bytes()).unwrap();
@@ -216,7 +216,7 @@ fn non_archive_snap_view_rejects_non_head_and_serves_head() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #2840: a node on disk state serves a block below its head from a window over its head trie rows,
+/// a node on disk state serves a block below its head from a window over its head trie rows,
 /// and every answer is the one a node whose head is that block gives.
 #[test]
 fn a_disk_node_serves_a_block_below_its_head_as_that_block_would() {
@@ -314,7 +314,7 @@ fn a_disk_node_serves_a_block_below_its_head_as_that_block_would() {
         }));
     }
     // the accounts with slots in one request: one set each, no proof (none was cut); a stop at
-    // the next account's slots once ended every answer after its first account (#2840)
+    // the next account's slots once ended every answer after its first account
     let stored: Vec<B256> = accounts
         .iter()
         .copied()
@@ -379,7 +379,7 @@ fn a_disk_node_serves_a_block_below_its_head_as_that_block_would() {
             bytes: 512 * 1024,
         }));
     }
-    // GAP-1233: the blocks after 880 change only slots of the block-signer contract 0x89, so its
+    // the blocks after 880 change only slots of the block-signer contract 0x89, so its
     // account row keeps an older storage root; the served account and the proof give the trie's
     let signer = alloy_primitives::Address::with_last_byte(0x89);
     let ha = alloy_primitives::keccak256(signer);
@@ -459,7 +459,7 @@ fn an_access_list_outlives_the_state_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #2712, #2713: pruned side blocks stay out after a restart, and the saved tags come back.
+/// pruned side blocks stay out after a restart, and the saved tags come back.
 #[test]
 fn pruned_side_blocks_and_saved_tags_survive_a_restart() {
     let bs = blocks(12);
@@ -491,7 +491,7 @@ fn pruned_side_blocks_and_saved_tags_survive_a_restart() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #2614: a stored witness comes back after a restart, a newer one at the same height or a lower
+/// a stored witness comes back after a restart, a newer one at the same height or a lower
 /// head drops the rows above it, the window drops the oldest, and an unwind leaves the rows (they are
 /// keyed by block hash).
 #[test]

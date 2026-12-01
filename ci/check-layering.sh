@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Layering and crate allow-list check (plan #1 Layout). Rules live in ci/layering.py.
+# Layering and crate allow-list check (the rebuild plan Layout). Rules live in ci/layering.py.
 #   ci/check-layering.sh             check this workspace
 #   ci/check-layering.sh --fixtures  prove each ci/fixtures/layering case is judged as declared
 set -euo pipefail

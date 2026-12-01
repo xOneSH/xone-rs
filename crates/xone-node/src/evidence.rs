@@ -1,4 +1,4 @@
-//! Signed evidence of XDPoS V2 equivocation (#2606): a masternode that votes for two blocks in one
+//! Signed evidence of XDPoS V2 equivocation: a masternode that votes for two blocks in one
 //! round, or a leader that seals two blocks for one round. Both signed items are kept, so an
 //! evidence file can be checked without this node: each item's signature recovers to the same
 //! signer. Files go to `<datadir>/xone/evidence/<round>-<kind>-<signer>.json`, at most

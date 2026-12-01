@@ -1,4 +1,4 @@
-//! The dev methods alloy `AnvilApi` and the viem test client still missed (#2600). Only the
+//! The dev methods alloy `AnvilApi` and the viem test client still missed. Only the
 //! `--dev` registry has them.
 //!
 //! - `anvil_reorg(depth, [[tx, blockOffset], ...])`: [`DevControl::rewind_to`] the head `depth`

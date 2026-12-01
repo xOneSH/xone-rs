@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #484: a pure precompile answered from the result cache charges the same gas and returns the
+//! a pure precompile answered from the result cache charges the same gas and returns the
 //! same output as a cold run, and a call whose gas does not fit still fails.
 
 use alloy_primitives::{Address, Bytes, U256};
@@ -56,7 +56,7 @@ fn call(to: Address, input: &[u8], gas: u64) -> (bool, u64, Bytes) {
 
 #[test]
 fn cached_precompile_results_match_the_cold_path() {
-    let input = b"precompile cache #484 sha256 input, unique to this test".repeat(3);
+    let input = b"precompile cache sha256 input, unique to this test".repeat(3);
     let sha = u64_to_address(2);
     let (h0, _) = result_cache::stats();
     let cold = call(sha, &input, 100_000);

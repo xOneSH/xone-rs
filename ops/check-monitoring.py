@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check the monitoring path of one xone node (issue #696). Read-only: only HTTP GET requests.
+"""Check the monitoring path of one xone node. Read-only: only HTTP GET requests.
   check-monitoring.py [--node HOST:PORT] [--prometheus URL] [--job xone]
 Steps: (1) the node serves /metrics with the dashboard series; (2) Prometheus has an active target of the job
 for that host:port and it is up (a target on another port is named); (3) the dashboard series
 xone_head_block_number is non-empty for that instance; (4) every xone_ metric a shipped dashboard
-panel queries (ops/grafana/*.json, ops/grafana/dashboards/*.json) has a "# TYPE" line on /metrics (#2084).
+panel queries (ops/grafana/*.json, ops/grafana/dashboards/*.json) has a "# TYPE" line on /metrics.
 Exit 0 only when all four pass."""
 import argparse, glob, json, os, re, sys, urllib.parse, urllib.request
 

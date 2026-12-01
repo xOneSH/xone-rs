@@ -3,7 +3,7 @@
 Target: Ubuntu 24.04 (the release is built there), x86_64, root access, outbound TCP 30303 and UDP 30303,
 50 GB free in `/data`. A follower only: no key, no keystore, no `--mine`. Plan: 15 minutes or less.
 Time each step and write it in the table at the end. The 15-minute dry run by someone who did not write
-this page is still to do (issue #46).
+this page is still to do.
 
 Set the version once: `V=0.1.0` (the tag without `v`).
 
@@ -79,7 +79,7 @@ ownership first with `ops/prepare-datadir.sh /srv/xone/apothem` (a preview: what
 change), then the same with `--apply`. It changes only that directory tree, refuses system
 paths, a datadir a running xone holds and a non-empty non-xone directory, and with `--rootless`
 maps uid 10001 through your `/etc/subuid` range (`podman unshare chown` when podman is
-installed) (#701).
+installed).
 
 ## Timing record
 
@@ -87,7 +87,7 @@ installed) (#701).
 |---|---|---|---|
 | (not yet timed by a second person) | | | |
 
-## Leftover staging after an interruption (#719)
+## Leftover staging after an interruption
 
 A killed `xone-install.sh` can leave `<root>/.incoming.*` or `<link>.new.<pid>`, and a killed
 `xone snapshot verify` can leave `snapshot-verify-<pid>.part`. `ops/xone-staging.sh [--root R]
@@ -96,7 +96,7 @@ ones. Items younger than `--min-age` (60 min), with a running owner pid or open 
 kept, and `snapshot.part` is always kept because the next import resumes from it. Only these names
 are ever candidates: chain files, keys and installed versions are never touched.
 
-## Choosing the datadir disk (#680)
+## Choosing the datadir disk
 
 `ops/xone-storage.sh plan /srv/xone/apothem` shows the filesystem, mount point, device, UUID and
 capacity, says whether the mount is in `/etc/fstab` (back after a reboot) and prints the fstab
@@ -106,7 +106,7 @@ systemd drop-in (`RequiresMountsFor` plus an `ExecStartPre` mountpoint check), s
 refuses to start while the disk is missing instead of writing to the root disk. Without
 `--apply` it shows the drop-in only. Existing disk contents are never touched.
 
-## Uninstall, keeping data and keys (#635)
+## Uninstall, keeping data and keys
 
 `ops/xone-uninstall.sh` prints what it would remove (xone@ units to stop and disable, the
 `10-storage.conf` drop-ins of `xone-storage.sh`, the `xone-install.sh` versions and the
@@ -115,7 +115,7 @@ safety record). `--apply` does it; rerunning after an interruption finishes the 
 services and your own drop-ins are never touched; a .deb/.rpm install is left to `apt remove` /
 `dnf remove`. Deleting chain data is a separate step (`ops/xone-resync.sh`, then `rm` by hand).
 
-## Is Docker ready? (#632)
+## Is Docker ready?
 
 `ops/xone-runtime-check.sh` checks the docker client (20.10 or newer), the `docker compose` v2
 plugin, daemon/socket access for your user, a docker-group membership that needs a new login, and
@@ -123,7 +123,7 @@ conflicting packages (docker.io with docker-ce, podman-docker). It prints the in
 your distro and changes nothing; `--install` (as root) runs exactly that command. It never adds
 you to the docker group (root-equivalent); it prints the command instead.
 
-## Adopting a hand-made installation (#694)
+## Adopting a hand-made installation
 
 `ops/xone-adopt.sh /data/xone/apothem --instance apothem` lists what already exists (chain
 marker, node identity, xone processes on the datadir with their ports, env files in `/etc/xone`
@@ -132,7 +132,7 @@ and systemd units naming the datadir) and the plan. `--apply` writes only
 started or stopped. Refused: a datadir claimed by two env files or units, an env file of another
 instance name, or a name or datadir already recorded differently.
 
-## Unattended installs from an answer file (#630)
+## Unattended installs from an answer file
 
 `ops/xone-answers.py check answers.json` validates a version-1 answer file (instance, network,
 datadir required; preset, nodename, syncmode, maxpeers, ports and file references optional) and

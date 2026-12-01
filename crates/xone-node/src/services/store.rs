@@ -326,7 +326,7 @@ pub fn save_ckpt(dir: &Path, c: &Ckpt) -> Result<(), FileError> {
 }
 
 /// The block of a checkpoint file name and whether it is the binary form: `ckpt-<n>.bin` (written
-/// since #503) or `ckpt-<n>.json.gz` (older nodes, still read).
+/// the compact versioned form) or `ckpt-<n>.json.gz` (older nodes, still read).
 fn ckpt_name(name: &str) -> Option<(u64, bool)> {
     let r = name.strip_prefix("ckpt-")?;
     match r.strip_suffix(".bin") {

@@ -1,4 +1,4 @@
-//! #2312 `--p2p.asmap <file>`: autonomous-system numbers for peer diversity, in the Bitcoin Core
+//! `--p2p.asmap <file>`: autonomous-system numbers for peer diversity, in the Bitcoin Core
 //! asmap format (`src/util/asmap.cpp`): a bit-packed program over the 128 bits of the address
 //! (IPv4 as `::ffff:a.b.c.d`) that returns an ASN. With a map loaded, the inbound cap per network
 //! prefix counts peers per ASN instead; an address the map does not cover keeps its prefix.

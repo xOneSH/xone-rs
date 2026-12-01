@@ -11,9 +11,9 @@
 
 **Who is the author.** The coinbase of the EVM is the block's creator (`engine.Author`): the recovered signer of the seal for V1 (the header's coinbase is zero), the recovered signer of the `validator` signature for V2. It is never `header.Coinbase` on V1 (xOneGo 39ea9b05, 7278ae91).
 
-**No burn.** After `TIPTRC21Fee` the owner receives `gasUsed * gasPrice` in full; the base fee is not subtracted (`core/state_transition.go:900-912`, xOneGo#672). Before it the base fee is subtracted when the header has one, and that part goes to no one. With no registered owner nothing is credited; the fee does not fall back to the author (`:909`). A special transaction credits nothing at any block (`:881`).
+**No burn.** After `TIPTRC21Fee` the owner receives `gasUsed * gasPrice` in full; the base fee is not subtracted (`core/state_transition.go:900-912`). Before it the base fee is subtracted when the header has one, and that part goes to no one. With no registered owner nothing is credited; the fee does not fall back to the author (`:909`). A special transaction credits nothing at any block (`:881`).
 
-**Boundary.** The comparison is strict: block `TIPTRC21Fee` itself still pays the author, the next block pays the owner (xOneGo#615). Apothem 23,779,191, mainnet 38,383,838.
+**Boundary.** The comparison is strict: block `TIPTRC21Fee` itself still pays the author, the next block pays the owner. Apothem 23,779,191, mainnet 38,383,838.
 
 **Rust.** `xone_evm::fees::{credit, block_author}` (the handler's `reward_beneficiary` calls `credit`), `XdcRules::fee_to_owner`, `XdcChain::fee_owner`. The owner is an input: the caller reads it with `xone_state::system_contracts::validator_0x88::candidate_owner(state, author)` on the state at the start of the block (`xone-evm` does not depend on `xone-state`).
 

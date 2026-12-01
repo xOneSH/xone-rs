@@ -1,10 +1,10 @@
 # Engine API replay bench
 
 Box-local, reth-bench style replay of five Prague 60M-gas block types. Every
-table produced here is labelled **box-local, not comparable to the #2353
+table produced here is labelled **box-local, not comparable to the published parity
 tracker**. These fixtures are generated on this machine with
 `go-ethereum` v1.17.10 `core.GenerateChainWithGenesis`. They are not the
-original #2353 artifacts, so Mgas/s figures must not be mixed with that
+original parity-tracker artifacts, so Mgas/s figures must not be mixed with that
 tracker's published numbers.
 
 ## Method
@@ -51,8 +51,8 @@ Build xOneRS yourself, for example:
 ```bash
 cargo build --release --bin xone
 # On x86_64 Linux/macOS, .cargo/config.toml wraps CC so libsecp256k1 builds
-# with USE_ASM_X86_64 (#2383). Field mul stays on the int128 C path.
-# or ci/build-maxperf.sh / ci/build-maxperf.sh --cpu-v3 for #2370 A/B
+# with USE_ASM_X86_64. Field mul stays on the int128 C path.
+# or ci/build-maxperf.sh / ci/build-maxperf.sh --cpu-v3 for the interpreter-gap A/B
 ```
 
 ## Replay

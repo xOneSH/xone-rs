@@ -1,4 +1,4 @@
-# History backfill after snap (#196)
+# History backfill after snap
 
 A snap-synced datadir holds headers, bodies and receipts only from the snapshot
 floor (`manifest.first_block`) up. This pass fills the gap down to an operator

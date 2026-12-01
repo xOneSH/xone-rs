@@ -1,7 +1,7 @@
 //! `xone-state-bench <datadir> <accounts> <slots> <disk 0|1>`: commits a synthetic state through the
 //! real store (MDBX and segment files on disk, retention 8, group commit), 5,000 accounts and
 //! 20,000 slots per block, and prints the peak resident memory (and its anonymous and file-page parts) and the time. For the numbers of
-//! `--state.disk` (issue #145). Test tool, never shipped.
+//! `--state.disk`. Test tool, never shipped.
 
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 

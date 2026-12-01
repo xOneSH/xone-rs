@@ -1,4 +1,4 @@
-# First mint, local (XB-23, issue #43)
+# First mint, local
 
 What this proves: an xone producer seals blocks that a geth-XDC follower imports, on a private two-node loopback devnet, from V1 into V2, with the sign transactions geth expects, and a `kill -9` of the producer neither double-signs nor skips its next turn. **No public network, no real key**: the validator key is a throwaway made by `ops/devnet/gen.py` (`cast wallet new`), and `--mine` is refused on chain id 50 (mainnet) in this build (typed refusal `ProducerError::PublicNetwork`); since Gate D it is allowed on Apothem (51), where a real seat still needs the owner's approval. Gate E (a borrowed seat on net2040, then Apothem) needs the owner's mint approval and is not run here.
 
@@ -53,15 +53,15 @@ Reading it:
 
 ## What is not covered
 
-- The 72 h soak of Gate D, 4 to 14 validators, partitions: not run. The quiet window of ADR-010 section 8 applies here too (`ChainSpec::quiet_window`, 20 s on the devnets since #118): the first signature comes that long after the node hears gossip; mainnet is refused.
-- The leader-side sibling proposal after a timeout, and a validator that joins mid-V2: not tested on a devnet. The producer tick with a cold state cache at an epoch switch is recorded below (#598).
+- The 72 h soak of Gate D, 4 to 14 validators, partitions: not run. The quiet window of ADR-010 section 8 applies here too (`ChainSpec::quiet_window`, 20 s on the devnets since the ADR-010 quiet window issue): the first signature comes that long after the node hears gossip; mainnet is refused.
+- The leader-side sibling proposal after a timeout, and a validator that joins mid-V2: not tested on a devnet. The producer tick with a cold state cache at an epoch switch is recorded below.
 - net2040 borrowed seat and Apothem: Gate E, owner approval needed.
 - V1 checkpoint M2 tokens for more than one masternode, and the V1 penalty list before TIPSigning: not built in the producer (`producer.rs` refuses that era). The verifier has the rule (`spec/consensus/v1-penalties.md`).
 
 
-## Producer tick with a cold state cache (#598)
+## Producer tick with a cold state cache
 
-Measured on 16 November 2026 on a Linux build host (Linux 6.12.113+ x86_64), commit `7a8ad91a` (`xOneRS/v0.1.0-7a8ad91a-15112026/linux-x86_64/rustc1.94.0`). No public network and no real key: `xone --dev` (chain id 1337, one throwaway validator from `--dev.seed`; the `--dev` quiet window is 0).
+Measured on 16 November 2026 on a Linux build host (Linux 6.12.113+ x86_64), a `main` build (`xOneRS/v0.1.0`, built 15 Nov 2026, linux-x86_64, rustc1.94.0). No public network and no real key: `xone --dev` (chain id 1337, one throwaway validator from `--dev.seed`; the `--dev` quiet window is 0).
 
 Command:
 
@@ -98,7 +98,7 @@ Reading it (times are IST Asia/Calcutta, 16 November 2026):
 
 A fifth skip (round 905) was logged at 01:22:10.002; the process was then stopped, so that turn has no seal time. The parent of the first skip is block 900 (`0xd9390a83113c81d0fb9cd2fa467ca7c65f9de5ad34f5facff3d5e4d20898faba`).
 
-## Join bundle for a new follower (#667)
+## Join bundle for a new follower
 
 `ops/xone-join-bundle.sh export NETDIR BUNDLE [--host IP]` turns a `xone network init`
 directory into a bundle of public files only: `genesis.json`, `forks.json`, `peers.txt` (enode

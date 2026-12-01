@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check an installed xone binary against a signed advisory list (#535).
+# Check an installed xone binary against a signed advisory list.
 # Usage:
 #   ops/xone-advisory-check.sh <binary> <advisories-dir>
 # Each advisory is <id>.json plus <id>.json.minisig (or .sig). The metadata must

@@ -1,4 +1,4 @@
-//! The node's view for the ethstats board (XB-21): [`ChainStats`] over the chain history and the
+//! The node's view for the ethstats board: [`ChainStats`] over the chain history and the
 //! sync progress, [`PeerStats`] over the peer set. Plain reads, no waits beyond the history lock.
 
 use std::{
@@ -20,7 +20,7 @@ use xone_sync::store::Store;
 /// geth `eth_gasPrice` is the 1559 base fee plus tip; the board shows it as given. ponytail: the head
 /// base fee, or 0 before the fee market; a tip oracle comes with the pool's gas-price oracle.
 pub struct NodeStats {
-    /// Per-method RPC calls (#473), shared with the RPC transports.
+    /// Per-method RPC calls, shared with the RPC transports.
     pub rpc_methods: Arc<xone_rpc::method_stats::MethodStats>,
     pub stamp: String,
     pub core: Arc<Core>,
@@ -31,7 +31,7 @@ pub struct NodeStats {
     pub draining: crate::lifecycle::Shutdown,
     /// [`crate::Node::internal_stop`]: a service (the disk guard) asked the node to stop.
     pub internal_stop: crate::lifecycle::Shutdown,
-    /// A critical worker's unexpected end makes the node not ready (#445).
+    /// A critical worker's unexpected end makes the node not ready.
     pub supervisor: crate::lifecycle::Supervisor,
     /// The disk guard's import gate: closed when free space is below the stop threshold.
     pub gate: crate::diskguard::ImportGate,
@@ -41,7 +41,7 @@ pub struct NodeStats {
     pub tallies: Arc<Tallies>,
     /// Last `xone_storage_bytes` sample: (unix seconds, bytes).
     pub storage_sample: Mutex<(u64, u64)>,
-    /// A solo `--dev` producer: it never has peers, so `no_peers` does not apply (#2263).
+    /// A solo `--dev` producer: it never has peers, so `no_peers` does not apply.
     pub solo: bool,
     /// Latched once the node first stops syncing with a peer (or at once for a solo `--dev`
     /// producer): Besu's `isInitialSyncPhaseDone`, its `initialSync` readiness check.
@@ -83,7 +83,7 @@ impl ChainStats for NodeStats {
         Some(i)
     }
 
-    /// As `eth_syncing` (#2263): behind a known higher block, or a connected peer has not yet
+    /// As `eth_syncing`: behind a known higher block, or a connected peer has not yet
     /// shown an empty continuation at our head. Without peers a node is not syncing; readiness
     /// reports that as `no_peers` instead.
     fn syncing(&self) -> bool {
@@ -163,6 +163,13 @@ impl MetricsSource for NodeStats {
                 .spec
                 .ethereum_rules
                 .then(|| self.pool.blob_bytes()),
+            peer_clients: {
+                let mut c = [0; xone_net::peers::meter::CLIENTS.len()];
+                for p in self.peers.snapshot() {
+                    c[xone_net::peers::meter::client_family(&p.name)] += 1;
+                }
+                c
+            },
             peers_by_asn: self.peers.asmap_loaded().then(|| {
                 crate::observe::metrics::peers_by_asn(
                     self.peers.snapshot().into_iter().map(|p| p.asn),
@@ -197,6 +204,7 @@ impl MetricsSource for NodeStats {
                 ]
             },
             p2p: self.peers.meter(),
+            disc: self.peers.disc_meter().snapshot(),
             txpool_pending: self.pending_txs() as u64,
             txpool_dropped: self.pool.drops.get(),
             // ADR-005: a latched durability fault (a failed sync, a degraded store) or a closed
@@ -207,7 +215,7 @@ impl MetricsSource for NodeStats {
                     .try_with_store(xone_sync::store::Store::durability),
                 Some(xone_db::Durability::Degraded(_))
             ) || self.gate.guarded()
-                // a critical worker ended (#445): not ready from that moment, before the stop begins
+                // a critical worker ended: not ready from that moment, before the stop begins
                 || self.supervisor.is_faulted(),
             shutting_down: self.draining.is_requested() || self.internal_stop.is_requested(),
             blocks_imported_total: self.core.imported.load(Relaxed),
@@ -219,7 +227,7 @@ impl MetricsSource for NodeStats {
             invalid_block_dumps_dropped_total: self.core.invalid_dropped.0.load(Relaxed),
             process: crate::observe::process::sample(),
             rpc_methods: self.rpc_methods.snapshot(),
-            // #2553: live handler counts per bounded class (C0 is unbounded and not listed)
+            // live handler counts per bounded class (C0 is unbounded and not listed)
             rpc_in_flight: {
                 let f = self.rpc_methods.in_flight();
                 vec![("c1", f[1]), ("c2", f[2]), ("c3", f[3])]
@@ -278,7 +286,7 @@ impl NodeStats {
         }
         done
     }
-    /// Apparent bytes under the datadir, refreshed at most once a minute (#994).
+    /// Apparent bytes under the datadir, refreshed at most once a minute.
     fn storage_bytes(&self) -> u64 {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -380,7 +388,7 @@ mod tests {
     }
 }
 
-/// [`NodeStats`]'s syncing rule, the one of `eth_syncing` (#2263).
+/// [`NodeStats`]'s syncing rule, the one of `eth_syncing`.
 /// Not latched yet: done when solo, or with a peer and not syncing (a peerless node is never
 /// "not syncing" in the sense of having caught up).
 fn initial_sync_reached(solo: bool, peers: usize, syncing: bool) -> bool {

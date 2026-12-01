@@ -43,7 +43,7 @@ fn parse_address(raw: &str) -> Result<Address, String> {
     hex.parse().map_err(|_| format!("{raw}: not an address"))
 }
 
-/// `account roles` (#664): which identity is which, and which configured file is missing. Reads
+/// `account roles`: which identity is which, and which configured file is missing. Reads
 /// the node key only to derive its public id; decrypts nothing and prints no secret.
 fn roles(s: &ArgMatches) -> Result<(String, bool), String> {
     use std::fmt::Write as _;
@@ -160,7 +160,7 @@ fn encrypted_only(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `account export` (#691): encrypted keystore files plus a manifest; the keystore is only read.
+/// `account export`: encrypted keystore files plus a manifest; the keystore is only read.
 fn export(s: &ArgMatches) -> Result<String, String> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -249,7 +249,7 @@ fn verify_export(s: &ArgMatches) -> Result<(String, bool), String> {
     Ok((out, bad))
 }
 
-/// `account delete` (#1192): remove one keystore file after a verified export backup, only when
+/// `account delete`: remove one keystore file after a verified export backup, only when
 /// production is stopped. Dry-run unless `--apply`. The signer safety record is never touched.
 fn delete(s: &ArgMatches) -> Result<String, String> {
     let apply = s.get_flag("apply");
@@ -451,7 +451,7 @@ fn load_record(dir: &Path, must_exist: bool) -> Result<(FileSafety, Option<Safet
     Ok((store, rec))
 }
 
-/// `xone account safety-export <file>` (#1169): the XDC interchange document, no secrets.
+/// `xone account safety-export <file>`: the XDC interchange document, no secrets.
 fn safety_export(s: &ArgMatches) -> Result<String, String> {
     let dd = datadir(s);
     let genesis = genesis_of(&dd)?;
@@ -494,7 +494,7 @@ fn safety_export(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
-/// `xone account safety-import <file>` (#1169): monotonic import, never weakens existing history.
+/// `xone account safety-import <file>`: monotonic import, never weakens existing history.
 fn safety_import(s: &ArgMatches) -> Result<String, String> {
     let dd = datadir(s);
     let genesis = genesis_of(&dd)?;
@@ -531,7 +531,7 @@ fn light(m: &ArgMatches) -> bool {
     m.get_flag("lightkdf")
 }
 
-/// The password source of flag `key`: its file, or the terminal (#622); `confirm` asks twice.
+/// The password source of flag `key`: its file, or the terminal; `confirm` asks twice.
 fn password(m: &ArgMatches, key: &str, confirm: bool) -> keystore::PasswordSource {
     keystore::PasswordSource::from_flag(m.get_one::<String>(key).map(String::as_str), confirm)
 }

@@ -1,8 +1,8 @@
 # Proposal A3: governance and activation boundary for any PQ change
 
-Issue #19 (XA-14), track B research. **Research only.** This document describes the conditions under which a PQ rule could be activated. It does not schedule, recommend or enable anything. **No production activation without network governance, independent audits and a multi-client devnet.**
+The PQ account, wallet and validator migration research issue, track B research. **Research only.** This document describes the conditions under which a PQ rule could be activated. It does not schedule, recommend or enable anything. **No production activation without network governance, independent audits and a multi-client devnet.**
 
-Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `origin/main` `a99fcf7`.
+Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-11-14.
 
 ## 1. Why one client cannot do it
 
@@ -20,7 +20,7 @@ From the no-activation rule in [`../README.md`](../README.md) and the `xone-rs-p
 | Q-4 | Vectors that pass in at least two independent clients | Vector files from the oracle plus results in two clients | no vectors exist |
 | Q-5 | Multi-client devnet run | Run record under `docs/perf.md` (blocks, restarts, rotation, mixed versions) | no devnet |
 | Q-6 | Wallet and signer readiness | At least one wallet and one remote signer that can produce the signatures | none known (T24 unknown) |
-| Q-7 | Cost lab under contract | Lab results on a host that meets `docs/perf.md` (`docs/pq/cost-lab-plan.md` (PR 281)) | one shared-host run only |
+| Q-7 | Cost lab under contract | Lab results on a host that meets `docs/perf.md` (`docs/pq/cost-lab-plan.md`) | one shared-host run only |
 | Q-8 | Governance decision | A recorded decision by whatever body governs XDC (open question 1) | none |
 
 ## 3. Activation mechanics (if Q-1 to Q-8 pass)
@@ -49,7 +49,7 @@ Any one of these stops a rehearsal or an activation and is filed as its own issu
 - two clients disagree on a state root or a QC verdict in a vector;
 - a QC or a vote is accepted that has only a classical signature after the cut-over;
 - a safety record or key state is found behind its last durable value after a restore;
-- a library used in a client fails a NIST vector or a timing test (`docs/pq/cost-lab-plan.md` (PR 281) Q9, Q10).
+- a library used in a client fails a NIST vector or a timing test (`docs/pq/cost-lab-plan.md` Q9, Q10).
 
 ## 6. What this document leaves to the owner
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-resource-plan.sh (#717): preview what a node plus its optional services will need,
+# xone-resource-plan.sh: preview what a node plus its optional services will need,
 # before installing them. Read-only.
 #
 #   ops/xone-resource-plan.sh --network apothem [--datadir DIR] [--monitoring] [--snapshot FILE]

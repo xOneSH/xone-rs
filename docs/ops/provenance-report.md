@@ -1,4 +1,4 @@
-# Provenance and precompile drift report (#594)
+# Provenance and precompile drift report
 
 `ops/bench/provenance-report.sh` records, for a named commit and optional artifacts:
 

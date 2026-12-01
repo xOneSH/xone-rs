@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in bounded probes before a long bootstrap (#645 #646). Both are explicit: nothing runs on its own.
+"""Opt-in bounded probes before a long bootstrap (storage and network). Both are explicit: nothing runs on its own.
 
   xone-probe.py storage DIR [--mb 64] [--seconds 10]     scratch-file write test on the volume that holds DIR
   xone-probe.py network URL [--max-bytes 8000000] [--timeout 10]   one GET to an endpoint you name

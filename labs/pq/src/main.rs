@@ -1,4 +1,4 @@
-//! PQ cost lab (XA-13, issue #18). Research only: nothing here ships and `bin/xone`
+//! PQ cost lab. Research only: nothing here ships and `bin/xone`
 //! does not depend on it (`tests/no_ship.rs`). One timing loop for every scheme:
 //! keygen, sign, verify of a valid signature, verify of two kinds of invalid signature.
 //! Signed message is a 32-byte digest, the same shape the chain signs today.

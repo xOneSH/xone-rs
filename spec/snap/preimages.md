@@ -33,7 +33,7 @@ header. A peer can withhold (the client retries, then fails with `SnapSyncError:
 
 ## Consequence
 
-Since the hashed-key store (ADR-005 amendment 2026-11-12, issue #134) a snap sync needs no preimage: the state is
+Since the hashed-key store (ADR-005 amendment 2026-11-12) a snap sync needs no preimage: the state is
 keyed by `keccak(address)` and `keccak(slot)` like snap/1, and the client does not ask for xpre/1. An xOne node
 still offers xpre/1 and answers from its `Preimages` table, which execution and installs fill; a hash it has not
 seen is skipped. The text above describes the capability; the client no longer depends on it.

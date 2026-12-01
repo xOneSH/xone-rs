@@ -1,4 +1,4 @@
-//! The refusals of an isolated stage run (#851, first part). A diagnostic runner that executes one
+//! The refusals of an isolated stage run (first part). A diagnostic runner that executes one
 //! production stage over `from..=to` in a disposable datadir must decide, before it opens anything
 //! for writing, whether the run is allowed. This module is that decision as a pure function; the
 //! runner, the manifest and the replay command are not here.

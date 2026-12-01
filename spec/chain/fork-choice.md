@@ -12,7 +12,7 @@ Consequences:
 
 - V2, head `X` at height `n`, sibling `S` arrives: `S` is a side block. A child of `S` (height `n+1`) arrives: its parent is not the head and its number is above the head, so the chain reorganises to `S`'s branch and the child becomes the head. The reverse order (head is the stale sibling `S`, the canonical block `X` arrives, then `X`'s child) ends on `X`'s branch the same way. This is xOneGo `d4cdf136` (net2040 619,713), and the Apothem 85,209,326 and 85,214,323 wedge of `474c3b02`/`e8c845bd`.
 - V1 (no V2 section, or `number <= SwitchBlock`): every block whose parent is not the head becomes the head, also a sibling of the head and a block below the head. The canonical index above the new head is deleted.
-- TD is computed and stored (`writeBlockWithState`, XDC #1645) for the eth handshake. It is never read by the choice. Storing TD belongs to the handshake item (XB-14), not to this page.
+- TD is computed and stored (`writeBlockWithState`, XDPoSChain #1645) for the eth handshake. It is never read by the choice. Storing TD belongs to the handshake item, not to this page.
 - A known block (state present) goes through the same rule (`writeKnownBlock`), without executing it again. A known canonical block at or below the head is ignored.
 
 ## Source
@@ -43,5 +43,5 @@ Apothem (51), mainnet (50), devnet (5551), devnet551 (551), net2040. V2 applies 
 
 ## Not covered
 
-- The oracle runs the ethash faker engine with an XDPoS config: it proves the choice and the index, not header verification. Real V2 headers (QCs, seals) of a sibling are the header verifier's input (XB-11) and need the epoch context a node holds.
+- The oracle runs the ethash faker engine with an XDPoS config: it proves the choice and the index, not header verification. Real V2 headers (QCs, seals) of a sibling are the header verifier's input and need the epoch context a node holds.
 - geth's `checkpointSyncNoState` and `TrustedSyncCheckpoints` bulk-sync tolerances (`core/block_validator.go:157-185`, `:206-214`) are not reproduced. There is no switch.

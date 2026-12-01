@@ -1,4 +1,4 @@
-//! EIP-1767 GraphQL at `/graphql` (`--graphql`, issue #172). Resolvers use the same
+//! EIP-1767 GraphQL at `/graphql` (`--graphql`). Resolvers use the same
 //! [`crate::api::Backend`] as the JSON-RPC handlers. Queries share ADR-007 quota units.
 
 use crate::{
@@ -34,7 +34,7 @@ impl<T: Default> OrDefault<T> for Option<T> {
 /// geth `graphql.maxQueryDepth`.
 pub const MAX_DEPTH: usize = 20;
 /// Nesting the recursive parser accepts (selections and argument lists/objects together) before
-/// it stops with `MaxDepthExceeded` (#1560); above [`MAX_DEPTH`] so that check still decides
+/// it stops with `MaxDepthExceeded`; above [`MAX_DEPTH`] so that check still decides
 /// for selections, low enough that no body can overflow the stack.
 const MAX_PARSE_DEPTH: usize = 64;
 
@@ -201,7 +201,7 @@ impl<'a> Parser<'a> {
         }
         Ok(self.s[start..self.i].to_owned())
     }
-    /// One level deeper; `MaxDepthExceeded` past [`MAX_PARSE_DEPTH`] (#1560).
+    /// One level deeper; `MaxDepthExceeded` past [`MAX_PARSE_DEPTH`].
     fn enter(&mut self) -> GqlRes<()> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
@@ -659,7 +659,7 @@ impl Run<'_> {
         }
         if let Some(n) = arg(f, self.vars, "number") {
             if !n.is_null() {
-                // GAP-1287 (#3033): a missing number is HTTP 400 too, as besu (Hive 12 and 17
+                // a missing number is HTTP 400 too, as besu (Hive 12 and 17
                 // want status 400; geth answers null with 200 and fails both)
                 return match parse_long(&n, f.line, f.column)? {
                     Some(k) if k >= 0 => {
@@ -734,7 +734,7 @@ impl Run<'_> {
             });
         }
         // no block above the head exists (geth stops at the first missing header), and the
-        // range is bounded like eth_getLogs (#1559)
+        // range is bounded like eth_getLogs
         let to = to.min(head);
         self.check_range(from, to, f)?;
         let mut out = Vec::new();
@@ -1311,7 +1311,7 @@ impl Run<'_> {
         if from > to {
             return Ok(Value::Array(out));
         }
-        // bounded like eth_getLogs: block range, result count, cancel (#1559)
+        // bounded like eth_getLogs: block range, result count, cancel
         self.check_range(from, to, f)?;
         for n in from..=to {
             self.check_cancel(f)?;
@@ -1336,7 +1336,7 @@ impl Run<'_> {
         Ok(Value::Array(out))
     }
 
-    /// `--rpc.logs-blocks` applies to a GraphQL block range as to eth_getLogs (#1559).
+    /// `--rpc.logs-blocks` applies to a GraphQL block range as to eth_getLogs.
     fn check_range(&self, from: u64, to: u64, f: &Field) -> GqlRes<()> {
         let max = self.c.limits.logs_blocks;
         if max != 0 && to.saturating_sub(from) >= max {
@@ -1349,7 +1349,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Ends a long resolver loop at the request deadline (#1559).
+    /// Ends a long resolver loop at the request deadline.
     fn check_cancel(&self, f: &Field) -> GqlRes<()> {
         if self.c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(GqlErr::new("request timed out", f.line, f.column));
@@ -1502,7 +1502,7 @@ fn cost_of(sel: &[Field]) -> Cost {
 /// Execute a GraphQL document against `c`. `mutation` is true when the document starts with
 /// `mutation`. Returns the GraphQL envelope (`data` / `errors`).
 /// Field arguments and object return types of `execution-apis/schema.graphqls` (type, field,
-/// arguments, object type or "" for a scalar), for geth's `KnownArgumentNames` check (#2239).
+/// arguments, object type or "" for a scalar), for geth's `KnownArgumentNames` check.
 const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("AccessTuple", "address", &[], ""),
     ("AccessTuple", "storageKeys", &[], ""),
@@ -1720,7 +1720,7 @@ pub fn serve(
     serve_cancel(rpc, conn, body, &AtomicBool::new(false))
 }
 
-/// [`serve`] with a cancel flag that the transport sets at the request deadline (#1559).
+/// [`serve`] with a cancel flag that the transport sets at the request deadline.
 pub fn serve_cancel(
     rpc: &std::sync::Arc<Rpc>,
     conn: &crate::server::Conn,
@@ -1748,7 +1748,7 @@ pub fn serve_cancel(
     let sel = p.document().ok();
     let cost = sel.as_deref().map(cost_of).unwrap_or(Cost::C1);
     let units = cost.units();
-    // the clock of the JSON-RPC path: both share these buckets (#1561)
+    // the clock of the JSON-RPC path: both share these buckets
     let now = rpc.now_ms();
     let taken = {
         let t = conn

@@ -17,7 +17,7 @@ The assignment (`assigned_validator`, `m1_m2`):
 
 geth turns the double validation off on Apothem (chain 51) only (`v1DoubleValidation`, `xdpos.go:1371`). Apothem blocks therefore need not satisfy it, and the vectors count how many do. The rule is tested through the negative pairs, which are made from Apothem blocks that do satisfy it.
 
-The V1 timestamp check belongs with these creator checks: a block is at least `XDPoS.period` seconds after its parent, with the period of the genesis. No constant stands in for it (xOneGo #682; `v1::check_timestamp`).
+The V1 timestamp check belongs with these creator checks: a block is at least `XDPoS.period` seconds after its parent, with the period of the genesis. No constant stands in for it (`v1::check_timestamp`).
 
 ## Source
 
@@ -44,7 +44,7 @@ Every XDC network with a V1 phase; on Apothem the double validation is not enfor
 - `xone_consensus::v1::double_validation`: `m2_tokens`, `m1_m2`, `assigned_validator`, `check_double_validation`; `turn`: `hop`, `in_turn`, `difficulty`, `check_difficulty`, `authorize`, `out_of_turn_wait`; `check_timestamp`. `HeaderVerifier` calls these.
 - Vectors: `conformance/vectors/consensus/v1/m1m2.jsonl`, Apothem V1 blocks (76 epochs, one per stratum, 4 blocks each; the first epoch and the epoch of the switch block always; the count is limited by the archive's 5 requests per second, see the README of the vectors). Each holds the header, its parent and checkpoint, and what the pinned geth computes: the creator (`Author`), the validator (`RecoverValidator`), the assigned M2 (`GetValidator`) and the seal hash. The test requires all four to be equal, the difficulty of the archive's header to equal `difficulty(...)`, and `authorize` to accept the creator.
 - Negative pairs: `v1_wrong_m2`, `v1_validator_missing`, `v1_validator_unrecoverable`, `v1_creator_not_authorised`, `v1_creator_signed_the_parent`, `v1_difficulty_out_of_turn_claims_in_turn`, `v1_difficulty_in_turn_claims_out_of_turn`.
-- `v1_negative.rs`, `the_v1_timestamp_check_uses_the_genesis_period`: a fast-period spec (xOneGo #682).
+- `v1_negative.rs`, `the_v1_timestamp_check_uses_the_genesis_period`: a fast-period spec.
 
 ## Not covered
 

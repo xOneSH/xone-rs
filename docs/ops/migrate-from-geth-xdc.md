@@ -48,6 +48,17 @@ node is at most 50 blocks behind. Exit 1 prints the first difference. `xone wait
 http://127.0.0.1:18545` also checks the network and that the node is not syncing. Failing fixtures:
 `ci/test-xone-compare.sh`. Run the comparison again after a day.
 
+Scripts that call `XDPoS_getBlockInfoByEpochNum` for an epoch before the V2 switch: xone answers with the pinned
+geth-XDC object, `hash` `0x0` (all zeros), `firstBlock` and `round` `epoch*900`, `lastBlock` `epoch*900+899`, not
+the `-32000 input epoch number < v2 begin epoch number` error that the mainnet public RPC returns. A script keyed on
+that error text must check for the zero `hash`, or for a `firstBlock` below the V2 switch block, instead.
+
+On a snap-synced node `XDPoS_getBlockInfoByEpochNum` knows the V2 epochs from the pivot on (the node writes a
+`ConsensusEpoch` row when it imports an epoch-switch block, and pruning keeps these rows). An epoch below the first
+known one answers `4444 pruned history unavailable`, not `epoch not found`; retry on a node that followed from the
+V2 switch. The node does not backfill the rows below its pivot: the epoch-switch block of an old epoch is not known
+without its headers, and snap sync does not fetch them.
+
 ## 4. Cut over
 
 Move the application, not the data: change the application's RPC URL to the new node (and your reverse proxy

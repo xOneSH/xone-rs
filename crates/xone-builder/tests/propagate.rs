@@ -368,7 +368,7 @@ fn dropping_a_peer_gives_its_hashes_to_the_others() {
     assert!(matches!(&fx[..], [Effect::Fetch { peer: p, .. }] if *p != peer));
 }
 
-/// #1500: a blob transaction is announced to every peer and never pushed whole, also to a new
+/// a blob transaction is announced to every peer and never pushed whole, also to a new
 /// peer; fails on main (its consensus size is small, so ceil(sqrt(n)) peers got it whole). An XDC
 /// (legacy) transaction of the same size still goes whole.
 #[test]

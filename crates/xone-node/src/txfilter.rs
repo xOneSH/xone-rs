@@ -1,4 +1,4 @@
-//! `--txpool.filter <addresses|file>` (#2591, Tempo `--txpool.filter`): a local denylist for pool
+//! `--txpool.filter <addresses|file>` (Tempo `--txpool.filter`): a local denylist for pool
 //! admission. A transaction is refused when any address it names (sender, recipient, EIP-7702
 //! delegates and authorities, access list) is listed. Block import never reads it: it is a local
 //! admission policy, not a consensus rule. A file is read again when its modification time changes,

@@ -1,4 +1,4 @@
-"""Generate a pinned RPC request set from a fixed block window (issue #2968).
+"""Generate a pinned RPC request set from a fixed block window.
 
 Run as: python3 -I bench/rpc/gen.py URL --from N --to M [--out FILE] [--logs-span 100] [--max-calls 50]
         [--max-traces 10] [--seed-note TEXT]

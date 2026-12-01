@@ -125,7 +125,7 @@ pub struct Stats {
 }
 
 thread_local! {
-    /// Pinned readers on this thread, innermost last (#487).
+    /// Pinned readers on this thread, innermost last.
     static PINS: RefCell<Vec<Arc<Pin>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -139,7 +139,7 @@ const STOP: u8 = 3;
 /// The pin thread is gone (it panicked): no reply will come.
 const DEAD: u8 = 4;
 
-/// The one request/reply slot of a thread that holds a pinned MDBX read transaction (#487, #2359):
+/// The one request/reply slot of a thread that holds a pinned MDBX read transaction:
 /// the caller fills `keys` and sets [`REQ`], the pin thread fills `rows` and sets [`DONE`]. It is
 /// reused for every read of the session, so a read allocates no channel.
 struct Pin {
@@ -153,7 +153,7 @@ struct Pin {
 
 impl Pin {
     /// Parks until `done` holds for the state; returns it. Spinning first was slower on a busy
-    /// host (swap fixture, #2359): the spinner takes the core the other side needs.
+    /// host (swap fixture): the spinner takes the core the other side needs.
     fn wait(&self, done: impl Fn(u8) -> bool) -> u8 {
         loop {
             let s = self.state.load(Ordering::Acquire);
@@ -234,7 +234,7 @@ pub struct DiskFlat {
     /// compare it around their reads without touching [`Self::failed`].
     failures: AtomicU64,
     counts: [AtomicU64; 4],
-    /// MDBX read transactions this view started (#487).
+    /// MDBX read transactions this view started.
     tx_opens: AtomicU64,
 }
 
@@ -302,7 +302,7 @@ impl DiskFlat {
         self.failures.load(Ordering::Relaxed)
     }
 
-    /// Reads a row with `f` run on the stored bytes where they are read (#822): from the database page itself
+    /// Reads a row with `f` run on the stored bytes where they are read: from the database page itself
     /// inside the read transaction, so no owned copy is made first; a pinned read answers an owned row.
     fn row_with<X>(&self, t: T, key: &[u8], f: impl FnOnce(&[u8]) -> X) -> Option<Option<X>> {
         if let Some(v) = pinned_get(t, key) {
@@ -366,7 +366,7 @@ impl DiskFlat {
         self.tx_opens.load(Ordering::Relaxed)
     }
 
-    /// Hashed accounts at or above `from`, in key order (#526 resume).
+    /// Hashed accounts at or above `from`, in key order (resume).
     pub fn hashed_accounts_from(
         &self,
         from: Vec<u8>,
@@ -387,7 +387,7 @@ impl DiskFlat {
 }
 
 impl DiskFlat {
-    /// #2849: the accounts above 2^256, by key, read in 16 key ranges at once. One thread took 4.1 to
+    /// the accounts above 2^256, by key, read in 16 key ranges at once. One thread took 4.1 to
     /// 4.4 s for the whole `HashedAccounts` table on a cold page cache at each start of a mainnet node.
     pub fn wide_accounts(&self) -> Vec<(B256, Account)> {
         const PARTS: u16 = 16;
@@ -440,7 +440,7 @@ fn pinned_get_many(keys: Vec<(T, Vec<u8>)>) -> Option<Vec<Row>> {
     pin.get_many(keys)
 }
 
-/// #1511: fewer cold keys than this are left to the executor's own serial prefetch; a thread
+/// fewer cold keys than this are left to the executor's own serial prefetch; a thread
 /// costs more. A test sets it to 0 to run the parallel path on a small block ([`set_warm_min`]).
 static WARM_MIN: AtomicUsize = AtomicUsize::new(64);
 
@@ -494,7 +494,7 @@ impl DiskFlat {
             .collect()
     }
 
-    /// #2359: with a pin active on this thread, reads the `cold` rows in the pinned transaction in
+    /// with a pin active on this thread, reads the `cold` rows in the pinned transaction in
     /// one round trip and caches them, absent rows as absent. That is the transaction every other
     /// read of the session uses, so the cache holds what those reads would have answered. Without
     /// a pin it does nothing (a row of a newer transaction must never be cached for a pinned one).
@@ -695,7 +695,7 @@ impl FlatWrite for DiskFlat {
         for (ha, new) in &diff.accounts {
             accounts.put(*ha, new.clone());
         }
-        // #2852: the diff holds the storage root before the block; the row holds the trie's
+        // the diff holds the storage root before the block; the row holds the trie's
         for ha in diff
             .storage
             .keys()
@@ -874,7 +874,7 @@ mod tests {
         assert!(!disk.failed());
     }
 
-    /// #2849: the ranged scan finds every wide account of the table, in each of its key ranges.
+    /// the ranged scan finds every wide account of the table, in each of its key ranges.
     #[test]
     fn the_ranged_wide_scan_finds_every_wide_account() {
         let dir = Dir::new();
@@ -994,7 +994,7 @@ mod tests {
                 xone_state::trie::flat_root(want),
                 "root at {k}"
             );
-            // #824: pages of one and two rows cross every page boundary of both scans
+            // pages of one and two rows cross every page boundary of both scans
             for page in [1, 2, 3] {
                 assert_eq!(
                     super::super::history::root_at_paged(&rd, k, page).unwrap(),
@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(rd.entries(T::StorageHistory).unwrap(), s);
     }
 
-    /// #822: an account is decoded where it is read; the value is exact, an absent row is `None`, and a row that
+    /// an account is decoded where it is read; the value is exact, an absent row is `None`, and a row that
     /// does not decode is the same explicit failure as before (no account, `failed` set).
     #[test]
     fn an_account_row_is_decoded_in_place_exactly_or_fails() {
@@ -1045,7 +1045,7 @@ mod tests {
         );
     }
 
-    /// #824: a damaged history row is an error at every page size, never a root.
+    /// a damaged history row is an error at every page size, never a root.
     #[test]
     fn a_damaged_history_row_is_an_error_not_a_root() {
         let dir = Dir::new();
@@ -1086,7 +1086,7 @@ mod tests {
         }
     }
 
-    /// #1511: the parallel warm reads the cold rows and leaves every cache, counter and read
+    /// the parallel warm reads the cold rows and leaves every cache, counter and read
     /// result as it was: the reads after it equal those of a flat that was never warmed.
     #[test]
     fn warming_changes_no_read_result_cache_or_counter() {
@@ -1129,7 +1129,7 @@ mod tests {
         assert_eq!(warmed.stats(), cold.stats());
     }
 
-    /// #2359: a pinned session answers from its own snapshot, through the batched warm and the
+    /// a pinned session answers from its own snapshot, through the batched warm and the
     /// single reads alike: rows written after the pin are not seen, and absent rows are cached as
     /// absent, so a second read of them is a hit.
     #[test]
@@ -1182,7 +1182,7 @@ mod tests {
         assert_eq!(fresh.hashed_storage(a, s2), U256::from(7));
     }
 
-    /// #2359: nested pins answer from the innermost one; dropping it returns to the outer one.
+    /// nested pins answer from the innermost one; dropping it returns to the outer one.
     #[test]
     fn nested_pins_answer_from_the_innermost() {
         let dir = Dir::new();
@@ -1250,7 +1250,7 @@ mod tests {
         assert!(!disk.failed());
     }
 
-    /// #463: the caches follow `--cache`: the default gives the old fixed sizes (within 10 %), the
+    /// the caches follow `--cache`: the default gives the old fixed sizes (within 10 %), the
     /// size grows with the budget, a tiny budget still caches one entry, and `stats` reports it.
     #[test]
     fn cache_sizes_follow_the_budget() {

@@ -1,4 +1,4 @@
-# Conformance on exact packaged bytes and backend failure paths (#62)
+# Conformance on exact packaged bytes and backend failure paths
 
 The packaged-bytes gate already lives in `ci/qualify-artifact.sh`:
 

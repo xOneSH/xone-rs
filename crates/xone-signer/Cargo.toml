@@ -9,14 +9,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Ledger APDU backend; no USB/HID dependency (the transport is supplied by the caller).
+ledger = []
+# PKCS#11 HSM key backend for the reference custody service (off by default).
+pkcs11 = ["dep:cryptoki"]
+
 [dependencies]
 aes.workspace = true
 alloy-primitives.workspace = true
 ctr.workspace = true
 getrandom.workspace = true
-k256.workspace = true
 pbkdf2.workspace = true
 scrypt.workspace = true
+# libsecp256k1: LocalSigner signing and remote public-key parsing (not k256 0.13 / crypto-bigint 0.5).
+secp256k1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,11 +31,20 @@ thiserror.workspace = true
 tracing.workspace = true
 xone-primitives.workspace = true
 zeroize.workspace = true
-# rustls + webpki-roots: HTTPS remote signers (#1166), same provider as xone-node telemetry.
+# rustls + webpki-roots: HTTPS remote signers, same provider as xone-node telemetry.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# Apache-2.0 (allowed in deny.toml); safe wrapper over a PKCS#11 module loaded at run time.
+cryptoki = { version = "0.12", optional = true }
 
 [dev-dependencies]
+# k256: the cross-check that LocalSigner signs byte for byte as before the libsecp256k1 move.
+k256.workspace = true
 base64 = "0.22"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[[bin]]
+name = "xone-custody"
+path = "src/bin/xone-custody.rs"
+required-features = ["pkcs11"]

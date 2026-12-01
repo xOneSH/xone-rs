@@ -11,7 +11,7 @@
 //! # Persisted nodes (`--state.disk`)
 //!
 //! With [`NodeRows`] a trie keeps its nodes of 32 bytes or more in rows keyed by position (the
-//! owner prefix, then a packed nibble path (#510); legacy one-byte-per-nibble keys still read until migrated). A child that is on disk is a
+//! owner prefix, then a packed nibble path; legacy one-byte-per-nibble keys still read until migrated). A child that is on disk is a
 //! `Stub`, only its reference, until a walk needs it (`load`: the row must hash to the reference,
 //! else the trie is [`Trie::failed`]). [`StateTrie::collect`] gives the rows a block changed and the
 //! rows of the nodes that went away; [`StateTrie::finish`], after the store committed them, turns
@@ -42,7 +42,7 @@ pub trait NodeRows: Send + Sync {
     /// The row at `key`. A failed read answers `None` (the trie then reports [`Trie::failed`]).
     fn node(&self, key: &[u8]) -> Option<Vec<u8>>;
 
-    /// The rows at `keys`, in the same order, `None` for a missing or unreadable row (#862). The
+    /// The rows at `keys`, in the same order, `None` for a missing or unreadable row. The
     /// default is one [`NodeRows::node`] call each, the reference behaviour; a store may answer a
     /// batch from one read transaction. A caller that warms nodes must treat `None` as it treats
     /// `node` returning `None`: it never turns a missing row into success.
@@ -57,11 +57,11 @@ pub trait NodeRows: Send + Sync {
     }
 
     /// Drop every warmed row: the rows below changed (a flush was committed). The default does
-    /// nothing (#1627).
+    /// nothing.
     fn clear_warm(&self) {}
 }
 
-/// The rows worth warming before a root update (#862): the given row keys sorted, without
+/// The rows worth warming before a root update: the given row keys sorted, without
 /// duplicates (shared prefixes are asked once), and at most `max_rows` of them. Ascending order is
 /// the page order of the store, so a batch walks it once.
 pub fn plan_prefetch(keys: impl IntoIterator<Item = Vec<u8>>, max_rows: usize) -> Vec<Vec<u8>> {
@@ -79,8 +79,8 @@ pub fn path_keys(prefix: &[u8], hash: B256) -> Vec<Vec<u8>> {
     crate::pathpack::packed_path_keys(prefix, hash)
 }
 
-/// The account and storage trie paths a state-root update will walk (#862), shallowest first
-/// (#2359): every trie's distinct path prefixes level by level, so the bound keeps the upper
+/// The account and storage trie paths a state-root update will walk, shallowest first:
+/// every trie's distinct path prefixes level by level, so the bound keeps the upper
 /// rows every update shares instead of the full depth of the lowest keys. The kept rows are
 /// returned in ascending key order. Unbounded, the set is the one the per-key walk gives.
 pub fn prefetch_keys(
@@ -126,9 +126,9 @@ pub fn prefetch_keys(
     out
 }
 
-/// Default bound on warmed trie rows for one root update (#862).
+/// Default bound on warmed trie rows for one root update.
 pub const PREFETCH_MAX_ROWS: usize = 10_000;
-/// Default bound on warmed row bytes for one root update (#862).
+/// Default bound on warmed row bytes for one root update.
 pub const PREFETCH_MAX_BYTES: usize = 8 << 20;
 
 impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
@@ -146,7 +146,7 @@ impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
     }
 }
 
-/// A warming layer over a [`NodeRows`] (#862): rows asked for up front, in one batch, are served
+/// A warming layer over a [`NodeRows`]: rows asked for up front, in one batch, are served
 /// from memory; every other key, and every key the batch did not find, goes to the inner store, so
 /// a missing or damaged row fails exactly as without the layer. Values are the inner store's bytes,
 /// untouched, so node hashes cannot change. The layer reads only: nothing is marked dirty and
@@ -166,7 +166,7 @@ impl<R: NodeRows> Prefetched<R> {
     }
 
     /// Reads the planned keys in one batch and keeps the rows found, adding to the rows already
-    /// warmed (#1627): the cache holds at most `max_rows` rows and `max_bytes` of values in all.
+    /// warmed: the cache holds at most `max_rows` rows and `max_bytes` of values in all.
     /// Returns how many rows were added. Rows of an earlier generation are dropped by
     /// [`Self::clear`], which the trie calls when its flush is committed.
     pub fn warm(
@@ -677,8 +677,8 @@ impl Trie {
         }
         for p in &self.w.touched {
             if !written.contains(p) {
-                // delete both layouts: writes use packed keys (#1255), a leftover
-                // legacy row at the same position must not survive (#1309)
+                // delete both layouts: writes use packed keys, a leftover
+                // legacy row at the same position must not survive
                 out.del
                     .push(crate::pathpack::pack_key_nibs(&self.w.prefix, p));
                 out.del.push(crate::pathpack::legacy_key(&self.w.prefix, p));
@@ -847,7 +847,7 @@ impl StateTrie {
     }
 
     /// The persisted rows of this trie, if any. Shared with a [`crate::RootTask`] so
-    /// path warming can run while a block executes (#845).
+    /// path warming can run while a block executes.
     pub fn rows(&self) -> Option<Arc<dyn NodeRows>> {
         self.rows.clone()
     }
@@ -1022,7 +1022,7 @@ impl StateTrie {
         self.accounts.root()
     }
 
-    /// The storage root in the account leaf of `ha`, which [`Self::apply`] computed (#2852).
+    /// The storage root in the account leaf of `ha`, which [`Self::apply`] computed.
     pub fn leaf_storage_root(&mut self, ha: B256) -> Option<B256> {
         let leaf = self.accounts.get(ha)?;
         alloy_rlp::decode_exact::<Account>(&leaf)

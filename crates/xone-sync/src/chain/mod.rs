@@ -6,7 +6,7 @@
 //! Consensus reads (header verification and everything it derives: epoch context, gap snapshot,
 //! penalties) run before the import lock is taken, through a [`Reader`] that locks per call. A
 //! consensus read therefore never waits for the import lock and the import lock never waits for a
-//! consensus read (xOneGo PR 697: one lock across verification and execution deadlocked at the first
+//! consensus read (an xOneGo lesson: one lock across verification and execution deadlocked at the first
 //! cold epoch switch). Spec: `spec/chain/insert.md`.
 
 use alloy_primitives::B256;
@@ -84,18 +84,18 @@ pub struct Chain<S, E, H> {
     required: Vec<(u64, B256)>,
     pub(crate) store: Arc<RwLock<S>>,
     import: Mutex<()>,
-    /// Blocks proven invalid (#825).
+    /// Blocks proven invalid.
     invalid: Mutex<invalid::InvalidBlocks>,
-    /// Commit thread and the at-most-one in-flight block (#247).
+    /// Commit thread and the at-most-one in-flight block.
     pub(crate) pipeline: Mutex<Option<Arc<pipeline::Pipeline<S>>>>,
     /// Held by a commit and by every other writer: a commit that builds its rows under a read lock
-    /// lets no writer in between (#2051).
+    /// lets no writer in between.
     pub(crate) gate: Arc<Mutex<()>>,
-    /// #2051: the next block executes and roots over the head plus the block in flight.
+    /// the next block executes and roots over the head plus the block in flight.
     overlap: std::sync::atomic::AtomicBool,
     /// Blocks executed over a block in flight, and those of them that ran again on the committed parent.
     pub(crate) overlapped: [std::sync::atomic::AtomicU64; 2],
-    /// #2356: executed `newPayload` records not yet in the store.
+    /// executed `newPayload` records not yet in the store.
     held: Mutex<held::Held>,
     /// Mirror of `store.committed()` so live RPC (`finalized`) never blocks behind a store writer.
     committed_cache: Arc<Mutex<Option<Link>>>,
@@ -154,7 +154,7 @@ impl<S: Store> ChainRead for Reader<'_, S> {
         let before = g.state_read_failures();
         let view = g.state_at(hash)?;
         f(&*view);
-        // a disk read that failed answered "absent" or zero: report it instead of that value (#460)
+        // a disk read that failed answered "absent" or zero: report it instead of that value
         if g.state_read_failures() != before {
             return Err(Missing::ReadFailed);
         }
@@ -196,7 +196,7 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
         }
     }
 
-    /// `--sync.overlap` (#2051): a block of a run executes and its state root is computed over the head
+    /// `--sync.overlap`: a block of a run executes and its state root is computed over the head
     /// plus the block whose commit is in flight, while that commit builds its rows. Memory state only;
     /// a disk-state store keeps the sequential path.
     pub fn set_overlap(&self, on: bool) {
@@ -218,12 +218,12 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
         &self.exec
     }
 
-    /// Invalid blocks kept in memory, newest first (#160).
+    /// Invalid blocks kept in memory, newest first.
     pub fn bad_blocks(&self) -> Vec<(alloy_primitives::B256, u64, String)> {
         self.invalid().list()
     }
 
-    /// `(entries, hits)` of the invalid-block record (#825).
+    /// `(entries, hits)` of the invalid-block record.
     pub fn invalid_blocks(&self) -> (usize, u64) {
         self.invalid
             .lock()
@@ -331,7 +331,7 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
         }
     }
 
-    /// (blocks executed over a block in flight, of them run again on the committed parent) (#2051).
+    /// (blocks executed over a block in flight, of them run again on the committed parent).
     pub fn overlap_stats(&self) -> (u64, u64) {
         let [a, b] = &self.overlapped;
         (

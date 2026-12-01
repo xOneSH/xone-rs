@@ -1,4 +1,4 @@
-//! Offline, resumable reconstruction of historical states from retained blocks (#1200).
+//! Offline, resumable reconstruction of historical states from retained blocks.
 //!
 //! Work starts from the nearest verified state, proceeds in bounded ranges, writes a
 //! versioned frontier atomically, refuses a gap in the block history, and never moves

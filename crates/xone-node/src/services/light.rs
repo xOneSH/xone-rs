@@ -1,4 +1,4 @@
-//! Light-follow service (#1193): a bounded JSON-RPC view over a verified header and QC
+//! Light-follow service: a bounded JSON-RPC view over a verified header and QC
 //! chain. It does not produce blocks and does not claim full validation.
 
 use std::{
@@ -263,9 +263,9 @@ fn handle_body(light: &Light, chain_id: u64, body: &str, upstream: Option<&str>)
     }
 }
 
-/// Connections served at once (GAP-1307).
+/// Connections served at once.
 const MAX_CONNS: usize = 64;
-/// Whole time a client has to send its request (GAP-1307).
+/// Whole time a client has to send its request.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 fn serve_one(mut s: TcpStream, light: &Arc<Mutex<Light>>, chain_id: u64, upstream: Option<&str>) {
@@ -331,7 +331,7 @@ impl Service for LightService {
                 while !stop.load(Ordering::SeqCst) {
                     match l.accept() {
                         Ok((s, _)) => {
-                            // over the cap the stream is dropped, which closes it (GAP-1307)
+                            // over the cap the stream is dropped, which closes it
                             let Some(slot) = slots.take() else { continue };
                             let _ = s.set_nonblocking(false);
                             let (light, stop, upstream) =

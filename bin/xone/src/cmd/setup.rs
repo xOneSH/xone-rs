@@ -1,4 +1,4 @@
-//! `xone setup` (#616): guided first-follower setup. The planner lives in
+//! `xone setup`: guided first-follower setup. The planner lives in
 //! `xone_node::setup`. This entry point only maps flags and I/O onto it.
 
 use std::{

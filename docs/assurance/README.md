@@ -1,6 +1,6 @@
-# Assurance checks (XA-10, XB-02 CI rows)
+# Assurance checks (CI rows)
 
-Plan #1 R3 rules as checks that fail. GitHub Actions is on a billing hold, so every command below
+The rebuild plan R3 rules as checks that fail. GitHub Actions is on a billing hold, so every command below
 is run locally; `.github/workflows/ci.yml` runs the same commands. Toolchain: stable 1.94.0
 (`rust-toolchain.toml`). Date of the runs: 2026-11-11.
 
@@ -58,7 +58,7 @@ Open item for the integrator: `Reader::u64` in `xone-consensus` decodes with `tr
 The default is unreachable today, but a short read would decode as zero. Change it to a typed error when the
 safety-record format is next touched (not done here: no behaviour change).
 
-## Layering (plan #1 Layout)
+## Layering (the rebuild plan Layout)
 
 Command: `ci/check-layering.sh` (rules in `ci/layering.py`); proof: `ci/check-layering.sh --fixtures`.
 
@@ -70,7 +70,7 @@ Command: `ci/check-layering.sh` (rules in `ci/layering.py`); proof: `ci/check-la
 - Fixtures (`ci/fixtures/layering/cases.json`): wrong direction, same rank, depending on `sim`, `bin/xone` on a lab,
   an unknown crate, and a good case (db depends on consensus).
 
-Decision on `xone-consensus -> xone-db`: plan #1 Layout puts `xone-db` after `xone-consensus`, so the allowed
+Decision on `xone-consensus -> xone-db`: the rebuild plan Layout puts `xone-db` after `xone-consensus`, so the allowed
 direction is **db depends on consensus**. Today `xone-consensus` uses `xone_db::{Durability, Cause}`
 (`v2/safety.rs`), so the rule has one named exception in `EXCEPTIONS` in `ci/layering.py`, printed on every run
 and only for that exact normal edge. The build is not broken. The plan's own sequence diagram has consensus
@@ -87,7 +87,7 @@ it moves types between crates, which is more than an assurance change.
 
 Ignored advisories, each with a reason in the config:
 - RUSTSEC-2026-0387: `k256 0.13 -> crypto-bigint 0.5.5` (timing variability). Fix is crypto-bigint 0.7.6,
-  which k256 0.13 cannot take. In the `xone` release tree. See #70. Needs an owner decision.
+  which k256 0.13 cannot take. In the `xone` release tree. See the PQ standards and cost lab change. Needs an owner decision.
 - RUSTSEC-2024-0436: `paste` unmaintained, a proc-macro behind `alloy-primitives`.
 - RUSTSEC-2024-0388: `derivative` unmaintained; in `Cargo.lock` through `ark-ff` but compiled for no target.
   (cargo-audit reads the lockfile; cargo-deny does not report it.)
@@ -101,16 +101,16 @@ reth git URL used by `spikes/net` (pinned by revision).
 
 Command: `ci/unsafe-audit.sh > docs/assurance/unsafe-ffi-audit-2026-11-11.md`. `cargo geiger` is not used
 (see the script). Table: [unsafe-ffi-audit-2026-11-11.md](unsafe-ffi-audit-2026-11-11.md). Owner review: pending for every row. `ci/unsafe-audit-drift.py` (CI, `assurance` job) fails when a fresh run lists other packages, versions, unsafe counts or FFI flags than this table; regenerate and keep any owner-review marks.
-First-party code: `bin/xone` carries `#![forbid(unsafe_code)]` in `src/main.rs` (it does not opt into the workspace lint set, which would add the clippy denies). The workspace default is `forbid(unsafe_code)`. Two crates instead `deny` it and appear in the table with a non-zero count: `xone-executor` (one token: revm `new_analyzed` in `analysis.rs`, #863) and `xone-db` (six tokens in `mdbx.rs` and `segments.rs`; `libmdbx` still holds the C FFI).
+First-party code: `bin/xone` carries `#![forbid(unsafe_code)]` in `src/main.rs` (it does not opt into the workspace lint set, which would add the clippy denies). The workspace default is `forbid(unsafe_code)`. Two crates instead `deny` it and appear in the table with a non-zero count: `xone-executor` (one token: revm `new_analyzed` in `analysis.rs`) and `xone-db` (six tokens in `mdbx.rs` and `segments.rs`; `libmdbx` still holds the C FFI).
 The FFI column is a text heuristic (`extern "..."`, `#[link`, a `links =` key, or a `-sys` package). Native FFI in the tree includes `rustix` / `linux-raw-sys` (via `xone-node`), `libc`, `ring`, `zstd-sys` and `blst`. Some other hits are not native libraries linked on Linux (for example a wasm-only `extern "C"` in `alloy-primitives`).
 
-## Packaged bytes (issue #62)
+## Packaged bytes
 
 `ci/qualify-artifact.sh qualify <ledger> <tarball>...` unpacks each release tarball, runs the packaged `xone version`
 from the unpacked bytes, checks the build stamp and the ELF arch, and records `sha256  file  stamp` in the ledger.
 `ci/qualify-artifact.sh publish <ledger> <file>...` fails for a file whose digest is not in the ledger, so a rebuild
 between qualification and publication cannot go out. `ci/test-qualify.sh` holds the failing fixtures (CI `check` job).
-With `XONE_CORPUS=conformance/vectors/t8n`, `qualify` also runs every recorded `xone evm t8n` case through the packaged binary and requires its result and post alloc to equal the pinned geth's byte for byte; the ledger line then ends in `corpus=<n>`. Open under #62: a corpus per cryptographic backend row (aarch64, portable paths), failure injection of a missing backend, the container digest.
+With `XONE_CORPUS=conformance/vectors/t8n`, `qualify` also runs every recorded `xone evm t8n` case through the packaged binary and requires its result and post alloc to equal the pinned geth's byte for byte; the ledger line then ends in `corpus=<n>`. Open under the release conformance on packaged bytes issue: a corpus per cryptographic backend row (aarch64, portable paths), failure injection of a missing backend, the container digest.
 
 ## Release tree
 
@@ -127,23 +127,23 @@ Command: `cargo +nightly miri test -p xone-primitives --lib` (needs `rustup comp
 CI pins `nightly-2026-03-24`, the nightly installed locally (1.96.0-nightly). Local result: 8 passed, 0 failed,
 850 s (the k256 sign and recover test is most of it). The integration tests (`tests/vectors.rs`, `tests/wide_balance.rs`)
 were NOT run under miri: they open vector files, which miri isolation rejects (`open not available when isolation is enabled`),
-and a run with `-Zmiri-disable-isolation` was not attempted because of the time. `xone-consensus` miri is not in CI yet. The CI miri job runs nightly only, 60 min cap (#203).
+and a run with `-Zmiri-disable-isolation` was not attempted because of the time. `xone-consensus` miri is not in CI yet. The CI miri job runs nightly only, 60 min cap.
 
 ## Not covered
 
-SBOM and build provenance are done by `ci/release.sh` (see Release build below); the reproducible-build hash on a second builder (#22), CI on GitHub
+SBOM and build provenance are done by `ci/release.sh` (see Release build below); the reproducible-build hash on a second builder, CI on GitHub
 (billing hold), `fuzz/`, the sanitizer or `loom` runs of rule 5, rules 3 and 4 as checks.
 `cargo auditable build` embeds the dependency list in the binary: it needs `cargo install cargo-auditable --locked`,
 the release build to go through it, and `cargo audit bin target/release/xone` in CI. An SBOM needs `cargo cyclonedx`
 or `cargo sbom`, and provenance needs a signed attestation from the CI runner, so both wait for CI.
 
-## Mutants and fault hooks (issue #15)
+## Mutants and fault hooks
 
 `mutants.toml` scopes `cargo mutants` to `xone-consensus`, `xone-primitives` and `xone-signer`, unit tests only. The `mutants` job of `.github/workflows/ci.yml` runs it nightly in 8 shards of at most 60 minutes and uploads `mutants.out`; surviving mutants are a report, not a failure. It has NOT been run yet (`cargo-mutants` is not installed on the build host and a full run is long). Nothing ships: `cargo-mutants` edits a scratch copy and adds no feature or symbol, and `ci/check-release-tree.sh` check (a) rejects a `mutants` or `fault-injection` feature in `cargo tree -p xone`. The failing cases for that check are `ReleaseTreeFeatureCheck` in `ci/tests/test_gates.py`.
 
-## Release build (XB-26, issue #46)
+## Release build
 
-Reproducible build, SBOM and provenance rows of #73: `ci/release.sh` builds with `cargo auditable --locked`,
+Reproducible build, SBOM and provenance rows of the lint, layering and release-tree gates change: `ci/release.sh` builds with `cargo auditable --locked`,
 `SOURCE_DATE_EPOCH` = commit time, path remap and no build id; writes a CycloneDX 1.5 SBOM, an in-toto/SLSA v1
 provenance file, `SHA256SUMS` and a gpg detached signature. `ci/test-release.sh` runs it in two clones at
 different paths (equal binary and tarball hashes on 2026-11-12), `ci/test-packaging.sh` runs shellcheck,
@@ -152,15 +152,39 @@ Records: `docs/ops/release.md`, `docs/ops/release-rehearsal.md`. Gaps: two build
 a different `CARGO_HOME`, signing key custody (owner), SBOM and provenance not signed beyond `SHA256SUMS`,
 no aarch64, no CI run on a tag.
 
-## Code-size budget (issue #201)
+## Code-size budget
 
 `python3 -I ci/loc.py --budget ci/loc-budget.toml` counts non-blank, non-comment Rust lines per crate (tests and generated files excluded) and fails when `xone-consensus`, `xone-evm`, `xone-signer` or `xone-primitives` is above its ceiling (main plus 15 percent). On a pull request the `assurance` job also writes a per-crate line and dependency delta against the merge base to the job summary (`ci/loc.py --base REF`). The failing case is `LocBudgetGate` in `ci/tests/test_gates.py`. Raise a ceiling with a one-line change of `ci/loc-budget.toml`.
 
-## Dependency deny list (ADR-002, issue #318)
+## Public ids
+
+`python3 -I ci/check-public-ids.py` fails when public text names a private tracker id (`GAP-`,
+`SEC-`, `PERF-`, `XSC-`, `XB-`, `XA-`, `TB-`, `SYNC-`, `XOR-*-` and a number), an issue or pull
+request number (after a hash sign, after the word issue or PR, or after a private repository name),
+any reference to a private repository of the project (its URL, clone URL or `owner/name` slug; the
+public xone-rs is not matched), or a commit of this repository's history. Public text says what was
+done in words instead.
+
+Two scopes. The default mode is the normal local gate: top-level `*.md`, `docs/` (without
+`docs/plans/` and `docs/prompts/`; `docs/cli/` and `docs/config/schema.json` are the generated help
+output) and `ops/**/*.md`. `--full` scans every file of the tree, any type, code comments, scripts
+and config included; binary files (a NUL byte in the first 8 KiB, or not UTF-8) are skipped, and
+`--exclude PATH` leaves out a path. The public snapshot (`release-v0.2.11/snapshot.sh`) runs
+`--full --root <tree> --git-dir <private .git>` on the archived tree after it has removed the
+unpublished paths and the recorded raw run outputs (its `EVIDENCE_EXCLUDE` list).
+
+The allowlist is the header of the script: upstream numbers written with the project name
+(`geth #n`, `geth-XDC #n`, `XDPoSChain #n`, `go-ethereum #n`, `Besu #n`, `ethereum/<repo>#n`,
+`PQAI #n`), block numbers written `block #n` or `headers #n`, CSS colours, the recorded
+`--dev.seed` input of `docs/ops/first-mint-local.md`, the fixture commit messages of
+`ci/test-check-commits.sh`, and the checker and its own test file. No private commit is allowed.
+The failing cases are in `ci/tests/test_check_public_ids.py`.
+
+## Dependency deny list (ADR-002)
 
 `deny.toml` `[bans] deny` lists `reth-eth-wire`, `reth-network`, `reth-trie`, `reth-provider`, `reth-evm`, `reth-chainspec` and `evm2`, and forbids a second `revm` version. `ci/check-deny-fixtures.sh` (CI `assurance` job) builds a throwaway workspace per crate, requires `cargo deny check bans` to fail and name it, and requires a clean control to pass.
 
-## Fuzz targets (#2082)
+## Fuzz targets
 
 `fuzz/` is its own workspace of 15 cargo-fuzz targets. `ci/fuzz-nightly.sh [seconds] [target ...]`
 builds them all and runs each for a fixed time; it fails on a crash and leaves the input in
@@ -196,11 +220,11 @@ First local run (2026-11-19, `FUZZ_JOBS=4`, 120 s per new target, no crash): `rp
 `primitives_decode` 48, `enrtree_entry` 27, `net_status` 25, `net_bft` 20, `keystore_decrypt` 19,
 `rpc_params` 15, `genesis_json` 10, `mdbx_codec` 10, `engine_payload` 6.6, `bootstrap_pins` 6.4. One
 finding: `net_chain` accepted an empty string for the optional body withdrawals and re-encoded it
-shorter (fixed in #2106, regression test in `xone-net/tests/wire.rs`); after the fix `net_chain` ran
+shorter (fixed, regression test in `xone-net/tests/wire.rs`); after the fix `net_chain` ran
 10 min clean.
 
-Audit round 2 (2026-11-20, #2125): three targets added, 300 s each (`consensus_cert` 20 M execs, `txpool_add` 0.1 M, `consensus_header` 0.1 M), no crash.
+Audit round 2 (2026-11-20): three targets added, 300 s each (`consensus_cert` 20 M execs, `txpool_add` 0.1 M, `consensus_header` 0.1 M), no crash.
 
-## Static analysis pass (XOR-AUD-03)
+## Static analysis pass
 
 `ci/static-analysis.sh` runs clippy pedantic (per-lint counts), cargo-audit, cargo-deny and the unsafe inventory drift check in one command. Result and triage of the 4,477 pedantic sites: `docs/security/static-analysis-2026-11-20.md` (0 defects).

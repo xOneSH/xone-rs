@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-staging.sh (#719): list, and on request remove, staging left by interrupted installs and
+# xone-staging.sh: list, and on request remove, staging left by interrupted installs and
 # snapshot checks.
 #
 #   ops/xone-staging.sh [--root /opt/xone-versions] [--link /opt/xone] [--datadir DIR]...

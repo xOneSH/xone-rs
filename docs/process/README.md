@@ -17,7 +17,7 @@ Every change applies the ladder of [ponytail](https://github.com/dietrichgebert/
 6. Can it be one line?
 7. Only then: the minimum code that works.
 
-No trait with one implementation, no config for a value that never changes, no scaffolding for later. Exceptions: a consensus rule, a gate of the gate DAG (#5, #57) or an accepted interface item (for example #17, #40). Name the item in the PR.
+No trait with one implementation, no config for a value that never changes, no scaffolding for later. Exceptions: a consensus rule, a gate of the gate DAG or an accepted interface item (for example the PQ track A crypto inventory and interfaces issue). Name the item in the PR.
 
 A review may cite the ladder: "ponytail rung 3: `std::time::SystemTime` covers this". The author answers with the change or with the reason the rung does not hold.
 
@@ -52,4 +52,4 @@ A finding needs a concrete case: this input or this state gives this wrong resul
 
 ## Generated docs
 
-A PR that adds or renames a docs page or a CLI command regenerates the indexes in the same PR: `python3 ci/check-operator-book.py --write`, then `python3 -I ci/check-book.py`, `python3 -I ci/check-operator-book.py` and `python3 ci/check-onboarding.py` must pass. A change to a config field doc or a flag help runs `UPDATE_DOCS=1 cargo test -p xone --bin xone -- config_schema flags_doc completions_and_manpage command_pages`.
+A PR that adds or renames a docs page or a CLI command regenerates the indexes in the same PR: `python3 ci/check-operator-book.py --write`, then `python3 -I ci/check-book.py`, `python3 -I ci/check-operator-book.py`, `python3 -I ci/check-public-ids.py` and `python3 ci/check-onboarding.py` must pass. A change to a config field doc or a flag help runs `UPDATE_DOCS=1 cargo test -p xone --bin xone -- config_schema flags_doc completions_and_manpage command_pages`.

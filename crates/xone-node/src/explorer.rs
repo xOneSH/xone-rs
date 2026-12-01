@@ -1,4 +1,4 @@
-//! Local block explorer for a `--dev` network (#750).
+//! Local block explorer for a `--dev` network.
 //!
 //! `--dev.explorer` serves a loopback UI that talks to the node's HTTP RPC
 //! through a same-origin `/rpc` proxy. Restarting the explorer does not touch
@@ -84,7 +84,7 @@ impl Service for Explorer {
                 }
                 match l.accept() {
                     Ok((s, _)) => {
-                        // over the cap the stream is dropped, which closes it (GAP-1307)
+                        // over the cap the stream is dropped, which closes it
                         let Some(slot) = slots.take() else { continue };
                         let rpc = rpc_slot
                             .lock()
@@ -115,7 +115,7 @@ impl Service for Explorer {
     }
 }
 
-fn resolve_rpc(hint: &str) -> String {
+pub(crate) fn resolve_rpc(hint: &str) -> String {
     for (k, a) in crate::endpoints::all() {
         if k == "http" {
             return a;
@@ -155,7 +155,7 @@ fn capabilities() -> serde_json::Value {
     })
 }
 
-fn proxy(s: &mut TcpStream, rpc: &str, body: &[u8]) {
+pub(crate) fn proxy(s: &mut TcpStream, rpc: &str, body: &[u8]) {
     if rpc.is_empty() {
         reply(s, "502 Bad Gateway", "text/plain", "rpc not bound\n");
         return;
@@ -190,7 +190,20 @@ fn proxy(s: &mut TcpStream, rpc: &str, body: &[u8]) {
     }
 }
 
-fn read_http(s: &mut TcpStream, max: usize) -> Option<(String, String, Vec<u8>)> {
+pub(crate) fn read_http(s: &mut TcpStream, max: usize) -> Option<(String, String, Vec<u8>)> {
+    read_request(s, max).map(|r| (r.method, r.path, r.body))
+}
+
+/// One parsed request: method, path without the query, body, and the header block (request
+/// line included, `\r\n`-separated) for callers that check headers.
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub head: String,
+}
+
+pub(crate) fn read_request(s: &mut TcpStream, max: usize) -> Option<Request> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
@@ -233,12 +246,18 @@ fn read_http(s: &mut TcpStream, max: usize) -> Option<(String, String, Vec<u8>)>
                 }
             }
             body.truncate(len);
-            return Some((method, path, body));
+            let head = head.into_owned();
+            return Some(Request {
+                method,
+                path,
+                body,
+                head,
+            });
         }
     }
 }
 
-fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
+pub(crate) fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
     let _ = write!(
         s,
         "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

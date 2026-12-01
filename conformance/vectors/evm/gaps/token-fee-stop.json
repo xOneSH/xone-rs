@@ -1,6 +1,6 @@
 {
  "name": "token-fee-stop",
- "coupling": "a TRC21 token-fee transaction does not charge the sender XDC; gas is priced by trc21_gas_price (issue 120)",
+ "coupling": "a TRC21 token-fee transaction does not charge the sender XDC; gas is priced by trc21_gas_price",
  "network": "net2040",
  "block": {
   "number": 1000,

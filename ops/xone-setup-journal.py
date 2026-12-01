@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-setup-journal.py (#629): run setup steps once, resume an interrupted setup, and redo a
+"""xone-setup-journal.py: run setup steps once, resume an interrupted setup, and redo a
 step whose result changed.
 
     ops/xone-setup-journal.py run JOURNAL STEP [--artifact PATH ...] -- COMMAND [ARG ...]

@@ -1,4 +1,4 @@
-//! The keystore-v3 unlock boundary (#61): any bytes with any password never panic, and an
+//! The keystore-v3 unlock boundary: any bytes with any password never panic, and an
 //! accepted file yields a signer whose address is the key's. Seeds are generated, never real keys:
 //! see `spec/keys/keystore-intake.md` for the run command and the seed generator.
 #![no_main]

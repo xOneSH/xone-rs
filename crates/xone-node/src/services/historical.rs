@@ -1,4 +1,4 @@
-//! #2303 `--rpc.historical`: the archive client behind [`xone_rpc::historical`]. One HTTP(S) POST
+//! `--rpc.historical`: the archive client behind [`xone_rpc::historical`]. One HTTP(S) POST
 //! per call over [`crate::observe::wire`], at most [`MAX_IN_FLIGHT`] at a time, [`TIMEOUT`] each.
 //! Plain HTTP is accepted on a loopback host only: the answers are passed to callers unverified.
 
@@ -41,7 +41,7 @@ impl Archive {
         Self::for_flag(url, "--rpc.historical")
     }
 
-    /// The same client for another flag (#2306 `--rpc.txforward`); errors name `flag`.
+    /// The same client for another flag (`--rpc.txforward`); errors name `flag`.
     pub fn for_flag(url: &str, flag: &str) -> Result<Self, String> {
         Ok(Self {
             target: check_url(url).map_err(|e| format!("{flag}: {e}"))?,

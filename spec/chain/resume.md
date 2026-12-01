@@ -16,8 +16,8 @@ The xOneGo record: `headBlock=0` on a non-empty datadir (2026-11-05), then `resu
 ## Source
 
 - `docs/adr/ADR-005-storage-and-publication.md` sections 5, 7 (decision table D1-D14) and 8; `crates/xone-db/src/recover.rs` `reconcile`.
-- geth `core/blockchain.go:912-926` `loadLastState`: a missing head hash ("Empty database, resetting chain") or a missing head header ("Head header missing, resetting chain") calls `bc.Reset()`, which restarts from genesis. This is the head-0 start of xOneGo #720, and xOne does the opposite: it refuses. geth then rewinds to a block with state (`:927-`); xOne repairs only by `reconcile` and never rewinds on its own.
-- xOneGo lessons: `f10a110d`, `6ef0f16b`, `578f2765`, `521c4b41`, `36aab126`, `bcacced8` (restart fixes on master), `c0f707d5` (branch only), #720 (open).
+- geth `core/blockchain.go:912-926` `loadLastState`: a missing head hash ("Empty database, resetting chain") or a missing head header ("Head header missing, resetting chain") calls `bc.Reset()`, which restarts from genesis. This is the head-0 start of xOneGo, and xOne does the opposite: it refuses. geth then rewinds to a block with state (`:927-`); xOne repairs only by `reconcile` and never rewinds on its own.
+- xOneGo lessons: `f10a110d`, `6ef0f16b`, `578f2765`, `521c4b41`, `36aab126`, `bcacced8` (restart fixes on master), `c0f707d5` (branch only), and the head-0 start (open).
 
 ## Networks
 

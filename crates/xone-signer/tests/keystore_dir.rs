@@ -1,4 +1,4 @@
-//! `xone account` storage (#182): files written here decrypt with the geth-compatible reader, a
+//! `xone account` storage: files written here decrypt with the geth-compatible reader, a
 //! geth-written file is re-encrypted by `update`, files are 0600 in a 0700 directory with geth
 //! names, and no secret reaches a written file in the clear.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: failure is a panic

@@ -69,7 +69,7 @@ impl CaseDb {
     }
 }
 
-/// XDC replay cases run without EIP-7610 (#2890), so the probe is never asked.
+/// XDC replay cases run without EIP-7610, so the probe is never asked.
 impl xone_evm::journal::StorageProbe for CaseDb {}
 
 impl Database for CaseDb {

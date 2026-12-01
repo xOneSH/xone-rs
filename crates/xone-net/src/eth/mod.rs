@@ -1,5 +1,5 @@
 //! The `eth` protocol of XDC: versions 100 and 101, plus the public Ethereum versions 66–72
-//! so a Hive tester that only offers eth/72 can complete a handshake (#1349). 100 and 101 share
+//! so a Hive tester that only offers eth/72 can complete a handshake. 100 and 101 share
 //! one status ([`status62`]) and one code space ([`codes`]); they differ only in the framing of
 //! headers, bodies and receipts ([`Framing`]). Bodies of opaque items (transactions, receipts)
 //! are kept as canonical raw RLP ([`Raw`]); their content is checked by the stage that uses them.
@@ -197,7 +197,7 @@ fn list_payload<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
 
 /// The optional trailing withdrawals: absent, or a list. An empty string is not "absent" here (the
 /// derived `Option` decoder takes it for that, which breaks canonical re-encoding; geth's
-/// `rlp:"optional"` field rejects it, found by the `net_chain` fuzz target, #2082).
+/// `rlp:"optional"` field rejects it, found by the `net_chain` fuzz target).
 fn trailing_withdrawals(p: &mut &[u8]) -> alloy_rlp::Result<Option<Vec<Raw>>> {
     if p.is_empty() {
         return Ok(None);
@@ -320,7 +320,7 @@ pub enum Message {
     },
     NewBlock(Box<NewBlock>),
     /// `first_index` and `last_incomplete` exist only in eth/70-72 and XDC eth/101 (the eth/70
-    /// shape); in eth/100 and eth/66-69 they are 0 and false (#1582).
+    /// shape); in eth/100 and eth/66-69 they are 0 and false.
     GetReceipts {
         id: Option<u64>,
         first_index: u64,
@@ -383,7 +383,7 @@ pub enum Message {
         body: Bytes,
     },
     /// Code 0x08: DEX order transactions on legacy peers, drained without decoding
-    /// (`handler.go:238-246`), within the size cap. 0x09 is `GetPooledTransactions` (#1205).
+    /// (`handler.go:238-246`), within the size cap. 0x09 is `GetPooledTransactions`.
     Drained {
         code: u64,
     },
@@ -418,15 +418,15 @@ impl Message {
 }
 
 /// Every signed transaction carries a 65-byte signature, so none encodes in fewer than 64 bytes:
-/// a transaction list of the largest message holds at most this many items (#1563).
+/// a transaction list of the largest message holds at most this many items.
 pub const MAX_TX_ITEMS: usize = codes::MAX_MESSAGE / 64;
 /// Per-block entries of a `Receipts` or `BlockAccessLists` reply. An entry may be one byte (a
 /// block with no receipts, an unknown BAL), so the bound is a count: geth serves at most 1024
-/// blocks per request (`maxReceiptsServe`); 8192 leaves room and stays small (#1563).
+/// blocks per request (`maxReceiptsServe`); 8192 leaves room and stays small.
 pub const MAX_BLOCK_ITEMS: usize = 8192;
 
 /// A list of raw items that fills `body` exactly, refused before any item is copied when it holds
-/// more than `max` items (#1563). Each [`Raw`] is its own allocation, so a 10 MiB list of one-byte
+/// more than `max` items. Each [`Raw`] is its own allocation, so a 10 MiB list of one-byte
 /// items would otherwise make millions of them.
 pub fn exact_capped(body: &[u8], max: usize) -> Result<Vec<Raw>, WireError> {
     let mut b = body;
@@ -608,7 +608,7 @@ fn frame(
 /// geth v1.17.5 and older (before go-ethereum #35428) put the `GetCells` and `Cells` fields in one
 /// list after the request id: `[id, [hashes, (cells,) mask]]`. EIP-8070 and geth v1.17.6+ use
 /// `[id, hashes, (cells,) mask]`. The flat form always has an item after the hash list, so a
-/// rest that is exactly one list is the nested form; its payload is returned (#1505).
+/// rest that is exactly one list is the nested form; its payload is returned.
 fn unnest_cells(rest: &[u8]) -> Result<&[u8], WireError> {
     let mut b = rest;
     let h = alloy_rlp::Header::decode(&mut b)?;
@@ -672,7 +672,7 @@ pub fn decode(f: Framing, code: u64, body: &[u8]) -> Result<Message, WireError> 
 }
 
 /// Like [`decode`], but public eth/68–72 decode 0x08 as [`Message::NewPooledHashes`]
-/// instead of draining it as a legacy XDC order message (#1398).
+/// instead of draining it as a legacy XDC order message.
 pub fn decode_for(f: Framing, version: u64, code: u64, body: &[u8]) -> Result<Message, WireError> {
     decode_for_layout(f, version, code, body, false)
 }
@@ -813,8 +813,7 @@ pub fn decode_for_layout(
 }
 
 /// `firstBlockReceiptIndex` / `lastBlockIncomplete` are eth/70 fields, carried by eth/70-72 and
-/// XDC eth/101; eth/66-69 receipt messages are `[id, [hash..]]` and `[id, [[receipt..]..]]`
-/// (#1582).
+/// XDC eth/101; eth/66-69 receipt messages are `[id, [hash..]]` and `[id, [[receipt..]..]]`.
 pub fn receipts_v70(version: u64) -> bool {
     version >= 70
 }
@@ -825,7 +824,7 @@ pub fn encode(f: Framing, msg: &Message) -> Result<(u64, Vec<u8>), WireError> {
 }
 
 /// Encode `msg` for a session of eth `version`: the receipt messages take the shape of that
-/// version (#1582).
+/// version.
 pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u8>), WireError> {
     let body = match msg {
         Message::Status(s) => alloy_rlp::encode(s),

@@ -1,4 +1,4 @@
-//! leanXMSS (leanVM `lean_xmss` at the pq-devnet-0 pin) timing for the XDPoS QC option A2-agg (#2983).
+//! leanXMSS (leanVM `lean_xmss` at the pq-devnet-0 pin) timing for the XDPoS QC option A2-agg.
 //! Prints one JSON line per operation: key_gen (top tree + first bottom tree), prepare of a fresh
 //! bottom tree, sign at a prepared leaf, verify. Leaf = round number in the proposal; the leaves here
 //! are consecutive, as consecutive rounds would be.

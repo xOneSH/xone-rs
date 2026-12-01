@@ -1,4 +1,4 @@
-//! The persisted rows of a trie built in one pass over its sorted leaves (GAP-1220).
+//! The persisted rows of a trie built in one pass over its sorted leaves.
 //!
 //! [`crate::mpt::Trie`] builds a trie by inserting leaf by leaf and then collects every node of 32
 //! bytes or more as a row keyed by its position (`pathpack::pack_key`). A trie whose leaves are all

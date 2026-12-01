@@ -1,4 +1,4 @@
-# Nightly xbench run (#3027). Install on one dedicated, otherwise idle benchmark host: never on a
+# Nightly xbench run. Install on one dedicated, otherwise idle benchmark host: never on a
 # validator, producer, RPC or other fleet host. The run skips itself when the 1-minute load
 # average is above 1.0. Results stay in /var/lib/xbench/results; nothing is published.
 #   install -d /opt/xoners && cp -r bench /opt/xoners/   (from a checkout of this repo)

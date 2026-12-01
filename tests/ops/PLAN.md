@@ -1,4 +1,4 @@
-# Overload test plan (XA-11, ADR-007, Gate C)
+# Overload test plan (ADR-007, Gate C)
 
 Status: plan. Only the unit tests of the primitives in `crates/xone-node/` exist (queue overflow policies, token bucket bytes/s under a flood with a fake clock, watermark hysteresis, peer ban). No flood test has run. Rules: throwaway keys and local devnets only; never a live validator, key or host; no expected value edited by hand; any fault hook behind the `fault-injection` feature and absent from release artifacts.
 
@@ -10,7 +10,7 @@ Method (from `docs/perf.md` section 4): open-loop load, latency measured from th
 - Measure: `round_timer_lag_ms` and vote-path latency (receive to send) p50, p99, p99.9 idle versus flood; import latency; queue depth max per queue; RPC 429 count; MDBX reader age.
 - Pass: under flood, timer lag p99 <= 50 ms and vote path p99 <= 100 ms and <= 1.25 x idle (proposal, ADR-007 section 3); every queue at or under its bound; RPC rejects with `-32005` instead of queueing; recovery to idle p99 within 30 s after the flood stops.
 - Variants: client disconnects mid-trace (the worker stops within one transaction and the reader is released); slow WS subscriber (dropped at 1,024 messages).
-- Needs that does not exist: the node with P0 and P1 threads; the RPC server with admission, cost classes and cancellation; the EVM step hook for the cancel flag; the round timer and vote-path metrics; a local multi-validator devnet (`sim/` is a pure simulator and has no sockets); an open-loop load generator (named in `bench/README.md`, not built); the XA-08 idle baseline of vote-path latency.
+- Needs that does not exist: the node with P0 and P1 threads; the RPC server with admission, cost classes and cancellation; the EVM step hook for the cancel flag; the round timer and vote-path metrics; a local multi-validator devnet (`sim/` is a pure simulator and has no sockets); an open-loop load generator (named in `bench/README.md`, not built); the idle baseline of vote-path latency.
 
 ## O2. Log flood bytes per second
 

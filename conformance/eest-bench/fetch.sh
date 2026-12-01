@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetch the pinned EEST benchmark fixtures (#2670).
+# Fetch the pinned EEST benchmark fixtures.
 # Usage: conformance/eest-bench/fetch.sh [gas...]   (default gas: 0060M; e.g. 0030M 0150M)
 # Downloads fixtures_benchmark.tar.gz next to this script, checks the PIN sha256 and extracts
 # fixtures/blockchain_tests/for_<fork>_at_<gas> for each gas value given.

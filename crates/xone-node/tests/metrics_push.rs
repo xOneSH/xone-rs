@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! Metrics push (issue #186): the pusher PUTs the `/metrics` page to a Pushgateway-shaped local
+//! Metrics push: the pusher PUTs the `/metrics` page to a Pushgateway-shaped local
 //! listener, and a dead gateway is counted, not waited on.
 
 use std::{

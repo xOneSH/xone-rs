@@ -7,7 +7,7 @@ s = summarise(range(1, 1001))
 assert s == {"n": 1000, "p50": 500, "p95": 950, "p99": 990, "p99.9": 999, "max": 1000}, s
 assert summarise([7])["p99.9"] == 7
 assert summarise([0, 0])["max"] == 0  # zero latency is valid
-# #702: NaN, infinities and negatives are refused, never summarised
+# NaN, infinities and negatives are refused, never summarised
 for bad in ([-10.0, -1.0], [1.0, float("nan")], [1.0, float("inf")]):
     try:
         summarise(bad)

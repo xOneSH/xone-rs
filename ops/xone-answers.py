@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-answers.py (#630): render an unattended installation plan from an answer file.
+"""xone-answers.py: render an unattended installation plan from an answer file.
 
   ops/xone-answers.py check  answers.json        # validate only; exit 0/1, never prompts
   ops/xone-answers.py render answers.json        # print the plan and the env file; writes nothing
@@ -67,7 +67,7 @@ def validate(a):
 
 
 def render(a):
-    env = [f"# rendered by ops/xone-answers.py (#630) from answer file version 1; instance {a['instance']}",
+    env = [f"# rendered by ops/xone-answers.py from answer file version 1; instance {a['instance']}",
            f"NETWORK={a['network']}", f"DATADIR={a['datadir']}"]
     if "genesis" in a:
         env.append(f"GENESIS={a['genesis']}")

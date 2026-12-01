@@ -158,7 +158,7 @@ pub enum FrameError {
     BlockGas,
     #[error("blob gas used exceeds the fork cap")]
     BlobGas,
-    /// Placeholder until frame execution lands (#2977); maps to no exception name.
+    /// Placeholder until frame execution lands; maps to no exception name.
     #[error("frame transaction execution is not implemented")]
     Unsupported,
 }

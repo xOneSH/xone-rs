@@ -1,4 +1,4 @@
-//! Start and stop a generated private network as one local workspace (#665).
+//! Start and stop a generated private network as one local workspace.
 //!
 //! `up` launches one process per `node<k>` directory that `network init` wrote,
 //! records pids with start times so `down` can only target those processes, and

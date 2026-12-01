@@ -1,4 +1,4 @@
-//! A typed, blocking JSON-RPC client for xOneRS and other XDC nodes (#546).
+//! A typed, blocking JSON-RPC client for xOneRS and other XDC nodes.
 //!
 //! Standard `eth_*` reads and submission and the XDC `XDPoS_*` methods, over HTTP/1.1 with only
 //! the standard library; `https://` URLs go through rustls (ring provider, webpki roots, an extra

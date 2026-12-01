@@ -1,4 +1,4 @@
-//! Consensus-client watcher (#2640): under Ethereum rules the node only follows the chain while a
+//! Consensus-client watcher: under Ethereum rules the node only follows the chain while a
 //! consensus client drives it over the Engine API. Without one (not started, wrong JWT secret,
 //! wrong `--execution-endpoint`, crashed) the node used to sit still without a word. This
 //! watcher writes a WARN line with the cause, as go-ethereum's `eth/catalyst/api.go` `heartbeat`

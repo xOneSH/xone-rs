@@ -68,9 +68,20 @@ pub fn rewards(
     holders: &Holders,
     parent_root: B256,
 ) -> Result<RewardMap, Error> {
+    rewards_record(spec, number, window, holders, parent_root).map(|r| r.0)
+}
+
+/// [`rewards`] and the `--store-reward` record of the payout.
+pub fn rewards_record(
+    spec: &ChainSpec,
+    number: u64,
+    window: &RewardWindow,
+    holders: &Holders,
+    parent_root: B256,
+) -> Result<(RewardMap, super::Record), Error> {
     let v2 = spec.xdpos.v2.as_ref().ok_or(Error::NoV2)?;
     if number == v2.switch_block.saturating_add(1) {
-        return Ok(RewardMap::new());
+        return Ok((RewardMap::new(), super::Record::new()));
     }
     super::v1::flat(spec, number, window, holders, parent_root, false)
 }

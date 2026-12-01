@@ -146,7 +146,7 @@ impl Header {
     }
 }
 
-/// #490: recovered block signers, reused across header verification, snapshot building, fee
+/// recovered block signers, reused across header verification, snapshot building, fee
 /// attribution and RPC reads of the same header. The key is the exact signed digest (it commits to
 /// the whole header content under the V1 or V2 rule that produced it) and the exact signature
 /// bytes, so a different header, rule or signature never shares an entry. Only successful
@@ -226,7 +226,7 @@ pub mod signer_cache {
         g.as_ref().map_or(0, |g| g.cur.len() + g.old.len())
     }
 
-    /// #2117: the lock protocol of [`recover`] (lookup under the lock, recover outside it, insert
+    /// the lock protocol of [`recover`] (lookup under the lock, recover outside it, insert
     /// under the lock again) on a loom mutex, over every interleaving of two threads and a
     /// generation of capacity 1. Run with `RUSTFLAGS="--cfg loom" cargo test -p xone-primitives
     /// --lib loom_ --release`.

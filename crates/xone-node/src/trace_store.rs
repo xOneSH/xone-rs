@@ -1,4 +1,4 @@
-//! Optional persistent Parity `trace_*` store (#2378, GAP-0483).
+//! Optional persistent Parity `trace_*` store.
 //!
 //! Off by default: no side database is opened and RPC results are unchanged. When `--trace.store`
 //! is on, flat call traces are written after a block becomes canonical (a hook, so import never
@@ -402,7 +402,7 @@ fn call_frames(core: &Core, hash: B256) -> Result<Option<Traced>, String> {
 }
 
 /// The `from` and `to` of every call frame of each transaction of `hash`, internal calls
-/// included (`--ots.index.frames`, #2663).
+/// included (`--ots.index.frames`).
 pub(crate) fn frame_addresses(
     core: &Core,
     hash: B256,

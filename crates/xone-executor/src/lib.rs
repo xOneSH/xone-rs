@@ -35,6 +35,7 @@ pub use parallel::{
 };
 
 static TX_STATE_HIST: AtomicBool = AtomicBool::new(false);
+static STORE_REWARD: AtomicBool = AtomicBool::new(false);
 
 /// Flags for `eth_simulateV1`. Default (all false) is ordinary block execution.
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,17 +58,17 @@ thread_local! {
         std::cell::RefCell::new(Vec::new())
     };
     static SIM_BLOB_BASE_FEE: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
-    /// #1613: the gas fill of the simulated block that is running; `None` outside
+    /// the gas fill of the simulated block that is running; `None` outside
     /// [`execute_simulated_filled`], so block import never sees it.
     static SIM_GAS_FILL: std::cell::RefCell<Option<SimGasFill>> = const { std::cell::RefCell::new(None) };
     /// Set while [`execute_simulated`] runs: simulated calls are messages, not signed
     /// transactions, so the signer gate ([`signer_admits`]) does not apply to them.
     static SIMULATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// #2577: the state override of [`execute_overridden`], applied before the first transaction.
+    /// the state override of [`execute_overridden`], applied before the first transaction.
     static BLOCK_OVERRIDES: RefCell<Option<BTreeMap<Address, call::AccountOverride>>> = const { RefCell::new(None) };
 }
 
-/// #1613: the gas limits of simulated calls set as the block runs, as geth's `eth_simulateV1` sets
+/// the gas limits of simulated calls set as the block runs, as geth's `eth_simulateV1` sets
 /// them: call `k` gets `min(requested[k], header.gas_limit - block gas used before k, cap - receipt
 /// gas used before k)`. Then a block of calls with omitted gas runs once instead of once per call.
 #[derive(Debug, Clone, Default)]
@@ -81,7 +82,7 @@ pub struct SimGasFill {
     pub limits: Vec<u64>,
 }
 
-/// The limit of simulated transaction `index` when a fill is installed and covers it (#1613). A
+/// The limit of simulated transaction `index` when a fill is installed and covers it. A
 /// call with a set, non-zero gas and nothing left is refused like geth (`GasLimitReached`).
 fn sim_gas_for(
     index: usize,
@@ -120,7 +121,7 @@ impl Drop for SimGasFillGuard {
     }
 }
 
-/// Rule B7 (#1604): whether the signer of block `number` accepts a transaction of type `ty`.
+/// Rule B7: whether the signer of block `number` accepts a transaction of type `ty`.
 /// geth-XDC `MakeSigner` (`core/types/transaction_signing.go:41-60` at `conformance/PIN`) picks
 /// the Cancun or Prague signer first, then, on an XDC chain, the London signer only from
 /// `Eip1559Block` and the EIP-155 signer before it. The EIP-155 signer refuses every typed
@@ -165,7 +166,7 @@ pub fn set_sim_blob_base_fee(fee: Option<u128>) {
     SIM_BLOB_BASE_FEE.with(|c| c.set(fee));
 }
 
-/// Opt-in per-transaction historical state (#547). Default off: no extra rows are written.
+/// Opt-in per-transaction historical state. Default off: no extra rows are written.
 pub fn set_tx_state_history(on: bool) {
     TX_STATE_HIST.store(on, Ordering::Relaxed);
 }
@@ -173,6 +174,11 @@ pub fn set_tx_state_history(on: bool) {
 /// Whether `--history.tx-state` is on.
 pub fn tx_state_history() -> bool {
     TX_STATE_HIST.load(Ordering::Relaxed)
+}
+
+/// `--store-reward`: [`BlockOutcome::reward`] carries the record of each paying block. Default off.
+pub fn set_store_reward(on: bool) {
+    STORE_REWARD.store(on, Ordering::Relaxed);
 }
 
 pub use tx::{Tx, TxError};
@@ -229,7 +235,7 @@ use xone_state::{
 /// What block execution reads besides the parent state: the chain the block extends and the code
 /// store. Every answer is about the canonical chain of the block being executed.
 pub trait Env: BlockReader {
-    /// This environment as a `Sync` one, when it is: parallel workers then read it directly (#2358).
+    /// This environment as a `Sync` one, when it is: parallel workers then read it directly.
     fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
         None
     }
@@ -238,7 +244,7 @@ pub trait Env: BlockReader {
     /// Whether to run block-level system operations (EIP-4788, EIP-2935, Ethereum
     /// block rewards, Prague/Amsterdam queue calls). Full blocks and `blocktest`
     /// leave this true. A `statetest` case is one transaction on the fixture
-    /// pre-state and must not invent those writes (#10 / #120).
+    /// pre-state and must not invent those writes.
     fn block_ops(&self) -> bool {
         true
     }
@@ -249,7 +255,7 @@ pub trait Env: BlockReader {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)>;
     /// Contract code by hash.
     fn code(&self, hash: B256) -> Option<Bytes>;
-    /// Persisted jumpdest analysis for `hash` (#863). `None` analyses the code from scratch.
+    /// Persisted jumpdest analysis for `hash`. `None` analyses the code from scratch.
     fn analysis(&self, hash: B256) -> Option<Bytes> {
         let _ = hash;
         None
@@ -393,7 +399,7 @@ pub struct BlockOutcome {
     /// `ValidateState`, `core/block_validator.go:239-253`); the caller compares it with the
     /// header's `blockAccessListHash`.
     pub bal_hash: Option<B256>,
-    /// From Amsterdam: the encoded block access list this execution built (#790).
+    /// From Amsterdam: the encoded block access list this execution built.
     pub bal: Option<Bytes>,
     /// JSON form of [`Self::bal`].
     pub bal_json: Option<serde_json::Value>,
@@ -410,11 +416,14 @@ pub struct BlockOutcome {
     /// [`execute_verified`] and [`execute_unsealed`] check the body themselves or have no roots
     /// yet, and get `Ok(())`.
     pub body_check: Result<(), BodyError>,
-    /// Incremental per-transaction diffs when [`tx_state_history`] is on (#547). `None` if off.
+    /// Incremental per-transaction diffs when [`tx_state_history`] is on. `None` if off.
     pub tx_diffs: Option<Vec<StateDiff>>,
     /// EIP-7685 requests this execution produced; `Some` on a Prague block under Ethereum rules
     /// only. The caller compares [`requests::requests_hash`] of it with the header.
     pub requests: Option<Vec<Bytes>>,
+    /// With `--store-reward`: the reward record of a paying block (geth `--store-reward` file,
+    /// amounts as decimal strings). `None` on any other block or with the flag off.
+    pub reward: Option<xone_consensus::reward::Record>,
 }
 
 fn evm_error(index: usize, e: impl std::fmt::Display) -> ExecError {
@@ -524,7 +533,7 @@ pub fn execute_verified<V: StateRead, E: Env>(
     basefee::verify(spec, header.number, header.base_fee)?;
     verify_checkpoint_validators(spec, parent_view, header)?;
     let author = block_author(spec, header)?;
-    // `ValidateBody` already compared the header's transactions root with the body (#245): it is
+    // `ValidateBody` already compared the header's transactions root with the body: it is
     // not derived a second time
     debug_assert_eq!(
         ordered_trie_root_encoded(&body.transactions),
@@ -548,7 +557,7 @@ pub fn execute_verified<V: StateRead, E: Env>(
 }
 
 /// [`execute_verified`] with a pull stream: transaction *i* is recovered as the executor
-/// reaches it, so later senders overlap earlier execution (#2366). `pull(txs, up_to)` must
+/// reaches it, so later senders overlap earlier execution. `pull(txs, up_to)` must
 /// append until `txs` holds index `up_to`. A bad signature is reported at that index.
 pub fn execute_verified_pull<V, E, F>(
     spec: &ChainSpec,
@@ -588,7 +597,7 @@ where
     .ok_or(ExecError::Unsupported("a traced run"))
 }
 
-/// The producer's execution of a block it is building (XB-23): everything `execute_block` does after the
+/// The producer's execution of a block it is building: everything `execute_block` does after the
 /// header checks, for a header whose roots and seal do not exist yet. `author` is the creator that the
 /// seal will name. The sealed block is imported through `execute_block` in full, so no check is skipped
 /// for a block that leaves the node: this only computes the roots to put in the header.
@@ -618,7 +627,7 @@ pub fn execute_unsealed<V: StateRead, E: Env>(
     .ok_or(ExecError::Unsupported("a traced run"))
 }
 
-/// `--dev.fork-tx` (#2602): the state after the first `n` transactions of the sealed block
+/// `--dev.fork-tx`: the state after the first `n` transactions of the sealed block
 /// `header` on `parent_view`, with the block's own environment and author. Block-level operations
 /// (withdrawals, rewards, system calls, request queues) do not run: they belong to the end of the
 /// block, not to a point between two transactions. The outcome's receipts are those `n`.
@@ -693,7 +702,7 @@ impl<E: Env> Env for NoBlockOps<'_, E> {
     }
 }
 
-/// `overlay_getLogs` (#2577): re-execute a past block on `parent_view` with `overrides` applied
+/// `overlay_getLogs`: re-execute a past block on `parent_view` with `overrides` applied
 /// to the state before its first transaction, and return the logs of each transaction. Nothing
 /// is verified or written; the state root is not computed.
 #[allow(clippy::too_many_arguments)]
@@ -746,7 +755,7 @@ pub fn execute_overridden<V: StateRead, E: Env>(
 }
 
 /// [`execute_unsealed`] with known senders, so unsigned type-2 transactions used by
-/// `eth_simulateV1` (zero `v`, `r`, `s`) can still be executed (#1365).
+/// `eth_simulateV1` (zero `v`, `r`, `s`) can still be executed.
 #[allow(
     clippy::too_many_arguments,
     reason = "simulation needs independent block, sender, parent, and environment inputs"
@@ -780,7 +789,7 @@ pub fn execute_simulated<V: StateRead, E: Env>(
     .ok_or(ExecError::Unsupported("a traced run"))
 }
 
-/// [`execute_simulated`] with the gas of the calls set as the block runs (#1613, [`SimGasFill`]).
+/// [`execute_simulated`] with the gas of the calls set as the block runs ([`SimGasFill`]).
 /// `fill.limits` comes back with the limit each transaction ran with, so the caller can build the
 /// final transactions; a run with those limits and no fill gives the same outcome.
 #[allow(
@@ -821,7 +830,7 @@ pub fn execute_simulated_filled<V: StateRead, E: Env>(
     out
 }
 
-/// What [`trace_block`] traces and collects or streams (#501).
+/// What [`trace_block`] traces and collects or streams.
 struct BlockTrace<'a> {
     kind: Option<TraceKind>,
     /// The one transaction to trace; `None` traces every transaction.
@@ -901,7 +910,7 @@ pub fn trace_block<V: StateRead, E: Env>(
     Ok(t.out)
 }
 
-/// [`trace_block`] for a header with no seal (#2666, `xone evm statetest --json`): `author` is the
+/// [`trace_block`] for a header with no seal (`xone evm statetest --json`): `author` is the
 /// fee recipient the seal would name, as in [`execute_unsealed`].
 #[allow(clippy::too_many_arguments)]
 pub fn trace_unsealed<V: StateRead, E: Env>(
@@ -941,7 +950,7 @@ pub fn trace_unsealed<V: StateRead, E: Env>(
     Ok(t.out)
 }
 
-/// Re-execute a block and run `hook` on transaction `index`, or on every transaction (#170).
+/// Re-execute a block and run `hook` on transaction `index`, or on every transaction.
 ///
 /// `budget` caps the number of JS (or other hook) steps of the request; `deadline` aborts a hook
 /// that overruns the trace timeout. The hook is reset after each transaction.
@@ -1152,9 +1161,9 @@ fn run_block<V: StateRead, E: Env>(
     let homestead = spec.homestead.is_active(number);
     let n_txs = body.transactions.len();
     let mut txs: Vec<Tx> = Vec::with_capacity(n_txs);
-    // #2366: a pull stream yields transaction i as soon as its sender is known; the default
+    // a pull stream yields transaction i as soon as its sender is known; the default
     // path still recovers the whole block first.
-    // With a pull stream, wait until after the pre-execution work so recovery overlaps it (#2366).
+    // With a pull stream, wait until after the pre-execution work so recovery overlaps it.
     if pull.is_none() {
         fill_txs(
             &mut txs,
@@ -1166,7 +1175,7 @@ fn run_block<V: StateRead, E: Env>(
             &mut pull,
         )?;
     }
-    // B7 (#1604): geth-XDC's signer for this block refuses the typed transactions it does not know.
+    // B7: geth-XDC's signer for this block refuses the typed transactions it does not know.
     let admit = |index: usize, t: &Tx| -> Result<(), ExecError> {
         // EIP-8141: frame transactions only from Bogota.
         if t.ty == 6 && !r.bogota {
@@ -1187,8 +1196,8 @@ fn run_block<V: StateRead, E: Env>(
         admit(index, t)?;
     }
 
-    // #2088: a block access list the engine verified against the header names every account and slot
-    // the block reads or writes, so the read-ahead needs no guess. Any other block is guessed (#259).
+    // a block access list the engine verified against the header names every account and slot
+    // the block reads or writes, so the read-ahead needs no guess. Any other block is guessed.
     // The list itself schedules the transactions under `--exec.parallel` (`parallel::try_run_bal`).
     let (hint, received) = match header
         .block_access_list_hash
@@ -1197,13 +1206,13 @@ fn run_block<V: StateRead, E: Env>(
         Some((h, b)) => (Some(h), Some(b)),
         None => (None, None),
     };
-    // #259: read-only parent-state prefetch. Bounded, never writes, a miss is a normal later read.
+    // read-only parent-state prefetch. Bounded, never writes, a miss is a normal later read.
     match &hint {
         Some(h) => warm_view(parent_view, &h.reads),
         None => prefetch_parent(parent_view, author, &txs, PREFETCH_MAX),
     }
 
-    // #845: bounded root worker on the immutable parent view. Hints are speculative;
+    // bounded root worker on the immutable parent view. Hints are speculative;
     // Drop cancels and joins; finish() runs before the authoritative root.
     let mut root_task = parent_view.root_task();
     let hint_tx = |t: &xone_state::RootTask, tx: &Tx| {
@@ -1246,7 +1255,7 @@ fn run_block<V: StateRead, E: Env>(
             t.hint(std::iter::once(wiped), std::iter::empty());
         }
     }
-    // #2257: a `--dev` block's fixtures, before its first transaction (empty on any other node)
+    // a `--dev` block's fixtures, before its first transaction (empty on any other node)
     let dev_fix = dev_patch::patch_for(number, header.parent_hash);
     if let Some(p) = &dev_fix {
         dev_patch::apply(&mut overlay, p);
@@ -1267,7 +1276,7 @@ fn run_block<V: StateRead, E: Env>(
         }
     }
     // geth `Process` (`core/state_processor.go`): the DAO fork block of a pro-fork chain drains
-    // the DAO accounts before its first transaction (#2893)
+    // the DAO accounts before its first transaction
     let dao = spec.dao_fork() == Some((number, true));
     if dao {
         overlay.dao_drain(eip158)?;
@@ -1400,7 +1409,7 @@ fn run_block<V: StateRead, E: Env>(
     let token_price = fees::trc21_gas_price(spec, number);
 
     // Parallel execution needs the whole block; the serial path pulls each transaction as
-    // recovery finishes, so the later senders overlap the earlier execution (#2366).
+    // recovery finishes, so the later senders overlap the earlier execution.
     if pull.is_some() && n_txs > 0 {
         let already = txs.len();
         fill_txs(
@@ -1456,7 +1465,7 @@ fn run_block<V: StateRead, E: Env>(
     if parallel::enabled() && trace.is_none() && !sim_active && dev_fix.is_none() && !dao {
         let db = evm.ctx.journaled_state.db_and_state_mut().0;
         if let (Some(b), Some(list)) = (bal.as_mut(), received.as_ref()) {
-            // #2088: an Amsterdam block with its verified access list; a fallback runs serially
+            // an Amsterdam block with its verified access list; a fallback runs serially
             if let Some(done) = parallel::try_run_bal(
                 spec,
                 parent_view,
@@ -1533,7 +1542,7 @@ fn run_block<V: StateRead, E: Env>(
             if trace.as_ref().is_some_and(|b| b.cancelled()) {
                 return Err(ExecError::Unsupported("request cancelled"));
             }
-            // #1613: only `eth_simulateV1` installs a fill; block import keeps `t` as it is.
+            // only `eth_simulateV1` installs a fill; block import keeps `t` as it is.
             let filled;
             let gas_so_far = || {
                 let block = if amsterdam {
@@ -1938,7 +1947,7 @@ fn run_block<V: StateRead, E: Env>(
         apply_withdrawals(body, db, eip158)?;
     }
     // EIP-7002 / EIP-7251, and from Amsterdam EIP-8282: system calls drain
-    // the request queues and change state (#1350).
+    // the request queues and change state.
     let mut requests = None;
     // EIP-7928: the system caller of these calls is not an access; a read by a transaction or
     // a withdrawal before them stays listed.
@@ -1972,7 +1981,7 @@ fn run_block<V: StateRead, E: Env>(
         let post_index = u32::try_from(txs.len() + 1).unwrap_or(u32::MAX);
         finalise_bal(b, post_index, db, std::mem::take(&mut pending), &adopted)?;
         let (items, limit) = (b.items(), header.gas_limit / bal::ITEM_COST);
-        // GAP-1287 (#3033): `eth_simulateV1` builds no block for import, and geth does not check
+        // `eth_simulateV1` builds no block for import, and geth does not check
         // the size there (Hive ethSimulate-override-all-in-BlockStateCalls, gasLimit 0x3ec)
         if items > limit && !SIMULATING.with(|c| c.get()) {
             return Err(ExecError::AccessListTooLarge { items, limit });
@@ -1980,12 +1989,14 @@ fn run_block<V: StateRead, E: Env>(
     }
     // `Engine().Finalize` (rewards) runs after the access list is complete
     // (`core/state_processor.go:269-286`): its writes are not listed.
+    let mut reward = None;
     if env.block_ops() {
         if spec.ethereum_rules {
-            // Pre-merge Ethereum (Hive) pays the Ethash block reward and uncle rewards (#1350).
+            // Pre-merge Ethereum (Hive) pays the Ethash block reward and uncle rewards.
             pay_ethereum_block_reward(spec, header, body, db, eip158)?;
         } else {
-            pay_checkpoint_reward(spec, parent, env, parent_view, header, db, eip158)?;
+            reward = pay_checkpoint_reward(spec, parent, env, parent_view, header, db, eip158)?
+                .filter(|_| STORE_REWARD.load(Ordering::Relaxed));
         }
     }
     let signs = txs
@@ -2034,6 +2045,7 @@ fn run_block<V: StateRead, E: Env>(
         halts,
         body_check: Ok(()),
         tx_diffs,
+        reward,
     }))
 }
 
@@ -2265,7 +2277,7 @@ const PARALLEL_ROOTS: usize = 64;
 /// The tx root, the receipts (encodings, root and bloom) and the state root of a block: three
 /// independent pure functions, so a large block computes them at the same time (ethrex merkleizes
 /// beside execution, `crates/blockchain/blockchain.rs:1250`). `state_root` runs on this thread.
-/// `tx_root`: the root `BodyVerifier::verify_body` already compared with the header (#245), else
+/// `tx_root`: the root `BodyVerifier::verify_body` already compared with the header, else
 /// derived here.
 fn roots<T>(
     txs: &[Bytes],
@@ -2319,13 +2331,13 @@ fn decode_chunk(len: usize, cores: usize) -> usize {
 /// rayon); the result, and the first error by index, are those of the sequential loop.
 static PREWARM: AtomicBool = AtomicBool::new(true);
 
-/// #1511: whether the parent prefetch warms a disk-backed view in parallel first (on by default).
+/// whether the parent prefetch warms a disk-backed view in parallel first (on by default).
 /// Off is the serial path the parity tests compare with.
 pub fn set_prewarm(on: bool) {
     PREWARM.store(on, Ordering::Relaxed);
 }
 
-/// Accounts and slots warmed from the parent view before the first transaction runs (#259).
+/// Accounts and slots warmed from the parent view before the first transaction runs.
 pub const PREFETCH_MAX: usize = 1024;
 
 /// Touch senders, targets, access-list slots and the block author on `view`. Stops at `budget`
@@ -2336,7 +2348,7 @@ fn prefetch_parent<V: StateRead>(view: &V, author: Address, txs: &[Tx], budget: 
 
 /// Warm `keys` on `view` (in parallel first where the backend can), then read each once.
 fn warm_view<V: StateRead + ?Sized>(view: &V, keys: &[(Address, Option<B256>)]) {
-    // #1511: a disk-backed view reads the rows on several threads first; the serial reads below
+    // a disk-backed view reads the rows on several threads first; the serial reads below
     // then find the pages in memory. The parity oracle turns it off (`set_prewarm`).
     if PREWARM.load(Ordering::Relaxed) {
         view.warm(keys);
@@ -2353,7 +2365,7 @@ fn warm_view<V: StateRead + ?Sized>(view: &V, keys: &[(Address, Option<B256>)]) 
     }
 }
 
-/// #2627: the accounts and slots the pool transactions `txs` name (senders, targets, 7702
+/// the accounts and slots the pool transactions `txs` name (senders, targets, 7702
 /// delegates, access lists), each once, at most `budget`. Nothing is read here.
 pub fn pending_keys(txs: &[Tx], budget: usize) -> Vec<(Address, Option<B256>)> {
     // the first key of `prefetch_keys` is the block author: none here, so it is dropped
@@ -2363,12 +2375,12 @@ pub fn pending_keys(txs: &[Tx], budget: usize) -> Vec<(Address, Option<B256>)> {
         .collect()
 }
 
-/// #2627: read `keys` once each on `view`. Reads only; a miss is a normal later read.
+/// read `keys` once each on `view`. Reads only; a miss is a normal later read.
 pub fn warm_keys<V: StateRead + ?Sized>(view: &V, keys: &[(Address, Option<B256>)]) {
     warm_view(view, keys);
 }
 
-/// The reads of [`prefetch_parent`] in first-use order, each key once (#1511). A block of swaps
+/// The reads of [`prefetch_parent`] in first-use order, each key once. A block of swaps
 /// names the same router, token and sender many times, and the repeats used to spend the
 /// budget before the later distinct keys were read. A slot follows its account, and a
 /// 7702 delegate (the code a delegated account runs) follows the tx targets.
@@ -2411,7 +2423,7 @@ fn prefetch_keys(author: Address, txs: &[Tx], budget: usize) -> Vec<(Address, Op
 }
 
 /// Pull transactions `0..=up_to` into `txs`. With `pull`, only those that are not yet in `txs`
-/// are requested, so execution can overlap recovery (#2366). Without it, the whole block is
+/// are requested, so execution can overlap recovery. Without it, the whole block is
 /// decoded once (with pre-recovered senders when they are given).
 fn fill_txs(
     txs: &mut Vec<Tx>,
@@ -2517,7 +2529,7 @@ fn deposit_requests(spec: &ChainSpec, receipts: &[Receipt]) -> Result<Vec<u8>, E
 
 /// geth `ProcessWithdrawalQueue` / `ProcessConsolidationQueue` (EIP-7002 / EIP-7251):
 /// a system call with empty calldata drains each queue and returns its EIP-7685 requests
-/// data (withdrawals, consolidations) and updates the contract storage (#1350).
+/// data (withdrawals, consolidations) and updates the contract storage.
 fn apply_prague_queue_calls<V: StateRead, E: Env, I>(
     evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
     eip158: bool,
@@ -2628,7 +2640,7 @@ fn system_queue_call<V: StateRead, E: Env, I>(
     Ok(output)
 }
 
-/// EIP-4895: credit each withdrawal amount (in gwei) to its address (#1350).
+/// EIP-4895: credit each withdrawal amount (in gwei) to its address.
 fn apply_withdrawals<V: StateRead, E: Env>(
     body: &Body,
     db: &mut Overlay<'_, V, E>,
@@ -2663,7 +2675,7 @@ pub enum RewardKind {
 
 /// geth `ethash.AccumulateRewards` (`consensus/ethash/consensus.go`) as a list: the block reward
 /// (5, 3 or 2 ETH plus 1/32 per counted uncle) to the coinbase first, then one `(8-d)/8` reward per
-/// uncle. Empty after the merge and on XDPoS chains (#1350, #2661).
+/// uncle. Empty after the merge and on XDPoS chains.
 pub fn ethereum_block_rewards(
     spec: &ChainSpec,
     header: &Header,
@@ -2730,7 +2742,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
     header: &Header,
     db: &mut Overlay<'_, V, E>,
     eip158: bool,
-) -> Result<(), ExecError> {
+) -> Result<Option<reward::Record>, ExecError> {
     let number = header.number;
     let period = reward_v1::checkpoint_period(spec);
     let v2 = spec.xdpos.v2.as_ref();
@@ -2744,7 +2756,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
         }
     };
     if !due || number <= period || v2.is_some_and(|v| number == v.switch_block.saturating_add(1)) {
-        return Ok(());
+        return Ok(None);
     }
     let root = parent.state_root;
     let missing = |n| chain::Error::Missing {
@@ -2753,6 +2765,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
         hash: B256::ZERO,
     };
     let paid: reward::RewardMap;
+    let record: reward::Record;
     let mut burned = U256::ZERO;
     let mut epoch_number = 0;
     if !is_v2_block {
@@ -2763,7 +2776,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
             .ok_or(missing(at.checkpoint))?;
         let window = RewardWindow::new(at.start, at.end, blocks, masternodes, vec![], vec![])?;
         let holders = Holders::read(root, parent_view, window.masternodes().iter().copied());
-        paid = reward_v1::rewards(spec, number, &window, &holders, root)?;
+        (paid, record) = reward_v1::rewards_record(spec, number, &window, &holders, root)?;
     } else {
         let at = reward_v2::locate(spec, env, number, header.parent_hash)?;
         let blocks = SignTxCounter::new(env).collect((header.parent_hash, number - 1), at.start)?;
@@ -2777,7 +2790,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
                     RewardWindow::new(at.start, at.end, blocks, masternodes, vec![], vec![])?;
                 let holders =
                     Holders::read(root, parent_view, window.masternodes().iter().copied());
-                paid = reward_v2::rewards(spec, number, &window, &holders, root)?;
+                (paid, record) = reward_v2::rewards_record(spec, number, &window, &holders, root)?;
             }
             Rule::Tiered { .. } => {
                 let round = header
@@ -2804,7 +2817,8 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
                     observers,
                 )?;
                 let holders = Holders::read(root, parent_view, nodes);
-                paid = tiered::rewards(spec, number, cfg, &window, &holders, root)?;
+                (paid, record) =
+                    tiered::rewards_record(spec, number, cfg, &window, &holders, root)?;
                 for n in at.end + 1..number {
                     burned += env.burn(n).ok_or(ExecError::NoBurn(n))?;
                 }
@@ -2821,7 +2835,7 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
     if matches!(reward::rule(spec, number), Rule::Tiered { .. }) && is_v2_block {
         record_minted(db, epoch_number, number, sum, burned)?;
     }
-    Ok(())
+    Ok(Some(record))
 }
 
 /// The MintedRecord bookkeeping of the tiered reward (`engine_v2_hooks.go:173-212`): the first
@@ -3270,7 +3284,7 @@ mod prague_tests {
     /// GAS, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN: returns the gas it was given.
     const RETURN_GAS: &str = "5a5f5260205ff3";
 
-    /// #2702 (EELS `process_checked_system_transaction`): no code at a request system contract
+    /// EELS `process_checked_system_transaction`): no code at a request system contract
     /// refuses the block; with code the call runs.
     #[test]
     fn a_request_contract_with_no_code_refuses_the_block() {
@@ -3279,7 +3293,7 @@ mod prague_tests {
         assert!(queue_call(Some(RETURN_GAS), false).is_ok());
     }
 
-    /// #2700 (EELS `SYSTEM_TRANSACTION_GAS`): Prague and Osaka give a system call exactly 30M gas;
+    /// EELS `SYSTEM_TRANSACTION_GAS`): Prague and Osaka give a system call exactly 30M gas;
     /// only Amsterdam adds the EIP-8037 reservoir on top (not visible to GAS either).
     #[test]
     fn a_system_call_gets_30m_gas_before_amsterdam() {
@@ -3346,7 +3360,7 @@ mod prague_tests {
         );
     }
 
-    /// The request system contracts must hold code (#2702); STOP does.
+    /// The request system contracts must hold code; STOP does.
     fn install_request_contracts(m: &mut Mem) {
         let stop = Bytes::from_static(&[0]);
         m.codes.insert(keccak256(&stop), stop.clone());
@@ -3433,7 +3447,7 @@ mod prague_tests {
         }
     }
 
-    /// #2088: a block access list that the header commits to is the read-ahead of its block, once:
+    /// a block access list that the header commits to is the read-ahead of its block, once:
     /// the view is asked to warm exactly the keys of the list (not the guess of the transactions),
     /// the block gives the same list and hash, and a second run of the block is guessed again.
     /// A list that is not the header's, is not canonical RLP or has no commitment gives no hint.
@@ -3618,7 +3632,7 @@ mod prefetch_tests {
         assert!(keys.contains(&(Address::with_last_byte(200), None)));
     }
 
-    /// #2627: `warm_keys` reads exactly the keys of `pending_keys`, never the author.
+    /// `warm_keys` reads exactly the keys of `pending_keys`, never the author.
     #[test]
     fn pending_warming_touches_the_expected_keys() {
         use std::cell::RefCell;

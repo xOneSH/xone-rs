@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ci/qualify-artifact.sh (issue #62). The "binary" is a copy of the host's
+# Failing fixtures for ci/qualify-artifact.sh. The "binary" is a copy of the host's
 # `true`-like shell script or ELF; the real stamp comes from `xone version` in a release build.
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-verify-metrics.sh (#696): prove the whole metrics path after installing monitoring:
+# xone-verify-metrics.sh: prove the whole metrics path after installing monitoring:
 # node /metrics -> Prometheus target up -> xone series stored -> Grafana sees Prometheus.
 #
 #   ops/prometheus/xone-verify-metrics.sh [--node http://127.0.0.1:6060] \

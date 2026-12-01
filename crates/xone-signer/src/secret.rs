@@ -60,7 +60,7 @@ impl fmt::Debug for Password {
 mod tests {
     use super::*;
 
-    /// #2439: the redacting `Debug` impls print a fixed marker, never the bytes or nothing.
+    /// the redacting `Debug` impls print a fixed marker, never the bytes or nothing.
     #[test]
     fn debug_prints_a_marker_and_no_bytes() {
         let k = KeyBytes::from_slice(&[0xab; 32]).unwrap_or_else(KeyBytes::zeroed);

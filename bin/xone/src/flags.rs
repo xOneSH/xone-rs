@@ -66,7 +66,7 @@ pub const FLAGS: &[Flag] = &[
             P,
             "<datadir>/xone/static",
             "/cold/xone-segments",
-            "Directory of the frozen history segments (headers, bodies, receipts), e.g. on a slower disk. Recorded in the datadir; the tree must carry the datadir's identity, a wrong or missing path refuses to start (issue #225).",
+            "Directory of the frozen history segments (headers, bodies, receipts), e.g. on a slower disk. Recorded in the datadir; the tree must carry the datadir's identity, a wrong or missing path refuses to start.",
             "flags.go:109 ; geth",
         )
     },
@@ -75,8 +75,8 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset (snapshot buffers stay under the datadir)",
         "/staging/xone",
-        "Directory for bulk-download and snapshot-import staging (issue #520). It may sit on another filesystem; publication into the datadir or --out uses copy-verify-rename when a rename would cross devices. A run with the same path resumes an interrupted job. A failure leaves the committed datadir intact.",
-        "xone; issue #520",
+        "Directory for bulk-download and snapshot-import staging. It may sit on another filesystem; publication into the datadir or --out uses copy-verify-rename when a rename would cross devices. A run with the same path resumes an interrupted job. A failure leaves the committed datadir intact.",
+        "xone",
     ),
     f(
         "networkid",
@@ -132,7 +132,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "pins.txt",
         "Pins file for --syncmode snap (`<number> <0x hash>` per line): the pivot's epoch-switch header (or the pivot) must be in it. Required on XDC mainnet, where the start is refused without it. On other XDC networks an unset pin takes the switch header from the connected peers, with a warning.",
-        "not in geth-XDC at the pin; XB-17",
+        "not in geth-XDC at the pin",
     ),
     f(
         "snap.gap-rpc",
@@ -155,24 +155,24 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/data/era1",
-        "Under --chain (Ethereum): a directory of era1 (.era1) or EraE (.ere / .erae) files. The Engine API backfill reads the blocks of each epoch file from it instead of peers; each file is verified as by import-era / import-erae, and each block hash must match the walked header. A missing or failing file falls back to peers for that epoch (#2623). Not with --era.url.",
-        "reth --era.path; #2623",
+        "Under --chain (Ethereum): a directory of era1 (.era1) or EraE (.ere / .erae) files. The Engine API backfill reads the blocks of each epoch file from it instead of peers; each file is verified as by import-era / import-erae, and each block hash must match the walked header. A missing or failing file falls back to peers for that epoch. Not with --era.url.",
+        "reth --era.path",
     ),
     f(
         "era.url",
         P,
         "unset",
         "https://mainnet.era1.nimbus.team/",
-        "Under --chain (Ethereum): an era1 or EraE mirror (https, or http on a loopback host) whose index lists the files. The Engine API backfill downloads each epoch file it needs into <datadir>/xone/era-cache, checks it against the mirror's checksums.txt / checksums_sha256.txt (a file without a checksum is not used), verifies it, reads its blocks instead of asking peers, and deletes it. A missing or failing file falls back to peers for that epoch (#2623). Not with --era.path.",
-        "reth --era.url; #2623",
+        "Under --chain (Ethereum): an era1 or EraE mirror (https, or http on a loopback host) whose index lists the files. The Engine API backfill downloads each epoch file it needs into <datadir>/xone/era-cache, checks it against the mirror's checksums.txt / checksums_sha256.txt (a file without a checksum is not used), verifies it, reads its blocks instead of asking peers, and deletes it. A missing or failing file falls back to peers for that epoch. Not with --era.path.",
+        "reth --era.url",
     ),
     f(
         "beacon.light",
         P,
         "unset",
         "http://127.0.0.1:5052",
-        "Under --chain (Ethereum): follow the finalized block that the beacon sync committee signs, from a beacon API that serves the light-client endpoints, with no consensus client. Each update is checked against the sync committee of --beacon.checkpoint (#2087). Several URLs, comma-separated: the next one is used when one fails or serves a refused update (#2556).",
-        "geth blsync; #2087",
+        "Under --chain (Ethereum): follow the finalized block that the beacon sync committee signs, from a beacon API that serves the light-client endpoints, with no consensus client. Each update is checked against the sync committee of --beacon.checkpoint. Several URLs, comma-separated: the next one is used when one fails or serves a refused update.",
+        "geth blsync",
     ),
     f(
         "beacon.checkpoint",
@@ -180,7 +180,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "0x<finalized beacon block root>",
         "The trusted finalized beacon block root that --beacon.light starts from.",
-        "geth blsync; #2087",
+        "geth blsync",
     ),
     f(
         "beacon.light.head",
@@ -188,7 +188,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "With --beacon.light: also follow the head that the sync committee signs (light_client/optimistic_update), about 12 s behind instead of two epochs. The head is not final and can be replaced; finalized moves only on a finality update.",
-        "geth blsync; #2554",
+        "geth blsync",
     ),
     f(
         "beacon.api.header",
@@ -196,7 +196,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "X-Api-Key: <key>",
         "With --beacon.light: request headers sent to every beacon URL, comma-separated `Name: value` (an API key of a hosted beacon API). Redacted in dumpconfig, never logged.",
-        "geth blsync --beacon.api.header; #2556",
+        "geth blsync --beacon.api.header",
     ),
     f(
         "light",
@@ -204,7 +204,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Alias of --syncmode light: verified header and QC follow from --light.checkpoint, a bounded local JSON-RPC view, no block production, and not full validation (docs/ops/light.md).",
-        "xone; #1193",
+        "xone",
     ),
     f(
         "light.checkpoint",
@@ -212,7 +212,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "0x1111111111111111111111111111111111111111111111111111111111111111",
         "Pinned header hash for --syncmode light. Required in light mode. A cached light chain must still start at this hash.",
-        "xone; #1193",
+        "xone",
     ),
     f(
         "light.upstream",
@@ -220,7 +220,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "https://rpc.example",
         "Optional archive used only as a source of headers and proofs in light mode. https://, or http:// only on a loopback host. Every proof is verified against a checked header; the URL is never trusted.",
-        "xone; #1193",
+        "xone",
     ),
     f(
         "state.disk",
@@ -228,7 +228,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Read the head state and its Merkle tries from the MDBX tables (behind bounded caches, trie nodes by position) instead of holding them in memory; checkpoints and the snap install carry no state rows. A memory-state datadir starts with it; one written with it must be started with it. A node on disk state serves no snap/1; snapshot export streams hashed state from the tables and writes hashed keys when a preimage is missing Unset: on for --chain mainnet, sepolia and hoodi, off otherwise; --state.disk=false keeps the memory state (docs/ops/disk-state.md).",
-        "xone; issue #145",
+        "xone",
     ),
     f(
         "sync.overlap",
@@ -236,7 +236,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "A block of an import run executes, and its state root is computed, over the head plus the block whose commit is in flight, while that commit writes its rows; the block's history and RPC visibility follow the commit. Off: each block waits for its parent's commit.",
-        "xone; issue #2051",
+        "xone",
     ),
     f(
         "gcmode",
@@ -252,14 +252,14 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Start from the anchor of an imported snapshot (`xone snapshot import`), keep only the retention window, never sync from genesis or read an archive.",
-        "not in geth-XDC at the pin; issue #38",
+        "not in geth-XDC at the pin",
     ),
     f(
         "cache",
         N,
         "4096",
         "1024",
-        "Megabytes of memory for internal caches. Unset: 4096, or a quarter of the effective memory limit (256 to 4096): cgroup v2 or v1 (parent slices included), else host RAM (#780, #2683). A value above a third of the limit is lowered with a warning; see --cache.nocap. The RPC receipt cache takes 1/128 of it (32 MiB at 4096). With --state.disk, 5 % of it sizes the account and slot caches (the start-up log states the entry counts; 4096 gives about 200,000 accounts and 1,000,000 slots).",
+        "Megabytes of memory for internal caches. Unset: 4096, or a quarter of the effective memory limit (256 to 4096): cgroup v2 or v1 (parent slices included), else host RAM. A value above a third of the limit is lowered with a warning; see --cache.nocap. The RPC receipt cache takes 1/128 of it (32 MiB at 4096). With --state.disk, 5 % of it sizes the account and slot caches (the start-up log states the entry counts; 4096 gives about 200,000 accounts and 1,000,000 slots).",
         "flags.go:556",
     ),
     f(
@@ -267,40 +267,40 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "Keep an explicit --cache above a third of the effective memory limit instead of lowering it (#2683).",
-        "xone; issue #2683",
+        "Keep an explicit --cache above a third of the effective memory limit instead of lowering it.",
+        "xone",
     ),
     f(
         "witness.precompute",
         N,
         "0",
         "128",
-        "Make the execution witness of each new head right after it is imported, off the RPC threads, and keep the last <n> in memory: debug_executionWitness for those blocks answers from the cache instead of executing again. A reorg drops the witnesses of blocks that left the chain. 0 is off (#2614).",
-        "ethrex --precompute-witnesses; issue #2614",
+        "Make the execution witness of each new head right after it is imported, off the RPC threads, and keep the last <n> in memory: debug_executionWitness for those blocks answers from the cache instead of executing again. A reorg drops the witnesses of blocks that left the chain. 0 is off.",
+        "ethrex --precompute-witnesses",
     ),
     f(
         "witness.keep",
         N,
         "0",
         "1024",
-        "Keep the execution witness of each new head in the datadir (the Witnesses table of chain.mdbx, added to an older datadir on its first open), the last <n> blocks, so debug_executionWitness still answers from storage after a restart and for blocks the in-memory cache has dropped. It makes the witnesses as --witness.precompute does (a window of 1 in memory when that flag is 0) and adds the write of each witness to the head's work. A reorg drops the rows of blocks that left the chain. 0 is off (#2614).",
-        "issue #2614",
+        "Keep the execution witness of each new head in the datadir (the Witnesses table of chain.mdbx, added to an older datadir on its first open), the last <n> blocks, so debug_executionWitness still answers from storage after a restart and for blocks the in-memory cache has dropped. It makes the witnesses as --witness.precompute does (a window of 1 in memory when that flag is 0) and adds the write of each witness to the head's work. A reorg drops the rows of blocks that left the chain. 0 is off.",
+        "xone",
     ),
     f(
         "cache.prewarm-pool",
         B,
         "false",
         "true",
-        "Between payloads, read the accounts and slots that the best pending pool transactions name (senders, targets, 7702 delegates, access lists), then run each of them in the EVM on the head state as a call, so the slots their code reads are warm too when the next block arrives. Best tip first. Reads only, never writes state; one background thread, at most 256 transactions and 1 s per head; stops at a new head. Ethereum rules only (#2627).",
-        "xone; issue #2627",
+        "Between payloads, read the accounts and slots that the best pending pool transactions name (senders, targets, 7702 delegates, access lists), then run each of them in the EVM on the head state as a call, so the slots their code reads are warm too when the next block arrives. Best tip first. Reads only, never writes state; one background thread, at most 256 transactions and 1 s per head; stops at a new head. Ethereum rules only.",
+        "xone",
     ),
     f(
         "cpu-cores",
         N,
         "all available",
         "4",
-        "Cap every compute thread pool (sender recovery, parallel execution, state root, trie rebuild, signature checks) at this many cores when xone shares a host with a consensus client or other services (#2697). Unset: available_parallelism (cgroup CPU quota aware).",
-        "xone; GOMAXPROCS in geth; issue #2697",
+        "Cap every compute thread pool (sender recovery, parallel execution, state root, trie rebuild, signature checks) at this many cores when xone shares a host with a consensus client or other services. Unset: available_parallelism (cgroup CPU quota aware).",
+        "xone; GOMAXPROCS in geth",
     ),
     f(
         "db.max-size",
@@ -308,7 +308,7 @@ pub const FLAGS: &[Flag] = &[
         "1TB",
         "2TB",
         "Largest size the MDBX database may grow to (bytes, or KB/MB/GB/TB, powers of 1024; 16MB..8TB). Must cover an existing database; a full map stops writes with an error naming this flag.",
-        "not in geth-XDC at the pin; issue #311",
+        "not in geth-XDC at the pin",
     ),
     f(
         "db.growth-step",
@@ -316,7 +316,7 @@ pub const FLAGS: &[Flag] = &[
         "64MB",
         "256MB",
         "Bytes the MDBX database grows by when it fills (at least 1MB, at most --db.max-size).",
-        "not in geth-XDC at the pin; issue #311",
+        "not in geth-XDC at the pin",
     ),
     f(
         "db.page-size",
@@ -324,7 +324,7 @@ pub const FLAGS: &[Flag] = &[
         "0",
         "16KB",
         "MDBX page size of a new database (a power of two, 4KB..64KB; 0 = the MDBX default, 4KB). Fixed when the database is created: reopening with another size fails. Larger pages allow a larger --db.max-size and fewer page faults on big values, at more write amplification.",
-        "not in geth-XDC at the pin; issue #507",
+        "not in geth-XDC at the pin",
     ),
     f(
         "db.readahead",
@@ -332,7 +332,7 @@ pub const FLAGS: &[Flag] = &[
         "auto",
         "off",
         "MDBX kernel readahead policy. auto (default) and off disable kernel readahead, which is better for random tip and RPC reads; on enables it for bulk sequential scans. A targeted page hint prefetches a key range unless the policy is off.",
-        "not in geth-XDC at the pin; issue #479",
+        "not in geth-XDC at the pin",
     ),
     f(
         "db.segment-readers",
@@ -340,7 +340,7 @@ pub const FLAGS: &[Flag] = &[
         "16",
         "64",
         "Read handles of closed segment chunks kept open for history reads (0 opens a file for every read; at most 4096, each is an open file descriptor). A pruned or cut chunk drops its handle.",
-        "not in geth-XDC at the pin; issue #513",
+        "not in geth-XDC at the pin",
     ),
     f(
         "prune",
@@ -348,7 +348,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "minimal",
         "Disk profile, only with --chain or --override.genesis: archive (--gcmode archive, every state and the whole tx index), full (every body and receipt, 10064 blocks of state), or minimal (10064 blocks of state, bodies, receipts, logs and tx index). Fills only the --history.* and --gcmode values still at their defaults; an explicit flag wins.",
-        "reth --full/--minimal; issue #1510",
+        "reth --full/--minimal",
     ),
     Flag {
         aliases: &[],
@@ -368,7 +368,7 @@ pub const FLAGS: &[Flag] = &[
         "keep",
         "drop",
         "Ethereum networks only: drop keeps no bodies and no receipts below the merge block (headers stay) and the node advertises the new earliest block to peers. Use `xone import-era` to get the history back.",
-        "EIP-4444 partial history expiry; issue #1509",
+        "EIP-4444 partial history expiry",
     ),
     f(
         "history.chain",
@@ -376,7 +376,7 @@ pub const FLAGS: &[Flag] = &[
         "all",
         "postmerge",
         "geth's spelling of --history.pre-merge: all keeps every block, postmerge is --history.pre-merge drop. geth's postprague, postosaka and <number>:<hash> are refused: this store defines no such cut points (--history.bodies-from and --history.receipts-from keep from a block).",
-        "geth cmd/utils/flags.go history.chain; issue #2289",
+        "geth cmd/utils/flags.go history.chain",
     ),
     f(
         "state.scheme",
@@ -384,7 +384,7 @@ pub const FLAGS: &[Flag] = &[
         "hash",
         "hash",
         "geth's state scheme flag, for scripts that pass it: hash is how this store keeps state and is accepted; path is refused (geth's path layout is not available).",
-        "geth cmd/utils/flags.go state.scheme; issue #2289",
+        "geth cmd/utils/flags.go state.scheme",
     ),
     f(
         "history.bodies",
@@ -392,7 +392,7 @@ pub const FLAGS: &[Flag] = &[
         "0",
         "100000",
         "Recent blocks whose bodies are kept; 0 is the whole chain. Cannot drop below the consensus lookback in spec/retention.md.",
-        "not in geth-XDC at the pin; issue #177",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.receipts",
@@ -400,7 +400,7 @@ pub const FLAGS: &[Flag] = &[
         "0",
         "100000",
         "Recent blocks whose receipts are kept; 0 is the whole chain. Cannot drop below the consensus lookback in spec/retention.md.",
-        "not in geth-XDC at the pin; issue #177",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.logs",
@@ -408,31 +408,39 @@ pub const FLAGS: &[Flag] = &[
         "0",
         "100000",
         "Recent blocks whose logs eth_getLogs may serve; 0 is the whole chain. Disk follows --history.receipts. Cannot drop below the consensus lookback.",
-        "not in geth-XDC at the pin; issue #177",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.bodies-from",
         N,
         "",
         "0",
-        "Lowest block whose body should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. #196.",
-        "not in geth-XDC at the pin; issue #196",
+        "Lowest block whose body should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. the history backfill after snap sync issue.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "history.epoch-backfill",
+        B,
+        "false",
+        "true",
+        "After snap sync, fetch headers below the pivot from peers (verified by parent hash from the first stored header, not stored, no block executed) and write the epoch-switch rows, so XDPoS_getBlockInfoByEpochNum answers older epochs. XDC V2 networks only. Default off: it costs about 30 million headers (tens of GB) from peers on mainnet. Turn it on for a snap-synced node that must answer older epochs, as an archive node does; without it those epochs answer 4444.",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.receipts-from",
         N,
         "",
         "0",
-        "Lowest block whose receipts should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. #196.",
-        "not in geth-XDC at the pin; issue #196",
+        "Lowest block whose receipts should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. the history backfill after snap sync issue.",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.retain-logs",
         L,
         "",
         "0x0000000000000000000000000000000000000001",
-        "Comma-separated contract addresses whose receipts (and logs) are kept after --history.receipts pruning. Queries over the incomplete range that are not limited to these addresses are refused; they are never answered as empty. #515.",
-        "not in geth-XDC at the pin; issue #515",
+        "Comma-separated contract addresses whose receipts (and logs) are kept after --history.receipts pruning. Each may end in :full (default), :distance:N (latest N blocks) or :before:B (blocks from B on). A window is complete from the block the address was added or the window started; older blocks are refused, never answered empty. Queries over the incomplete range that are not limited to these addresses are refused; they are never answered as empty. the selected receipt retention issue.",
+        "not in geth-XDC at the pin",
     ),
     f(
         "snapshot.chunk-bytes",
@@ -440,7 +448,7 @@ pub const FLAGS: &[Flag] = &[
         "2GB",
         "0",
         "Rotate a frozen history segment file when appending would exceed this size (bytes, or KB/MB/GB/TB). 0 keeps rotation on the 100,000-block grid only. A single block larger than the ceiling still gets its own file. Early cuts are recorded in a versioned chunk index.",
-        "not in geth-XDC at the pin; issue #514",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.state",
@@ -448,7 +456,7 @@ pub const FLAGS: &[Flag] = &[
         "4096",
         "5000",
         "Recent blocks whose state is retained for RPC, unwind and snap serving. Default 4096. Minimum 3213 (the XDC snap/gap window). 0 keeps every block and requires --gcmode archive. When the flag is omitted, a datadir keeps the policy it persisted on a previous start.",
-        "not in geth-XDC at the pin; issue #521",
+        "not in geth-XDC at the pin",
     ),
     f(
         "history.tx-state",
@@ -456,7 +464,15 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Persist per-transaction state diffs so mid-block historical reads (debug_accountAt, debug_storageRangeAt) can use stored boundaries instead of a replay. Default off: no extra rows are written and storage cost is unchanged. A reorg drops the displaced rows.",
-        "xone ; issue #547",
+        "xone",
+    ),
+    f(
+        "store-reward",
+        B,
+        "false",
+        "true",
+        "Record the reward breakdown (signers, signed blocks and the amount of each holder) of each paying block, so eth_getRewardByHash answers it. Default off: no row is written and the answer stays {}. Applies to blocks imported after the flag is set; history pruning keeps the rows.",
+        "geth-XDC --store-reward (the records are in the datadir database, not in a reward folder)",
     ),
     f(
         "ots.index",
@@ -464,7 +480,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Optional address-appearance index (the transaction senders, targets and log emitters of each block), written when a block becomes canonical, so ots_searchTransactionsBefore and ots_searchTransactionsAfter read only the blocks that touch the address instead of walking the chain. Used only while it covers every block from genesis to the head, and on a datadir that already holds blocks a background backfill fills it down to block 1 first; until then the search walks as before. Default off: no side database is opened and no row is written. A reorg drops the displaced block. Internal calls are indexed only with --ots.index.frames.",
-        "erigon TracesFromIdx and TracesToIdx ; issue #2663",
+        "erigon TracesFromIdx and TracesToIdx",
     ),
     f(
         "ots.index.frames",
@@ -472,7 +488,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "With --ots.index, also trace each block and index the from and to of every call frame, internal calls included, so ots_searchTransactionsBefore and ots_searchTransactionsAfter return a transaction that reaches the address only through an internal call, and trace_filter with fromAddress or toAddress re-executes only the blocks that touch those addresses. Tracing needs the parent state of each block: on a pruned node the backfill stops at the oldest block whose parent state is held, the index never covers genesis, and the search keeps walking as before. Changing this flag rebuilds the index. Default off. Unused without --ots.index.",
-        "erigon TracesFromIdx and TracesToIdx ; issue #2663",
+        "erigon TracesFromIdx and TracesToIdx",
     ),
     f(
         "trace.store",
@@ -480,7 +496,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Optional persistent store of Parity trace_* results, written when a block becomes canonical so later traces can be served after state has been pruned. Default off: no side database is opened and RPC results are unchanged. Modelled on Nethermind TraceStore.",
-        "nethermind TraceStore ; issue #2378",
+        "nethermind TraceStore",
     ),
     f(
         "trace.store.blocks",
@@ -488,7 +504,7 @@ pub const FLAGS: &[Flag] = &[
         "10000",
         "0",
         "Canonical blocks of traces to keep when --trace.store is on. 0 keeps all. Older rows are dropped after each write. Unused when the store is off.",
-        "nethermind TraceStore.BlocksToKeep ; issue #2378",
+        "nethermind TraceStore.BlocksToKeep",
     ),
     f(
         "trace.store.types",
@@ -496,7 +512,7 @@ pub const FLAGS: &[Flag] = &[
         "trace,rewards",
         "trace",
         "Trace kinds written when --trace.store is on: a comma-separated list of `trace` (Parity flat call traces for trace_block, trace_transaction, trace_get and trace_filter) and `rewards` (reserved; this node does not emit reward traces today, so the token is accepted and ignored). Unused when the store is off.",
-        "nethermind TraceStore.TraceTypes ; issue #2378",
+        "nethermind TraceStore.TraceTypes",
     ),
     f(
         "history.serve",
@@ -504,7 +520,7 @@ pub const FLAGS: &[Flag] = &[
         "",
         "127.0.0.1:9099",
         "Listen address of a read-only HTTP seed for closed XSEG history chunks (/manifest and /chunk/<segment>/<first>.seg, Range supported). Off when empty. The active chunk and MDBX are never served.",
-        "xone ; issue #195",
+        "xone",
     ),
     f(
         "history.serve-pin",
@@ -512,15 +528,15 @@ pub const FLAGS: &[Flag] = &[
         "",
         "900=0x…",
         "Checkpoint `<number>=<0x hash>` bound into the seed manifest. The manifest is data; the importer's --pins file is the authority. Also read from <datadir>/history.pin when this flag is empty.",
-        "xone ; issue #195",
+        "xone",
     ),
     f(
         "snapshot.serve",
         S,
         "",
         "127.0.0.1:9780",
-        "Listen address of an authenticated snapshot server (#1199). Serves /manifest (signed) and /snapshot (Range/resume). Off when empty. Plaintext is allowed only on loopback; put TLS in front for a public bind.",
-        "xone ; issue #1199",
+        "Listen address of an authenticated snapshot server. Serves /manifest (signed) and /snapshot (Range/resume). Off when empty. Plaintext is allowed only on loopback; put TLS in front for a public bind.",
+        "xone",
     ),
     f(
         "snapshot.serve-file",
@@ -528,7 +544,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "snap.xsnap",
         "Finalized snapshot file served by --snapshot.serve.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-token-file",
@@ -536,7 +552,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "token",
         "File holding the bearer token and HMAC key of --snapshot.serve. Required when serving. Importers present it as Authorization: Bearer.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-max",
@@ -544,7 +560,7 @@ pub const FLAGS: &[Flag] = &[
         "2",
         "2",
         "Maximum concurrent /snapshot downloads on --snapshot.serve (default 2). Further requests get 429.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-chain-id",
@@ -552,7 +568,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "51",
         "Chain id written into the signed snapshot manifest. A client that expects another network refuses the offer.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-anchor",
@@ -560,7 +576,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "100=0x1111111111111111111111111111111111111111111111111111111111111111",
         "Anchor `<number>=<0x hash>` of the served snapshot, included in the signed manifest and used as a proof pin.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-state-root",
@@ -568,7 +584,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "0x1111111111111111111111111111111111111111111111111111111111111111",
         "State root of the served snapshot, included in the signed manifest.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.serve-pins",
@@ -576,39 +592,39 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "pins.txt",
         "Optional extra pins file bound into the signed snapshot manifest.",
-        "xone ; issue #1199",
+        "xone",
     ),
     f(
         "snapshot.fallback-providers",
         L,
         "unset",
         "https://snap.example/xone,https://snap2.example/xone",
-        "Allowlist of HTTPS checkpoint providers compared before a fallback snapshot import (#1201). A health response alone cannot select a checkpoint. Plaintext HTTP is only allowed on loopback.",
-        "xone ; issue #1201",
+        "Allowlist of HTTPS checkpoint providers compared before a fallback snapshot import. A health response alone cannot select a checkpoint. Plaintext HTTP is only allowed on loopback.",
+        "xone",
     ),
     f(
         "snapshot.checkpoint",
         S,
         "unset",
         "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted (#1201).",
-        "xone ; issue #1201",
+        "Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted.",
+        "xone",
     ),
     f(
         "snapshot.checkpoint-quorum",
         N,
         "0",
         "2",
-        "Minimum agreeing providers required when no pin is set (0, the default, means a majority of the allowlist) (#1201).",
-        "xone ; issue #1201",
+        "Minimum agreeing providers required when no pin is set (0, the default, means a majority of the allowlist).",
+        "xone",
     ),
     f(
         "snapshot.discover",
         B,
         "false",
         "false",
-        "Follow extra provider URLs advertised by the allowlist. Off by default (#1201).",
-        "xone ; issue #1201",
+        "Follow extra provider URLs advertised by the allowlist. Off by default.",
+        "xone",
     ),
     f(
         "history.preimages",
@@ -616,7 +632,7 @@ pub const FLAGS: &[Flag] = &[
         "all",
         "required",
         "Which keccak preimages the node stores. all keeps every preimage. required keeps only 20-byte address preimages, which XDC wide balances need, and skips slot preimages. Existing rows stay until a later compaction.",
-        "not in geth-XDC at the pin; issue #331",
+        "not in geth-XDC at the pin",
     ),
     f(
         "port",
@@ -656,7 +672,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Send public discv4 type-1 pings instead of XDC type 5. Incoming type 1 is always accepted. Hive testers treat type 5 as ENRREQUEST.",
-        "not in geth-XDC at the pin; issue #1362",
+        "not in geth-XDC at the pin",
     ),
     f(
         "discovery.v5",
@@ -664,7 +680,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Listen for discv5 on the same UDP port as discv4. Default is off, so XDC networks stay on discv4 only.",
-        "not in geth-XDC at the pin; issue #1409",
+        "not in geth-XDC at the pin",
     ),
     f(
         "discovery.v4",
@@ -672,7 +688,7 @@ pub const FLAGS: &[Flag] = &[
         "true",
         "false",
         "Run discv4. false turns it off and keeps discv5 only, as geth --discovery.v4=false: discv5 then starts by itself. For discv5-only networks such as the ethPandaOps devnets.",
-        "geth cmd/utils/flags.go DiscoveryV4Flag; issue #2975",
+        "geth cmd/utils/flags.go DiscoveryV4Flag",
     ),
     f(
         "snap.offer2",
@@ -680,7 +696,7 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Advertise snap/2 (EIP-8189) in the RLPx hello. Default is snap/1 only, so two xOne nodes keep GetTrieNodes healing. Ethereum and Hive testers need snap/2.",
-        "not in geth-XDC at the pin; issue #1361",
+        "not in geth-XDC at the pin",
     ),
     f(
         "snap.v2",
@@ -688,7 +704,7 @@ pub const FLAGS: &[Flag] = &[
         "auto",
         "off",
         "Use snap/2 access lists (EIP-8189) instead of GetTrieNodes healing when the snap pivot moves over a finished download. `auto`: when Amsterdam is active at the pivot. `on` forces it, `off` keeps snap/1 healing. Needs peers that speak snap/2 (`--snap.offer2` on the serving side); otherwise it heals as before.",
-        "not in geth-XDC at the pin; issue #2081",
+        "not in geth-XDC at the pin",
     ),
     f(
         "p2p.addr",
@@ -696,7 +712,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "::",
         "IP the p2p TCP listener and the discovery UDP socket bind to, IPv4 or IPv6. `::` listens on IPv6 and, where the OS allows (Linux default), IPv4 too. Unset: 0.0.0.0 (127.0.0.1 for a loopback-only node). The advertised enode uses this address when it is not a wildcard and no --nat extip is given.",
-        "not in geth-XDC at the pin (ListenAddr); issue #308",
+        "not in geth-XDC at the pin (ListenAddr)",
     ),
     f(
         "p2p.maxupload",
@@ -736,7 +752,7 @@ pub const FLAGS: &[Flag] = &[
         "5",
         "2",
         "Ordinary inbound peers one public network prefix (IPv4 /24, IPv6 /48) may hold; a further inbound peer from it is refused with TooManyPeers. Trusted and static peers, outbound peers and LAN addresses are not counted. 0: no cap.",
-        "xone; issue #1585",
+        "xone",
     ),
     f(
         "p2p.outbound-per-group",
@@ -787,6 +803,14 @@ pub const FLAGS: &[Flag] = &[
         "besu --permissions-nodes-config-file ; xone",
     ),
     f(
+        "builder.disallow",
+        P,
+        "unset",
+        "/d/disallow.json",
+        "Builder-submission disallow list: a JSON array of 0x addresses, read once at start (a malformed file is refused). flashbots_validateBuilderSubmissionV3 to V5 then refuse a block whose fee recipient, transaction sender or transaction recipient is listed, with `block accesses blacklisted address: <address>`.",
+        "reth --builder.disallow",
+    ),
+    f(
         "permissions.accounts",
         P,
         "",
@@ -816,7 +840,7 @@ pub const FLAGS: &[Flag] = &[
         "ethdisco tree under --chain, else unset",
         "enrtree://AM5FCVJI...@nodes.example.org",
         "Comma-separated EIP-1459 enrtree URLs, or none to turn DNS discovery off. Under --chain mainnet|sepolia|hoodi the default is the geth all.<network>.ethdisco.net tree; XDC networks stay opt-in. Signed DNS discovery; verified records are dialled through the existing netrestrict, trust, capacity and handshake rules. Does not change discv4 packet types (XDC uses type 5 for ping).",
-        "issue #842",
+        "xone",
     ),
     f(
         "eth.requiredblocks",
@@ -848,22 +872,22 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "true",
         "Serve EIP-1767 GraphQL at /graphql on the HTTP listener (CORS and vhosts follow --http). Implies HTTP if it is off.",
-        "flags.go:897 ; geth,xone ; issue #172",
+        "flags.go:897 ; geth,xone",
     ),
     f(
         "exec.parallel",
         B,
         "false",
         "true",
-        "Opt in to deterministic parallel transaction execution with serial fallback (#260). Serial execution stays the default and the correctness oracle. Special transactions, TRC21 fees and traces stay on the serial path. An Amsterdam block runs in parallel only with the verified block access list from newPayload (#2088), each transaction on the state the list gives before it and checked against the list; otherwise it runs serially.",
-        "xone ; issue #260",
+        "Opt in to deterministic parallel transaction execution with serial fallback. Serial execution stays the default and the correctness oracle. Special transactions, TRC21 fees and traces stay on the serial path. An Amsterdam block runs in parallel only with the verified block access list from newPayload, each transaction on the state the list gives before it and checked against the list; otherwise it runs serially.",
+        "xone",
     ),
     f(
         "vmtrace",
         Some("<name>"),
         "unset",
         "supply",
-        "Built-in live tracer run on every block this node executes. supply writes one JSON line per block: minted, destroyed, net delta, coinbase delta, base fee total and accounts changed, from raw balance deltas (XDPoS rewards show in the epoch-switch block). Records go through a bounded queue and are dropped and counted when the writer falls behind; import never waits. firehose (#2665) prints FIRE INIT 3.0 and one FIRE BLOCK line per canonical block (base64 sf.ethereum.type.v2.Block: calls, logs, and the state changes of each transaction on its root call) to stdout for a StreamingFast Firehose reader; it executes each block again on a background thread. An unknown name stops start.",
+        "Built-in live tracer run on every block this node executes. supply writes one JSON line per block: minted, destroyed, net delta, coinbase delta, base fee total and accounts changed, from raw balance deltas (XDPoS rewards show in the epoch-switch block). Records go through a bounded queue and are dropped and counted when the writer falls behind; import never waits. firehose prints FIRE INIT 3.0 and one FIRE BLOCK line per canonical block (base64 sf.ethereum.type.v2.Block: calls, logs, and the state changes of each transaction on its root call) to stdout for a StreamingFast Firehose reader; it executes each block again on a background thread. An unknown name stops start.",
         "geth --vmtrace",
     ),
     f(
@@ -896,7 +920,7 @@ pub const FLAGS: &[Flag] = &[
         "<datadir>/xone/snapshots",
         "/snap",
         "Directory for --snapshot.interval snapshots.",
-        "xone ; issue #2298",
+        "xone",
     ),
     f(
         "snapshot.keep",
@@ -904,7 +928,7 @@ pub const FLAGS: &[Flag] = &[
         "2",
         "3",
         "Scheduled snapshots to keep; after each new one the oldest files of this chain beyond the count are deleted (other files in the directory are never touched). At least 1.",
-        "xone ; issue #2298",
+        "xone",
     ),
     f(
         "snapshot.background-verify",
@@ -919,8 +943,24 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "Compact chain.mdbx automatically at the next start after prune or finalization, only when the minimum interval has passed (#1202). The live database is never replaced while it is open. The foreground command is xone db compact.",
-        "xone ; issue #1202",
+        "Compact chain.mdbx automatically at the next start after prune or finalization, only when the minimum interval has passed. The live database is never replaced while it is open. The foreground command is xone db compact.",
+        "xone",
+    ),
+    f(
+        "prune.trigger.free-space",
+        S,
+        "0",
+        "50G",
+        "Run one bounded prune when free space on the datadir volume falls below this size (a plain number is GiB; 0 is off). The prune keeps every block the history and state windows keep, the floors of the scheduled prune; it never runs on an --gcmode archive node.",
+        "xone",
+    ),
+    f(
+        "prune.trigger.cooldown",
+        S,
+        "1h",
+        "1h",
+        "Minimum interval between two prunes started by --prune.trigger.free-space (seconds or a duration such as 1h).",
+        "xone",
     ),
     f(
         "db.autocompact.interval",
@@ -928,15 +968,15 @@ pub const FLAGS: &[Flag] = &[
         "24h",
         "24h",
         "Minimum interval between automatic compactions (seconds or a duration such as 24h).",
-        "xone ; issue #1202",
+        "xone",
     ),
     f(
         "rpc.state-service",
         S,
         "",
         "127.0.0.1:8555",
-        "Listen address (host:port) or Unix socket path of the authenticated read-only pinned state service for a separate RPC worker (#540). Empty disables it. The node remains the only chain writer.",
-        "xone ; issue #540",
+        "Listen address (host:port) or Unix socket path of the authenticated read-only pinned state service for a separate RPC worker. Empty disables it. The node remains the only chain writer.",
+        "xone",
     ),
     f(
         "rpc.state-token",
@@ -944,7 +984,7 @@ pub const FLAGS: &[Flag] = &[
         "",
         "<token>",
         "Shared token required by every client of --rpc.state-service. When the service is enabled and this flag is empty, a token is written to <datadir>/rpc-state.token with mode 0600.",
-        "xone ; issue #540",
+        "xone",
     ),
     f(
         "http.addr",
@@ -991,8 +1031,8 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/d/rpc.crt",
-        "PEM certificate for native TLS on the HTTP-RPC listener (issue #542). Requires --http.tls.key. An invalid certificate or key refuses start; secret material is not logged.",
-        "xone; issue #542",
+        "PEM certificate for native TLS on the HTTP-RPC listener. Requires --http.tls.key. An invalid certificate or key refuses start; secret material is not logged.",
+        "xone",
     ),
     f(
         "http.tls.key",
@@ -1000,7 +1040,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/rpc.key",
         "PEM private key for --http.tls.cert.",
-        "xone; issue #542",
+        "xone",
     ),
     f(
         "http.tls.clientca",
@@ -1008,7 +1048,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/clients.pem",
         "PEM CA file: HTTP-RPC clients must present a certificate issued by this CA.",
-        "xone; issue #542",
+        "xone",
     ),
     f(
         "ws",
@@ -1031,7 +1071,7 @@ pub const FLAGS: &[Flag] = &[
         N,
         "8546",
         "8547",
-        "WebSocket-RPC listen port. When this address and port equal --http.addr and --http.port, HTTP and WebSocket share one listener with separate namespace, origin, authentication and connection budgets (issue #500).",
+        "WebSocket-RPC listen port. When this address and port equal --http.addr and --http.port, HTTP and WebSocket share one listener with separate namespace, origin, authentication and connection budgets.",
         "flags.go:898 ; geth",
     ),
     f(
@@ -1055,8 +1095,8 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/d/rpc.crt",
-        "PEM certificate for native TLS on the WebSocket-RPC listener (issue #542). Requires --ws.tls.key. An invalid certificate or key refuses start; secret material is not logged.",
-        "xone; issue #542",
+        "PEM certificate for native TLS on the WebSocket-RPC listener. Requires --ws.tls.key. An invalid certificate or key refuses start; secret material is not logged.",
+        "xone",
     ),
     f(
         "ws.tls.key",
@@ -1064,7 +1104,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/rpc.key",
         "PEM private key for --ws.tls.cert.",
-        "xone; issue #542",
+        "xone",
     ),
     f(
         "ws.tls.clientca",
@@ -1072,7 +1112,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/clients.pem",
         "PEM CA file: WebSocket-RPC clients must present a certificate issued by this CA.",
-        "xone; issue #542",
+        "xone",
     ),
     f(
         "http.rpcprefix",
@@ -1096,14 +1136,14 @@ pub const FLAGS: &[Flag] = &[
         "false",
         "",
         "Negotiate RFC 7692 permessage-deflate compression on WebSocket-RPC frames above 1 KiB.",
-        "cmd/utils/flags.go ; erigon (#2317)",
+        "cmd/utils/flags.go ; erigon",
     ),
     f(
         "rpc.jwtsecret",
         P,
         "unset",
         "/d/rpc-jwt.hex",
-        "JWT secret file (32 bytes hex): HTTP and WebSocket RPC then require an HS256 bearer token. IPC is not affected.",
+        "JWT secret file (32 bytes hex): HTTP and WebSocket RPC then require an HS256 bearer token. IPC is not affected. On Unix the file must be mode 0600 or 0400; a group- or world-readable or writable file is refused (run chmod 600 on it).",
         "reth --rpc.jwtsecret; geth node/jwt_handler.go",
     ),
     f(
@@ -1167,8 +1207,24 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/d/jwt.hex",
-        "Path of the JWT secret file for authenticated RPC.",
+        "Path of the JWT secret file for authenticated RPC. On Unix the file must be mode 0600 or 0400; a group- or world-readable or writable file is refused (run chmod 600 on it). When the node creates a missing authrpc secret, it writes mode 0600.",
         "flags.go:779",
+    ),
+    f(
+        "authrpc.ipc",
+        B,
+        "false",
+        "true",
+        "Also serve the Engine API (engine_*, eth_*) on a Unix socket. No JWT: access is the socket file mode 0600, as reth --auth-ipc, so the consensus client must run as the node's user (or root); do not widen the socket mode. Ethereum networks only (--chain). Off by default.",
+        "reth --auth-ipc",
+    ),
+    f(
+        "authrpc.ipcpath",
+        P,
+        "<datadir>/engine.ipc",
+        "/run/xone/engine.ipc",
+        "Engine API IPC socket path. Refused when equal to the regular IPC path. Its directory must be writable only by the node's user: in a shared writable directory another user could replace the socket (the node warns at start).",
+        "reth --auth-ipc.path",
     ),
     f(
         "ipcdisable",
@@ -1191,7 +1247,7 @@ pub const FLAGS: &[Flag] = &[
         L,
         "eth,net,web3,txpool,admin,debug,XDPoS,perm,miner",
         "eth,debug,trace,ots",
-        "APIs offered over IPC; replaces the default list (#2578). An unknown namespace is a startup error.",
+        "APIs offered over IPC; replaces the default list. An unknown namespace is a startup error.",
         "nethermind JsonRpc.IpcEnabledModules; xone",
     ),
     f(
@@ -1209,6 +1265,14 @@ pub const FLAGS: &[Flag] = &[
         "true",
         "Enable block production (deprecated spelling kept for XDC tooling).",
         "flags_legacy.go:125",
+    ),
+    f(
+        "mine.shadow",
+        B,
+        "false",
+        "true",
+        "Shadow signing, on any network including XDC mainnet: build and sign each turn's block and vote with the configured key, but never import, broadcast or write them to the real safety record (a separate record lives in <datadir>/xone/safety-shadow). Counts of on-time builds, header validity and transaction overlap with the canonical block are exported as xone_mine_shadow_total{event}. Needs --keystore and --password or --signer.remote. Refused together with --mine.",
+        "xone",
     ),
     f(
         "miner.etherbase",
@@ -1231,7 +1295,7 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/d/pw",
-        "File with the account password; the password is never a flag.",
+        "File with the account password (mode 0600); the password is never a flag. Read only with --mine; without it the node warns that the file is unused.",
         "flags.go:672",
     ),
     f(
@@ -1239,7 +1303,7 @@ pub const FLAGS: &[Flag] = &[
         P,
         "unset",
         "/d/ks.json",
-        "Keystore file of the validator key. Block production (--mine) needs it with --password, and is refused on chain id 50 in this build.",
+        "Keystore file of the validator key. Block production (--mine) needs it with --password, and is refused on chain id 50 in this build (--mine.shadow is allowed). Without --mine the key is not loaded and the node warns.",
         "flags.go:124 ; xone",
     ),
     f(
@@ -1247,8 +1311,8 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "http://127.0.0.1:9000/v1/sign",
-        "URL of a remote signer (#1165, #1166). --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non-loopback URLs must be https:// unless --signer.allow-http is set. A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.",
-        "xone; issue #1165",
+        "URL of a remote signer. --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non-loopback URLs must be https:// unless --signer.allow-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.",
+        "xone",
     ),
     f(
         "signer.address",
@@ -1256,7 +1320,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "0x0000000000000000000000000000000000000001",
         "Validator address the remote signer must hold. Required with --signer.remote. The signature is recovered and must match this address.",
-        "xone; issue #1165",
+        "xone",
     ),
     f(
         "signer.timeout",
@@ -1264,7 +1328,7 @@ pub const FLAGS: &[Flag] = &[
         "2000",
         "2000",
         "Remote-signer request deadline in milliseconds (default 2000).",
-        "xone; issue #1165",
+        "xone",
     ),
     f(
         "signer.retries",
@@ -1272,23 +1336,23 @@ pub const FLAGS: &[Flag] = &[
         "2",
         "2",
         "Extra remote-signer attempts after the first, used only for a connect failure or HTTP 429/503 (default 2).",
-        "xone; issue #1165",
+        "xone",
     ),
     f(
         "signer.tls-ca",
         P,
         "unset",
         "/d/ca.pem",
-        "PEM file of extra CA certificates trusted for an https:// remote signer (#1166). webpki roots are always loaded; this adds a private CA.",
-        "xone; issue #1166",
+        "PEM file of CA certificates trusted for an https:// remote signer. When this flag is set, only this file is trusted (the public webpki roots are not loaded). When it is unset, the public roots are used.",
+        "xone",
     ),
     f(
         "signer.tls-cert",
         P,
         "unset",
         "/d/client.pem",
-        "PEM file of the client certificate presented to the remote signer (mutual TLS, #1166). Requires --signer.tls-key.",
-        "xone; issue #1166",
+        "PEM file of the client certificate presented to the remote signer (mutual TLS). Requires --signer.tls-key.",
+        "xone",
     ),
     f(
         "signer.tls-key",
@@ -1296,7 +1360,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/client.key",
         "PEM file of the client key for --signer.tls-cert. Use an unencrypted key with file mode 0600. Encrypted PKCS#8 is refused in this build.",
-        "xone; issue #1166",
+        "xone",
     ),
     f(
         "signer.tls-key-password",
@@ -1304,15 +1368,15 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/key.pass",
         "File whose first line is the password for --signer.tls-key. The password is never a flag, a config value, or a log line.",
-        "xone; issue #1166",
+        "xone",
     ),
     f(
         "signer.allow-http",
         B,
         "false",
         "true",
-        "Development-only: allow a plaintext http:// remote signer on a non-loopback host. Signing requests then travel unencrypted. Loopback http:// is already allowed.",
-        "xone; issue #1166",
+        "Development-only: allow a plaintext http:// remote signer on a non-loopback host. Signing requests then travel unencrypted. Loopback http:// is already allowed and does not need this flag. Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).",
+        "xone",
     ),
     f(
         "miner.quietwindow",
@@ -1328,7 +1392,7 @@ pub const FLAGS: &[Flag] = &[
         "off",
         "0",
         "ADR-010 planned key handover: the first signing wait in seconds, below the quiet window and down to 0. Prints a warning. A signature of our key seen from another peer still closes the fence for the full quiet window. Stop the old signer first.",
-        "xone; issue #2853",
+        "xone",
     ),
     f(
         "miner.gaslimit",
@@ -1343,7 +1407,7 @@ pub const FLAGS: &[Flag] = &[
         N,
         "unset",
         "50000000",
-        "Gas-floor target of the producer (#1186). On a chain with the DynamicGasLimitBlock row: from the row the block gas limit steps toward this value by at most parent/1024 - 1 a block; below the row the ceiling is still the limit. Must not exceed --miner.gaslimit (default 60000000). On a chain without the row (mainnet) the flag is not read. The range 5000 to 420000000 is an xone check.",
+        "Gas-floor target of the producer. On a chain with the DynamicGasLimitBlock row: from the row the block gas limit steps toward this value by at most parent/1024 - 1 a block; below the row the ceiling is still the limit. Must not exceed --miner.gaslimit (default 60000000). On a chain without the row (mainnet) the flag is not read. The range 5000 to 420000000 is an xone check.",
         "xone",
     ),
     f(
@@ -1351,7 +1415,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "xone/v<version>/<os> under --chain, else empty",
         "my-validator",
-        "extraData of the Engine API payloads this node builds for a consensus client (Ethereum rules, #1494), at most 32 bytes. geth --miner.extradata. Pass an empty value for empty extraData (#2643).",
+        "extraData of the Engine API payloads this node builds for a consensus client (Ethereum rules), at most 32 bytes. geth --miner.extradata. Pass an empty value for empty extraData.",
         "xone",
     ),
     f(
@@ -1391,7 +1455,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "/var/log/xone/xone.log",
-        "Write logs to this file instead of stdout. The file is rotated by size, kept with 0600 permissions, and may be gzipped when --log.file.compress is set (#1206).",
+        "Write logs to this file instead of stdout. The file is rotated by size, kept with 0600 permissions, and may be gzipped when --log.file.compress is set.",
         "xone",
     ),
     f(
@@ -1417,6 +1481,22 @@ pub const FLAGS: &[Flag] = &[
         "true",
         "Gzip retired log files as <path>.N.gz.",
         "xone",
+    ),
+    f(
+        "log.journald",
+        B,
+        "false",
+        "true",
+        "Also write log records to the systemd journal, with their level and fields. Without a journal socket the node warns once and keeps its other sinks.",
+        "reth --log.journald ; xone",
+    ),
+    f(
+        "log.journald.filter",
+        S,
+        "warn",
+        "info,xone_rpc=debug",
+        "Records sent to the journal: a level, then target=level entries. Only with --log.journald.",
+        "reth --log.journald.filter ; xone",
     ),
     f(
         "log.stdout.verbosity",
@@ -1460,7 +1540,7 @@ pub const FLAGS: &[Flag] = &[
         "",
         "http://127.0.0.1:4318",
         "OTLP/HTTP collector for traces (http:// or https://, no credentials in the URL). Off when empty. Closed spans are queued; a full queue increments xone_otlp_spans_dropped_total and never blocks the node.",
-        "not in geth-XDC; xone-defined (#179)",
+        "not in geth-XDC; xone-defined",
     ),
     f(
         "logs.otlp",
@@ -1484,7 +1564,7 @@ pub const FLAGS: &[Flag] = &[
         "1024",
         "2048",
         "Bounded OTLP export queue. A full queue drops the span and increments xone_otlp_spans_dropped_total.",
-        "not in geth-XDC; xone-defined (#179)",
+        "not in geth-XDC; xone-defined",
     ),
     f(
         "override.genesis",
@@ -1508,7 +1588,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/candidate.json",
         "Run each new block a second time under this candidate fork table or genesis (the datadir's chain id) and count what it would change, as xone_shadow_findings_total{kind}. Nothing is written; the replay stops if the shipped rules do not reproduce a block. See docs/ops/shadow-replay.md.",
-        "not in geth-XDC; xone-defined (#2586)",
+        "not in geth-XDC; xone-defined",
     ),
     f(
         "shadow-replay.expect",
@@ -1516,7 +1596,7 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/expect.toml",
         "Expectation rules ([[rule]] TOML) naming the differences the candidate is meant to make; a matching finding counts in xone_shadow_expected_total instead. Requires --shadow-replay.",
-        "not in geth-XDC; xone-defined (#2586)",
+        "not in geth-XDC; xone-defined",
     ),
     f(
         "chainspec.update",
@@ -1571,8 +1651,8 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "hoodi",
-        "Built-in Ethereum network: mainnet, sepolia or hoodi. Distinct from --network (XDC). A consensus client drives the node over the Engine API. Mutually exclusive with XDC profile flags.",
-        "issue #1464; geth --mainnet/--sepolia/--hoodi",
+        "Built-in Ethereum network: mainnet, sepolia or hoodi; or ephemery, which also needs --override.genesis <file> with the released Ephemery genesis.json of the current iteration (refused when expired or from another iteration) and --bootnodes from the release; wipe the datadir at each reset. Distinct from --network (XDC). A consensus client drives the node over the Engine API. Mutually exclusive with XDC profile flags.",
+        "the Ethereum follow issue; geth --mainnet/--sepolia/--hoodi",
     ),
     f(
         "config",
@@ -1612,7 +1692,15 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "geth,besu",
         "Also serve the metric names other clients' dashboards read, from the same values: geth (chain_head_block, chain_head_header, chain_head_receipt, p2p_peers, txpool_pending, txpool_queued) and besu (ethereum_blockchain_height, ethereum_peer_count). Off by default.",
-        "xone; issue #2289",
+        "xone",
+    ),
+    f(
+        "metrics.categories",
+        S,
+        "all",
+        "p2p,rpc",
+        "Serve only these metric categories: chain, sync, p2p, txpool, rpc, db, system. An unknown name is refused at start. Default all.",
+        "xone",
     ),
     f(
         "metrics.readyz.maxheadage",
@@ -1620,7 +1708,7 @@ pub const FLAGS: &[Flag] = &[
         "180",
         "300",
         "Seconds after which /readyz reports stale_head. Default 180, above one XDPoS v2 timeoutPeriod (60 s) plus minePeriod, so one timeout round does not mark every node not ready.",
-        "not in geth-XDC at the pin; issue #1064",
+        "not in geth-XDC at the pin",
     ),
     f(
         "dev",
@@ -1635,7 +1723,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "https://erpc.apothem.network",
-        "JSON-RPC URL of a node whose state is forked into this isolated --dev chain at --dev.fork-block (#735). The pin is written to <datadir>/dev/fork.json and reused on restart so latest does not move. Only read methods are sent to the source; transactions stay on the local node. Refused without --dev. Credentials in the URL are refused.",
+        "JSON-RPC URL of a node whose state is forked into this isolated --dev chain at --dev.fork-block. The pin is written to <datadir>/dev/fork.json and reused on restart so latest does not move. Only read methods are sent to the source; transactions stay on the local node. Refused without --dev. Credentials in the URL are refused.",
         "xone",
     ),
     f(
@@ -1651,7 +1739,7 @@ pub const FLAGS: &[Flag] = &[
         Some("<hash>"),
         "unset",
         "0xabababababababababababababababababababababababababababababababab",
-        "Fork at a transaction (#2602): pin the parent of its block, then at start run the block's earlier transactions on the pinned state with the source chain's XDC (or Ethereum) rules and the block's own environment. Each receipt (status, gas, logs) is compared with the source; the first difference stops the start. RPC reads and eth_call then see the state just before the transaction. Block-end rewards and withdrawals are not applied. Conflicts with --dev.fork-block; stored in dev/fork.json.",
+        "Fork at a transaction: pin the parent of its block, then at start run the block's earlier transactions on the pinned state with the source chain's XDC (or Ethereum) rules and the block's own environment. Each receipt (status, gas, logs) is compared with the source; the first difference stops the start. RPC reads and eth_call then see the state just before the transaction. Block-end rewards and withdrawals are not applied. Conflicts with --dev.fork-block; stored in dev/fork.json.",
         "anvil --fork-transaction-hash",
     ),
     f(
@@ -1667,7 +1755,7 @@ pub const FLAGS: &[Flag] = &[
         Some("off|<dir>"),
         "$XDG_CACHE_HOME/xone",
         "off",
-        "Proven-read cache of --dev.fork (#2601): <dir>/fork/<chain id>/<block hash>.json keeps the account, slot and code values already proven at the pin, so a restart or another dev datadir on the same pin sends no proof request for them. Bounded to 256 MiB; a file for another pin is ignored. Unset uses $XDG_CACHE_HOME/xone (else ~/.cache/xone); off keeps reads in memory only.",
+        "Proven-read cache of --dev.fork: <dir>/fork/<chain id>/<block hash>.json keeps the account, slot and code values already proven at the pin, so a restart or another dev datadir on the same pin sends no proof request for them. Bounded to 256 MiB; a file for another pin is ignored. Unset uses $XDG_CACHE_HOME/xone (else ~/.cache/xone); off keeps reads in memory only.",
         "xone",
     ),
     f(
@@ -1684,7 +1772,7 @@ pub const FLAGS: &[Flag] = &[
         "1",
         "10",
         "Funded accounts of the --dev chain: the first n accounts of --dev.mnemonic at m/44'/60'/0'/0/i (1 to 1000). Refused without --dev.",
-        "xone (#544); Hardhat/Anvil accounts",
+        "xone; Hardhat/Anvil accounts",
     ),
     f(
         "dev.mnemonic",
@@ -1692,7 +1780,7 @@ pub const FLAGS: &[Flag] = &[
         "the public test-junk mnemonic",
         "\"test test ... junk\"",
         "BIP-39 mnemonic of the --dev funded accounts. The same mnemonic and count give the same addresses and genesis. Keys of a custom mnemonic are not printed; dumpconfig redacts it. Refused without --dev.",
-        "xone (#544)",
+        "xone",
     ),
     f(
         "dev.seed",
@@ -1700,7 +1788,7 @@ pub const FLAGS: &[Flag] = &[
         "unset (random validator key)",
         "\"my-fixture\"",
         "Seed of the --dev validator key: the same seed gives the same validator address and genesis on every run (a test key: anyone with the seed has it). With --datadir on a dev datadir made with the same seed, period, accounts, balance and alloc, the chain resumes where it stopped (a copy of a stopped datadir is a saved fixture); a datadir made with other settings is refused before anything is written. Refused without --dev.",
-        "xone (#743)",
+        "xone",
     ),
     f(
         "dev.alloc",
@@ -1708,7 +1796,7 @@ pub const FLAGS: &[Flag] = &[
         "unset (no fixture)",
         "fixture.json",
         "Fixture allocation for the --dev genesis: a JSON object of address -> {balance, nonce, code, storage}, as a geth genesis alloc. At most 4 MiB, 1000 accounts, 49152 code bytes and 10000 storage slots per account. Protocol contracts, validators and funded accounts cannot be replaced. The same fixture gives the same genesis hash; its keccak digest is printed and written to the connection file. Refused without --dev.",
-        "xone (#732); Anvil --init",
+        "xone; Anvil --init",
     ),
     f(
         "dev.connection-file",
@@ -1716,7 +1804,7 @@ pub const FLAGS: &[Flag] = &[
         "unset (no file)",
         "/tmp/xone-dev.json",
         "Once the --dev node serves, write a JSON file (mode 0600) with the chain id, genesis hash, the bound RPC endpoints (real ports, :0 resolved) and the funded test accounts, keys only for the public test mnemonic. Removed when the node stops. Refused without --dev.",
-        "xone (#703); Anvil --config-out",
+        "xone; Anvil --config-out",
     ),
     f(
         "dev.order",
@@ -1724,7 +1812,7 @@ pub const FLAGS: &[Flag] = &[
         "fees",
         "fifo",
         "Order of transactions in --dev blocks: fees (by tip, as on every network) or fifo (arrival order; each sender's nonce order kept, nothing invalid is mined). Refused without --dev.",
-        "xone (#749); Anvil --order",
+        "xone; Anvil --order",
     ),
     f(
         "dev.hardfork",
@@ -1732,7 +1820,7 @@ pub const FLAGS: &[Flag] = &[
         "mainnet",
         "prague",
         "EVM rules of the --dev chain, active from the first block (Prague and Osaka: block 1); later forks are off. mainnet (default): the rules at the XDC mainnet head (cancun); apothem: those of Apothem (prague); or an EVM name. The XDPoS values do not change. A resume needs the same value. Refused without --dev.",
-        "xone (#2599); Anvil --hardfork",
+        "xone; Anvil --hardfork",
     ),
     f(
         "dev.balance",
@@ -1740,15 +1828,15 @@ pub const FLAGS: &[Flag] = &[
         "1000000000000000000000000000 (1e9 XDC)",
         "0x3635c9adc5dea00000",
         "Wei per --dev funded account, decimal or 0x hex. Refused without --dev.",
-        "xone (#544)",
+        "xone",
     ),
     f(
         "dev.explorer",
         B,
         "false",
         "true",
-        "Serve a loopback block explorer UI alongside a --dev node (issue #750). A local transfer is shown with its receipt and logs. Restarting the explorer does not reset the chain. Unsupported Otterscan indexing methods are listed at /capabilities. Refused without --dev.",
-        "xone (#750)",
+        "Serve a loopback block explorer UI alongside a --dev node. A local transfer is shown with its receipt and logs. Restarting the explorer does not reset the chain. Unsupported Otterscan indexing methods are listed at /capabilities. Refused without --dev.",
+        "xone",
     ),
     f(
         "dev.explorer.addr",
@@ -1756,7 +1844,7 @@ pub const FLAGS: &[Flag] = &[
         "127.0.0.1",
         "127.0.0.1",
         "Explorer listen address. Loopback by default. Refused without --dev.",
-        "xone (#750)",
+        "xone",
     ),
     f(
         "dev.explorer.port",
@@ -1764,7 +1852,7 @@ pub const FLAGS: &[Flag] = &[
         "3000",
         "3000",
         "Explorer listen port. Refused without --dev.",
-        "xone (#750)",
+        "xone",
     ),
     f(
         "metrics.push.url",
@@ -1867,7 +1955,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "",
         "127.0.0.1:9092",
-        "Comma-separated Kafka host:port list for the chain-data exporter (issue #232). Off when empty. Credentials and URL userinfo are refused. Import never waits on the broker.",
+        "Comma-separated Kafka host:port list for the chain-data exporter. Off when empty. Credentials and URL userinfo are refused. Import never waits on the broker.",
         "xone",
     ),
     f(
@@ -1899,7 +1987,7 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "Profiling listener (issue #174): GET /debug/pprof/profile?seconds=N (1 to 300, default 30) samples every thread at 100 Hz and answers profile.proto for `go tool pprof`; one profile at a time. GET /debug/pprof/heap?seconds=N answers the in-use heap as profile.proto (jemalloc, #2592); the first request turns allocation sampling on and waits N s. Loopback by default; do not expose it. Requires a build with `--features profiling`; the default release binary refuses --pprof.",
+        "Profiling listener: GET /debug/pprof/profile?seconds=N (1 to 300, default 30) samples every thread at 100 Hz and answers profile.proto for `go tool pprof`; one profile at a time. GET /debug/pprof/heap?seconds=N answers the in-use heap as profile.proto (jemalloc); the first request turns allocation sampling on and waits N s. Loopback by default; do not expose it. Requires a build with `--features profiling`; the default release binary refuses --pprof.",
         "internal/debug/flags.go:106",
     ),
     f(
@@ -1923,7 +2011,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "http://127.0.0.1:4040",
-        "Continuous profiling (#2592): push a CPU profile of every --pprof.push.interval, and the heap profile once heap sampling is on, to this Pyroscope-compatible server (POST <url>/ingest, format pprof, name xone{network,role,version}). The Authorization header value comes only from the XONE_PPROF_PUSH_AUTH environment variable. Requires a build with `--features profiling`.",
+        "Continuous profiling: push a CPU profile of every --pprof.push.interval, and the heap profile once heap sampling is on, to this Pyroscope-compatible server (POST <url>/ingest, format pprof, name xone{network,role,version}). The Authorization header value comes only from the XONE_PPROF_PUSH_AUTH environment variable. Requires a build with `--features profiling`.",
         "xone",
     ),
     f(
@@ -1939,8 +2027,8 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "Read-only MCP diagnosis interface on loopback (issue #539): tools can inspect head, blocks, balances (full wide precision), receipts, peers and sync, and cannot submit transactions or access signing keys. Off by default.",
-        "xone (#539)",
+        "Read-only MCP diagnosis interface on loopback: tools can inspect head, blocks, balances (full wide precision), receipts, peers and sync, and cannot submit transactions or access signing keys. Off by default.",
+        "xone",
     ),
     f(
         "mcp.addr",
@@ -1948,7 +2036,7 @@ pub const FLAGS: &[Flag] = &[
         "127.0.0.1",
         "127.0.0.1",
         "MCP listen address. Loopback by default; do not expose it.",
-        "xone (#539)",
+        "xone",
     ),
     f(
         "mcp.port",
@@ -1956,7 +2044,47 @@ pub const FLAGS: &[Flag] = &[
         "8755",
         "8755",
         "MCP listen port.",
-        "xone (#539)",
+        "xone",
+    ),
+    f(
+        "ui",
+        B,
+        "false",
+        "true",
+        "Experimental. Serve a read-only node web page (head, peers, tx pool, gas, sync) on a separate listener. It forwards only an allowlist of read-only JSON-RPC methods to the node's own HTTP RPC, so --http must be on. It also shows a tail of the last 2000 log lines, kept in memory (none are kept without --ui); known secret shapes are masked on a best-effort basis, so do not rely on it to hide every secret. It answers only requests whose Host header is a loopback name or address (see --ui.vhosts). Off by default.",
+        "xone",
+    ),
+    f(
+        "ui.addr",
+        S,
+        "127.0.0.1",
+        "127.0.0.1",
+        "Node web page listen address. A non-loopback address is refused unless --ui.allow-remote is set.",
+        "xone",
+    ),
+    f(
+        "ui.port",
+        N,
+        "8756",
+        "8756",
+        "Node web page listen port.",
+        "xone",
+    ),
+    f(
+        "ui.allow-remote",
+        B,
+        "false",
+        "true",
+        "Allow --ui.addr to be a non-loopback address. The page has no login: any host that reaches it can read node status, the peer list (peer addresses and node ids) and the log tail. With it the page also answers a Host header that is an IP address or a name in --ui.vhosts.",
+        "xone",
+    ),
+    f(
+        "ui.vhosts",
+        L,
+        "",
+        "node.example.org",
+        "Host names the node web page answers to besides loopback; needs --ui.allow-remote. A request with any other Host header, or a /rpc or /ui/api request with an Origin header from another host, gets a 403.",
+        "xone",
     ),
     f(
         "rpc.gascap",
@@ -1980,7 +2108,7 @@ pub const FLAGS: &[Flag] = &[
         "5000",
         "0",
         "Maximum block range of eth_getLogs and trace_filter (0 = no limit). Config: [limits] rpc_range_limit.",
-        "not in geth-XDC at the pin; issue #1063",
+        "not in geth-XDC at the pin",
     ),
     f(
         "rpc.logs.maxresults",
@@ -1988,7 +2116,7 @@ pub const FLAGS: &[Flag] = &[
         "10000",
         "0",
         "Maximum number of logs eth_getLogs may return (0 = no limit). Config: [limits] rpc_logs_max_results.",
-        "not in geth-XDC at the pin; issue #1063",
+        "not in geth-XDC at the pin",
     ),
     f(
         "gpo.blocks",
@@ -2054,6 +2182,17 @@ pub const FLAGS: &[Flag] = &[
         "Accept legacy transactions signed without a chain ID (no EIP-155 replay protection) via eth_sendRawTransaction. Config: [limits] rpc_allow_unprotected_txs.",
         "xone",
     ),
+    Flag {
+        aliases: &["enable-xdc-prefix"],
+        ..f(
+            "rpc.xdc-prefix",
+            B,
+            "false",
+            "true",
+            "Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config: [limits] rpc_xdc_prefix.",
+            "flags.go:874 ; geth-XDC",
+        )
+    },
     f(
         "rpc.slow",
         Some("<duration>"),
@@ -2175,6 +2314,30 @@ pub const FLAGS: &[Flag] = &[
         "flags.go TxPoolNoLocalsFlag",
     ),
     f(
+        "txpool.censor.detect",
+        B,
+        "false",
+        "true",
+        "Report a pool transaction of a watched address that blocks with room for it leave out: a warning in the log and xone_txpool_censorship_suspected_total. Read-only; the pool and blocks are not changed. Config: [txpool] censor_detect.",
+        "nethermind CensorshipDetector",
+    ),
+    f(
+        "txpool.censor.addresses",
+        Some("<addr,...>"),
+        "",
+        "0x71562b71999873DB5b286dF957af199Ec94617F7",
+        "The watched addresses, comma-separated: a pool transaction from or to one of them is tracked. Needs --txpool.censor.detect. Config: [txpool] censor_addresses.",
+        "nethermind CensorshipDetector",
+    ),
+    f(
+        "txpool.censor.blocks",
+        N,
+        "5",
+        "3",
+        "Blocks with room for the transaction that may leave a watched transaction out before it is reported. A full block is not counted. At least 1. Config: [txpool] censor_blocks.",
+        "nethermind CensorshipDetector",
+    ),
+    f(
         "txpool.journal",
         Some("<file>"),
         "txpool-locals.bin",
@@ -2187,7 +2350,7 @@ pub const FLAGS: &[Flag] = &[
         Some("<size>"),
         "1G",
         "256M",
-        "Ethereum-rules networks: sidecar bytes the pool may hold for blob transactions (kept on disk in <datadir>/xone/blobpool and added back after a restart, #1500). A new blob transaction that would go over it is refused, unless it replaces one of the same sender and nonce. Bytes, or a size with a 1024-based K, M, G or T suffix. 0: no cap.",
+        "Ethereum-rules networks: sidecar bytes the pool may hold for blob transactions (kept on disk in <datadir>/xone/blobpool and added back after a restart). A new blob transaction that would go over it is refused, unless it replaces one of the same sender and nonce. Bytes, or a size with a 1024-based K, M, G or T suffix. 0: no cap.",
         "geth --blobpool.datacap",
     ),
     f(
@@ -2269,8 +2432,8 @@ fn env_with(prefix: &str, name: &str) -> String {
     )
 }
 
-/// `XONE_` variables that are not flags but are read by the launcher, the build or CI scripts
-/// (#684): never reported as unknown.
+/// `XONE_` variables that are not flags but are read by the launcher, the build or CI scripts:
+/// never reported as unknown.
 pub const NON_FLAG_ENV: &[&str] = &[
     "XONE_CONFIG",
     "XONE_BIN",
@@ -2287,8 +2450,17 @@ pub const NON_FLAG_ENV: &[&str] = &[
     "XONE_DISK_STATE",
     "XONE_HOLDER",
     "XONE_VALIDATOR",
-    // the Authorization value of `--pprof.push.url` (#2592)
+    // the Authorization value of `--pprof.push.url`
     "XONE_PPROF_PUSH_AUTH",
+    // ci/release.sh and ci/publish.sh: minisign signing, dry runs, the published image
+    "XONE_SIGN",
+    "XONE_MINISIGN_SECRET",
+    "XONE_MINISIGN_PUBKEY",
+    "XONE_MINISIGN_BACKUP_PUBKEY",
+    "XONE_DRY_RUN",
+    "XONE_UNSIGNED",
+    "XONE_DOCKER_IMAGE",
+    "XONE_DOCKER_PLATFORMS",
 ];
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2307,7 +2479,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// One diagnostic per `XONE_` variable name that is neither a flag's variable nor in
-/// [`NON_FLAG_ENV`] (#684), with the closest known name when one is near. Only names are
+/// [`NON_FLAG_ENV`], with the closest known name when one is near. Only names are
 /// reported, never values.
 pub fn unknown_env(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let known: Vec<String> = FLAGS
@@ -2585,7 +2757,7 @@ manifest of addresses and digests. No password, no safety record, nothing decryp
         ))
 }
 
-/// `xone p2p` (issue #178): node keys, enode URLs and a discovery-only bootnode.
+/// `xone p2p`: node keys, enode URLs and a discovery-only bootnode.
 fn p2p() -> Command {
     let key = || {
         Arg::new("nodekey")
@@ -2594,7 +2766,7 @@ fn p2p() -> Command {
             .value_name("file")
     };
     Command::new("p2p")
-        .about("devp2p tools: node keys, enode URLs and a discovery-only bootnode (issue #178).")
+        .about("devp2p tools: node keys, enode URLs and a discovery-only bootnode.")
         .subcommand_required(true)
         .subcommand(
             Command::new("key")
@@ -2633,7 +2805,7 @@ fn p2p() -> Command {
         )
         .subcommand(
             Command::new("header")
-                .about("Dial one peer, complete the eth Status of the chain, ask it for one block header (GetBlockHeaders) and print the decoded header as JSON with its hash and the response time (#2690). Exit 1 when the peer does not answer or does not have the block.")
+                .about("Dial one peer, complete the eth Status of the chain, ask it for one block header (GetBlockHeaders) and print the decoded header as JSON with its hash and the response time. Exit 1 when the peer does not answer or does not have the block.")
                 .arg(Arg::new("enode").long("enode").value_name("enode").required(true).help("the peer to ask"))
                 .arg(Arg::new("block").value_name("number|hash").required(true).help("block number, or 0x block hash"))
                 .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Ethereum network of the peer"))
@@ -2643,7 +2815,7 @@ fn p2p() -> Command {
         )
         .subcommand(
             Command::new("body")
-                .about("Dial one peer, fetch the header of the block (by number or hash), then its body (GetBlockBodies), and print the transactions, uncles and withdrawals as JSON (#2690). Exit 1 when the peer does not answer or does not have the body.")
+                .about("Dial one peer, fetch the header of the block (by number or hash), then its body (GetBlockBodies), and print the transactions, uncles and withdrawals as JSON. Exit 1 when the peer does not answer or does not have the body.")
                 .arg(Arg::new("enode").long("enode").value_name("enode").required(true).help("the peer to ask"))
                 .arg(Arg::new("block").value_name("number|hash").required(true).help("block number, or 0x block hash"))
                 .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Ethereum network of the peer"))
@@ -2653,7 +2825,7 @@ fn p2p() -> Command {
         )
         .subcommand(
             Command::new("check")
-                .about("Probe the given peers once each and say why each is or is not usable: bad enode, unresolved name, port refused or unreachable, handshake failed, incompatible protocol, or ok (#660). Only the listed peers are dialled; nothing is written. Exit 0 when at least one peer is ok.")
+                .about("Probe the given peers once each and say why each is or is not usable: bad enode, unresolved name, port refused or unreachable, handshake failed, incompatible protocol, or ok. Only the listed peers are dialled; nothing is written. Exit 0 when at least one peer is ok.")
                 .arg(
                     Arg::new("enode")
                         .value_name("enode")
@@ -2695,7 +2867,7 @@ fn p2p() -> Command {
         )
 }
 
-/// `xone network init` (issue #223): the files of a private XDPoS network on one host.
+/// `xone network init`: the files of a private XDPoS network on one host.
 fn network() -> Command {
     let n = |name: &'static str, default: &'static str| {
         Arg::new(name)
@@ -2704,7 +2876,7 @@ fn network() -> Command {
             .default_value(default)
     };
     Command::new("network")
-        .about("Private XDPoS network tools (issue #223).")
+        .about("Private XDPoS network tools.")
         .subcommand_required(true)
         .subcommand(
             Command::new("init")
@@ -2717,7 +2889,7 @@ fn network() -> Command {
         )
         .subcommand(
             Command::new("shadowfork")
-                .about("Write a private network like init whose genesis holds the head state of a stopped source datadir (#2587): every account, its code and storage, except the protocol contracts, which come from the devnet genesis so the 0x88 candidate list names the local masternodes. New chain id; static peers only, no bootnodes. Refuses a running source (datadir lock) and chain ids 50 and 51. Every account and slot needs its stored preimage. To fork at an earlier block, unwind a copy of the source first (xone db unwind).")
+                .about("Write a private network like init whose genesis holds the head state of a stopped source datadir: every account, its code and storage, except the protocol contracts, which come from the devnet genesis so the 0x88 candidate list names the local masternodes. New chain id; static peers only, no bootnodes. Refuses a running source (datadir lock) and chain ids 50 and 51. Every account and slot needs its stored preimage. To fork at an earlier block, unwind a copy of the source first (xone db unwind).")
                 .arg(Arg::new("source").long("source").required(true).value_name("datadir"))
                 .arg(Arg::new("out").long("out").required(true).value_name("dir"))
                 .arg(n("masternodes", "4"))
@@ -2727,7 +2899,7 @@ fn network() -> Command {
         )
         .subcommand(
             Command::new("up")
-                .about("Start every node of a generated private network as one workspace (#665). A failed process is reported in an aggregate result; the others stay running.")
+                .about("Start every node of a generated private network as one workspace. A failed process is reported in an aggregate result; the others stay running.")
                 .arg(Arg::new("out").long("out").required(true).value_name("dir"))
                 .arg(Arg::new("bin").long("bin").value_name("path").help("xone binary to launch (default: this executable)."))
                 .arg(Arg::new("timeout").long("timeout").value_name("seconds").default_value("5").help("How long to wait for an early crash after spawn.")),
@@ -2759,7 +2931,7 @@ fn snapshot() -> Command {
             .value_name("dir")
     };
     let secs = |n: &'static str| Arg::new(n).long(n).value_name("seconds");
-    // #686: a private chain (`xone network init`) is selected by its genesis and fork table
+    // a private chain (`xone network init`) is selected by its genesis and fork table
     let genesis = || {
         Arg::new("genesis")
             .long("genesis")
@@ -2775,11 +2947,11 @@ fn snapshot() -> Command {
             .help("Fork table of a private chain (as --chainspec)")
     };
     Command::new("snapshot")
-        .about("Export, export-genesis, import, verify, publish, serve, or compare checkpoint providers for an anchored snapshot (issues #38, #712, #1199, #1201 and #1203).")
+        .about("Export, export-genesis, import, verify, publish, serve, manifest, fetch, or compare checkpoint providers for an anchored snapshot.")
         .subcommand_required(true)
         .subcommand(
             Command::new("export-genesis")
-                .about("Write the state at --at as a reusable XDC genesis JSON for a new private chain (#1203). Requires a new --chain-id and --validators. The source state root is recomputed and checked before writing. The fork table is written next to the genesis file, or to --forks-out.")
+                .about("Write the state at --at as a reusable XDC genesis JSON for a new private chain. Requires a new --chain-id and --validators. The source state root is recomputed and checked before writing. The fork table is written next to the genesis file, or to --forks-out.")
                 .arg(dir())
                 .arg(Arg::new("out").long("out").required(true).value_name("file"))
                 .arg(Arg::new("at").long("at").value_name("block").help("Block number to export (default: the current head)."))
@@ -2805,20 +2977,20 @@ fn snapshot() -> Command {
         )
         .subcommand(
             Command::new("import")
-                .about("Verify a snapshot against the pins and install it into an empty datadir; an interrupted run resumes. --seed fetches closed XSEG history chunks from one or more HTTP seeds first (#195).")
+                .about("Verify a snapshot against the pins and install it into an empty datadir; an interrupted run resumes. --seed fetches closed XSEG history chunks from one or more HTTP seeds first.")
                 .arg(dir())
                 .arg(Arg::new("in").long("in").required_unless_present_any(["seed", "fallback-providers"]).value_name("file|url").help("Local snapshot file, or an https:// URL (http:// is only allowed on loopback). Required unless --seed or --fallback-providers is set."))
                 .arg(download_max_arg("snapshot archive", "2TiB", false))
-                .arg(Arg::new("fallback-providers").long("fallback-providers").action(clap::ArgAction::Append).value_name("url").help("Allowlisted HTTPS checkpoint providers (#1201). Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback."))
+                .arg(Arg::new("fallback-providers").long("fallback-providers").action(clap::ArgAction::Append).value_name("url").help("Allowlisted HTTPS checkpoint providers. Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback."))
                 .arg(Arg::new("checkpoint").long("checkpoint").value_name("0xhash").help("Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted."))
                 .arg(Arg::new("quorum").long("quorum").value_name("n").help("Minimum agreeing providers when no pin is set (default: majority of the allowlist)."))
                 .arg(Arg::new("discover").long("discover").action(clap::ArgAction::SetTrue).help("Follow extra provider URLs advertised by the allowlist (off by default)."))
                 .arg(Arg::new("token-file").long("token-file").value_name("file").help("Bearer token and HMAC key used to verify a provider's signed manifest."))
                 .arg(Arg::new("seed").long("seed").action(clap::ArgAction::Append).value_name("url").help("HTTP seed base URL (repeatable). Needs --pins with one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per chunk: a chunk with no line, another range, size or digest refuses the manifest, and a chunk already in the datadir is never replaced. Chunks are assigned round-robin and verified against the pinned keccak256; a seed that sends one bad chunk is dropped. Plaintext HTTP is only allowed on loopback."))
                 .arg(Arg::new("checksum").long("checksum").value_name("sha256:hex").help("Required for a URL: SHA-256 of the completed file (sha256:<64 hex>). An interrupted download resumes into the same dest; a wrong checksum is refused."))
-                .arg(Arg::new("pins").long("pins").value_name("file").help("Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk (#3122)."))
+                .arg(Arg::new("pins").long("pins").value_name("file").help("Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk."))
                 .arg(Arg::new("staging").long("staging").value_name("dir").help("Directory for the buffer of the chunks already checked (default: <datadir>/xone/snapshot.part). It may sit on another filesystem; a run with the same --staging resumes from it."))
-                .arg(Arg::new("datadir.staging").long("datadir.staging").value_name("dir").help("Same as --staging (issue #520)."))
+                .arg(Arg::new("datadir.staging").long("datadir.staging").value_name("dir").help("Same as --staging."))
                 .arg(secs("max-age-cap"))
                 .arg(net())
                 .arg(genesis())
@@ -2826,7 +2998,7 @@ fn snapshot() -> Command {
         )
         .subcommand(
             Command::new("publish")
-                .about("Stream an authenticated snapshot of the datadir to object storage, verify the uploaded bytes, then write catalog metadata and a latest pointer (#712). Importers must still pass the immutable archive URL and --checksum plus --pins; do not trust latest alone.")
+                .about("Stream an authenticated snapshot of the datadir to object storage, verify the uploaded bytes, then write catalog metadata and a latest pointer. Importers must still pass the immutable archive URL and --checksum plus --pins; do not trust latest alone.")
                 .arg(dir())
                 .arg(Arg::new("endpoint").long("endpoint").required(true).value_name("url").help("S3-compatible endpoint (https:// preferred). Plaintext HTTP is allowed only on a loopback host, unless --allow-insecure-http is set."))
                 .arg(Arg::new("bucket").long("bucket").required(true).value_name("name"))
@@ -2843,7 +3015,7 @@ fn snapshot() -> Command {
         )
         .subcommand(
             Command::new("serve")
-                .about("Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit (#1199). Plaintext is allowed only on loopback.")
+                .about("Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit. Plaintext is allowed only on loopback.")
                 .arg(Arg::new("in").long("in").required(true).value_name("file").help("Finalized .xsnap file to serve."))
                 .arg(Arg::new("listen").long("listen").required(true).value_name("addr").help("Listen address, for example 127.0.0.1:9780."))
                 .arg(Arg::new("token-file").long("token-file").required(true).value_name("file").help("Bearer token and HMAC key (one line)."))
@@ -2855,7 +3027,7 @@ fn snapshot() -> Command {
         )
         .subcommand(
             Command::new("checkpoint")
-                .about("Query an allowlist of HTTPS checkpoint providers, compare their signed anchors, and print the pinned or quorum-matching checkpoint (#1201). Dynamic discovery is off by default. A health response alone cannot select a checkpoint.")
+                .about("Query an allowlist of HTTPS checkpoint providers, compare their signed anchors, and print the pinned or quorum-matching checkpoint. Dynamic discovery is off by default. A health response alone cannot select a checkpoint.")
                 .arg(Arg::new("fallback-providers").long("fallback-providers").action(clap::ArgAction::Append).required(true).value_name("url").help("Allowlisted HTTPS provider base URL (repeatable). Plaintext HTTP is only allowed on loopback."))
                 .arg(Arg::new("checkpoint").long("checkpoint").value_name("0xhash").help("Pinned checkpoint hash."))
                 .arg(Arg::new("quorum").long("quorum").value_name("n").help("Minimum agreeing providers when no pin is set (default: majority of the allowlist)."))
@@ -2870,6 +3042,25 @@ fn snapshot() -> Command {
                 .arg(Arg::new("pins").long("pins").required(true).value_name("file"))
                 .arg(Arg::new("staging").long("staging").value_name("dir").help("Directory for the temporary copy of the chunks read (default: the system temporary directory)."))
                 .arg(secs("max-age-cap"))
+                .arg(net().required(true)),
+        )
+        .subcommand(
+            Command::new("manifest")
+                .about("Write a BitTorrent metainfo (.torrent: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.")
+                .arg(Arg::new("in").long("in").required(true).value_name("file").help("Snapshot file. Its name may hold only ASCII letters, digits, '.', '_' and '-'."))
+                .arg(Arg::new("out").long("out").required(true).value_name("file").help("The .torrent file to write."))
+                .arg(Arg::new("url").long("url").required(true).action(ArgAction::Append).value_name("url").help("Web seed URL of the whole file; a URL ending in / gets the file name appended. Repeat for more seeds."))
+                .arg(Arg::new("piece-len").long("piece-len").value_name("bytes").help("Piece length (default 4194304, at most 67108864).")),
+        )
+        .subcommand(
+            Command::new("fetch")
+                .about("Download a snapshot from the web seeds of a .torrent with HTTP Range requests. Each piece is checked against its SHA-1 before it is written and a bad piece is refused; a rerun resumes. The assembled file is then verified like `snapshot verify`. Nothing is installed.")
+                .arg(Arg::new("torrent").long("torrent").required(true).value_name("file|url").help("Metainfo file, or an https:// URL (http:// only on loopback)."))
+                .arg(Arg::new("out").long("out").required(true).value_name("file").help("Where the verified snapshot is written."))
+                .arg(Arg::new("pins").long("pins").required(true).value_name("file"))
+                .arg(Arg::new("staging").long("staging").value_name("dir").help("Directory for the temporary copy of the chunks read (default: the system temporary directory)."))
+                .arg(secs("max-age-cap"))
+                .arg(download_max_arg("snapshot", "2 TiB", true))
                 .arg(net().required(true)),
         )
 }
@@ -2887,12 +3078,12 @@ pub fn command() -> Command {
         .subcommand(Command::new("version").about("Print the version stamp and exit."))
         .subcommand(
             Command::new("setup")
-                .about("Guided first-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables --mine, so mainnet Gate D stays in force. --plain and NO_COLOR emit no cursor controls (#616).")
+                .about("Guided first-follower setup: collect network, datadir and endpoints, render a config and the next commands, and write them only after confirmation. Cancellation leaves the previous configuration unchanged. A follower plan never enables --mine, so mainnet Gate D stays in force. --plain and NO_COLOR emit no cursor controls.")
                 .arg(
                     Arg::new("network")
                         .long("network")
                         .value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::Network::NAMES))
-                        .help("Built-in network (default: apothem). Mainnet is not qualified and needs --accept-unqualified (#1164)."),
+                        .help("Built-in network (default: apothem). Mainnet is not qualified and needs --accept-unqualified."),
                 )
                 .arg(
                     Arg::new("role")
@@ -2914,13 +3105,13 @@ pub fn command() -> Command {
                 .arg(Arg::new("yes").long("yes").action(clap::ArgAction::SetTrue).help("Apply the rendered config without a confirmation prompt."))
                 .arg(Arg::new("dry-run").long("dry-run").action(clap::ArgAction::SetTrue).help("Render the config and next commands; write nothing."))
                 .arg(Arg::new("plain").long("plain").action(clap::ArgAction::SetTrue).help("Plain terminal output with no cursor controls (also implied by NO_COLOR)."))
-                .arg(Arg::new("events").long("events").value_name("path").help("Write versioned JSON-lines progress events to this file (`-` is stderr). Human output stays separate. Secrets never appear in events (#706)."))
-                .arg(Arg::new("lang").long("lang").value_name("en|hi|mr").help("Language for human setup guidance (issue #733). Missing translations fall back to English. Command names, error text, JSON keys and --events output stay the same in every locale. The choice is kept in the operator workspace."))
-                .arg(Arg::new("accept-unqualified").long("accept-unqualified").action(clap::ArgAction::SetTrue).help("Plan a follower on a network the support matrix marks not-qualified (mainnet today). Without this flag, xone setup refuses mainnet (#1164).")),
+                .arg(Arg::new("events").long("events").value_name("path").help("Write versioned JSON-lines progress events to this file (`-` is stderr). Human output stays separate. Secrets never appear in events."))
+                .arg(Arg::new("lang").long("lang").value_name("en|hi|mr").help("Language for human setup guidance. Missing translations fall back to English. Command names, error text, JSON keys and --events output stay the same in every locale. The choice is kept in the operator workspace."))
+                .arg(Arg::new("accept-unqualified").long("accept-unqualified").action(clap::ArgAction::SetTrue).help("Plan a follower on a network the support matrix marks not-qualified (mainnet today). Without this flag, xone setup refuses mainnet.")),
         )
         .subcommand(
             Command::new("profile")
-                .about("Portable setup profiles without secrets or host paths (#638).")
+                .about("Portable setup profiles without secrets or host paths.")
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("export")
@@ -2950,7 +3141,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("config-diff")
-                .about("Preview a config edit before saving it (#636): validates --to, lists each changed setting with its old and new value (secrets redacted) and what applying it takes. Equivalent TOML is no change. With --save a valid --to replaces --from atomically; an invalid one changes nothing (exit 2).")
+                .about("Preview a config edit before saving it: validates --to, lists each changed setting with its old and new value (secrets redacted) and what applying it takes. Equivalent TOML is no change. With --save a valid --to replaces --from atomically; an invalid one changes nothing (exit 2).")
                 .arg(Arg::new("from").long("from").value_name("file").help("The config in use (absent: the defaults)"))
                 .arg(Arg::new("to").long("to").value_name("file").required(true).help("The edited config"))
                 .arg(Arg::new("save").long("save").action(ArgAction::SetTrue).help("Replace --from with --to when it is valid"))
@@ -3009,27 +3200,27 @@ pub fn command() -> Command {
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("sync")
-                        .about("Replay a geth block file (or a directory of era1 files, --chain) into the datadir as the follower imports (group commit, runs of 192 blocks) and print blocks/s, Mgas/s, bytes written per block and the per-stage time of the blocks --from..--to. Blocks below --from are imported untimed. With --witness.keep or --witness.precompute (memory state only) it then makes and keeps the witness of the last 64 blocks, after the timed import, and prints the time per witness and of debug_executionWitness for the head executed, from memory and from the datadir (#2614).")
+                        .about("Replay a geth block file (or a directory of era1 files, --chain) into the datadir as the follower imports (group commit, runs of 192 blocks) and print blocks/s, Mgas/s, bytes written per block and the per-stage time of the blocks --from..--to. Blocks below --from are imported untimed. With --witness.keep or --witness.precompute (memory state only) it then makes and keeps the witness of the last 64 blocks, after the timed import, and prints the time per witness and of debug_executionWitness for the head executed, from memory and from the datadir.")
                         .arg(Arg::new("file").value_name("file|dir").required(true))
                         .arg(Arg::new("from").long("from").value_name("block"))
                         .arg(Arg::new("to").long("to").value_name("block")),
                 )
                 .subcommand(
                     Command::new("big-block")
-                        .about("Run heavy payloads built from real history (reth-bb, #2582): each payload is the transactions of --merge consecutive stored blocks, run as segments with their own headers on the earlier segments' state, then one state root over the merged diff. Checks every receipt and that root against the stored ones and prints Mgas/s, tx/s and the execute / state-root split per payload. Nothing is written; exit 1 on a mismatch.")
+                        .about("Run heavy payloads built from real history (reth-bb): each payload is the transactions of --merge consecutive stored blocks, run as segments with their own headers on the earlier segments' state, then one state root over the merged diff. Checks every receipt and that root against the stored ones and prints Mgas/s, tx/s and the execute / state-root split per payload. Nothing is written; exit 1 on a mismatch.")
                         .arg(Arg::new("from").long("from").value_name("block").required(true).help("First block of the first payload (at least 1)."))
                         .arg(Arg::new("merge").long("merge").value_name("k").default_value("4").help("Stored blocks per payload."))
                         .arg(Arg::new("count").long("count").value_name("c").default_value("1").help("Payloads, one after another.")),
                 )
                 .subcommand(
                     Command::new("cold-sload")
-                        .about("Execute blocks of cold SLOADs on a datadir written by xone db bloat (#2589): each block is calls that read slots no earlier block of the run read, up to the block gas limit. Every block runs on the head state and nothing is committed. Prints one JSON object: open time, p50/p99/max block time, Mgas/s, slots read and bytes read from disk. Takes its own --datadir; the network flags are not used.")
+                        .about("Execute blocks of cold SLOADs on a datadir written by xone db bloat: each block is calls that read slots no earlier block of the run read, up to the block gas limit. Every block runs on the head state and nothing is committed. Prints one JSON object: open time, p50/p99/max block time, Mgas/s, slots read and bytes read from disk. Takes its own --datadir; the network flags are not used.")
                         .arg(Arg::new("bloat-datadir").long("datadir").value_name("dir").required(true))
                         .arg(Arg::new("blocks").long("blocks").value_name("n").default_value("10")),
                 )
                 .subcommand(
                     Command::new("build")
-                        .about("Build a block on the datadir's head many times and print p50/p99 build time, gas and transactions per block, and the time in pool selection, execution and state root (#2590). The pool is filled with signed transactions from generated senders funded in a read overlay; nothing is committed, so every iteration builds on the same parent from the same pool.")
+                        .about("Build a block on the datadir's head many times and print p50/p99 build time, gas and transactions per block, and the time in pool selection, execution and state root. The pool is filled with signed transactions from generated senders funded in a read overlay; nothing is committed, so every iteration builds on the same parent from the same pool.")
                         .arg(Arg::new("preset").long("preset").value_name("transfers|creates|mixed").default_value("transfers").help("transfers: value transfers to new accounts; creates: contract creations that write 8 storage slots; mixed: both, alternating."))
                         .arg(Arg::new("txs").long("txs").value_name("n").default_value("5000").help("Transactions in the pool."))
                         .arg(Arg::new("senders").long("senders").value_name("n").default_value("500").help("Generated senders the transactions are spread over."))
@@ -3117,13 +3308,13 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("metadata")
-                        .about("Print what a datadir holds: chain id, network, genesis, schema, head, committed block, finalized and safe hashes, stage checkpoints, archive or full, state window, transaction index floor and frozen segment ranges (#2692). Read-only; works while the node runs. A value the datadir does not record prints as unknown.")
+                        .about("Print what a datadir holds: chain id, network, genesis, schema, head, committed block, finalized and safe hashes, stage checkpoints, archive or full, state window, transaction index floor and frozen segment ranges. Read-only; works while the node runs. A value the datadir does not record prints as unknown.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of key: value lines.")),
                 )
                 .subcommand(
                     Command::new("dump")
-                        .about("Write the head state as geth dump --iterative JSONL, the input of xone init-state (#2688): a {\"root\"} line, then one account per line in hashed-key order with balance, nonce, root, codeHash, code and storage. Keyed by address and slot where the preimage is stored, else by the hashed key. Read-only; one read transaction (stop the node for a large state).")
+                        .about("Write the head state as geth dump --iterative JSONL, the input of xone init-state: a {\"root\"} line, then one account per line in hashed-key order with balance, nonce, root, codeHash, code and storage. Keyed by address and slot where the preimage is stored, else by the hashed key. Read-only; one read transaction (stop the node for a large state).")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("out").long("out").value_name("file").help("Write here instead of stdout."))
                         .arg(Arg::new("start").long("start").value_name("hash").help("First hashed account key (from the next: line of an earlier run)."))
@@ -3133,7 +3324,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("bloat")
-                        .about("Write a large synthetic state into an empty datadir on the disk-state store (#2589): a dev chain (id 1337) whose genesis holds --accounts reader contracts of --slots-per-account storage slots each, all derived from --seed, so the same flags give the same state and genesis hash. The plan is kept in bloat.json for xone bench cold-sload. The genesis is built in memory (about 100 bytes per slot).")
+                        .about("Write a large synthetic state into an empty datadir on the disk-state store: a dev chain (id 1337) whose genesis holds --accounts reader contracts of --slots-per-account storage slots each, all derived from --seed, so the same flags give the same state and genesis hash. The plan is kept in bloat.json for xone bench cold-sload. The genesis is built in memory (about 100 bytes per slot).")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir").required(true))
                         .arg(Arg::new("accounts").long("accounts").value_name("n").default_value("1000"))
                         .arg(Arg::new("slots-per-account").long("slots-per-account").value_name("n").default_value("10000"))
@@ -3142,7 +3333,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("segments")
-                        .about("List or check the frozen history files (headers, bodies, receipts; #2686). Read-only; works while the node runs.")
+                        .about("List or check the frozen history files (headers, bodies, receipts). Read-only; works while the node runs.")
                         .subcommand_required(true)
                         .subcommand(
                             Command::new("ls")
@@ -3159,7 +3350,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("inspect")
-                        .about("Dump rows of one chain.mdbx table as hex key/value lines (#176). Read-only; works while the node runs.")
+                        .about("Dump rows of one chain.mdbx table as hex key/value lines. Read-only; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("table").long("table").value_name("name").required(true))
                         .arg(Arg::new("prefix").long("prefix").value_name("hex").help("Only keys that start with this hex prefix (optional 0x)."))
@@ -3167,7 +3358,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("checksum")
-                        .about("Print a content checksum of one chain.mdbx table (#1151), so two hosts can compare a table without copying a datadir. Read-only; works while the node runs. The digest is keccak256 of length-prefixed key/value rows in key order over the selected range.")
+                        .about("Print a content checksum of one chain.mdbx table, so two hosts can compare a table without copying a datadir. Read-only; works while the node runs. The digest is keccak256 of length-prefixed key/value rows in key order over the selected range.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("table").long("table").value_name("name").required(true))
                         .arg(Arg::new("from").long("from").value_name("hexkey").help("First key included (inclusive, optional 0x)"))
@@ -3176,19 +3367,19 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("get")
-                        .about("Print the value of one key in a chain.mdbx table as hex (#176). Exit 1 if the key is missing. Read-only; works while the node runs.")
+                        .about("Print the value of one key in a chain.mdbx table as hex. Exit 1 if the key is missing. Read-only; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("table").long("table").value_name("name").required(true))
                         .arg(Arg::new("key").long("key").value_name("hex").required(true)),
                 )
                 .subcommand(
                     Command::new("compact-history")
-                        .about("Rewrite closed history segment files below the committed floor as zstd-compressed XSEG v2 (#194). The node must not be running.")
+                        .about("Rewrite closed history segment files below the committed floor as zstd-compressed XSEG v2. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("compact")
-                        .about("Rewrite chain.mdbx without free pages (#176, #1202). Takes the datadir lock: the node must be stopped. Replaces the database in place; --keep-old leaves the previous copy as chain.mdbx.old. --if-due skips the work when the last compaction is still within the interval. This is the foreground alternative to --db.autocompact.")
+                        .about("Rewrite chain.mdbx without free pages. Takes the datadir lock: the node must be stopped. Replaces the database in place; --keep-old leaves the previous copy as chain.mdbx.old. --if-due skips the work when the last compaction is still within the interval. This is the foreground alternative to --db.autocompact.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("keep-old").long("keep-old").action(ArgAction::SetTrue))
                         .arg(Arg::new("if-due").long("if-due").action(ArgAction::SetTrue).help("Do nothing when the last compaction is still within the interval."))
@@ -3196,11 +3387,11 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("copy")
-                        .about("Make a coherent physical copy of chain data for recovery (#844). Copies chain.mdbx (compacted) and non-custody files under <datadir>/xone to <to>/xone, then writes COPY.manifest last. Custody files (nodekey, keystore, safety, jwt, passwords) are not copied, so the destination can be opened as a follower. The node must be stopped, or pass --online for a hot copy.")
+                        .about("Make a coherent physical copy of chain data for recovery. Copies chain.mdbx (compacted) and non-custody files under <datadir>/xone to <to>/xone, then writes COPY.manifest last. Custody files (nodekey, keystore, safety, jwt, passwords) are not copied, so the destination can be opened as a follower. The node must be stopped, or pass --online for a hot copy.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("to").long("to").value_name("dir").required(true).help("Destination datadir (must be empty or new)."))
                         .arg(Arg::new("chain-id").long("chain-id").value_name("n").help("Chain id recorded in the manifest (default 0)."))
-                        .arg(Arg::new("online").long("online").action(ArgAction::SetTrue).help("Copy while the node runs (#2691): one read transaction of chain.mdbx fixes the copy point; segment files are cut to its manifest and newer ones left out.")),
+                        .arg(Arg::new("online").long("online").action(ArgAction::SetTrue).help("Copy while the node runs: one read transaction of chain.mdbx fixes the copy point; segment files are cut to its manifest and newer ones left out.")),
                 )
                 .subcommand(
                     Command::new("backup")
@@ -3217,28 +3408,28 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("verify-copy")
-                        .about("Verify a physical chain-data copy (#844): read <datadir>/xone/COPY.manifest and check every listed file's length and keccak256 digest. Exit 1 if the copy is incomplete or altered.")
+                        .about("Verify a physical chain-data copy: read <datadir>/xone/COPY.manifest and check every listed file's length and keccak256 digest. Exit 1 if the copy is incomplete or altered.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("compact-code")
-                        .about("Rewrite large Bytecodes rows as bounded compressed records (#865). Legacy and raw rows still read. The node must not be running.")
+                        .about("Rewrite large Bytecodes rows as bounded compressed records. Legacy and raw rows still read. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("analyze-code")
-                        .about("Write or refresh persisted jumpdest analysis for every Bytecodes row (#863), so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.")
+                        .about("Write or refresh persisted jumpdest analysis for every Bytecodes row, so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("unwind")
-                        .about("Roll a stopped node's chain head back to block N (#1019). Uses the same unwind as a peer reorg (Core::unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.")
+                        .about("Roll a stopped node's chain head back to block N. Uses the same unwind as a peer reorg (Core::unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("to").long("to").value_name("n").required(true).help("Block number to become the new head.")),
                 )
                 .subcommand(
                     Command::new("reconstruct")
-                        .about("Rebuild historical post-states from a complete retained block history (#1200). Starts at the nearest verified state, replays in bounded batches, writes a versioned frontier atomically, and refuses a gap or a request that would move the frontier backward. The node must be stopped.")
+                        .about("Rebuild historical post-states from a complete retained block history. Starts at the nearest verified state, replays in bounded batches, writes a versioned frontier atomically, and refuses a gap or a request that would move the frontier backward. The node must be stopped.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("from").long("from").value_name("n").help("First block (default: 0)."))
                         .arg(Arg::new("to").long("to").value_name("n").help("Last block (default: the current head)."))
@@ -3246,7 +3437,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("prune")
-                        .about("Delete bodies, receipts and (via receipts) logs below the configured retention of a stopped datadir (#177). Floors cannot rise into the consensus lookback. The node must not be running.")
+                        .about("Delete bodies, receipts and (via receipts) logs below the configured retention of a stopped datadir. Floors cannot rise into the consensus lookback. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("history.bodies").long("history.bodies").value_name("n").help("Blocks of bodies to keep; 0 keeps all."))
                         .arg(Arg::new("history.receipts").long("history.receipts").value_name("n").help("Blocks of receipts to keep; 0 keeps all."))
@@ -3254,7 +3445,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("stage-run")
-                        .about("Reproduce one sync stage over a block range on a copy of the datadir (#851). Refuses the original, a live lock, a signer safety record, a missing prerequisite, or a checkpoint that is not from-1. Copies --datadir to --copy first, then runs the stage on the copy.")
+                        .about("Reproduce one sync stage over a block range on a copy of the datadir. Refuses the original, a live lock, a signer safety record, a missing prerequisite, or a checkpoint that is not from-1. Copies --datadir to --copy first, then runs the stage on the copy.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("copy").long("copy").value_name("dir").required(true).help("Empty destination for the isolated copy; must not already exist."))
                         .arg(Arg::new("stage").long("stage").value_name("name").required(true).help("headers, bodies, senders, execution or finish"))
@@ -3263,7 +3454,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("ots-index")
-                        .about("The address-appearance index behind --ots.index (#2663).")
+                        .about("The address-appearance index behind --ots.index.")
                         .subcommand_required(true)
                         .subcommand(
                             Command::new("build")
@@ -3277,13 +3468,13 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("scrub")
-                        .about("Offline cryptographic check of stored state rows (#522): every HashedAccounts and HashedStorages value is decoded, keys have the expected length, and a damaged row is reported. Read-only; works while the node runs. Exit 1 if any row fails.")
+                        .about("Offline cryptographic check of stored state rows: every HashedAccounts and HashedStorages value is decoded, keys have the expected length, and a damaged row is reported. Read-only; works while the node runs. Exit 1 if any row fails.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("limit").long("limit").value_name("n").help("Stop after this many errors (default 20).")),
                 )
                 .subcommand(
                     Command::new("re-execute")
-                        .about("Run a stored block range again in parallel chunks, each from the state of its first block's parent, and compare gas used and every receipt with the stored ones (#2583). Prints one JSON line per bad block and a summary. Stops at the first bad block unless --keep-going. Exit 1 if any block is bad. The node must be stopped.")
+                        .about("Run a stored block range again in parallel chunks, each from the state of its first block's parent, and compare gas used and every receipt with the stored ones. Prints one JSON line per bad block and a summary. Stops at the first bad block unless --keep-going. Exit 1 if any block is bad. The node must be stopped.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("from").long("from").value_name("n").required(true).help("First block (at least 1)."))
                         .arg(Arg::new("to").long("to").value_name("n").required(true).help("Last block."))
@@ -3294,8 +3485,18 @@ pub fn command() -> Command {
                         .arg(Arg::new("keep-going").long("keep-going").action(ArgAction::SetTrue).help("List every bad block instead of stopping at the first.")),
                 )
                 .subcommand(
+                    Command::new("reward-backfill")
+                        .about("Write the Rewards rows (--store-reward) of epoch switches imported before the flag was on, for blocks --from to --to (default: the whole chain). Each row is recomputed by the code an import runs, from the state of the parent block and the stored signing window, so it needs an archive datadir (--gcmode archive) with bodies and receipts for the window; a pruned datadir is refused. A row that exists is kept unless --overwrite. Each row is its own transaction; run again to resume. The node must be stopped.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("from").long("from").value_name("n").help("First block (default 1)."))
+                        .arg(Arg::new("to").long("to").value_name("n").help("Last block (default the head)."))
+                        .arg(Arg::new("overwrite").long("overwrite").action(ArgAction::SetTrue).help("Replace a row that exists."))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec).")),
+                )
+                .subcommand(
                     Command::new("shadow-replay")
-                        .about("Run stored blocks under a candidate chain spec and report what its rules would change (#2586). Each block runs on the same parent state with the datadir's spec (control, which must reproduce the stored receipts) and with the candidate; the control result is carried forward. Per transaction it compares status, halt reason, return data and logs, per block the net state change without the senders' and fee recipient's balances; gas-only differences are counted. Prints one JSON line per finding and a summary. With --expect, a finding that a rule of the expectations file matches is marked with that rule's id and counted as expected, every other finding is `unexplained`; the summary's findings counts the unexplained ones. Nothing is written. The node must be stopped.")
+                        .about("Run stored blocks under a candidate chain spec and report what its rules would change. Each block runs on the same parent state with the datadir's spec (control, which must reproduce the stored receipts) and with the candidate; the control result is carried forward. Per transaction it compares status, halt reason, return data and logs, per block the net state change without the senders' and fee recipient's balances; gas-only differences are counted. Prints one JSON line per finding and a summary. With --expect, a finding that a rule of the expectations file matches is marked with that rule's id and counted as expected, every other finding is `unexplained`; the summary's findings counts the unexplained ones. Nothing is written. The node must be stopped.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("candidate").long("candidate").value_name("file").required(true).help("The candidate spec: a fork table of one network (--chainspec format) or a geth genesis JSON, for the datadir's chain id."))
                         .arg(Arg::new("from").long("from").value_name("n").required(true).help("First block (at least 1)."))
@@ -3308,26 +3509,26 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("verify-state")
-                        .about("Recompute the head state root from the stored HashedAccounts and HashedStorages rows and compare it with the head header's state root (#2684). Opens the store read-only. Exit 1 on a mismatch or an unreadable row.")
+                        .about("Recompute the head state root from the stored HashedAccounts and HashedStorages rows and compare it with the head header's state root. Opens the store read-only. Exit 1 on a mismatch or an unreadable row.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("orphans")
-                        .about("Count storage rows whose account is not in the account table (issue #516); with --code also the bytecode rows no account of the head state names. Read-only, bounded, removes nothing; works while the node runs.")
+                        .about("Count storage rows whose account is not in the account table; with --code also the bytecode rows no account of the head state names. Read-only, bounded, removes nothing; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("code").long("code").action(ArgAction::SetTrue))
                         .arg(Arg::new("sample").long("sample").value_name("n").help("Examples to list (default 10).")),
                 )
                 .subcommand(
                     Command::new("usage")
-                        .about("All node-related disk use in one report (#651): the datadir, its parts, the external segment tree and any extra --path (staging, logs, volumes), with apparent and allocated bytes; missing or unreadable paths are named. Read-only.")
+                        .about("All node-related disk use in one report: the datadir, its parts, the external segment tree and any extra --path (staging, logs, volumes), with apparent and allocated bytes; missing or unreadable paths are named. Read-only.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("ancient").long("datadir.ancient").value_name("dir"))
                         .arg(Arg::new("path").long("path").value_name("dir").action(ArgAction::Append)),
                 )
                 .subcommand(
                     Command::new("preimages")
-                        .about("Export or import the address and slot preimages (#511), independently of chain data: a versioned file of length-prefixed records, each checked against its keccak.")
+                        .about("Export or import the address and slot preimages, independently of chain data: a versioned file of length-prefixed records, each checked against its keccak.")
                         .subcommand_required(true)
                         .subcommand(
                             Command::new("export")
@@ -3344,19 +3545,19 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("inspect-trie")
-                        .about("Shape of the persisted state tries (#525), read-only and streamed: account-trie nodes per depth with their bytes, storage-trie totals, and the contracts with the largest storage tries. Memory is bounded by --top whatever the state size; works while the node runs.")
+                        .about("Shape of the persisted state tries, read-only and streamed: account-trie nodes per depth with their bytes, storage-trie totals, and the contracts with the largest storage tries. Memory is bounded by --top whatever the state size; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("top").long("top").value_name("n").default_value("20").help("Contracts ranked by storage-trie bytes"))
                         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON document instead of the table")),
                 )
                 .subcommand(
                     Command::new("trie-stored")
-                        .about("TrieNodes as stored (#2851), read-only: its layout (DUP_SORT or unique keys), its rows, the rows stored as packed branches (mask and hashes), and the bytes of the stored values. One JSON line; works while the node runs.")
+                        .about("TrieNodes as stored, read-only: its layout (DUP_SORT or unique keys), its rows, the rows stored as packed branches (mask and hashes), and the bytes of the stored values. One JSON line; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
                     Command::new("changes")
-                        .about("Changes of one account, or one storage slot with --slot, over a block range (#524), read-only: one JSON line per changing block with the value before and after it, then a summary. Reads the archive history index when the datadir has one, else the retained changesets; works while the node runs.")
+                        .about("Changes of one account, or one storage slot with --slot, over a block range, read-only: one JSON line per changing block with the value before and after it, then a summary. Reads the archive history index when the datadir has one, else the retained changesets; works while the node runs.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("address").long("address").value_name("0x..").required(true))
                         .arg(Arg::new("slot").long("slot").value_name("0x..").help("Storage slot (32-byte hex); without it the account itself"))
@@ -3366,7 +3567,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("diff")
-                        .about("Compare the rows of two datadirs' chain.mdbx (#843), read-only: one JSON line per changed, missing_right or extra_right row, then a summary. Different schema or genesis gives one incompatible line and exit 3; differences exit 1; identical exit 0.")
+                        .about("Compare the rows of two datadirs' chain.mdbx, read-only: one JSON line per changed, missing_right or extra_right row, then a summary. Different schema or genesis gives one incompatible line and exit 3; differences exit 1; identical exit 0.")
                         .arg(Arg::new("left").long("left").value_name("datadir").required(true))
                         .arg(Arg::new("right").long("right").value_name("datadir").required(true))
                         .arg(Arg::new("table").long("table").value_name("name").action(ArgAction::Append).help("Table to compare (repeatable); default all"))
@@ -3381,7 +3582,7 @@ pub fn command() -> Command {
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("t8n")
-                        .about("geth's state transition tool (t8n): apply the transactions of --input.txs to --input.alloc in the block of --input.env and write the result and the post alloc in geth's formats. Frontier to ConstantinopleFix, txs.rlp input (issue #230 part 1). Exit codes as geth: 2 EVM, 3 config, 10 JSON, 11 IO, 12 RLP.")
+                        .about("geth's state transition tool (t8n): apply the transactions of --input.txs to --input.alloc in the block of --input.env and write the result and the post alloc in geth's formats. Frontier to ConstantinopleFix, txs.rlp input (the standalone EVM tool issue part 1). Exit codes as geth: 2 EVM, 3 config, 10 JSON, 11 IO, 12 RLP.")
                         .args(
                             [
                                 ("input.alloc", "alloc.json"),
@@ -3406,12 +3607,12 @@ pub fn command() -> Command {
                             Arg::new("state.eth")
                                 .long("state.eth")
                                 .action(ArgAction::SetTrue)
-                                .help("Use Ethereum fork rules so official EEST fixtures can run (#10)."),
+                                .help("Use Ethereum fork rules so official EEST fixtures can run."),
                         ),
                 )
                 .subcommand(
                     Command::new("statetest")
-                        .about("Run a GeneralStateTests / EEST state_test fixture and print geth's [{name,pass,fork,stateRoot}] line. With --state.eth, Istanbul and later run under Ethereum rules (#10). Exit 1 if a case fails or none ran.")
+                        .about("Run a GeneralStateTests / EEST state_test fixture and print geth's [{name,pass,fork,stateRoot}] line. With --state.eth, Istanbul and later run under Ethereum rules. Exit 1 if a case fails or none ran.")
                         .arg(Arg::new("file").value_name("fixture.json").required(true))
                         .arg(
                             Arg::new("state.chainid")
@@ -3423,13 +3624,13 @@ pub fn command() -> Command {
                             Arg::new("state.eth")
                                 .long("state.eth")
                                 .action(ArgAction::SetTrue)
-                                .help("Use Ethereum fork rules (EIP-2028 at Istanbul, EIP-2929 at Berlin, no XDCx precompiles) so official EEST fixtures can run (#10)."),
+                                .help("Use Ethereum fork rules (EIP-2028 at Istanbul, EIP-2929 at Berlin, no XDCx precompiles) so official EEST fixtures can run."),
                         )
                         .arg(
                             Arg::new("json")
                                 .long("json")
                                 .action(ArgAction::SetTrue)
-                                .help("Print the EIP-3155 trace of each case to stderr, one JSON object per opcode, then {\"output\",\"gasUsed\"} and {\"stateRoot\"}, as geth's `evm statetest --json` (#2666; the goevmlab xone driver)."),
+                                .help("Print the EIP-3155 trace of each case to stderr, one JSON object per opcode, then {\"output\",\"gasUsed\"} and {\"stateRoot\"}, as geth's `evm statetest --json` (the goevmlab xone driver)."),
                         ),
                 )
                 .subcommand(
@@ -3446,26 +3647,26 @@ pub fn command() -> Command {
                             Arg::new("state.eth")
                                 .long("state.eth")
                                 .action(ArgAction::SetTrue)
-                                .help("Use Ethereum fork rules so official EEST fixtures can run (#10)."),
+                                .help("Use Ethereum fork rules so official EEST fixtures can run."),
                         )
                         .arg(
                             Arg::new("exec.parallel")
                                 .long("exec.parallel")
                                 .action(ArgAction::SetTrue)
-                                .help("Run each block that has a blockAccessList on the BAL-scheduled parallel path (#2088); a mismatch falls back to serial."),
+                                .help("Run each block that has a blockAccessList on the BAL-scheduled parallel path; a mismatch falls back to serial."),
                         ),
                 )
                 .subcommand(
                     Command::new("t9n")
                         .visible_alias("transaction")
-                        .about("Run EEST transaction_tests fixtures (geth evm t9n): per fork, decode the bytes, recover the sender, compute the hash and intrinsic gas, apply the fork's validity rules and compare with the fixture (#2632). One JSON row per case on stdout; exit 1 when a case fails.")
+                        .about("Run EEST transaction_tests fixtures (geth evm t9n): per fork, decode the bytes, recover the sender, compute the hash and intrinsic gas, apply the fork's validity rules and compare with the fixture. One JSON row per case on stdout; exit 1 when a case fails.")
                         .arg(Arg::new("file").required(true).value_name("file|dir").help("A fixture file or a directory of them."))
                         .arg(Arg::new("state.chainid").long("state.chainid").value_name("id").default_value("1"))
                         .arg(Arg::new("state.eth").long("state.eth").action(clap::ArgAction::SetTrue).help("Accepted for the EEST gate; t9n always applies Ethereum rules.")),
                 )
                 .subcommand(
                     Command::new("run")
-                        .about("Run EVM bytecode under the rules of a network and block (or an Ethereum fork) and print the return data, the gas used and the status; --trace prints each step, --bench times repeated runs (geth evm run, #2603).")
+                        .about("Run EVM bytecode under the rules of a network and block (or an Ethereum fork) and print the return data, the gas used and the status; --trace prints each step, --bench times repeated runs (geth evm run).")
                         .arg(Arg::new("code").value_name("hex").help("The bytecode, hex."))
                         .args(
                             [
@@ -3493,7 +3694,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("witness")
-                        .about("Export a block execution witness or replay a block from one, without the original database (#467).")
+                        .about("Export a block execution witness or replay a block from one, without the original database.")
                         .subcommand_required(true)
                         .subcommand(
                             Command::new("export")
@@ -3526,7 +3727,7 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("opcode-perf")
-                        .about("Run the adversarial opcode and precompile corpus: check each fixture's correctness oracle, then print cold/warm gas-normalized timings, variance, input shape, and machine/build provenance. No cross-chain speed claim is made (#483).")
+                        .about("Run the adversarial opcode and precompile corpus: check each fixture's correctness oracle, then print cold/warm gas-normalized timings, variance, input shape, and machine/build provenance. No cross-chain speed claim is made.")
                         .arg(
                             Arg::new("corpus")
                                 .long("corpus")
@@ -3546,7 +3747,7 @@ pub fn command() -> Command {
         .subcommand(network())
         .subcommand(
             Command::new("sync-status")
-                .about("Show a running node's sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing (#659).")
+                .about("Show a running node's sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing.")
                 .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545"))
                 .arg(Arg::new("interval").long("interval").value_name("secs").default_value("10"))
                 .arg(Arg::new("count").long("count").value_name("n").default_value("1").help("Samples to print; 0 watches until interrupted (two or more detect no progress)"))
@@ -3555,7 +3756,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("verify")
-                .about("Verify chain blocks without holding the state (#2613).")
+                .about("Verify chain blocks without holding the state.")
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("stateless")
@@ -3584,14 +3785,14 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("invariants")
-                .about("Check the rules of the XDC system contracts (0x88 validator, 0x89 block signer, 0x90 randomize) at one block through view calls over a node's RPC; each rule has an ID and its contract source and is reported pass or fail with the values read. Exit 1 when one fails, 2 when the node cannot be read (#2595).")
+                .about("Check the rules of the XDC system contracts (0x88 validator, 0x89 block signer, 0x90 randomize) at one block through view calls over a node's RPC; each rule has an ID and its contract source and is reported pass or fail with the values read. Exit 1 when one fails, 2 when the node cannot be read.")
                 .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545"))
                 .arg(Arg::new("block").long("block").value_name("number|hash|tag").default_value("latest").help("The block to check; its hash pins every read"))
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
         )
         .subcommand(
             Command::new("wallet-info")
-                .about("Print the wallet_addEthereumChain (EIP-3085) descriptor of a running node after checking over its RPC that it serves the intended chain; a mismatch exports nothing (exit 2). Credentials, query and fragment never enter the exported URL (#720).")
+                .about("Print the wallet_addEthereumChain (EIP-3085) descriptor of a running node after checking over its RPC that it serves the intended chain; a mismatch exports nothing (exit 2). Credentials, query and fragment never enter the exported URL.")
                 .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545").help("The node's RPC, used only for the check"))
                 .arg(Arg::new("public-url").long("public-url").value_name("url").help("The RPC URL the wallet should use (default: --rpc)"))
                 .arg(Arg::new("chain-id").long("chain-id").value_name("n").conflicts_with("network"))
@@ -3603,7 +3804,7 @@ pub fn command() -> Command {
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("check")
-                        .about("Read-only check of an RPC endpoint before an application uses it: chain id (--network or --chain-id), client version, modules, and each required method probed without parameters. A wrong chain is exit 2; an unreachable endpoint or a missing required method is exit 1 and no ready report. Credentials in the URL are neither sent nor printed (#621).")
+                        .about("Read-only check of an RPC endpoint before an application uses it: chain id (--network or --chain-id), client version, modules, and each required method probed without parameters. A wrong chain is exit 2; an unreachable endpoint or a missing required method is exit 1 and no ready report. Credentials in the URL are neither sent nor printed.")
                         .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545"))
                         .arg(Arg::new("chain-id").long("chain-id").value_name("n").conflicts_with("network"))
                         .arg(Arg::new("network").long("network").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::Network::NAMES)))
@@ -3612,7 +3813,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("attach")
-                .about("Connect a line REPL to a running node over IPC (default <datadir>/xone.ipc) or --rpc, mapping geth-console calls such as eth.blockNumber and XDPoS.getMasternodes() to JSON-RPC. No JavaScript engine: method calls and literals only. --exec runs one command and exits 1 on an RPC error (#180).")
+                .about("Connect a line REPL to a running node over IPC (default <datadir>/xone.ipc) or --rpc, mapping geth-console calls such as eth.blockNumber and XDPoS.getMasternodes() to JSON-RPC. No JavaScript engine: method calls and literals only. --exec runs one command and exits 1 on an RPC error.")
                 .arg(Arg::new("endpoint").value_name("ipc-or-url").help("IPC path or http:// URL (default: <datadir>/xone.ipc)"))
                 .arg(Arg::new("datadir").long("datadir").value_name("dir").help("Datadir whose xone.ipc is used when no endpoint is given (default: xone-data)"))
                 .arg(Arg::new("ipcpath").long("ipcpath").value_name("path").help("IPC socket path"))
@@ -3621,7 +3822,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("rpcdaemon")
-                .about("Run a read-only JSON-RPC worker in a separate process against the node's authenticated pinned state service (#540). Killing this process does not stop the node. Remote access requires --rpc.state-token (or <datadir>/rpc-state.token). Stale view IDs after a reorg are refused.")
+                .about("Run a read-only JSON-RPC worker in a separate process against the node's authenticated pinned state service. Killing this process does not stop the node. Remote access requires --rpc.state-token (or <datadir>/rpc-state.token). Stale view IDs after a reorg are refused.")
                 .arg(Arg::new("rpc.state-url").long("rpc.state-url").value_name("addr-or-path").required(true).help("State service address (host:port) or Unix socket path"))
                 .arg(Arg::new("rpc.state-token").long("rpc.state-token").value_name("token").help("Shared token; default is <datadir>/rpc-state.token"))
                 .arg(Arg::new("datadir").long("datadir").value_name("dir").help("Datadir used to find rpc-state.token (default: xone-data)"))
@@ -3630,7 +3831,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("upgrade")
-                .about("Stage a signed upgrade binary, switch at a halt height, or roll back (#2313).")
+                .about("Stage a signed upgrade binary, switch at a halt height, or roll back.")
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("prepare")
@@ -3669,7 +3870,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("signer")
-                .about("Switch or clear a running node's validator signing identity over local IPC without a restart (#2300).")
+                .about("Switch or clear a running node's validator signing identity over local IPC without a restart.")
                 .subcommand_required(true)
                 .subcommand(
                     Command::new("set-identity")
@@ -3692,7 +3893,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("exit")
-                .about("Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch (#2304).")
+                .about("Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch.")
                 .arg(Arg::new("wait-for-restart-window").long("wait-for-restart-window").action(ArgAction::SetTrue).help("Poll xone_restartWindow over IPC until idleSeconds >= --min-idle"))
                 .arg(Arg::new("min-idle").long("min-idle").value_name("secs").default_value("30").help("Minimum idle seconds required before stopping a validator"))
                 .arg(Arg::new("timeout").long("timeout").value_name("secs").default_value("600").help("Maximum seconds to wait for a restart window"))
@@ -3705,7 +3906,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("wait-ready")
-                .about("Wait for a running node to be ready (RPC up, right network, not syncing) with a deadline; exit 0 ready, 1 timeout, 2 wrong network (issue #620).")
+                .about("Wait for a running node to be ready (RPC up, right network, not syncing) with a deadline; exit 0 ready, 1 timeout, 2 wrong network.")
                 .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545"))
                 .arg(Arg::new("readyz").long("readyz").value_name("url").help("Also require this /readyz endpoint to answer 200"))
                 .arg(Arg::new("chain-id").long("chain-id").value_name("n").conflicts_with("network"))
@@ -3771,7 +3972,7 @@ pub fn command() -> Command {
 }
 
 /// The completion script of `shell` (`bash`, `zsh` or `fish`), generated from [`command`] so
-/// every flag and subcommand is in it (#531). `None` for another shell.
+/// every flag and subcommand is in it. `None` for another shell.
 pub fn completion(shell: &str) -> Option<Vec<u8>> {
     use clap_complete::Shell;
     let sh = match shell {
@@ -3793,7 +3994,7 @@ pub fn manpage() -> Vec<u8> {
     out
 }
 
-/// GAP-1332: the size limit of a downloading command. `always`: the limit applies even when the
+/// the size limit of a downloading command. `always`: the limit applies even when the
 /// server declares a length (the file is read whole into memory).
 fn download_max_arg(what: &str, default: &str, always: bool) -> Arg {
     let when = if always {
@@ -3809,7 +4010,7 @@ fn download_max_arg(what: &str, default: &str, always: bool) -> Arg {
         ))
 }
 
-/// #2694: `docs/cli/commands.md` (an index) and one page per subcommand under
+/// `docs/cli/commands.md` (an index) and one page per subcommand under
 /// `docs/cli/commands/`, each the subcommand's `--help` from the clap tree, so a new command or
 /// argument shows in the docs diff. Paths are relative to `docs/cli`.
 #[cfg(test)]
@@ -3899,5 +4100,5 @@ Source column: file:line in geth-XDC (`XDCIndia/go-ethereum` at `6fc8e8c2`; `fla
             x.source
         );
     }
-    s + "\nSubcommands: every `xone` subcommand, with its arguments and flags, is in [commands.md](commands.md) (#2694, generated from the same command tree).\n"
+    s + "\nSubcommands: every `xone` subcommand, with its arguments and flags, is in [commands.md](commands.md) (generated from the same command tree).\n"
 }

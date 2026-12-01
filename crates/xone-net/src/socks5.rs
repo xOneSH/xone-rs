@@ -1,4 +1,4 @@
-//! #2307 `--p2p.proxy`: outbound peer dials through a SOCKS5 proxy (RFC 1928, no
+//! `--p2p.proxy`: outbound peer dials through a SOCKS5 proxy (RFC 1928, no
 //! authentication), for example Tor, as Bitcoin Core `-proxy` and `-onlynet`. The proxy gets the
 //! peer's IP address and port (`CONNECT` with an IPv4 or IPv6 address); no name is resolved.
 

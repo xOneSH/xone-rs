@@ -3,7 +3,7 @@
 //! The head of a non-empty datadir is read from the committed manifest and checked against the
 //! index and the block tables. It is either resumed or refused with a typed error that names the
 //! missing record. There is no path that starts at block 0 on a datadir that holds data
-//! (xOneGo#720: `headBlock=0`, later "no canonical hash for block #618613", recovered by a wipe).
+//! (`headBlock=0`, later "no canonical hash for block #618613", recovered by a wipe).
 
 use alloy_primitives::B256;
 use xone_chainspec::ChainSpec;

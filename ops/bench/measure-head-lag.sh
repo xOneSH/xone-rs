@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measure announce/receive time versus the local canonical head flip (#1015, #1224).
+# Measure announce/receive time versus the local canonical head flip.
 # Does not restate the earlier 0.28–0.58 s figure as a new result.
 #
 #   XONE_RPC=http://127.0.0.1:8545 ops/bench/measure-head-lag.sh

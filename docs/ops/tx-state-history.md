@@ -1,7 +1,7 @@
 # Per-transaction historical state (`--history.tx-state`)
 
 `--history.tx-state` opts in to storing an incremental state diff after each
-transaction of a block (issue #547). The feature is off by default: the node
+transaction of a block. The feature is off by default: the node
 writes no extra rows and the ordinary per-block changeset cost is unchanged.
 
 When it is on, a successful block commit also writes one `TxStateHist` row for

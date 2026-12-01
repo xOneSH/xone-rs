@@ -1,0 +1,30 @@
+# Scrape jobs for the "Client comparison" dashboard (ops/grafana/client-comparison.json).
+# Merge these under `scrape_configs:` of your Prometheus. Every target of one execution client
+# carries the same `client` label (xone, geth, reth, nethermind, ethrex): the dashboard joins on it.
+# Ports are the defaults of each exporter; see docs/ops/client-comparison.md.
+scrape_configs:
+  # one Lighthouse beacon node per execution client: the uniform engine_newPayload observer
+  # (execution_layer_request_times, --metrics, default port 5054)
+  - job_name: lighthouse
+    static_configs:
+      - {targets: ["xone-bn:5054"], labels: {client: xone}}
+      - {targets: ["geth-bn:5054"], labels: {client: geth}}
+      - {targets: ["reth-bn:5054"], labels: {client: reth}}
+  # ethereum-metrics-exporter, one per execution client, standard JSON-RPC only (default port 9091)
+  - job_name: ethereum-metrics-exporter
+    static_configs:
+      - {targets: ["xone-exporter:9091"], labels: {client: xone}}
+      - {targets: ["geth-exporter:9091"], labels: {client: geth}}
+      - {targets: ["reth-exporter:9091"], labels: {client: reth}}
+  # process-exporter: one group per client process (default port 9256)
+  - job_name: process-exporter
+    static_configs:
+      - {targets: ["host-a:9256"], labels: {client: xone}}
+      - {targets: ["host-b:9256"], labels: {client: geth}}
+      - {targets: ["host-c:9256"], labels: {client: reth}}
+  # node_exporter on each host, for the datadir filesystem (default port 9100)
+  - job_name: node-compare
+    static_configs:
+      - {targets: ["host-a:9100"], labels: {client: xone}}
+      - {targets: ["host-b:9100"], labels: {client: geth}}
+      - {targets: ["host-c:9100"], labels: {client: reth}}

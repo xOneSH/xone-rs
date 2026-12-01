@@ -95,7 +95,7 @@ and catches up by peers; it never starts again at block 0 on a datadir that hold
 | Rollback tried (yes/no), result | |
 | `xone/safety/` unchanged or higher (signer only) | |
 
-## Reclaiming old images (#657)
+## Reclaiming old images
 
 Each upgrade leaves the previous image behind. `ops/xone-images.sh` previews which xone images
 (label `org.opencontainers.image.title=xone`) can go: every image a container uses is kept, and
@@ -103,7 +103,7 @@ so are the `--keep` newest unused ones (default 2) for rollback. `--apply` remov
 a plain `docker rmi` (no `--force`). Other applications' images, volumes, containers and the
 build cache are never touched. `DOCKER=podman` works too.
 
-## Is the new version actually running? (#689)
+## Is the new version actually running?
 
 After replacing the binary or image, `ops/xone-version.sh <instance>` (or `--pid`, or
 `--container <name>`) compares the installed `xone --version`, the running process (a deleted
@@ -111,7 +111,7 @@ or newer-than-the-process executable means it still runs the old build) and the 
 `web3_clientVersion`. Exit 0 when all match, 1 on a mismatch or stale process (restart it),
 3 when a stamp could not be read. It only reads; it never restarts anything.
 
-## Resync a follower from empty, keeping its identity (#654)
+## Resync a follower from empty, keeping its identity
 
 `ops/xone-resync.sh /data/xone/apothem --instance apothem` lists every item as `chain` (chain
 database, history segments, chain marker) or `keep` (nodekey, keystore, jwt.hex, static/trusted
@@ -122,7 +122,7 @@ writing their list there. An interruption leaves each item in place or in the qu
 signer (`--mine`/`--unlock` in `/etc/xone/<instance>.env`) is refused. Segments on another disk
 (`--datadir.ancient`) are not moved.
 
-## Follower backup and restore rehearsal (#693)
+## Follower backup and restore rehearsal
 
 With the follower stopped, `ops/xone-follower-backup.sh backup /data/xone/apothem /backup/ap`
 writes `chain.tar` (chain data only: nodekey, keystore, jwt.hex, `*.toml` and safety records are
@@ -132,7 +132,7 @@ a truncated archive stops with nothing restored. It restores into the new direct
 the chain marker, and leaves the original untouched; then start a test node there and watch it
 resume.
 
-## Supervised fork-height upgrade (#2313)
+## Supervised fork-height upgrade
 
 For coordinated upgrades at a target block height without manual stop timing:
 

@@ -1,4 +1,4 @@
-//! Optional address-appearance index for `ots_searchTransactionsBefore/After` (#2663).
+//! Optional address-appearance index for `ots_searchTransactionsBefore/After`.
 //!
 //! Off by default: no side database is opened and no row is written. With `--ots.index` a hook
 //! records, after a block becomes canonical, every address the search matches in it (see
@@ -267,7 +267,7 @@ impl OtsIndex {
         wr.commit().map_err(|e| e.to_string())
     }
 
-    /// Fills the index down to block 1 from the blocks the node already holds (#2663): starts at
+    /// Fills the index down to block 1 from the blocks the node already holds: starts at
     /// `head` on an empty index, else below the covered range, and stops at block 1 or at the first
     /// block `fetch` does not return (`(hash, transactions, receipts)` of canonical block `n`).
     /// Returns the number of blocks written. Live blocks keep extending the range at the top while
@@ -316,7 +316,7 @@ impl OtsIndex {
         self.cover()
     }
 
-    /// Offline build for `xone db ots-index build` (#2663): brings the index to cover blocks 1 to
+    /// Offline build for `xone db ots-index build`: brings the index to cover blocks 1 to
     /// `head`. `rebuild` drops every row first; a covered range above `head` (a datadir that was
     /// unwound) is dropped too. Otherwise it keeps what is covered: blocks above the range are
     /// added upwards, then blocks below it downwards. `fetch` returns `(hash, transactions,
@@ -380,7 +380,7 @@ impl OtsIndex {
 
     /// See `Chain::ots_index_blocks`. `None` unless the index holds every block up to `head`.
     /// A read transaction with a cursor that stops after `max` rows: a hot address costs one page,
-    /// and import does not wait (#2663).
+    /// and import does not wait.
     pub fn blocks(
         &self,
         who: Address,
@@ -414,7 +414,7 @@ impl OtsIndex {
     }
 
     /// The blocks in `[from, to]` in which any of `who` is a call-frame `from` or `to`, a
-    /// transaction sender or target, or a log emitter, for `trace_filter` (#2663). `None` unless
+    /// transaction sender or target, or a log emitter, for `trace_filter`. `None` unless
     /// the rows hold call frames and cover every block from genesis to `head`: an index without
     /// internal calls would miss traces.
     pub fn trace_blocks(
@@ -555,7 +555,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: an index enabled on a datadir that already holds blocks fills down to block 1, while
+    /// an index enabled on a datadir that already holds blocks fills down to block 1, while
     /// a live block written first extends the same range at the top.
     #[test]
     fn backfill_fills_down_to_block_one_beside_live_writes() {
@@ -597,7 +597,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: a hot address answers one page from either side, and its rows do not leak into the
+    /// a hot address answers one page from either side, and its rows do not leak into the
     /// neighbouring addresses' pages.
     #[test]
     fn a_hot_address_pages_from_both_sides() {
@@ -669,7 +669,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: with call frames, an address reached only by an internal call is indexed with the
+    /// with call frames, an address reached only by an internal call is indexed with the
     /// position of its transaction, and a reorg drops those rows too.
     #[test]
     fn call_frames_index_internal_addresses_with_their_transaction() {
@@ -705,7 +705,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: a source that cannot trace a block writes nothing for it, so the covered range never
+    /// a source that cannot trace a block writes nothing for it, so the covered range never
     /// claims a block whose internal calls are missing.
     #[test]
     fn a_block_that_cannot_be_traced_is_not_written() {
@@ -730,7 +730,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: switching call frames on or off drops the rows and the covered range, so the
+    /// switching call frames on or off drops the rows and the covered range, so the
     /// backfill rebuilds the index in the new mode; an index from before the mode keeps its rows.
     #[test]
     fn changing_the_frames_mode_rebuilds_the_index() {
@@ -773,7 +773,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: trace_filter gets blocks only from an index with call frames that covers the chain;
+    /// trace_filter gets blocks only from an index with call frames that covers the chain;
     /// the range is inclusive at both ends and spans every address asked.
     #[test]
     fn trace_blocks_need_call_frames_and_the_whole_chain() {
@@ -812,7 +812,7 @@ mod tests {
         Some((B256::from(alloy_primitives::U256::from(n)), vec![], vec![]))
     }
 
-    /// #2663 `xone db ots-index build`: a fresh build walks from the head to block 1 with call
+    /// `xone db ots-index build`: a fresh build walks from the head to block 1 with call
     /// frames, reports progress after each block, and a source that fails midway leaves what was
     /// written so a rerun continues there.
     #[test]
@@ -863,7 +863,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// #2663: a build adds the blocks above a covered range, `--rebuild` and a range above the
+    /// a build adds the blocks above a covered range, `--rebuild` and a range above the
     /// head start over, and with call frames off the frame source is never asked.
     #[test]
     fn build_tops_up_rebuilds_and_skips_frames_when_off() {

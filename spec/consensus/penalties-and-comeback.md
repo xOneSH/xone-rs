@@ -12,7 +12,7 @@ A sign transaction **qualifies** when it signs a block whose number is a multipl
 
 The order of the list differs between geth runs (it follows a Go map); the header check compares as sets with duplicates (`CompareSignersLists`). Rust lists the nodes that mined too little in address order, then the silent masternodes in masternode order, then the others.
 
-**Verification.** `Penalties` of an epoch-switch header must equal the derived list. If the list cannot be derived (a header or body is missing, the history is short) the answer is an error, never a pass (xOneGo#699 gap A). A non-empty `Penalties` at `V2.SwitchBlock + 1` is rejected (gap B).
+**Verification.** `Penalties` of an epoch-switch header must equal the derived list. If the list cannot be derived (a header or body is missing, the history is short) the answer is an error, never a pass (an xOneGo gap). A non-empty `Penalties` at `V2.SwitchBlock + 1` is rejected (gap B).
 
 **V1 from `TIPSigning`** (`HookPenaltyTIPSigning`, at a checkpoint `number >= epoch`). Over the `epoch - 1` blocks `number - 1 ..= number - epoch + 1` count the sealers; the masternodes of the header at `number - epoch` that sealed none are penalised, and a sealer below 1 block (none). Candidates that were in the `Penalties` of the header at `number - (LimitPenaltyEpoch + 1) * epoch` (`LimitPenaltyEpoch` 4; none while the chain is shorter) are comeback candidates, released as in V2 before the upgrade. From `TIPRandomize` the result is the penalised plus the remaining comeback candidates, before it the remaining comeback candidates only. Before `TIPSigning` the rule reads the 0x89 contract state and is not implemented.
 
@@ -38,4 +38,4 @@ A missing body is `Error::Missing`; geth treats it as no signatures (`engine_v2_
 
 ## Not covered
 
-The pre-`TIPSigning` V1 rule (it is implemented and specified in [v1-penalties](v1-penalties.md), `PenaltyEra::BlockSigners`, `crates/xone-consensus/src/v1/penalty.rs`, checked against archive checkpoints in `crates/xone-consensus/tests/v1_vectors.rs`); the masternode selection that consumes the list (`calcMasternodes`, `removeItemFromArray`, XB-09); the retention of the lookback bodies (XA-09).
+The pre-`TIPSigning` V1 rule (it is implemented and specified in [v1-penalties](v1-penalties.md), `PenaltyEra::BlockSigners`, `crates/xone-consensus/src/v1/penalty.rs`, checked against archive checkpoints in `crates/xone-consensus/tests/v1_vectors.rs`); the masternode selection that consumes the list (`calcMasternodes`, `removeItemFromArray`); the retention of the lookback bodies.

@@ -1,4 +1,4 @@
-//! Best-effort last-seen signing observations (#1191). This is not canonical proof of liveness.
+//! Best-effort last-seen signing observations. This is not canonical proof of liveness.
 
 use alloy_primitives::Address;
 use std::collections::HashMap;

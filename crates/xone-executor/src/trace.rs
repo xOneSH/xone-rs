@@ -111,12 +111,12 @@ pub enum TraceKind {
     Prestate(PrestateConfig),
     /// The struct (opcode) logger, geth's default tracer (`logger.Config`).
     Struct(StructConfig),
-    /// Per-opcode step counts and gas (#796), in fixed-size counters: the output and the memory
+    /// Per-opcode step counts and gas, in fixed-size counters: the output and the memory
     /// do not grow with the number of steps.
     Opcodes,
-    /// The Solidity console messages (#734): read-only, bounded, for local development.
+    /// The Solidity console messages: read-only, bounded, for local development.
     Console,
-    /// geth `keccak256PreimageTracer` (#2653): each KECCAK256 input, keyed by its hash.
+    /// geth `keccak256PreimageTracer`: each KECCAK256 input, keyed by its hash.
     Keccak,
     /// geth `erc7562Tracer` (ERC-4337 validation rules).
     Erc7562(crate::erc7562::Erc7562Config),
@@ -184,7 +184,7 @@ pub struct OpcodeStat {
     pub gas: u64,
 }
 
-/// The `opcodeSummaryTracer` result (#796). Counters saturate at `u64::MAX`.
+/// The `opcodeSummaryTracer` result. Counters saturate at `u64::MAX`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpcodeSummary {
     /// The gas the transaction used (the receipt's).
@@ -285,7 +285,7 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for OpCounter {
 /// The most steps one struct-logger run records. A step is at least 60 bytes of JSON, so a trace
 /// of this many steps is more than the default RPC response limit (20 MiB) allows; without the
 /// bound a loop at the gas cap held several GiB (each step carries a stack copy, and its JSON a
-/// map) and the process was killed for memory (XOR-INT-43). The step after the last one kept
+/// map) and the process was killed for memory. The step after the last one kept
 /// carries the error `trace step limit`.
 pub const MAX_STRUCT_LOG_STEPS: usize = 1 << 19;
 

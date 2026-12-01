@@ -1,4 +1,4 @@
-//! era1 and EraE history archives (#1509, #2278, #2377): export a block range and import a
+//! era1 and EraE history archives: export a block range and import a
 //! directory of files through `Core::import_run`. Ethereum networks only, 8192 blocks per file.
 //! era1 is pre-merge (`xone export-era` / `import-era`, `admin_exportHistory` /
 //! `admin_importHistory`). EraE (`.ere`, `noproofs`) covers pre- and post-merge history
@@ -268,7 +268,7 @@ pub fn import_erae(
     result.map(|()| done)
 }
 
-/// The consensus `.era` files of a directory, in name order (#2625).
+/// The consensus `.era` files of a directory, in name order.
 pub fn local_era_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut v: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -283,7 +283,7 @@ pub fn local_era_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(v)
 }
 
-/// Imports the execution payloads of consensus-layer `.era` files (#2625): each file's blocks
+/// Imports the execution payloads of consensus-layer `.era` files: each file's blocks
 /// are decoded from the signed beacon blocks, rebuilt into execution headers checked against
 /// the payload's block hash and parent links, and blocks above the head within `from..=to`
 /// (`to` 0: no end) go through the node's block validation and durable commit. Signatures and

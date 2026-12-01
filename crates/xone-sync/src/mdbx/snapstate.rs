@@ -61,7 +61,7 @@ fn hnode(h: &B256) -> Vec<u8> {
 }
 
 const HEAL_FRONT: &[u8] = &[3];
-/// `SnapProgress` key prefix of the answer count of a large account (GAP-1220).
+/// `SnapProgress` key prefix of the answer count of a large account.
 const LARGE: u8 = 9;
 
 fn large_key(ha: &B256) -> Vec<u8> {
@@ -104,7 +104,7 @@ fn dkey(ha: &B256) -> Vec<u8> {
     [&[5u8][..], ha.as_slice()].concat()
 }
 
-/// A cached root of the held leaves under a path (#1496): `6`, then `0` (accounts) or `1` and the
+/// A cached root of the held leaves under a path: `6`, then `0` (accounts) or `1` and the
 /// account (its storage), then one byte per nibble. A path's descendants share its key as a prefix.
 fn rkey(acct: Option<B256>, under: &HealNibbles) -> Vec<u8> {
     let mut k = match acct {
@@ -129,7 +129,7 @@ fn forget_roots(tx: &Wr, acct: Option<B256>, under: &HealNibbles) -> Result<(), 
 }
 
 /// A check hashes the leaves under a path once and keeps the hashes of the branch nodes this many
-/// nibbles below it (#2767), for the checks of the next rounds: a heal at a moved pivot checked
+/// nibbles below it, for the checks of the next rounds: a heal at a moved pivot checked
 /// 1.2 M paths, the children of each fetched node, by hashing the same leaves again level by level.
 const BELOW_LEVELS: usize = 4;
 /// At most this many kept branch hashes (about 100 bytes each); past it a check keeps none.
@@ -172,7 +172,7 @@ fn leaf_bounds(acct: Option<B256>, under: &HealNibbles) -> (T, Vec<u8>, Option<V
 /// it ([`BELOW_LEVELS`]) by their cache key.
 type Checked = (B256, Option<Vec<u8>>, Vec<(Vec<u8>, B256)>);
 
-/// What one heal check cost (#2767 profile): a storage trie or the account trie, the depth of the
+/// What one heal check cost (heal profile): a storage trie or the account trie, the depth of the
 /// path, the rows it hashed, its time, and whether a kept root answered it.
 #[derive(Clone, Copy)]
 struct Probe {
@@ -186,7 +186,7 @@ struct Probe {
 }
 
 /// The heal checks of a pass by the kind of subtree they hashed, written to the log with the
-/// heal pass line (#2767: where the time of the final heal goes).
+/// heal pass line (where the time of the final heal goes).
 #[derive(Default)]
 struct HealProf {
     calls: u64,
@@ -263,7 +263,7 @@ impl HealProf {
 }
 
 /// A heal check that reads more rows than this under a path above [`SPLIT_DEPTH`] hashes the path
-/// as its 16 children instead (#2767): the children on several threads, each child's root kept,
+/// as its 16 children instead: the children on several threads, each child's root kept,
 /// and the path's root joined from the children's hashes. A big storage trie at depth 0 was one
 /// thread's work (the final heal of mainnet: 20 checks, 8.3 M rows, 23.5 s), and the next check of
 /// it, after a few of its slots changed, hashed it whole again.
@@ -292,7 +292,7 @@ enum Outcome {
 }
 
 /// [`Backend::leaf_root`] against `env` (through `rd` when given: the read transaction of a run of
-/// checks, #2767) and the roots `pending` not yet written, for a thread of [`Backend::leaf_roots`].
+/// checks) and the roots `pending` not yet written, for a thread of [`Backend::leaf_roots`].
 fn leaf_root_in(
     env: &Env,
     rd: Option<&Rd<'_>>,
@@ -386,7 +386,7 @@ fn leaf_root_in(
 }
 
 /// The checks of `jobs` in order, through one read transaction renewed every [`CHECK_TXN`]: a run of
-/// small checks costs a seek each, not a transaction each (#2767: 48 k one-row checks of the mainnet
+/// small checks costs a seek each, not a transaction each (48 k one-row checks of the mainnet
 /// final heal took 240 µs apiece).
 fn run_jobs(
     env: &Env,
@@ -406,7 +406,7 @@ fn run_jobs(
     Ok(out)
 }
 
-/// The root of `job`'s path from its 16 children's checks (#2767), the children's roots kept below
+/// The root of `job`'s path from its 16 children's checks, the children's roots kept below
 /// it when `job` keeps any. `None` when fewer than two children hold leaves (the node at the path is
 /// not a branch) or a child is inline: the path is then hashed whole.
 ///
@@ -578,7 +578,7 @@ pub struct SnapState {
     hashed: std::sync::atomic::AtomicU64,
     prof: std::sync::Mutex<HealProf>,
     /// The root of the state rows as they are now, once [`Backend::finish_root`] or
-    /// [`Backend::root`] has computed it; any write to the rows forgets it (GAP-1210: the root is
+    /// [`Backend::root`] has computed it; any write to the rows forgets it (the root is
     /// computed once, not once per caller).
     built: std::sync::Mutex<Option<B256>>,
     /// The thread that commits the slots of the storage phase (see [`Writer`]); started by the
@@ -587,17 +587,17 @@ pub struct SnapState {
     /// In the storage phase: [`Backend::put_slots`] hands the slots to the writer and returns.
     behind: bool,
     /// Answers each part-way account took so far ([`large_key`]): the verify step builds the
-    /// storage trie of a large one in parts on several threads (GAP-1220).
+    /// storage trie of a large one in parts on several threads.
     answers: HashMap<B256, u32>,
-    /// The builders of the storage tries while the slots download (GAP-1225), when a file for them
+    /// The builders of the storage tries while the slots download, when a file for them
     /// was given ([`SnapState::open_with_prebuild`]).
     pre: Option<Arc<Prebuild>>,
     /// Accounts whose built storage-trie rows the next write transaction deletes (see [`Self::touch`]).
     forget: Mutex<Vec<B256>>,
     /// Large accounts whose storage trie is built in parts while they download, with their
-    /// generation: their next answers append above the cursor and keep it (GAP-1228).
+    /// generation: their next answers append above the cursor and keep it.
     streams: Mutex<HashMap<B256, u64>>,
-    /// The phase the download is in and when it started (#2743: every phase line gives its time).
+    /// The phase the download is in and when it started (every phase line gives its time).
     phase_at: Option<(String, Instant)>,
 }
 
@@ -607,9 +607,9 @@ struct SlotJob {
     /// The answer counts of large accounts that changed (see [`write_slots`]).
     answers: Vec<(B256, u32)>,
     /// Accounts whose slots this job writes all of, or up to a part: (account, generation, part
-    /// nibbles, parts written), handed to the prebuild after the commit (GAP-1225, GAP-1228).
+    /// nibbles, parts written), handed to the prebuild after the commit.
     complete: Vec<(B256, u64, usize, usize)>,
-    /// Accounts whose built storage-trie rows go first (their slots change, GAP-1225).
+    /// Accounts whose built storage-trie rows go first (their slots change).
     forget: Vec<B256>,
     /// The roots `leaf_root` computed and no write took yet (they go first, as in [`SnapState::write`]).
     roots: HashMap<Vec<u8>, B256>,
@@ -617,11 +617,11 @@ struct SlotJob {
 
 enum Job {
     Slots(SlotJob),
-    /// Codes of the codes phase, written behind as the slots are (GAP-1228).
+    /// Codes of the codes phase, written behind as the slots are.
     Codes(Vec<(B256, Bytes)>),
     /// Answered once every job sent before it is committed.
     /// Acked once everything sent before is committed; `true`: every built storage trie handed
-    /// over too (only the verify step waits for those, GAP-1228).
+    /// over too (only the verify step waits for those).
     Settle(mpsc::SyncSender<()>, bool),
 }
 
@@ -632,7 +632,7 @@ const WRITER_GROUP: usize = 200_000;
 /// How often the writer logs the storage writes.
 const WRITER_LOG: Duration = Duration::from_secs(30);
 
-/// The slot writes of the storage phase, on a thread of their own (GAP-1209). The sync thread proves
+/// The slot writes of the storage phase, on a thread of their own. The sync thread proves
 /// an answer, hands its slots over and sends the next request at once; the writer commits what has
 /// queued in one transaction. The write is never on the path of the next request: one request is
 /// in flight per peer, and a write that waited for the writer lock held up the request turnover
@@ -743,7 +743,7 @@ fn write_codes(tx: &Wr, codes: &[(B256, Bytes)]) -> Result<(), MdbxError> {
     Ok(())
 }
 
-/// The `TrieNodes` rows of the storage tries of `owners` go (their slots change; GAP-1225).
+/// The `TrieNodes` rows of the storage tries of `owners` go (their slots change).
 fn forget_tries(tx: &Wr, owners: &[B256]) -> Result<(), MdbxError> {
     for ha in owners {
         let p = super::prebuild::prefix(ha);
@@ -753,7 +753,7 @@ fn forget_tries(tx: &Wr, owners: &[B256]) -> Result<(), MdbxError> {
 }
 
 /// Rows of built storage tries the writer puts in a transaction that carries slots or codes (a
-/// few tens of ms): the download's writes stay short (GAP-1228).
+/// few tens of ms): the download's writes stay short.
 const BUSY_TRIE_ROWS: usize = 50_000;
 /// Rows of built storage tries in a transaction of their own, while no slot or code waits.
 const IDLE_TRIE_ROWS: usize = 500_000;
@@ -823,7 +823,7 @@ fn write_loop(
         let mut codes = Vec::new();
         // a settle of the verify step takes every built trie handed over until then; any other
         // waits only for the slots and the codes, so a phase change does not wait for the large
-        // tries the builders finish last (GAP-1228)
+        // tries the builders finish last
         let mut all = false;
         for j in jobs {
             match j {
@@ -911,7 +911,7 @@ fn write_loop(
 
 impl SnapState {
     /// [`run_jobs`] for `jobs`, on several threads when there are many or when they are the children
-    /// of split checks (#2767). The threads share one copy of the roots not yet written, taken once
+    /// of split checks. The threads share one copy of the roots not yet written, taken once
     /// per [`Backend::leaf_roots`] call into `snapshot`. `true` when it ran on threads.
     fn check_jobs(
         &self,
@@ -963,7 +963,7 @@ impl SnapState {
 
     /// The download at `root` in the tables of `env`: the cursors of an earlier run, with the pivot
     /// replaced when it was another one (what a pivot that moved does), else a new one.
-    /// [`Self::open`], with the storage tries built while the slots download (GAP-1225).
+    /// [`Self::open`], with the storage tries built while the slots download.
     pub fn open_with_prebuild(env: Arc<Env>, root: B256) -> R<Self> {
         let mut s = Self::open(env.clone(), root)?;
         let workers = trierows::workers().saturating_sub(2).max(1);
@@ -1107,7 +1107,7 @@ impl SnapState {
 
     /// The large accounts of the download (at least [`LARGE_ANSWERS`] answers), each with the number
     /// of leading nibbles its storage trie is built in parts by: parts of about 8,000 slots, 16 to
-    /// 4,096 of them (GAP-1220).
+    /// 4,096 of them.
     fn large(&self) -> BTreeMap<B256, usize> {
         self.answers
             .iter()
@@ -1312,7 +1312,7 @@ impl SnapState {
     }
 }
 
-/// The log line of phase `name` (#2743): the unix time in ms, and how long the phase before it took
+/// The log line of phase `name`: the unix time in ms, and how long the phase before it took
 /// (`at` holds that phase and its start; a progress line is reported against the phase it is in
 /// and does not end it).
 fn phase_line(name: &str, at: &mut Option<(String, Instant)>) -> String {
@@ -1418,7 +1418,7 @@ impl Backend for SnapState {
             p.account_ranges.clear();
         }
         self.txn(|tx| {
-            // a proven range: ascending by hash, appended in one pass (issue #504)
+            // a proven range: ascending by hash, appended in one pass
             tx.put_ordered(
                 T::HashedAccounts,
                 accounts.iter().map(|(h, a)| (h.as_slice(), a.rlp())),
@@ -1472,7 +1472,7 @@ impl Backend for SnapState {
     }
 
     fn put_slots(&mut self, sets: Vec<SlotSet>) -> R<()> {
-        // an account that is part way, or now goes on, counts its answers (GAP-1220)
+        // an account that is part way, or now goes on, counts its answers
         let mut answers = Vec::new();
         for (a, _, next) in &sets {
             if next.is_some() || self.partial.contains_key(a) {
@@ -1481,9 +1481,9 @@ impl Backend for SnapState {
                 answers.push((*a, *n));
             }
         }
-        // every account written to has a new generation; a finished one is built (GAP-1225). A
+        // every account written to has a new generation; a finished one is built. A
         // large one downloads in key order: it keeps its generation, and each part below its
-        // cursor is built while the rest downloads (GAP-1228)
+        // cursor is built while the rest downloads
         let (mut complete, mut forget) = (Vec::new(), Vec::new());
         if let Some(p) = &self.pre {
             let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -1830,7 +1830,7 @@ impl Backend for SnapState {
         self.finish_accounts()
     }
 
-    /// snap/2 catch-up (#2081) on the tables: the final values of the lists are written (slots, then the
+    /// snap/2 catch-up on the tables: the final values of the lists are written (slots, then the
     /// account rows with the storage roots the tables give), the state root is checked against the
     /// pivot's, and on a mismatch the touched rows are written back as they were.
     fn catch_up(&mut self, lists: &[Bytes]) -> R<Option<usize>> {
@@ -1941,7 +1941,7 @@ impl Backend for SnapState {
         self.txn(|tx| {
             // everything but the kept subtree roots (the leaves did not change)
             tx.del_range(T::SnapProgress, &[], Some(&[6u8]))?;
-            // and what follows, but the answer counts of the large accounts (GAP-1220)
+            // and what follows, but the answer counts of the large accounts
             tx.del_range(T::SnapProgress, &[7u8], Some(&[LARGE]))?;
             for h in &with_storage {
                 tx.put(T::SnapProgress, &skey(h), &[0])?;
@@ -1965,9 +1965,9 @@ impl Backend for SnapState {
     }
 
     /// One pass over the rows on several threads builds the trie rows and gives the state root; a
-    /// large storage trie is built in parts (GAP-1220). When the root is the pivot's, the rows are
+    /// large storage trie is built in parts. When the root is the pivot's, the rows are
     /// marked as the rows of that root: the install does not hash the state again, and the node does
-    /// not rebuild the rows when it starts (GAP-1210). Any other root leaves no marker (and the
+    /// not rebuild the rows when it starts. Any other root leaves no marker (and the
     /// caller refuses the state).
     fn finish_root(&mut self) -> R<B256> {
         let want = self.progress.root;
@@ -1979,7 +1979,7 @@ impl Backend for SnapState {
             "snap: building the trie rows and the state root on {workers} threads ({} large storage tries in parts)",
             large.len()
         );
-        // the storage tries built while the slots downloaded (GAP-1225): their rows are in the
+        // the storage tries built while the slots downloaded: their rows are in the
         // table already; the builders finish what is queued and the writer takes it
         let pre = self.pre.take();
         let prebuilt = match &pre {
@@ -2003,7 +2003,7 @@ impl Backend for SnapState {
             let tx = self.env.write().map_err(db)?;
             tx.put(T::Meta, trierows::TRIEROOT_KEY, want.as_slice())
                 .map_err(db)?;
-            // every row was written by this node, packed: the start has nothing to migrate (GAP-1217)
+            // every row was written by this node, packed: the start has nothing to migrate
             trierows::mark_packed(&tx).map_err(db)?;
             tx.commit().map_err(db)?;
         }
@@ -2119,7 +2119,7 @@ impl Backend for SnapState {
         s
     }
 
-    /// A path whose hash an earlier check kept (a branch below the path it hashed, #2767) is not
+    /// A path whose hash an earlier check kept (a branch below the path it hashed) is not
     /// hashed again; the others are hashed, on several threads when there are many.
     fn leaf_roots(&self, paths: &[(Option<B256>, HealNibbles)]) -> R<Vec<B256>> {
         let call = std::time::Instant::now();
@@ -2127,7 +2127,7 @@ impl Backend for SnapState {
             let mut b = self.below.lock().unwrap_or_else(|e| e.into_inner());
             paths.iter().map(|(a, p)| b.remove(&rkey(*a, p))).collect()
         };
-        // the paths to hash, in key order by trie: a thread's run of them reads forward (#2767)
+        // the paths to hash, in key order by trie: a thread's run of them reads forward
         let mut miss: Vec<(usize, Check)> = paths
             .iter()
             .zip(&kept)
@@ -2301,7 +2301,7 @@ impl Backend for SnapState {
         self.set_leaves_many(vec![(acct, *under, keep.copied(), leaves)])
     }
 
-    /// The leaves of a whole heal round in one write transaction (GAP-1215: one durable commit per
+    /// The leaves of a whole heal round in one write transaction (one durable commit per
     /// node was 90 s for 129 k nodes). The held leaves under every path are read in one read
     /// transaction first; the paths of a round do not overlap, so the result is the one the calls one by
     /// one give.
@@ -2325,7 +2325,7 @@ impl Backend for SnapState {
                 let kept = keep.as_ref().map(xone_snap::mpt::key_range);
                 let new: BTreeMap<B256, Vec<u8>> = leaves.into_iter().collect();
                 // ponytail: the keys that go are collected; a trie heal removes few at a time.
-                // The subtree an extension keeps is not read (#2767): it was read whole and
+                // The subtree an extension keeps is not read: it was read whole and
                 // dropped, every held slot under an extension near a large storage root.
                 let pre: &[u8] = acct.as_ref().map_or(&[], |a| a.as_slice());
                 let spans: Vec<(Vec<u8>, Option<Vec<u8>>)> = match kept {
@@ -2355,7 +2355,7 @@ impl Backend for SnapState {
                     );
                 }
                 // nothing held under the path and nothing to put there (an empty child of a branch):
-                // no transaction, no root to forget (GAP-1214: one commit per empty child of every node)
+                // no transaction, no root to forget (one commit per empty child of every node)
                 if gone.is_empty() && new.is_empty() {
                     continue;
                 }
@@ -2506,7 +2506,7 @@ impl Backend for SnapState {
 mod tests {
     use super::*;
 
-    /// #2743: every phase line gives its unix time and the time of the phase before it; a progress
+    /// every phase line gives its unix time and the time of the phase before it; a progress
     /// line gives the time so far and does not end the phase.
     #[test]
     fn phase_lines_give_the_time_of_the_phase_before() {

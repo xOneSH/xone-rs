@@ -1,4 +1,4 @@
-//! Extension API (#1520, ADR-012): in-process extensions get chain notifications by block range,
+//! Extension API (ADR-012): in-process extensions get chain notifications by block range,
 //! hold pruning at the height they finished, catch up after a restart, and add RPC namespaces.
 //!
 //! - [`Notification`] / [`fold`]: what one import publication means to an extension.

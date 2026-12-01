@@ -1,4 +1,4 @@
-"""#629: ops/xone-setup-journal.py resumes, redoes changed steps and stores no secret."""
+"""ops/xone-setup-journal.py resumes, redoes changed steps and stores no secret."""
 import os
 import pathlib
 import subprocess

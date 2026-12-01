@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Portable setup profiles without secrets or host paths (#638).
+Portable setup profiles without secrets or host paths.
 
 Usage: xone profile <COMMAND>
 

@@ -63,7 +63,7 @@ pub fn rule(spec: &ChainSpec, number: u64) -> Rule {
 /// The per-epoch reward window: the canonical blocks from `start` to the block before the
 /// checkpoint, and the sets that are paid. Built once, never changed: the fields are private, no
 /// method takes `&mut self`, and nothing here has interior mutability, so one `Arc<RewardWindow>`
-/// can be read by every thread (xOneGo#700 shared a live map; this holds a frozen copy).
+/// can be read by every thread (xOneGo shared a live map; this holds a frozen copy).
 #[derive(Debug, Clone)]
 pub struct RewardWindow {
     start: u64,
@@ -336,7 +336,7 @@ pub(crate) fn pay(
     foundation: Address,
     rewards: &BTreeMap<Address, U256>,
     mode: Split,
-    into: &mut RewardMap,
+    by_signer: &mut BTreeMap<Address, RewardMap>,
 ) -> Result<(), Error> {
     if h.root != parent_root {
         return Err(Error::WrongState {
@@ -345,11 +345,55 @@ pub(crate) fn pay(
         });
     }
     for (&node, &reward) in rewards {
-        for (addr, amount) in split(h, number, foundation, node, reward, mode)? {
-            *into.entry(addr).or_default() += amount;
-        }
+        by_signer.insert(node, split(h, number, foundation, node, reward, mode)?);
     }
     Ok(())
+}
+
+/// Adds the per-signer splits of [`pay`] into the per-holder totals.
+pub(crate) fn fold(by_signer: &BTreeMap<Address, RewardMap>, into: &mut RewardMap) {
+    for (&addr, &amount) in by_signer.values().flatten() {
+        *into.entry(addr).or_default() += amount;
+    }
+}
+
+/// The reward record of one payout as geth `--store-reward` writes it (`engine_v2_hooks.go:314-340`):
+/// the amounts are decimal strings, the RPC turns them into JSON numbers.
+pub type Record = serde_json::Map<String, serde_json::Value>;
+
+/// Adds `signers_key` (`{signer: {sign, reward}}`) and `rewards_key` (`{signer: {holder: wei}}`) of
+/// one tier to `rec`. `signs` are the sign counts, `paid` the per-signer reward, `by_signer` its split.
+pub(crate) fn put_tier(
+    rec: &mut Record,
+    (signers_key, rewards_key): (&str, &str),
+    signs: &BTreeMap<Address, u64>,
+    paid: &BTreeMap<Address, U256>,
+    by_signer: &BTreeMap<Address, RewardMap>,
+) {
+    use serde_json::{json, Map, Value};
+    let key = |a: &Address| format!("{a:#x}");
+    let signers: Map<String, Value> = signs
+        .iter()
+        .map(|(a, n)| {
+            let reward = paid.get(a).map_or(U256::ZERO, |v| *v);
+            (
+                key(a),
+                json!({"sign": n.to_string(), "reward": reward.to_string()}),
+            )
+        })
+        .collect();
+    let rewards: Map<String, Value> = by_signer
+        .iter()
+        .map(|(a, m)| {
+            let holders: Map<String, Value> = m
+                .iter()
+                .map(|(h, v)| (key(h), Value::String(v.to_string())))
+                .collect();
+            (key(a), Value::Object(holders))
+        })
+        .collect();
+    rec.insert(signers_key.into(), Value::Object(signers));
+    rec.insert(rewards_key.into(), Value::Object(rewards));
 }
 
 /// geth `RewardInflation` (`eth/util/util.go:18`): the reward halves at two years and halves

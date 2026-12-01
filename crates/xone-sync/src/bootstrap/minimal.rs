@@ -38,7 +38,7 @@ pub const ETH_BLOCKHASH_WINDOW: u64 = 256;
 pub fn keep_from(spec: &ChainSpec, head: u64, committed: Option<u64>) -> Result<Keep, Error> {
     let cap = committed.unwrap_or(head).min(head);
     if spec.ethereum_rules {
-        // #1496: no XDPoS epoch and no consensus lookback (the consensus client follows the
+        // no XDPoS epoch and no consensus lookback (the consensus client follows the
         // chain); the EVM's BLOCKHASH reads the last 256 headers
         let headers_from = head.saturating_sub(ETH_BLOCKHASH_WINDOW - 1).min(cap);
         return Ok(make_keep(headers_from, cap, cap));
@@ -50,7 +50,7 @@ pub fn keep_from(spec: &ChainSpec, head: u64, committed: Option<u64>) -> Result<
     Ok(make_keep(headers_from, bodies_from, receipts_from))
 }
 
-/// Operator history windows (#177): `0` means keep the whole chain (a full node does not
+/// Operator history windows: `0` means keep the whole chain (a full node does not
 /// prune that class). Floors cannot rise into the consensus window of [`keep_from`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HistoryWindows {
@@ -105,7 +105,7 @@ pub fn keep_history(
 /// (`services/snapsync.rs`, `PIVOT_DEPTH` + `PIVOT_SEARCH`).
 pub const SNAP_SERVE_DEPTH: u64 = 128;
 
-/// What a node that snap-syncs from this one reads from it (#2840): every header the plan of its
+/// What a node that snap-syncs from this one reads from it: every header the plan of its
 /// lowest pivot needs, the gap blocks included, and the bodies and receipts of that plan, all from
 /// its pivot peer, a body with its receipts. A minimal node that kept only its own consensus window
 /// refused those, and no xone-rs node could be the pivot source of another. Headers a few hundred
@@ -160,7 +160,7 @@ fn firsts(store: &impl Store) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// What a (possibly bounded, #2622) prune call really moved: the floors in the manifest. Readers
+/// What a (possibly bounded) prune call really moved: the floors in the manifest. Readers
 /// must never see a floor above rows that still exist.
 fn applied(store: &impl Store, wanted: Keep) -> Keep {
     firsts(store).map_or(wanted, |(h, b, r)| make_keep(h, b, r))
@@ -211,7 +211,7 @@ pub fn prune_with<S: Store>(
     Ok(Some(applied(store, keep)))
 }
 
-/// [`prune_with`] using operator history windows (#177).
+/// [`prune_with`] using operator history windows.
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, the chain floors, the slack, the windows, the mode and the extension hold of one pruning pass; one caller"
@@ -252,7 +252,7 @@ pub fn prune_history<S: Store>(
     Ok(Some(applied(store, keep)))
 }
 
-/// `keep` with nothing above `hold` pruned: an in-process extension (#1520, ADR-012 rule 2) that
+/// `keep` with nothing above `hold` pruned: an in-process extension (ADR-012 rule 2) that
 /// finished block `hold` still reads `hold + 1` and above from the store.
 pub fn hold_keep(keep: Keep, hold: Option<u64>) -> Keep {
     let Some(h) = hold else {
@@ -266,7 +266,7 @@ pub fn hold_keep(keep: Keep, hold: Option<u64>) -> Keep {
     )
 }
 
-/// `--history.pre-merge=drop` (Ethereum networks, #1509): deletes the bodies and receipts below
+/// `--history.pre-merge=drop` (Ethereum networks): deletes the bodies and receipts below
 /// `floor` (the merge block), capped at the committed block as a reorg cannot go below it.
 /// Headers stay. Returns what was kept, when something was deleted.
 pub fn prune_below<S: Store>(
@@ -292,7 +292,7 @@ pub fn check_start(spec: &ChainSpec, store: &impl Store) -> Result<(), MinimalEr
     let (head, _) = store.head();
     let (h, b, r) = firsts(store).ok_or(MinimalError::NoManifest)?;
     if spec.ethereum_rules && h <= head {
-        // #1496: an Ethereum pivot (snap/1 under --snap.beacon, or `init-state`) needs no
+        // an Ethereum pivot (snap/1 under --snap.beacon, or `init-state`) needs no
         // consensus history below it; the head's own block is what it must hold
         return if b > head || r > head {
             Err(MinimalError::Shrunk {
@@ -339,7 +339,7 @@ pub struct Held {
 }
 
 /// The last gap-snapshot floor [`Held::of_store_memo`] derived, with the head it was derived at.
-/// Deriving walks one epoch of consensus rules, which cost more than a cheap RPC call (#3026).
+/// Deriving walks one epoch of consensus rules, which cost more than a cheap RPC call.
 #[derive(Debug, Default)]
 pub struct GapFloorMemo(std::sync::Mutex<Option<(u64, u64)>>);
 

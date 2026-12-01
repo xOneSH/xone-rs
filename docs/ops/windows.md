@@ -1,4 +1,4 @@
-# Native Windows node and IPC (#538)
+# Native Windows node and IPC
 
 `ci/release-windows.sh` builds `x86_64-pc-windows-msvc` when run on a Windows host with the pinned 1.94.0 toolchain. This change does not add a GitHub Actions workflow.
 

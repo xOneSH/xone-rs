@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! Hacken F-2026-19640 (`miner/xdpos_worker.go:1000`, #1472): a block this node sealed got its sign
+//! Hacken F-2026-19640 (`miner/xdpos_worker.go:1000`): a block this node sealed got its sign
 //! transaction twice, once from the sealing path and once from the chain-head handler that sees the same
 //! block arrive. geth records `lastSealedHash` before `InsertChain` and skips it in
 //! `maybeBroadcastImportedSignTx`.

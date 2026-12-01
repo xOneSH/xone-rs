@@ -1,4 +1,4 @@
-//! #2439: the signer cache counts what it holds (one test: the cache is process-wide).
+//! the signer cache counts what it holds (one test: the cache is process-wide).
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: failure is a panic
 
 use alloy_primitives::B256;

@@ -1,6 +1,6 @@
-//! SkyNet heartbeat (XB-21): a camelCase JSON POST on a timer.
+//! SkyNet heartbeat: a camelCase JSON POST on a timer.
 //!
-//! SkyNet silently drops heartbeats whose keys have the wrong case (issue #41), so the payload
+//! SkyNet silently drops heartbeats whose keys have the wrong case, so the payload
 //! is built by hand with fixed key names and checked by [`validate`]. The ingestion schema is
 //! not in this repository: only `blockHeight`, `peerCount` and `isSyncing` are named by the
 //! issue, so no other key is emitted (spec/ops/heartbeat.md).

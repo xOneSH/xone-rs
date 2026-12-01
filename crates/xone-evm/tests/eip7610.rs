@@ -1,4 +1,4 @@
-//! EIP-7610 (#2890): under Ethereum rules a create into an address that holds storage is a
+//! EIP-7610: under Ethereum rules a create into an address that holds storage is a
 //! collision, as in geth `evm.create` (`GetStorageRoot(address) != EmptyRootHash`). The create
 //! fails, takes all its gas, and the sender's nonce stays bumped. XDC rules keep revm's check.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report

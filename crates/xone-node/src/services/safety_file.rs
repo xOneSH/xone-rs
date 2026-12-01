@@ -17,7 +17,7 @@ use xone_db::safety::{Ack, Loaded, SafetyStore, StoreError};
 const SLOT: usize = 1024;
 
 /// Where the node keeps the safety record: `<datadir>/xone/safety`. The runbook, ADR-010 and
-/// `ops/tools/xone-rollback-restore.sh` name this path, and `tests/safety_path.rs` fails when one differs (#820).
+/// `ops/tools/xone-rollback-restore.sh` name this path, and `tests/safety_path.rs` fails when one differs.
 pub fn dir(datadir: &Path) -> std::path::PathBuf {
     datadir.join("xone").join("safety")
 }

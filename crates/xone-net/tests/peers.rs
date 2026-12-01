@@ -305,7 +305,7 @@ async fn handshake_is_bounded_and_status_is_validated() {
     assert!(r.is_err());
     assert_eq!(node.peer_count(), 0);
 
-    // xOneGo #684: a ForkID of any value does not keep a peer out
+    // a ForkID of any value does not keep a peer out
     let (r, f) = join_with(&node, key(5), both(), 64 * 1024, |v| {
         let mut b = status(v, NET);
         let fork_id = [
@@ -547,7 +547,7 @@ async fn per_peer_queues_are_bounded() {
     );
 }
 
-/// #1505: when the app is slow, `PooledTransactions` answers are shed like tx gossip. Run 15 on
+/// when the app is slow, `PooledTransactions` answers are shed like tx gossip. Run 15 on
 /// Ethereum mainnet: peers answering our own `GetPooledTransactions` filled the 64-slot response
 /// queue during an app stall and were dropped for `RateExceeded`, several at once.
 #[tokio::test]
@@ -775,7 +775,7 @@ async fn no_required_blocks_means_no_challenge() {
     assert!(matches!(m, Message::GetBlockHeaders { id: Some(7), .. }));
 }
 
-/// Node permissioning (issue #199): an unlisted node is refused in and out, and removing a
+/// Node permissioning: an unlisted node is refused in and out, and removing a
 /// connected peer from the list closes it at once.
 #[tokio::test]
 async fn allowlist_refuses_unlisted_nodes_in_and_out() {
@@ -808,7 +808,7 @@ async fn allowlist_refuses_unlisted_nodes_in_and_out() {
     let _g = join(&node, key(3)).await;
 }
 
-/// geth `RemovePeer` and `RemoveTrustedPeer` (issue #163): removing a static peer closes its
+/// geth `RemovePeer` and `RemoveTrustedPeer`: removing a static peer closes its
 /// session with `Requested`; removing trust leaves the session up.
 #[tokio::test]
 async fn remove_static_closes_and_remove_trusted_keeps_the_session() {
@@ -890,7 +890,7 @@ async fn a_peer_that_never_answers_pings_is_dropped_even_while_it_talks() {
     talker.abort();
 }
 
-/// #497: each side reports the other's Hello name and caps, the direction, address and trust.
+/// each side reports the other's Hello name and caps, the direction, address and trust.
 #[tokio::test]
 async fn snapshot_reports_direction_caps_address_and_trust() {
     let (a, _ea) = Peers::new(Config::new("node-a/v1", NET, genesis()), key(1));
@@ -956,7 +956,7 @@ fn eth_traffic(m: &xone_net::peers::meter::MeterSnapshot) -> (u64, u64, u64, u64
     (t.1, t.2, t.3, t.4)
 }
 
-/// #471: frame bytes and messages per protocol, handshakes, disconnect reasons by side and
+/// frame bytes and messages per protocol, handshakes, disconnect reasons by side and
 /// queue pressure; churn adds no series.
 #[tokio::test]
 async fn meter_counts_traffic_lifecycle_and_pressure() {
@@ -999,7 +999,8 @@ async fn meter_counts_traffic_lifecycle_and_pressure() {
         .await
         .unwrap();
     meter_until(&node, |m| {
-        m.disconnects.contains(&("too_many_peers", "remote", 1))
+        m.disconnects
+            .contains(&("too_many_peers", "remote", "other", 1))
     })
     .await;
 
@@ -1045,14 +1046,15 @@ async fn meter_counts_traffic_lifecycle_and_pressure() {
             .unwrap();
     }
     let m = meter_until(&node, |m| {
-        m.disconnects.contains(&("too_many_peers", "remote", 11))
+        m.disconnects
+            .contains(&("too_many_peers", "remote", "other", 11))
     })
     .await;
     assert_eq!(series(&m), before);
     assert_eq!(m.handshakes.iter().find(|h| h.0 == "ok").unwrap().1, 13);
 }
 
-/// #867: a ban closes the session and refuses the node in and out, also when it is a trusted and
+/// a ban closes the session and refuses the node in and out, also when it is a trusted and
 /// static peer; an unban lets it connect again; banning twice is a no-op.
 #[tokio::test]
 async fn a_banned_node_is_refused_until_unbanned() {
@@ -1203,7 +1205,7 @@ async fn block_range_update_is_sent_every_32_blocks() {
     );
 }
 
-/// #1505: a message the negotiated eth version does not have (eth/72 `GetCells` to an eth/69
+/// a message the negotiated eth version does not have (eth/72 `GetCells` to an eth/69
 /// peer, where 0x14 is past eth's codes) is never sent; the next message still is.
 #[tokio::test]
 async fn a_code_past_the_negotiated_eth_version_is_not_sent() {
@@ -1252,7 +1254,7 @@ fn status69_at(v: u64, latest: u64, fork: xone_chainspec::ForkId) -> Vec<u8> {
     })
 }
 
-/// #1519: with slots full, a peer whose latest block stayed more than 128 blocks behind our head
+/// with slots full, a peer whose latest block stayed more than 128 blocks behind our head
 /// for 5 minutes gives its slot to a new peer, the furthest behind first. Before that time, and on
 /// an XDC profile, the new peer is refused as before.
 #[tokio::test(start_paused = true)]
@@ -1295,7 +1297,7 @@ async fn a_stale_head_peer_is_evicted_for_a_new_one_on_ethereum_chains() {
     }
 }
 
-/// #1519: an eth/68 peer has no block number and, after the Merge, a constant TD. On Ethereum
+/// an eth/68 peer has no block number and, after the Merge, a constant TD. On Ethereum
 /// chains it ranks 0 (not a saturated TD above every eth/69 peer); XDC keeps the TD.
 #[tokio::test]
 async fn eth68_rank_is_not_a_td_on_ethereum_chains() {
@@ -1322,7 +1324,7 @@ async fn eth68_rank_is_not_a_td_on_ethereum_chains() {
     assert_eq!(rank, 5, "XDC Status62 still ranks by TD");
 }
 
-/// #1505: with the Ethereum rules on, a discovered node whose ENR `eth` entry EIP-2124 refuses is
+/// with the Ethereum rules on, a discovered node whose ENR `eth` entry EIP-2124 refuses is
 /// not dialed; no entry is allowed; XDC filters nothing and puts no `eth` in its ENR.
 #[test]
 fn enr_eth_entry_filter_and_ours() {
@@ -1341,7 +1343,7 @@ fn enr_eth_entry_filter_and_ours() {
     assert!(xdc.enr_eth_ok(Some(bad)));
 }
 
-/// #1519: positive reputation counts the useful answers of a connected peer; an unknown or gone
+/// positive reputation counts the useful answers of a connected peer; an unknown or gone
 /// peer is never credited.
 #[tokio::test]
 async fn credit_counts_useful_answers_of_a_connected_peer() {

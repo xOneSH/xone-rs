@@ -18,7 +18,7 @@ groups:
         annotations:
           summary: "{{ $labels.instance }}: snap sync (phase {{ $value }}) stored nothing for 15 min"
       - alert: XoneConsensusClientMissing
-        # Ethereum rules only (#2640): the gauge is absent on XDC chains. The node logs the cause
+        # Ethereum rules only: the gauge is absent on XDC chains. The node logs the cause
         # (no client, stalled client, or refused JWT) every 5 min while this fires.
         expr: xone_engine_consensus_client_missing == 1
         for: 3m
@@ -52,7 +52,7 @@ groups:
         annotations:
           summary: "{{ $labels.instance }}: {{ $value }} round timeouts in 15 min"
       - alert: XoneDiskAlmostFull
-        # #666: free space of the filesystem that holds the datadir, from node_exporter. The
+        # free space of the filesystem that holds the datadir, from node_exporter. The
         # `node` scrape job in prometheus.yml labels that filesystem datadir="true" (one regex
         # there, no mount in this rule), so no join between the xone and node_exporter
         # instances is needed, and space used by other software on the disk counts too.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-why-stopped.sh (#699): why did an installed node stop or keep restarting?
+# xone-why-stopped.sh: why did an installed node stop or keep restarting?
 #
 #   ops/xone-why-stopped.sh apothem                 # systemd xone@apothem
 #   ops/xone-why-stopped.sh --container xone-apothem

@@ -248,7 +248,7 @@ pub fn suffix_root(depth: usize, leaves: impl Iterator<Item = (B256, Vec<u8>)>) 
     hb.root()
 }
 
-/// [`suffix_root`], and the hashes of the nodes under it down to `levels` nibbles (#2767):
+/// [`suffix_root`], and the hashes of the nodes under it down to `levels` nibbles:
 /// (path after `depth`, hash of the node at that path) for each hashed branch node and each hashed
 /// leaf node at most `levels` nibbles below. A heal check of such a path takes its hash from here
 /// instead of hashing its leaves again. An extension node and an inline node are not listed.
@@ -432,7 +432,7 @@ mod tests {
         assert!(checked > 2_000);
     }
 
-    /// #2767: the branch hashes kept below a hashed path are the nodes at those paths, from the
+    /// the branch hashes kept below a hashed path are the nodes at those paths, from the
     /// root and from a path inside the trie.
     #[test]
     fn branch_hashes_below_are_the_nodes_at_their_paths() {
@@ -463,7 +463,7 @@ mod tests {
         }
     }
 
-    /// #2767: the leaf nodes kept below a path are the nodes at their paths, every leaf node at most
+    /// the leaf nodes kept below a path are the nodes at their paths, every leaf node at most
     /// `levels` below is kept, and the node reference is what a parent branch holds.
     #[test]
     fn leaf_hashes_below_are_the_nodes_at_their_paths() {

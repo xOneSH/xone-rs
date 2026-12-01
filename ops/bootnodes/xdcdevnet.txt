@@ -1,5 +1,5 @@
 # xdcdevnet bootnodes, one enode URL per line. Source: XDCIndia/go-ethereum params/bootnodes.go (XDCDevnetBootnodes) at 6fc8e8c2.
-# seed.xdc.dev (#2961): a discovery-only bootnode (discv4, no TCP listener), the default seed of every XDC network; it lists first,
+# seed.xdc.dev: a discovery-only bootnode (discv4, no TCP listener), the default seed of every XDC network; it lists first,
 # the upstream list below stays as the fallback.
 enode://0d3a30a74aa8dde6916cf8c1662cbdde35e63c4848ee65289140a8a7fbf64b81551a514bf302c585bead60e836c36a5544737321ea268a247736b5c73d888791@seed.xdc.dev:30302
 enode://fae09c24badef5488f2bde8c88c27317919e2eaa311bee5d3e087756c8080add923d94389cb5ac29e2abd85519535c25423136d39122459b594ea58e064d6918@154.38.175.218:30701

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-service.sh (#634): one status/start/stop/restart interface for an xone instance run by
+# xone-service.sh: one status/start/stop/restart interface for an xone instance run by
 # systemd (xone@INSTANCE), whatever the instance is called.
 #
 #   ops/xone-service.sh status|start|stop|restart INSTANCE [--timeout 120]

@@ -1,4 +1,4 @@
-//! Block production (XB-23): who builds, what goes in, how it is sealed and when. Pure functions over explicit
+//! Block production: who builds, what goes in, how it is sealed and when. Pure functions over explicit
 //! inputs; the driver (`xone-node::services::producer`) reads the chain and the clock, executes the
 //! transactions and sends the result. The key is reachable only through [`xone_consensus::unit::Sealer`],
 //! which the safety unit implements: this crate does not depend on `xone-signer`.

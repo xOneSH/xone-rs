@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-validator-readiness.py (#626): a read-only report of what stands between this node and
+"""xone-validator-readiness.py: a read-only report of what stands between this node and
 validating on an XDC network. It never unlocks a key, submits a transaction or starts mining.
 
     ops/xone-validator-readiness.py --network apothem --rpc http://127.0.0.1:8545 \\

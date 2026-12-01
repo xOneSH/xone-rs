@@ -9,7 +9,7 @@
 //! a restart. A block is added to the context only when its child arrives with it as parent, so a
 //! block that failed to commit is never part of it.
 //!
-//! Only V1 blocks execute here (the V2 header context belongs to the follower, XB-11): a block
+//! Only V1 blocks execute here (the V2 header context belongs to the follower): a block
 //! above the switch block is a typed error, never a different rule.
 
 use alloy_primitives::{Address, Bytes, B256, U256};

@@ -1,4 +1,4 @@
-//! #2862: a status line while the head does not move. geth logs its peer count every 10 s; a
+//! a status line while the head does not move. geth logs its peer count every 10 s; a
 //! node that only logs on import is silent through a network fault.
 
 use std::{

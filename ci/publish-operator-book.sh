@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2696: build the operator book locally and, with --push, publish it to the gh-pages branch
+# build the operator book locally and, with --push, publish it to the gh-pages branch
 # (the same steps as .github/workflows/pages.yml, without Actions minutes). GitHub Pages must be
 # set to deploy from gh-pages (repository settings, owner only); on a private repository that
 # needs a plan with Pages for private repositories.

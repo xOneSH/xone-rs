@@ -1,4 +1,4 @@
-# Pinned Nix development environment (#545).
+# Pinned Nix development environment.
 # Generate and commit the lock with: nix flake lock
 # Build: nix develop -c cargo build --locked -p xone
 {

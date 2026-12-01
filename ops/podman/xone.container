@@ -1,4 +1,4 @@
-# Rootless Podman Quadlet for an xone follower (#730). No privileged container, no --privileged, no host network.
+# Rootless Podman Quadlet for an xone follower. No privileged container, no --privileged, no host network.
 # Install as a normal user:
 #   mkdir -p ~/.config/containers/systemd && cp ops/podman/xone.* ~/.config/containers/systemd/
 #   systemctl --user daemon-reload && systemctl --user start xone

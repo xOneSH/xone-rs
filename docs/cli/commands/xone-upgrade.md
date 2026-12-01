@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Stage a signed upgrade binary, switch at a halt height, or roll back (#2313).
+Stage a signed upgrade binary, switch at a halt height, or roll back.
 
 Usage: xone upgrade <COMMAND>
 

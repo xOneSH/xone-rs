@@ -1,4 +1,4 @@
-# Signer safety test plan (XA-07, ADR-010)
+# Signer safety test plan (ADR-010)
 
 Status: plan for Gate B and Gate D. Only the pure rules and the simulator exist (`crates/xone-consensus/src/v2/safety.rs`, `sim/`). Rules: throwaway keys and local simulated validators only; never a real validator key or host; no expected value edited by hand; fault code only under the `fault-injection` feature and absent from release artifacts.
 

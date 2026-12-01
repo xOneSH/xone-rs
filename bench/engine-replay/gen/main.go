@@ -1,7 +1,7 @@
 // Command gen builds the box-local Prague 60M-gas engine-replay fixtures
 // (transfers, erc20, swap, compute, storage) with go-ethereum
 // core.GenerateChainWithGenesis. The payloads are for engine_newPayloadV4
-// + engine_forkchoiceUpdatedV3. They are not the original #2353 artifacts
+// + engine_forkchoiceUpdatedV3. They are not the original parity-tracker artifacts
 // and must not be compared to that tracker.
 package main
 
@@ -550,7 +550,7 @@ func main() {
 	fmt.Printf("genesis %s  hash=%s  accounts=%d\n", genesisPath, ghash, *accounts)
 
 	man := manifest{
-		Label:       "box-local, not comparable to the #2353 tracker",
+		Label:       "box-local, not comparable to the parity tracker",
 		GeneratedAt: time.Now().Format(time.RFC3339),
 		Generator:   "bench/engine-replay/gen (GenerateChainWithGenesis)",
 		GoEthereum:  "v1.17.10",

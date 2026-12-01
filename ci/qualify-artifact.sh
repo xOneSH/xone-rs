@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qualification of the exact packaged bytes (issue #62). Usage:
+# Qualification of the exact packaged bytes. Usage:
 #
 #   ci/qualify-artifact.sh qualify <ledger> <tarball>...   test, then record the digest
 #   ci/qualify-artifact.sh publish <ledger> <file>...      refuse a file whose digest was not qualified
@@ -9,7 +9,7 @@
 # named arch, and a matching `<tarball>.sha256` when one exists. It then appends
 # `<sha256>  <file>  <stamp>` to the ledger. `publish` fails for any file whose sha256 is not in
 # the ledger, so a rebuild between qualification and publication cannot go out untested.
-# Not done here (issue #62): the signing/recovery/precompile corpus per backend row, the failure
+# Not done here: the signing/recovery/precompile corpus per backend row, the failure
 # injection, the container digest. The qualification run for one row is only a start.
 set -euo pipefail
 mode=${1:?usage: qualify|publish <ledger> <file>...}; ledger=${2:?ledger}; shift 2
@@ -57,7 +57,7 @@ qualify)
     if [ "$arch" = "$(uname -m)" ]; then
       stamp=$("$bin" version 2>&1) || fail "$tgz: 'xone version' failed: $stamp"
       case $stamp in
-        # GAP-1289: xone/v from v0.3.0; xOneRS/v accepted for older artifacts until v0.4.0
+        # xone/v from v0.3.0; xOneRS/v accepted for older artifacts until v0.4.0
         xone/v*|xOneRS/v*) ;;
         *) fail "$tgz: no build stamp in: $stamp" ;;
       esac

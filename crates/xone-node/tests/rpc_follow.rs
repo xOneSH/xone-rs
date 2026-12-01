@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--debug.rpc-consensus-url` (#2311) against a local devnode on loopback: an upstream stub serves
+//! `--debug.rpc-consensus-url` against a local devnode on loopback: an upstream stub serves
 //! a recorded block stream over JSON-RPC, and an engine stub checks the JWT on every call and keeps
 //! the head that the forkchoice names. The follower takes the engine to the upstream head over
 //! 100 blocks, follows a 3-block reorg, and stops at a block the engine calls INVALID.

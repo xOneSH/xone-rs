@@ -1,4 +1,4 @@
-//! RPC traffic recorder (issue #197, first slice): `--rpc.record <dir>` writes each request the
+//! RPC traffic recorder (first slice): `--rpc.record <dir>` writes each request the
 //! node dispatches as one JSON line (`t` Unix ms, `transport`, `method`, `params`) to
 //! `<dir>/rpc-record.jsonl`, rotated by size to `.1` .. `.N`. Off by default.
 //!

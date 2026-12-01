@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Active backend failure paths for release assurance (#62).
+# Active backend failure paths for release assurance.
 # A packaged binary must refuse, with a non-zero exit and a recognizable
 # error, when the backend cannot start (bad datadir permissions, missing
 # chain data, or a forced backend fault). Passing this script does not

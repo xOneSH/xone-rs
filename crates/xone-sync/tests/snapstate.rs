@@ -187,7 +187,7 @@ fn a_moved_pivot_is_healed_in_the_tables() {
     }
 }
 
-/// #2767: a pivot that moves over a big account trie and a big storage trie (both past the split
+/// a pivot that moves over a big account trie and a big storage trie (both past the split
 /// size of a heal check) heals to the new root; a slot corrupted in the table before the move, with
 /// no root kept, is found and healed too.
 #[test]
@@ -289,7 +289,7 @@ fn a_short_pivot_window_still_writes_leaves() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// ---- snap/2 catch-up on the tables (#2081)
+// ---- snap/2 catch-up on the tables
 
 mod catch_up {
     use super::*;
@@ -503,7 +503,7 @@ mod catch_up {
     }
 }
 
-/// The subtree roots the bounded heal computes are kept in the tables (#1496): the pivot moves
+/// The subtree roots the bounded heal computes are kept in the tables: the pivot moves
 /// twice, each heal reuses the roots of the subtrees that did not change, and every write forgets
 /// the roots above it, so the final rows are exactly the last state.
 #[test]
@@ -543,7 +543,7 @@ fn kept_subtree_roots_survive_two_pivot_moves() {
 
 /// A kept root is forgotten when a leaf below or above it changes, and that holds after a restart:
 /// 300 accounts under one 5-nibble path, the roots of that path and two above it kept, then the
-/// accounts under a child path changed (#1496).
+/// accounts under a child path changed.
 #[test]
 fn a_kept_root_is_forgotten_when_its_leaves_change() {
     use xone_snap::client::HealNibbles as N;
@@ -608,7 +608,7 @@ fn a_kept_root_is_forgotten_when_its_leaves_change() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// #2767: a check keeps the branch hashes below the path it hashed; a heal write under one of them
+/// a check keeps the branch hashes below the path it hashed; a heal write under one of them
 /// forgets those of the paths it changes, so every later check gives the root of the leaves as
 /// they are, cached or not.
 #[test]
@@ -684,7 +684,7 @@ fn kept_branch_hashes_follow_heal_writes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// #2767: the heal checks of one round, hashed on several threads, give the roots one call per path
+/// the heal checks of one round, hashed on several threads, give the roots one call per path
 /// gives, cached and not, and the cache they leave is the one the single calls leave.
 #[test]
 fn parallel_heal_checks_match_one_by_one() {
@@ -741,7 +741,7 @@ fn parallel_heal_checks_match_one_by_one() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// #2767: a trie past the split size is checked as its children on several threads and its root
+/// a trie past the split size is checked as its children on several threads and its root
 /// joined from their hashes. The joined root is the root of the rows; the children's roots and the
 /// node hashes below them (leaf nodes too) answer the next checks; a slot changed through the store
 /// re-hashes one child only; a slot corrupted in the table, with no root kept, gives another root
@@ -913,7 +913,7 @@ fn got_root(slots: &[(B256, U256)]) -> B256 {
     xone_state::trie::storage_root_sorted(slots.iter().copied())
 }
 
-/// GAP-1207: batches for requests that overlap are disjoint, skip the accounts a request holds, and
+/// batches for requests that overlap are disjoint, skip the accounts a request holds, and
 /// a request that failed leaves its accounts to be asked for again.
 #[test]
 fn storage_batches_are_disjoint_and_a_failed_request_leaves_its_accounts() {
@@ -967,7 +967,7 @@ fn storage_batches_are_disjoint_and_a_failed_request_leaves_its_accounts() {
 }
 
 /// In the storage phase the slots go to the writer thread and `put_slots` returns before they are
-/// committed (GAP-1209); the cursors move at once, and the next phase, a count or any other write
+/// committed; the cursors move at once, and the next phase, a count or any other write
 /// finds every slot written, in order, with its cursor.
 #[test]
 fn slots_of_the_storage_phase_are_written_behind_and_settled_before_the_next_phase() {
@@ -991,7 +991,7 @@ fn slots_of_the_storage_phase_are_written_behind_and_settled_before_the_next_pha
     let rd = env.read().unwrap();
     let rows = rd.prefix(T::HashedStorages, a.as_slice()).unwrap();
     assert_eq!(rows.len(), 3);
-    // values without their leading zeros (GAP-1211)
+    // values without their leading zeros
     assert!(rows.iter().all(|(_, v)| v.len() == 1));
     assert_eq!(
         rd.get(T::SnapProgress, &[&[1u8][..], a.as_slice()].concat())
@@ -1084,7 +1084,7 @@ fn overlapping_requests_fill_the_tables_with_the_same_state() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// GAP-1223: a large account's rest is split into chunks that requests in flight fetch at once; the
+/// a large account's rest is split into chunks that requests in flight fetch at once; the
 /// tables, the prebuilt trie rows and the root are those of the one-cursor download, and a download
 /// killed while chunks are part way resumes to the same state.
 #[test]
@@ -1137,7 +1137,7 @@ fn a_large_account_is_fetched_in_chunks_with_the_state_of_one_cursor() {
     }
 }
 
-/// GAP-1209, GAP-1210: the verify step builds the trie rows and computes the root in one pass, marks
+/// the verify step builds the trie rows and computes the root in one pass, marks
 /// the rows with the root, and answers the root again without a pass; a write to a row of the state
 /// takes the mark away.
 #[test]
@@ -1162,7 +1162,7 @@ fn verify_marks_the_trie_rows_and_a_state_write_takes_the_mark_away() {
         Some(want.as_slice()),
         "marked at verify"
     );
-    // every row was written packed by this node: the start has nothing to migrate (GAP-1217)
+    // every row was written packed by this node: the start has nothing to migrate
     assert_eq!(
         env.read()
             .unwrap()
@@ -1176,7 +1176,7 @@ fn verify_marks_the_trie_rows_and_a_state_write_takes_the_mark_away() {
     drop(rows);
     let rows = env.read().unwrap().range(T::TrieNodes, &[], None).unwrap();
     assert!(rows.len() > 2_500, "{} trie rows", rows.len());
-    // #2851: the rows a snap sync wrote are stored packed (a branch of hashes as mask and hashes)
+    // the rows a snap sync wrote are stored packed (a branch of hashes as mask and hashes)
     let (stored, packed, _) = env.read().unwrap().trie_nodes_stored().unwrap();
     assert_eq!(stored, u64::try_from(rows.len()).unwrap());
     assert!(
@@ -1198,7 +1198,7 @@ fn verify_marks_the_trie_rows_and_a_state_write_takes_the_mark_away() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// GAP-1214: the storage tries of all dirty accounts heal in one queue. A pivot that changed a slot in
+/// the storage tries of all dirty accounts heal in one queue. A pivot that changed a slot in
 /// each of many contracts needs a few requests (they carry the paths of many accounts), not four to six
 /// round trips for every account.
 #[test]
@@ -1243,7 +1243,7 @@ fn the_storage_of_many_changed_contracts_heals_in_shared_requests() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// ---- the trie rows of the verify step; GAP-1220: a large storage trie is built in parts
+// ---- the trie rows of the verify step; a large storage trie is built in parts
 
 fn trie_rows(env: &Env) -> Vec<(Vec<u8>, Vec<u8>)> {
     env.read().unwrap().range(T::TrieNodes, &[], None).unwrap()
@@ -1346,7 +1346,7 @@ fn parts_of_a_large_storage_trie_join_to_the_rows_of_the_whole_build() {
     }
 }
 
-/// GAP-1225: the storage tries built while the slots download (in parts for a large account, the
+/// the storage tries built while the slots download (in parts for a large account, the
 /// rows written by the slot writer) give the rows and the root of the whole build at the verify step.
 #[test]
 fn storage_tries_built_during_the_download_are_the_rows_of_the_whole_build() {
@@ -1465,7 +1465,7 @@ fn a_forged_slot_is_refused_and_never_built() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// GAP-1215: the leaves of a whole heal round go in one transaction, with the result of the calls one
+/// the leaves of a whole heal round go in one transaction, with the result of the calls one
 /// by one (changed accounts, a new storage root marked dirty, an account that goes, a slot of a
 /// built storage trie).
 #[test]
@@ -1523,7 +1523,7 @@ fn leaves_set_in_one_batch_equal_leaves_set_one_by_one() {
     let _ = std::fs::remove_dir_all(&d2);
 }
 
-/// GAP-1232 (#2851): the chunks of a large account, fetched by requests in flight and answered out
+/// the chunks of a large account, fetched by requests in flight and answered out
 /// of order, reach the store in key order, so `HashedStorages` fills its pages as the one-cursor
 /// download does. A chunk put below a chunk already stored splits full pages in half.
 #[test]
@@ -1576,7 +1576,7 @@ fn a_chunked_account_fills_its_storage_pages_as_one_cursor_does() {
     let serial = pages(&one, false, "fill-one");
     let overlapped = pages(&one, true, "fill-pipe");
     let chunked = pages(&chunks, true, "fill-chunks");
-    // #2848: 2 parts of about 1,500 slots and a bound of 100 held slots: the lowest open part is cut
+    // 2 parts of about 1,500 slots and a bound of 100 held slots: the lowest open part is cut
     // into narrow parts fetched at once; the root is the same and the pages still fill in key order
     let bounded = Config {
         storage_chunks: 2,
@@ -1597,7 +1597,7 @@ fn a_chunked_account_fills_its_storage_pages_as_one_cursor_does() {
     );
 }
 
-/// #2767: an extension keeps the subtree it skips to, and the held leaves beside it under its path
+/// an extension keeps the subtree it skips to, and the held leaves beside it under its path
 /// go. The kept subtree is not read; the result is the same at the low and the high end of the key
 /// space (a kept part ending at `ff..` has nothing after it).
 #[test]

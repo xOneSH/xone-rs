@@ -1,4 +1,4 @@
-//! xOneGo #711: an XDPoS chain with a chain id nobody listed must still get the
+//! an XDPoS chain with a chain id nobody listed must still get the
 //! XDC header format. The format follows the XDPoS config, never the chain id.
 
 use alloy_rlp::{decode_exact, encode};
@@ -15,7 +15,7 @@ fn custom_chain_id_with_xdpos_config_has_the_same_genesis_header() {
     assert_eq!(custom.chain_id, 987_654_321);
     // The network constants (Gap G2, geth `SetNetworkConstants`) follow the chain id: chain 51 has
     // cap 15 from `tipIncreaseMasternodes`; a custom id gets geth's custom-chain backfill, cap 108 and
-    // `tipIncreaseMasternodes` at 0 (#1573, #1574). Everything else is equal.
+    // `tipIncreaseMasternodes` at 0. Everything else is equal.
     assert_eq!(apothem().xdpos.max_masternodes_v2, 15);
     assert_eq!(custom.xdpos.max_masternodes_v2, 108);
     assert_eq!(

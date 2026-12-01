@@ -1,4 +1,4 @@
-//! Engine API on authrpc (refs #1463).
+//! Engine API on authrpc.
 //!
 //! Under Ethereum rules, `newPayload` executes and stores a block without setting the
 //! head; `forkchoiceUpdated` adopts it (including a side-chain reorg), sets `safe` /
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use xone_primitives::Header;
 
 pub fn register(r: &mut Registry) {
-    // witness variants, hasBlobs, transition configuration, Reth's engine extensions (#2283)
+    // witness variants, hasBlobs, transition configuration, Reth's engine extensions
     crate::engine_ext::register(r);
     r.add("engine_forkchoiceUpdatedV1", Cost::C0, |c, p| {
         forkchoice(c, p, 1)
@@ -164,8 +164,9 @@ fn four_byte_hex(s: &str) -> String {
 }
 
 /// Two-letter Engine API `ClientCode` (execution-apis identification.md).
-/// `XR` is not in the reserved list; the spec allows any unused two-letter code.
-const CLIENT_CODE: &str = "XR";
+/// `XO` (xOneRS) collides with no code in the list; the spec allows any unused two-letter code.
+/// Builds up to v0.2.10 answer `XR`.
+const CLIENT_CODE: &str = "XO";
 
 fn client_version(_c: &Ctx, _p: &crate::types::Params) -> Result<Value, RpcError> {
     Ok(json!([{
@@ -479,7 +480,7 @@ fn get_payload(c: &Ctx, p: &crate::types::Params, version: u8) -> Result<Value, 
             o
         }
     };
-    // geth `forkchoiceUpdatedWithWitness*` (#2283)
+    // geth `forkchoiceUpdatedWithWitness*`
     crate::engine_ext::attach_witness(c, p.str(0)?, &built, &mut envelope)?;
     Ok(envelope)
 }
@@ -554,7 +555,7 @@ const UNSUPPORTED_FORK: i64 = -38005;
 
 /// Block access lists are not stored: a V2 body re-executes its block to rebuild one. A request
 /// rebuilds at most this many; later Amsterdam bodies answer `blockAccessList: null`, which
-/// `amsterdam.md` allows for data that is not available (#2080).
+/// `amsterdam.md` allows for data that is not available.
 const BAL_PER_REQUEST: usize = 16;
 
 fn too_large() -> RpcError {
@@ -724,10 +725,10 @@ fn cells_item(blob: &[u8], proofs: &[Bytes], want: &[usize]) -> Option<Value> {
     }))
 }
 
-/// Versioned hashes `engine_getBlobs*` found with a full sidecar, and missed (#1501).
+/// Versioned hashes `engine_getBlobs*` found with a full sidecar, and missed.
 static GET_BLOBS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// `(hit, miss)` of `engine_getBlobs*` per versioned hash since start (#1501).
+/// `(hit, miss)` of `engine_getBlobs*` per versioned hash since start.
 pub fn get_blobs_counts() -> (u64, u64) {
     (GET_BLOBS[0].load(Relaxed), GET_BLOBS[1].load(Relaxed))
 }
@@ -737,8 +738,8 @@ const MAX_BLOB_HASHES: usize = 128;
 
 /// The `getBlobs` answer from the pool's `(blob, proofs)` per hash. V1 is `{blob, proof}` or a
 /// null per blob; V2 is all or nothing, `{blob, proofs}` with the cell proofs, so one missing blob
-/// makes the whole result null (`osaka.md`; Lighthouse refuses a V2 array that holds a null,
-/// #1501); V3 is V2 with a null per missing blob. A sidecar of the other version is missing.
+/// makes the whole result null (`osaka.md`; Lighthouse refuses a V2 array that holds a null);
+/// V3 is V2 with a null per missing blob. A sidecar of the other version is missing.
 #[cfg(test)]
 fn blobs_json(version: u8, found: Vec<Option<(Bytes, Vec<Bytes>)>>) -> Value {
     collapse(version, blob_items(version, found))
@@ -835,7 +836,7 @@ fn parse_payload_id(s: &str) -> Result<[u8; 8], RpcError> {
     Ok(id)
 }
 
-/// Public for the `engine_payload` fuzz target (#2082).
+/// Public for the `engine_payload` fuzz target.
 pub fn parse_attrs(v: &Value, version: u8) -> Result<EngineAttrs, RpcError> {
     let o = v
         .as_object()
@@ -897,7 +898,7 @@ pub fn parse_attrs(v: &Value, version: u8) -> Result<EngineAttrs, RpcError> {
     })
 }
 
-/// Public for the `engine_payload` fuzz target (#2082).
+/// Public for the `engine_payload` fuzz target.
 pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewPayload, RpcError> {
     let obj = p.obj(0)?;
     let s = |k: &str| -> Result<&str, RpcError> {
@@ -1293,7 +1294,7 @@ pub fn payload_id(head: B256, a: &EngineAttrs) -> [u8; 8] {
 mod tests {
     use super::*;
 
-    /// #1502: each method version answers only in its fork window.
+    /// each method version answers only in its fork window.
     #[test]
     fn fork_windows_follow_the_execution_apis() {
         use Fork::*;
@@ -1336,7 +1337,7 @@ mod tests {
         assert_eq!(blobs_json(2, vec![]), json!([]));
     }
 
-    /// #1501: blobs are served per version; fails on main (every answer was null).
+    /// blobs are served per version; fails on main (every answer was null).
     #[test]
     fn get_blobs_shapes_pool_sidecars_per_version() {
         let blob = Bytes::from(vec![1u8, 2]);
@@ -1354,13 +1355,13 @@ mod tests {
         let three = blobs_json(3, vec![None, v1]);
         assert!(three[0].is_null() && three[1]["proofs"][127] == "0x03");
         assert!(CAPABILITIES.contains(&"engine_getBlobsV3"));
-        // #1501 hit/miss: per hash, before V2 folds a miss into one null
+        // getBlobs hit/miss: per hash, before V2 folds a miss into one null
         let items = blob_items(2, vec![Some((blob.clone(), vec![p.clone(); 128])), None]);
         assert_eq!(items.iter().filter(|v| !v.is_null()).count(), 1);
         assert_eq!(collapse(2, items), Value::Null);
     }
 
-    /// #1502: no getBlobsV1 after Osaka, in the capability list.
+    /// no getBlobsV1 after Osaka, in the capability list.
     #[test]
     fn body_v2_adds_the_access_list_only_for_amsterdam_blocks_within_budget() {
         let body = || json!({"transactions": [], "withdrawals": []});
@@ -1498,7 +1499,7 @@ mod tests {
         o
     }
 
-    /// #2080: `newPayloadV5` reads `blockAccessList` and `slotNumber`; the keccak of the list is the
+    /// `newPayloadV5` reads `blockAccessList` and `slotNumber`; the keccak of the list is the
     /// header commitment, so the claimed block hash covers both.
     #[test]
     fn new_payload_v5_carries_the_access_list_and_slot() {
@@ -1531,7 +1532,7 @@ mod tests {
         assert_eq!(parse_payload(&params(&v), 4).unwrap_err().code, -32602);
     }
 
-    /// #2086: `newPayloadV6` takes `inclusionList` as its fifth parameter (DATA entries, any bytes);
+    /// `newPayloadV6` takes `inclusionList` as its fifth parameter (DATA entries, any bytes);
     /// V5 has none.
     #[test]
     fn new_payload_v6_carries_the_inclusion_list() {
@@ -1560,7 +1561,7 @@ mod tests {
         }
     }
 
-    /// #2086: `PayloadAttributesV5` needs `inclusionListTransactions` (-38003), and the payload id
+    /// `PayloadAttributesV5` needs `inclusionListTransactions` (-38003), and the payload id
     /// depends on the list.
     #[test]
     fn attributes_v5_need_the_inclusion_list() {
@@ -1582,7 +1583,7 @@ mod tests {
         assert_ne!(payload_id(B256::ZERO, &a), payload_id(B256::ZERO, &b));
     }
 
-    /// #2086: V5 is Amsterdam and Bogota, V6 is Bogota only; the Bogota methods are offered only where
+    /// V5 is Amsterdam and Bogota, V6 is Bogota only; the Bogota methods are offered only where
     /// Bogota is scheduled; `inclusionListSatisfied` is a boolean for VALID and `null` otherwise.
     #[test]
     fn bogota_windows_capabilities_and_status() {
@@ -1621,7 +1622,7 @@ mod tests {
         }
     }
 
-    /// #2080: `PayloadAttributesV4` needs `slotNumber` and `targetGasLimit` (-38003 otherwise); the
+    /// `PayloadAttributesV4` needs `slotNumber` and `targetGasLimit` (-38003 otherwise); the
     /// payload id depends on both.
     #[test]
     fn attributes_v4_need_slot_and_target_gas_limit() {
@@ -1656,7 +1657,7 @@ mod tests {
         assert_ne!(payload_id(B256::ZERO, &a), payload_id(B256::ZERO, &b));
     }
 
-    /// #2080: the built payload shows `blockAccessList` and `slotNumber`; `getPayloadV6` is listed.
+    /// the built payload shows `blockAccessList` and `slotNumber`; `getPayloadV6` is listed.
     #[test]
     fn built_payload_shows_the_access_list_and_slot() {
         let header = Header {
@@ -1815,7 +1816,7 @@ mod tests {
 
     #[test]
     fn client_version_code_and_commit_are_four_byte_hex() {
-        assert_eq!(CLIENT_CODE, "XR");
+        assert_eq!(CLIENT_CODE, "XO");
         assert_eq!(four_byte_hex(""), "0x00000000");
         assert_eq!(four_byte_hex("unknown"), "0x00000000");
         assert_eq!(four_byte_hex("abcdef1"), "0xabcdef10");

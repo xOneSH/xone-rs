@@ -1,4 +1,4 @@
-# Ported-code ledger and upstream security items (XOR-AUD-02, #2115)
+# Ported-code ledger and upstream security items
 
 xOneRS is a new code base, not a fork. It reads reth and revm as libraries and ports XDC rules from geth-XDC by reading the source, one rule at a time, with the geth `file:line` in the spec page or the code comment. This ledger lists the pins, how much of each crate follows an upstream source, the intended divergences and the status of the upstream security items.
 
@@ -38,21 +38,21 @@ A low count is not a gap: `xone-db` and `xone-primitives` have no geth counterpa
 |---|---|---|
 | No XDCx engine; the price precompiles 0x29 and 0x2a return 1 gas and 32 zero bytes, as geth-XDC `contracts_xdc.go:138-157` (F-2026-20606) | ADR-009, audit-map | `audit_f20606_the_price_precompiles_cost_one_gas_and_return_zero` |
 | The fee owner is read once from the parent state before the transaction loop (F-2026-20641), as geth-XDC `core/state_processor.go:182` | audit-map | `audit_f20641_the_fee_owner_is_the_one_of_the_start_of_the_block` |
-| A block-number override re-enables privacy precompiles at the overridden number (F-2026-20591) | owner decision, #2147 | open; bounded by the call gas cap and the EVM deadline |
+| A block-number override re-enables privacy precompiles at the overridden number (F-2026-20591) | owner decision | open; bounded by the call gas cap and the EVM deadline |
 | Status of eth/100 and eth/101 has five fields and never rejects a ForkID | `xone-net` `status62.rs` | `status62` tests, `wire.rs` vectors from the geth-XDC oracle |
-| Transport is reth-ecies unmodified, the XDC header path uses a queue (no request id) | ADR-002 | XOR-INT-22, `xone-node` request-matching tests |
+| Transport is reth-ecies unmodified, the XDC header path uses a queue (no request id) | ADR-002 | `xone-node` request-matching tests |
 | Address denylist on import and in the pool (F-2026-19643): present, not a divergence | audit-map | `sender_then_recipient_at_and_after_the_fork_only` |
 
 ## Upstream security items since the v1.16.9 / v1.17.0 line (geth, read from the release notes, 2026-11-20)
 
 | Item | Status in xOneRS |
 |---|---|
-| v1.17.8: DoS resistance of six eth and snap packet handlers (#35862, #35883, #35859, #35857, #35904, #35856) | Checked by behaviour, not PR by PR: the frame decoder checks the snappy header length against the per-code cap before it allocates (`decode_frame`); the hostile-peer harness (XOR-INT-46) shows a 40 MiB body closed in 50 ms with +5 MiB RSS and unsolicited responses closed on the first one. A per-PR mapping is not done. |
-| v1.17.8: IP address predictor needs verified statements (#35861) | Carried. A pong counts only when it answers our own ping (same IP, matching reply token), and three distinct reporters must agree (`discv4.rs` `IpTracker`, `IP_MIN_STATEMENTS`). |
-| v1.17.8: rogue STUN server crashes the node (#35863) | Not applicable: `nat.rs` has UPnP and NAT-PMP only, no STUN client. |
-| v1.17.8: JUMPDEST analysis cache (#35881) and BAL account hashing (#35865), both after Amsterdam | Not examined. Both are inside the EVM library (revm 43.0.3). Track the revm release notes before an Amsterdam rule is enabled on a network. |
-| v1.17.9: mempool corruption with tip below base fee (#35988) | Not examined line by line. The pool is separate code; `flood.rs` and the `txpool_special` fuzz target hold the caps, and a tip below the price limit is refused (`price_limit`). |
-| v1.17.0: CVE-2026-26313, CVE-2026-26314, CVE-2026-26315; validate eth and snap messages before decoding (#33835) | The advisory text read gives no detail beyond "high memory use from a crafted p2p message". Not mapped. The size-before-allocate rule above is the same idea. |
+| v1.17.8: DoS resistance of six eth and snap packet handlers | Checked by behaviour, not PR by PR: the frame decoder checks the snappy header length against the per-code cap before it allocates (`decode_frame`); the hostile-peer harness shows a 40 MiB body closed in 50 ms with +5 MiB RSS and unsolicited responses closed on the first one. A per-PR mapping is not done. |
+| v1.17.8: IP address predictor needs verified statements | Carried. A pong counts only when it answers our own ping (same IP, matching reply token), and three distinct reporters must agree (`discv4.rs` `IpTracker`, `IP_MIN_STATEMENTS`). |
+| v1.17.8: rogue STUN server crashes the node | Not applicable: `nat.rs` has UPnP and NAT-PMP only, no STUN client. |
+| v1.17.8: JUMPDEST analysis cache and BAL account hashing, both after Amsterdam | Not examined. Both are inside the EVM library (revm 43.0.3). Track the revm release notes before an Amsterdam rule is enabled on a network. |
+| v1.17.9: mempool corruption with tip below base fee | Not examined line by line. The pool is separate code; `flood.rs` and the `txpool_special` fuzz target hold the caps, and a tip below the price limit is refused (`price_limit`). |
+| v1.17.0: CVE-2026-26313, CVE-2026-26314, CVE-2026-26315; validate eth and snap messages before decoding | The advisory text read gives no detail beyond "high memory use from a crafted p2p message". Not mapped. The size-before-allocate rule above is the same idea. |
 | v1.17.0: re-create the node key after the update | Operator advice, no code. `nodekey` is created with mode 0600 (`services/net.rs` test). |
 
 ## Conformance gates run on `main` for this ledger
@@ -62,7 +62,7 @@ A low count is not a gap: `xone-db` and `xone-primitives` have no geth counterpa
 
 ## Fork table drift (run 2026-11-24, geth-XDC source read locally)
 
-- At the pin (`6fc8e8c2`): `conformance/exporter -check` failed on every run. #1467 restored 15 mainnet rows by hand (tipSigning, tipRandomize, the tipXDCX set, gas50x, denylist, merge, shanghai and others). The exporter wrote them as null, because geth-XDC's mainnet params leave them nil and its predicates read per-chain globals instead. The exporter now fills a nil mainnet row from the global its predicate reads (`globalRow`, `conformance/exporter/main.go`); merge and shanghai take London. `-check` passes with no change to `forks.json`.
+- At the pin (`6fc8e8c2`): `conformance/exporter -check` failed on every run. the mainnet fork rows change restored 15 mainnet rows by hand (tipSigning, tipRandomize, the tipXDCX set, gas50x, denylist, merge, shanghai and others). The exporter wrote them as null, because geth-XDC's mainnet params leave them nil and its predicates read per-chain globals instead. The exporter now fills a nil mainnet row from the global its predicate reads (`globalRow`, `conformance/exporter/main.go`); merge and shanghai take London. `-check` passes with no change to `forks.json`.
 - Against geth-XDC main (`cd5873b2`, v1.17.10-xdc.26 line): no fork row differs; only the pin differs. Three consensus commits after the pin touch `params/config.go`:
   - `2240ab554` F-2026-19601 BAL seal gated on `balSealBlock`: carried (`seal.rs`, `v2_header.rs`).
   - `fcf59e508` F-2026-19815 validator order only once `validatorOrderBlock` is scheduled: carried (`validator_order.is_active`, `verify/header.rs`).
@@ -70,7 +70,7 @@ A low count is not a gap: `xone-db` and `xone-primitives` have no geth counterpa
 
 ## Live and superseded items (2026-11-24)
 
-- eth/100 request matching against running geth-XDC: a release build (main plus #2561) synced Apothem from public geth-XDC peers for 240 s, from an empty datadir. 10 peers on eth/100, 5,094 blocks imported, 0 log lines for an unrequested, unmatched or unexpected reply. Two peers were refused for the wrong `eth.requiredblocks` block at 83,665,617, which is the guard doing its job. eth/101 was not offered by any peer in the window.
+- eth/100 request matching against running geth-XDC: a release build (main plus the bounded snap heal change) synced Apothem from public geth-XDC peers for 240 s, from an empty datadir. 10 peers on eth/100, 5,094 blocks imported, 0 log lines for an unrequested, unmatched or unexpected reply. Two peers were refused for the wrong `eth.requiredblocks` block at 83,665,617, which is the guard doing its job. eth/101 was not offered by any peer in the window.
 - `xone evm t8n` against a pinned geth `evm t8n`: superseded. geth-XDC's `cmd/evm/internal/t8ntool` has no XDC rules (no XDC fork names, no XDCx precompiles, no TIP switches), so it runs Ethereum fork configs only. That ground is covered by the EEST gate (103,980 of 103,980). XDC-rule execution is covered by replay parity against the geth-XDC archive (`xone-rs-diff-exec`), not by t8n.
 
 ## Per-function walk: xone-consensus (2026-11-24)
@@ -83,7 +83,7 @@ geth paths: `v2/` is `consensus/XDPoS/engines/engine_v2/`, `xdpos.go` and the ot
 
 | Rust function (`src/`) | geth function (file:line) | Status |
 |---|---|---|
-| `verify/header.rs` `verify` | `XDPoS.verifyHeader` `xdpos.go:807-826` | same; an Ethereum-layout header on an XDC chain is refused first (#1566), geth refuses it later in the V1 or V2 checks |
+| `verify/header.rs` `verify` | `XDPoS.verifyHeader` `xdpos.go:807-826` | same; an Ethereum-layout header on an XDC chain is refused first, geth refuses it later in the V1 or V2 checks |
 | `verify/header.rs` `is_v2` | `xdpos.go:822`, `IsV2Block` `:530-533` | same (`>` the switch block) |
 | `verify/header.rs` `unsealed_fields` | `verifyNoUnsealedFields` `xdpos.go:766-805` | same |
 | `verify/header.rs` `parent_link` | `v2/verifyHeader.go:112`, `xdpos.go:972` | same |
@@ -91,11 +91,11 @@ geth paths: `v2/` is `consensus/XDPoS/engines/engine_v2/`, `xdpos.go` and the ot
 | `verify/header.rs` `verify_gas_limit` | `v2/verifyHeader.go:117-127`, `consensus/misc/gaslimit.go:26` | same (`int64` difference, `>=` bound) |
 | `verify/header.rs` `verify_v1` | `verifyHeader` V1 branch and `verifyCascadingFields` `xdpos.go:828-882`, `:958-1022` | same order; checkpoint `Penalties` only partly checked: strict/partial as recorded for F-2026-19621 in the audit map |
 | `verify/header.rs` `verify_seal_v1` | `verifySeal` `xdpos.go:1235-1366` | same on a full-verify chain; geth skips the difficulty check when `YourTurn` fails for missing data (difficulty 0), xOne refuses: strict |
-| `verify/header.rs` `verify_v2` | `v2/verifyHeader.go:74-516` | same order and checks; SYNC-11, #1925, A.87 and the `!fullVerify` list tolerances are not carried: strict (module doc) |
+| `verify/header.rs` `verify_v2` | `v2/verifyHeader.go:74-516` | same order and checks, A.87 and the `!fullVerify` list tolerances are not carried: strict (module doc) |
 | `verify/header.rs` `parent_list` | `GetMasternodesFromEpochSwitchHeader` `v2/engine.go:1656-1712` | same (the switch block's list is read from `Extra`) |
 | `verify/header.rs` `verify_qc`, `parent_epoch_base` | `verifyQC` `v2/utils.go:315-473`, `VerifyBlockInfo` `:619-670` | same; the hash is compared before the signatures (same verdict); the gap tolerance of `:454-468` is refused: strict (doc comment) |
 | `verify/header.rs` `verify_v2_subnet` | XDC-Subnet `verifyHeader`, not in geth-XDC | not paired |
-| `verify/body.rs` `verify_body_with`, `block_size`, `tx_facts`, `rlp_items`, `tx_recipient`, `list_len`, `list_len_str`, `empty_for` | `ValidateBody` `core/block_validator.go:52-190`, `checkSigningTxBound` `:292-310`, `RouteTransaction` `core/state_processor.go:856` | same, except the signing-transaction cap: **NEW**, #2570 (below) |
+| `verify/body.rs` `verify_body_with`, `block_size`, `tx_facts`, `rlp_items`, `tx_recipient`, `list_len`, `list_len_str`, `empty_for` | `ValidateBody` `core/block_validator.go:52-190`, `checkSigningTxBound` `:292-310`, `RouteTransaction` `core/state_processor.go:856` | same, except the signing-transaction cap: **NEW**, the SigningTxBound cap issue (below) |
 | `verify/body.rs` `verify`, `verify_receipts`, `verify_receipt_roots`, `Receipt::{decode,bloom,encode_consensus,encode_network}` | `ValidateState` `core/block_validator.go:198-260`, `core/types/receipt.go:91` | same |
 | `v2/cert.rs` `vote_digest`, `timeout_digest`, `qc_digest`, `tc_digest` | `VoteSigHash`, `TimeoutSigHash` `core/types/consensus_v2.go:228-244` | same |
 | `v2/cert.rs` `Secp::recover`, `low_s` | `verifyMsgSignature`, `hasLowS` `v2/utils.go:55-101` | same |
@@ -155,7 +155,7 @@ No geth-XDC counterpart (123): `unit.rs` (30), `v2/safety.rs` (26), `v2/intercha
 
 New findings:
 
-- **#2570 (latent split, not fixed):** geth-XDC caps signing transactions at `2 * cfg.XDPoS.MaxMasternodesV2` (`core/block_validator.go:299`), and the mainnet and Apothem chain configs leave that field at 0 (`params/config.go:90`, `:1058`), so geth refuses every block with a signing transaction from `SigningTxBoundBlock`. xOne caps at 216 and 30 (`verify/body.rs:266-277`, network constant from `xone-chainspec` `networks.rs:296-307`). No block splits today: the fork block is the placeholder 99,999,999,999, which xOne reads as never active. Test: `the_signing_bound_reads_the_network_constant_not_an_unset_config_field` (`verify/body.rs`). The fix is a rule decision in geth-XDC before the fork is scheduled, so it is an issue, not a change here.
+- **(latent split, not fixed):** geth-XDC caps signing transactions at `2 * cfg.XDPoS.MaxMasternodesV2` (`core/block_validator.go:299`), and the mainnet and Apothem chain configs leave that field at 0 (`params/config.go:90`, `:1058`), so geth refuses every block with a signing transaction from `SigningTxBoundBlock`. xOne caps at 216 and 30 (`verify/body.rs:266-277`, network constant from `xone-chainspec` `networks.rs:296-307`). No block splits today: the fork block is the placeholder 99,999,999,999, which xOne reads as never active. Test: `the_signing_bound_reads_the_network_constant_not_an_unset_config_field` (`verify/body.rs`). The fix is a rule decision in geth-XDC before the fork is scheduled, so it is an issue, not a change here.
 
 No other new divergence was found. Every other difference above is an existing strict choice, a post-pin fix, or has no effect on which blocks are valid.
 

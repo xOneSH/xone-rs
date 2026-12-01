@@ -72,7 +72,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// #2439: a file of exactly `max` bytes is read whole (the read is bounded at `max + 1`).
+    /// a file of exactly `max` bytes is read whole (the read is bounded at `max + 1`).
     #[test]
     fn a_file_of_exactly_max_bytes_is_read_whole() {
         let dir = tempfile::tempdir().unwrap();

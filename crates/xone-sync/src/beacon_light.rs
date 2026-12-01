@@ -1,4 +1,4 @@
-//! Beacon light client (#2087), behind the `beacon-light` feature and not wired into sync yet.
+//! Beacon light client, behind the `beacon-light` feature and not wired into sync yet.
 //! Slice 1: the header and sync-aggregate types and the sync-committee signature check.
 //! Slice 2: `LightClientBootstrap` and `LightClientFinalityUpdate` from the beacon API, checked
 //! against a trusted root and their Merkle branches (Electra/Fulu generalized indices), and the
@@ -321,7 +321,7 @@ pub fn verify_finality_update(
 
 /// `LightClientOptimisticUpdate` checked against the sync committee of its signature period:
 /// the attested header is signed by at least `min_participants` members and carries a valid
-/// execution header. Returns the attested header (#2554).
+/// execution header. Returns the attested header.
 pub fn verify_optimistic_update(
     committee: &SyncCommittee,
     data: &serde_json::Value,
@@ -391,7 +391,7 @@ pub enum StoreError {
 #[derive(Clone, Debug)]
 pub struct Store {
     pub finalized: LightHeader,
-    /// The newest signed head above `finalized` (#2554); it never moves `finalized`.
+    /// The newest signed head above `finalized`; it never moves `finalized`.
     pub optimistic: Option<LightHeader>,
     current: SyncCommittee,
     next: Option<SyncCommittee>,
@@ -777,7 +777,7 @@ mod tests {
         );
     }
 
-    /// The attested half of the Hoodi finality update is an optimistic update (#2554): it moves
+    /// The attested half of the Hoodi finality update is an optimistic update: it moves
     /// the head once, a repeat or a header at or below finalized is ignored, a bad signature is
     /// refused, and finalized does not move.
     #[test]

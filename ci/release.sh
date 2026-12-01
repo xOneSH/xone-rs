@@ -1,22 +1,43 @@
 #!/usr/bin/env bash
-# Release build (XB-26). Run from a clean checkout of a tag on main:
+# Release build. Run from a clean checkout of a tag on main:
 #
-#   XONE_RELEASE_KEY=<gpg key id> [GNUPGHOME=<keyring>] ci/release.sh
+#   XONE_MINISIGN_SECRET=<tmpdir>/minisign.key ci/release.sh
+#
+# Dry run without a key (scratch output only, never a release):
+#
+#   XONE_DRY_RUN=1 XONE_UNSIGNED=1 XONE_DIST=<scratch dir outside dist/> ci/release.sh
 #
 # Writes dist/ (override with XONE_DIST):
 #   xone-<version>-linux-<arch>-musl.tar.gz   one per target (default x86_64 and aarch64): static xone, run-xone.sh, xone@.service, bootnodes/, LICENSE, LICENSING.md, NOTICE, licenses/, completions/, xone.1
 #   xone-<version>.cdx.json              SBOM (CycloneDX 1.5); cargo tree manifest if cargo-cyclonedx is missing
 #   xone-<version>.provenance.json       in-toto statement, SLSA provenance v1 shaped
 #   xone_<version>_<arch>.deb, xone-<version>.<arch>.rpm, repo/{apt,yum}   OS packages (ci/package.sh); the rpm needs nfpm
-#   SHA256SUMS                           over every file above
-#   SHA256SUMS.sig                       detached gpg signature of SHA256SUMS
+#   xone-rs-v<version>-linux-<amd64|arm64>   raw static binary per target (the same file as in its tarball), for the installer
+#   SHA256SUMS                           over every file above: the final list; ci/publish.sh uploads dist/ unchanged
+#   SHA256SUMS.minisig                   minisign signature of SHA256SUMS by the primary release key
+#
+# Signing (XONE_SIGN, default and only value `minisign`): SHA256SUMS is signed with the primary
+# minisign secret key at XONE_MINISIGN_SECRET, then verified with the pinned primary public key:
+# keys/xone-release.minisign.pub when that file exists, otherwise XONE_MINISIGN_PUBKEY (the public
+# key string). The backup public key (keys/xone-release.minisign.backup.pub or
+# XONE_MINISIGN_BACKUP_PUBKEY) is pinned for rotation only: it never signs and is not a verify gate;
+# the script only refuses a primary key equal to it. The secret is never in this repository: the
+# caller places it in its own temp directory (mode 0700, file mode 0600 or 0400, owned by the
+# caller), outside the checkout and outside XONE_DIST, and wipes it afterwards. The script does not
+# copy, print or trace it and takes no passphrase argument (minisign asks on the terminal).
+# Packager GPG signatures (SHA256SUMS.sig, an .asc for distros) are deferred; there is no GPG step.
+#
+# XONE_UNSIGNED=1 is accepted only with XONE_DRY_RUN=1; a non-dry run that would leave SHA256SUMS
+# unsigned is refused. A dry run needs XONE_DIST outside <checkout>/dist, writes the marker file
+# DRY-RUN-NOT-FOR-RELEASE there, and ci/publish.sh refuses a directory that has it.
+# ci/publish.sh writes nothing into dist/: it checks SHA256SUMS and SHA256SUMS.minisig and uploads.
 #
 # Targets: XONE_TARGETS (default "x86_64-unknown-linux-musl aarch64-unknown-linux-musl"), built with `cargo zigbuild`
 # (zig is the cross linker; `pip install ziglang` and put a `zig` wrapper on PATH). Each binary must be static (no
-# GLIBC symbols, `ldd` says not a dynamic executable) and at most XONE_SIZE_BUDGET bytes (default 52570056, the 47790960-byte default-features glibc release of v0.2.7 (8ca52129) plus 10 percent, #2899).
+# GLIBC symbols, `ldd` says not a dynamic executable) and at most XONE_SIZE_BUDGET bytes (default 52570056, the 47790960-byte default-features glibc release of v0.2.7 plus 10 percent).
 # Refuses: a dirty tree, HEAD that is not exactly a tag, a tag that differs from v<workspace version>,
-# a stamp that says `unknown` or `-dirty`, or a missing signing key. The release key is never in this
-# repository; the owner decides its custody (docs/ops/release.md).
+# a stamp that says `unknown` or `-dirty`, or (outside a dry run) a missing or loosely held signing
+# key. The release keys are never in this repository; the owner holds them (docs/ops/release.md).
 # Tools: cargo-auditable 0.7.7 and cargo-cyclonedx 0.5.10 are installed with `--locked` when missing.
 # If an install fails the build goes on without it and the gap is recorded under
 # `xone:warnings` in the provenance file.
@@ -27,8 +48,14 @@ die() { echo "release: $*" >&2; exit 1; }
 warns=()
 warn() { echo "release: WARNING: $*" >&2; warns+=("$*"); }
 
-KEY="${XONE_RELEASE_KEY:-}"
-[ -n "$KEY" ] || die "set XONE_RELEASE_KEY to the gpg key id that signs SHA256SUMS (no default, no key in the repo)"
+# Signing mode, checked before anything is built.
+DRY="${XONE_DRY_RUN:-}"; UNSIGNED="${XONE_UNSIGNED:-}"
+case "$DRY" in ""|0) DRY=0 ;; 1) ;; *) die "XONE_DRY_RUN must be 1 or unset" ;; esac
+case "$UNSIGNED" in ""|0) UNSIGNED=0 ;; 1) ;; *) die "XONE_UNSIGNED must be 1 or unset" ;; esac
+[ "$UNSIGNED" = 0 ] || [ "$DRY" = 1 ] || die "unsigned non-dry-run refused: XONE_UNSIGNED=1 needs XONE_DRY_RUN=1, and a release must be signed"
+SIGN="${XONE_SIGN:-minisign}"
+[ "$SIGN" = minisign ] || die "XONE_SIGN=$SIGN is not supported (only minisign; packager GPG is deferred)"
+[ -z "${XONE_RELEASE_KEY:-}" ] || warn "XONE_RELEASE_KEY is set: release.sh no longer makes a GPG SHA256SUMS.sig (ci/package.sh may still use it for the apt Release file)"
 [ -z "$(git status --porcelain)" ] || die "dirty tree"
 TAG=$(git describe --exact-match --tags HEAD 2>/dev/null) || die "HEAD is not at a tag"
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "tag $TAG is not vMAJOR.MINOR.PATCH"
@@ -39,6 +66,39 @@ COMMIT=$(git rev-parse HEAD)
 SDE=$(git log -1 --format=%ct)
 export SOURCE_DATE_EPOCH=$SDE
 DIST="${XONE_DIST:-$root/dist}"
+if [ "$DRY" = 1 ]; then
+  [ -n "${XONE_DIST:-}" ] || die "a dry run needs XONE_DIST set to a scratch directory (it never writes dist/)"
+  case "$(realpath -m "$DIST")/" in "$(realpath -m "$root/dist")/"*) die "a dry run may not write $root/dist: set XONE_DIST to a scratch directory" ;; esac
+fi
+MS_SECRET=""; MS_PUB=""
+if [ "$UNSIGNED" = 0 ]; then
+  MS_SECRET="${XONE_MINISIGN_SECRET:-}"
+  [ -n "$MS_SECRET" ] || die "set XONE_MINISIGN_SECRET to the primary minisign secret key in a caller-managed temp directory (no key in the repo; XONE_UNSIGNED=1 only with XONE_DRY_RUN=1)"
+  [ -f "$MS_SECRET" ] && [ ! -L "$MS_SECRET" ] || die "XONE_MINISIGN_SECRET is not a regular file (symlinks are refused)"
+  [ "$(stat -c %u "$MS_SECRET")" = "$(id -u)" ] || die "XONE_MINISIGN_SECRET is not owned by the user running the release"
+  case "$(stat -c %a "$MS_SECRET")" in 600|400) ;; *) die "XONE_MINISIGN_SECRET must be mode 0600 or 0400" ;; esac
+  sdir=$(dirname "$(realpath "$MS_SECRET")")
+  [ "$(stat -c %a "$sdir")" = 700 ] || die "the directory of XONE_MINISIGN_SECRET must be mode 0700 (a caller-managed temp directory)"
+  for inside in "$root" "$(realpath -m "$DIST")"; do
+    case "$sdir/" in "$inside/"*) die "XONE_MINISIGN_SECRET may not be inside $inside" ;; esac
+  done
+  pinned=keys/xone-release.minisign.pub
+  if [ -f "$pinned" ]; then
+    MS_PUB=$(grep -v '^untrusted comment:' "$pinned" | head -n1 | tr -d '[:space:]')
+    [ -z "${XONE_MINISIGN_PUBKEY:-}" ] || [ "$XONE_MINISIGN_PUBKEY" = "$MS_PUB" ] || die "XONE_MINISIGN_PUBKEY differs from the pinned $pinned"
+  else
+    MS_PUB="${XONE_MINISIGN_PUBKEY:-}"
+    [ -n "$MS_PUB" ] || die "no pinned primary public key: $pinned is missing and XONE_MINISIGN_PUBKEY is not set"
+  fi
+  [[ "$MS_PUB" =~ ^[A-Za-z0-9+/]{56}$ ]] || die "the primary minisign public key is not a minisign public key string"
+  backup=""
+  if [ -f keys/xone-release.minisign.backup.pub ]; then
+    backup=$(grep -v '^untrusted comment:' keys/xone-release.minisign.backup.pub | head -n1 | tr -d '[:space:]')
+  fi
+  backup="${XONE_MINISIGN_BACKUP_PUBKEY:-$backup}"
+  [ -z "$backup" ] || [ "$backup" != "$MS_PUB" ] || die "the primary public key equals the pinned backup key: only the primary signs"
+  command -v minisign >/dev/null 2>&1 || die "minisign is not on PATH (minisign 0.12 signs SHA256SUMS)"
+fi
 rm -rf "$DIST"; mkdir -p "$DIST"
 STARTED=$(date -u -d "@$(date +%s)" +%Y-%m-%dT%H:%M:%SZ)
 
@@ -63,7 +123,7 @@ TARGETS="${XONE_TARGETS:-x86_64-unknown-linux-musl aarch64-unknown-linux-musl}"
 BUDGET="${XONE_SIZE_BUDGET:-52570056}"
 host_arch=$(uname -m)
 want="xone/v$VERSION-${COMMIT:0:8}-$(date -u -d "@$SDE" +%d%m%Y)"
-tarballs=(); sizes=(); has_dep=no
+tarballs=(); raws=(); sizes=(); has_dep=no
 stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
 for target in $TARGETS; do
   arch=${target%%-*}
@@ -113,14 +173,19 @@ for target in $TARGETS; do
   # the LGPL-3.0-or-later component linked into xone (crates/xone-xdcx-precompiles/NOTICE)
   install -d "$stage/$name/licenses/xone-xdcx-precompiles"
   for f in NOTICE COPYING.LESSER COPYING; do install -m644 "crates/xone-xdcx-precompiles/$f" "$stage/$name/licenses/xone-xdcx-precompiles/$f"; done
-  # generated from the clap tree and kept current by a test (#531)
+  # generated from the clap tree and kept current by a test
   cp -r docs/cli/completions "$stage/$name/completions"
   install -m644 docs/cli/xone.1 "$stage/$name/xone.1"
   tar -C "$stage" --sort=name --mtime="@$SDE" --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -n -9 > "$DIST/$name.tar.gz"
   tarballs+=("$name.tar.gz")
+  # raw installer binary, byte-identical to the one in the tarball (ci/publish.sh used to extract it)
+  case $arch in x86_64) raw_arch=amd64 ;; aarch64) raw_arch=arm64 ;; *) die "no installer name for $arch" ;; esac
+  raw=xone-rs-v$VERSION-linux-$raw_arch
+  install -m755 "$bin" "$DIST/$raw"
+  raws+=("$raw")
 done
 stamp=${host_stamp:-$stamp}
-# OS packages from the tarballs (issue #228): .deb, .rpm (when nfpm is installed), and repo/ (apt, yum) signed with the release key
+# OS packages from the tarballs: .deb, .rpm (when nfpm is installed), and repo/ (apt, yum) signed with the release key
 XONE_DIST="$DIST" SOURCE_DATE_EPOCH=$SDE ci/package.sh
 for f in "$DIST"/*.deb "$DIST"/*.rpm; do [ ! -e "$f" ] || tarballs+=("$(basename "$f")"); done
 echo "release: sizes (budget $BUDGET): ${sizes[*]}"
@@ -139,7 +204,7 @@ fi
 
 # provenance (in-toto Statement v1, SLSA provenance v1 predicate shape)
 FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export TARBALLS="${tarballs[*]}" SIZES="${sizes[*]}" TARGETS
+export TARBALLS="${tarballs[*]}" RAWS="${raws[*]}" SIZES="${sizes[*]}" TARGETS
 export TAG COMMIT SDE STARTED FINISHED VERSION sbom stamp has_dep RUSTFLAGS
 export DIST BUILDER="${XONE_BUILDER_ID:-local:ci/release.sh}"
 REPO_URI=$(git remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#' || true)
@@ -152,7 +217,7 @@ python3 -I - <<'PY' > "$DIST/xone-$VERSION.provenance.json"
 import hashlib, json, os
 e = os.environ
 def sha(f): return hashlib.sha256(open(os.path.join(e["DIST"], f), "rb").read()).hexdigest()
-subjects = [{"name": f, "digest": {"sha256": sha(f)}} for f in (*e["TARBALLS"].split(), e["sbom"])]
+subjects = [{"name": f, "digest": {"sha256": sha(f)}} for f in (*e["TARBALLS"].split(), *e["RAWS"].split(), e["sbom"])]
 print(json.dumps({
   "_type": "https://in-toto.io/Statement/v1",
   "subject": subjects,
@@ -183,20 +248,24 @@ print(json.dumps({
 }, indent=2, sort_keys=True))
 PY
 
-(cd "$DIST" && sha256sum "${tarballs[@]}" "$sbom" "xone-$VERSION.provenance.json" > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
-gpg --batch --yes --local-user "$KEY" --detach-sign -o "$DIST/SHA256SUMS.sig" "$DIST/SHA256SUMS"
-gpg --batch --verify "$DIST/SHA256SUMS.sig" "$DIST/SHA256SUMS" 2>/dev/null || die "signature does not verify"
-# #2441: verify again as a user does, in a clean keyring that holds only the published public key
-# (docs/ops/release-key.asc once the owner publishes it; until then the exported public key)
-pub=docs/ops/release-key.asc
-clean=$(mktemp -d); trap 'rm -rf "$stage" "$clean"' EXIT
-if [ -f "$pub" ]; then
-  GNUPGHOME=$clean gpg --batch --quiet --import "$pub"
+# The final SHA256SUMS: tarballs, packages, raw binaries, SBOM and provenance. Nothing changes it after this.
+(cd "$DIST" && sha256sum "${tarballs[@]}" "${raws[@]}" "$sbom" "xone-$VERSION.provenance.json" > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
+# Packager GPG (SHA256SUMS.sig, a distro .asc) is deferred; SHA256SUMS is signed with minisign only.
+if [ "$UNSIGNED" = 1 ]; then
+  warn "XONE_UNSIGNED=1 (dry run): SHA256SUMS is not signed"
 else
-  warn "no published $pub: verified against the exported public key of $KEY"
-  gpg --batch --armor --export "$KEY" | GNUPGHOME=$clean gpg --batch --quiet --import
+  # No tracing around the secret; minisign reads any passphrase from the terminal itself.
+  { set +x; } 2>/dev/null
+  minisign -S -s "$MS_SECRET" -m "$DIST/SHA256SUMS" -x "$DIST/SHA256SUMS.minisig" \
+    -t "xone v$VERSION commit $COMMIT file:SHA256SUMS" \
+    || { rm -f "$DIST/SHA256SUMS.minisig"; die "minisign could not sign SHA256SUMS"; }
+  # Verify with the pinned primary public key only (no backup-key gate).
+  minisign -V -q -P "$MS_PUB" -m "$DIST/SHA256SUMS" -x "$DIST/SHA256SUMS.minisig" >/dev/null \
+    || { rm -f "$DIST/SHA256SUMS.minisig"; die "SHA256SUMS.minisig does not verify with the pinned primary public key"; }
 fi
-GNUPGHOME=$clean gpg --batch --verify "$DIST/SHA256SUMS.sig" "$DIST/SHA256SUMS" 2>/dev/null \
-  || die "SHA256SUMS.sig does not verify with only the published public key"
+if [ "$DRY" = 1 ]; then
+  printf 'dry run of ci/release.sh at %s (%s): not a release; ci/publish.sh refuses this directory\n' "$COMMIT" "$( [ "$UNSIGNED" = 1 ] && echo unsigned || echo signed)" > "$DIST/DRY-RUN-NOT-FOR-RELEASE"
+fi
 echo "release: $stamp"
 echo "release: $DIST"; ls -l "$DIST"
+[ "$DRY" = 0 ] || echo "release: DRY RUN: $DIST is not a releasable dist/ (marker DRY-RUN-NOT-FOR-RELEASE)"

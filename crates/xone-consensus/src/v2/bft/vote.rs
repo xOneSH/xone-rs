@@ -93,7 +93,7 @@ pub(super) fn on_vote<S: Scheme, C: Chain>(
     .entered();
     let info = &v.proposed_block_info;
     if info.round < m.round || info.round > m.round.saturating_add(VOTE_LOOKAHEAD) {
-        return; // `voteRoundInRange`, before any signature work (`vote.go:134`, #1665)
+        return; // `voteRoundInRange`, before any signature work (`vote.go:134`)
     }
     let Some(candidates) = c.candidates(v.gap_number) else {
         return;

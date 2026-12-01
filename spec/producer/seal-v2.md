@@ -1,4 +1,4 @@
-# V2 Prepare and Seal (XB-23)
+# V2 Prepare and Seal
 
 ## Rule
 
@@ -6,7 +6,7 @@
 
 **Seal.** The signature over the V2 signature hash (the header with the whole `extraData`, `validators`, `penalties` and the base fee; not `validator`) goes in `validator`; the round is marked mined. Here the mark is the unit's `Propose` slot, **decided and written before the signature exists**; the signature leaves the unit only after it.
 
-**Tick budget (#598).** The tick never waits on a cold parent state: if the parent's state is not already warm, the turn is skipped with a typed `cold-state` reason and the missed-turn counter, and a background prefetch starts so a later tick can build. There is no wall-clock cut-off from slot open: the parent does not change while a turn is skipped, so a late tick (a stalled chain, a dev genesis in the past) must still build once the state is warm.
+**Tick budget.** The tick never waits on a cold parent state: if the parent's state is not already warm, the turn is skipped with a typed `cold-state` reason and the missed-turn counter, and a background prefetch starts so a later tick can build. There is no wall-clock cut-off from slot open: the parent does not change while a turn is skipped, so a late tick (a stalled chain, a dev genesis in the past) must still build once the state is warm.
 
 **After the seal:** the block is imported (full header check and execution), sent as `NewBlock`, and fed to the step machine as `Proposal`, which votes through the same unit; the vote returns as `Event::Vote`, the QC forms, the round advances, and the next leader builds on that QC. The machine's `PersistIntent`/`Sign`/`Send` are run by `bft::drive::drive`, which hands each intent to `Sealer::sign_joined`: the machine's record (its QC, TC and lock observations) is **joined** into the unit's record before the write, so neither copy lowers the other.
 
@@ -26,4 +26,4 @@ From Amsterdam the header carries the block access list hash and the canonical e
 
 ## Not covered
 
-The timeout path across epoch boundaries (`epoch_of_round` answers with the last known epoch), `Stop()` inside a long execution (a stop is honoured between transactions and phases). The cold-cache skip is specified above; a measured run on a local `--dev` chain at the first V1 epoch switch (block 900) is recorded in `docs/ops/first-mint-local.md` (#598).
+The timeout path across epoch boundaries (`epoch_of_round` answers with the last known epoch), `Stop()` inside a long execution (a stop is honoured between transactions and phases). The cold-cache skip is specified above; a measured run on a local `--dev` chain at the first V1 epoch switch (block 900) is recorded in `docs/ops/first-mint-local.md`.

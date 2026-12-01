@@ -1,4 +1,4 @@
-//! `xone attach` (#180): a line REPL over IPC or HTTP that maps geth-console calls
+//! `xone attach`: a line REPL over IPC or HTTP that maps geth-console calls
 //! (`eth.blockNumber`, `admin.peers`, `XDPoS.getMasternodes()`) to JSON-RPC.
 //!
 //! There is no JavaScript engine: only `namespace.method(literal, ...)` and a raw method name

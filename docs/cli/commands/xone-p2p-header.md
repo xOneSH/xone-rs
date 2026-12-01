@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Dial one peer, complete the eth Status of the chain, ask it for one block header (GetBlockHeaders) and print the decoded header as JSON with its hash and the response time (#2690). Exit 1 when the peer does not answer or does not have the block.
+Dial one peer, complete the eth Status of the chain, ask it for one block header (GetBlockHeaders) and print the decoded header as JSON with its hash and the response time. Exit 1 when the peer does not answer or does not have the block.
 
 Usage: xone p2p header [OPTIONS] --enode <enode> <number|hash>
 

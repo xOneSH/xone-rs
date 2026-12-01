@@ -42,7 +42,7 @@ All at the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 - `engine_v2/utils.go:55` `verifyMsgSignature`; `:86` `hasLowS`; `:131-262` `recoverUniqueSigners` (`:188` recover, `:201` low-S, `:211` not a masternode, `:221-227` byte duplicates).
 - `engine_v2/utils.go:315-472` `verifyQC`: `:322` epoch info, `:329` digest (`core/types/consensus_v2.go:234`), `:345` signers, `:365-373` threshold, `:426-433` gap number, `:472` block info; `:619-668` `VerifyBlockInfo` (`:633` hash, `:638` number, `:646` switch round, `:661` round).
 - `params/config.go:2425-2438` `V2.Config(round)`.
-- Engine seal hash: `engine_v2/engine.go:285` `sigHash`; xdc.24 `sigHashWith(header, bindBAL)` adds `BlockAccessListHash` after the base fee when `V2.IsBALSeal(number)`, that is from the chain-config `balSealBlock` (unset: never). xOne: `Header::v2_sig_hash_with`, `V2::sig_hash`, `ChainSpec::v2_sig_hash` (F-2026-19601, XOR-INT-30).
+- Engine seal hash: `engine_v2/engine.go:285` `sigHash`; xdc.24 `sigHashWith(header, bindBAL)` adds `BlockAccessListHash` after the base fee when `V2.IsBALSeal(number)`, that is from the chain-config `balSealBlock` (unset: never). xOne: `Header::v2_sig_hash_with`, `V2::sig_hash`, `ChainSpec::v2_sig_hash` (F-2026-19601).
 
 ## Networks
 
@@ -63,6 +63,6 @@ Every XDC network with a V2 phase.
 
 ## Not covered
 
-- The expected masternode list and penalties at an epoch switch come from the archive (`XDPoS_getMasternodesByNumber`). At a switch block the node answers with the list of the header itself, so the corpus tests the comparison, not the derivation. Deriving the list from the 0x88 state (`calcMasternodes`) and the penalties from the sign-transaction history is XB-11 and XB-10: `HeaderVerifier::verify_derived` does it (`v2-epoch-switch-and-gap-snapshot.md`); `verify` still compares against lists the caller derived.
+- The expected masternode list and penalties at an epoch switch come from the archive (`XDPoS_getMasternodesByNumber`). At a switch block the node answers with the list of the header itself, so the corpus tests the comparison, not the derivation. Deriving the list from the 0x88 state (`calcMasternodes`) and the penalties from the sign-transaction history is the V2 vote path and the penalty engine: `HeaderVerifier::verify_derived` does it (`v2-epoch-switch-and-gap-snapshot.md`); `verify` still compares against lists the caller derived.
 - Mutations that need a signature (a different QC round or number, a different coinbase, a different round with a valid seal) cannot be produced without validator keys. The signature covers the field, so such a mutation fails at the signature first, and the rules behind `QcBlockNumber`, `QcRound` and `QcSwitchRound` have no negative vector. The valid vectors cover their accept branch.
 - The vote, timeout, TC and SyncInfo rules (V1-V9 of the checklist) are not header rules and are not in this slice.

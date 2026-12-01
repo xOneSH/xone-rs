@@ -1,4 +1,4 @@
-"""#731: ops/xone-dashboard.py reports node state and only sends read-only RPC methods."""
+"""ops/xone-dashboard.py reports node state and only sends read-only RPC methods."""
 import importlib.util
 import json
 import pathlib

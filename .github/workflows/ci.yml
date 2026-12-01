@@ -36,13 +36,15 @@ jobs:
       - run: cargo test --locked
       - run: python3 -I -m unittest discover -s ci/tests -p 'test_*.py'
 
-  # XA-10 / XB-02: the R3 rule checks, each proven by a failing fixture; the release tree check.
+  # the R3 rule checks, each proven by a failing fixture; the release tree check.
   # Every command here is also run locally (docs/assurance/README.md); keep them in step.
   assurance:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0   # check-public-ids.py resolves hex words against the full history
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -53,32 +55,33 @@ jobs:
             target
           key: assurance-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: ci/check-fixtures.sh
-      - run: ci/check-formula.sh   # Homebrew formula pins its sha256, issue #1014
+      - run: ci/check-formula.sh   # Homebrew formula pins its sha256
       - run: ci/check-case-paths.sh   # tracked paths must be unique on a case-insensitive volume
       - run: ci/test-check-case-paths.sh
-      - run: python3 -I ci/check-book.py   # every spec and ADR page is in the book and its links resolve, issue #591
-      - run: python3 -I ci/check-operator-book.py   # the operator book's SUMMARY is current and its links resolve, issue #2696
-      - run: ci/test-check-commits.sh   # failing fixtures of the commit rules, issue #593
+      - run: python3 -I ci/check-book.py   # every spec and ADR page is in the book and its links resolve
+      - run: python3 -I ci/check-operator-book.py   # the operator book's SUMMARY is current and its links resolve
+      - run: python3 -I ci/check-public-ids.py   # public docs and help output name no private tracker id or private commit (docs/assurance/README.md)
+      - run: ci/test-check-commits.sh   # failing fixtures of the commit rules
       - name: Commit identity and trailers
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: git fetch -q origin "$BASE_REF" && ci/check-commits.sh "origin/$BASE_REF..HEAD"
       - run: ci/test-qualify.sh
-      - run: python3 -I ci/loc.py --budget ci/loc-budget.toml   # ceilings, issue #201
+      - run: python3 -I ci/loc.py --budget ci/loc-budget.toml   # ceilings
       - name: Per-crate line and dependency delta
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: python3 -I ci/loc.py --base "origin/$BASE_REF" >> "$GITHUB_STEP_SUMMARY"
       - run: ci/check-layering.sh
-      - name: Workflow linters (pinned, GAP-1257)
+      - name: Workflow linters (pinned)
         run: |
           pip install --user zizmor==1.33.1
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
-      - run: ci/check-workflows.sh   # pinned by hash, permissions, actionlint, zizmor; issues #2123, #2965
-      - run: ci/test-check-workflows.sh   # failing fixture of the workflow check, issue #2965
+      - run: ci/check-workflows.sh   # pinned by hash, permissions, actionlint, zizmor
+      - run: ci/test-check-workflows.sh   # failing fixture of the workflow check
       - run: ci/check-layering.sh --fixtures
       - name: Unsafe and FFI table matches the tree
         run: |
@@ -87,14 +90,14 @@ jobs:
       - run: command -v cargo-deny || cargo install cargo-deny --locked --version 0.20.2
       - run: command -v cargo-audit || cargo install cargo-audit --locked --version 0.23.0
       - run: cargo deny --locked check
-      - run: ci/check-deny-fixtures.sh   # ADR-002 deny list fires, issue #318
+      - run: ci/check-deny-fixtures.sh   # ADR-002 deny list fires
       - run: cargo audit --deny warnings
       - run: RELEASE_TREE_REQUIRE_CLEAN=1 ci/check-release-tree.sh
 
-  # Plan #1 R3 rule 5, primitives part. Nightly is pinned to the date verified locally;
+  # The rebuild plan R3 rule 5, primitives part. Nightly is pinned to the date verified locally;
   # raise it deliberately. Unit tests only (--lib): the integration tests read vector files, which
   # miri isolation refuses, and they are untested under miri (about 14 min for --lib locally).
-  # Not a PR check: it runs nightly and on demand, bounded to 60 minutes (#203).
+  # Not a PR check: it runs nightly and on demand, bounded to 60 minutes.
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -106,8 +109,8 @@ jobs:
       - run: rustup toolchain install nightly-2026-03-24 --profile minimal --component miri,rust-src
       - run: cargo +nightly-2026-03-24 miri test -p xone-primitives --lib
 
-  # EEST gate (#1497), nightly and on demand: the pinned execution-spec fixtures (conformance/eest/PIN),
-  # state_tests, blockchain_tests and transaction_tests of every fork and transition (#2630, #2667) under --state.eth. Fails below the pass counts in
+  # EEST gate, nightly and on demand: the pinned execution-spec fixtures (conformance/eest/PIN),
+  # state_tests, blockchain_tests and transaction_tests of every fork and transition under --state.eth. Fails below the pass counts in
   # conformance/eest/baseline.json or on a failed case the allowlist does not cover. Engine fixtures
   # run through the Hive consume-engine simulator (hive.yml).
   eest:
@@ -123,7 +126,7 @@ jobs:
       - run: FETCH_BLOCKCHAIN=1 conformance/eest/fetch.sh
       - run: python3 conformance/eest/ci.py target/release/xone --jobs "$(nproc)"
 
-  # ethereum/tests gate (#2668), nightly and on demand: BlockchainTests and LegacyTests
+  # ethereum/tests gate, nightly and on demand: BlockchainTests and LegacyTests
   # (Constantinople, Cancun) at conformance/ethtests/PIN. Fails below conformance/ethtests/baseline.json.
   ethtests:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -138,7 +141,7 @@ jobs:
       - run: conformance/ethtests/fetch.sh
       - run: python3 conformance/ethtests/run.py target/release/xone --jobs "$(nproc)"
 
-  # EEST benchmark fixtures (#2670), nightly and on demand: worst-case blocks at 60M gas, checked
+  # EEST benchmark fixtures, nightly and on demand: worst-case blocks at 60M gas, checked
   # for result and timed per file. Fails below conformance/eest-bench/baseline.json.
   eest-bench:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -153,7 +156,7 @@ jobs:
       - run: conformance/eest-bench/fetch.sh 0060M
       - run: python3 conformance/eest-bench/run.py target/release/xone --out "$RUNNER_TEMP/eest-bench.json"
 
-  # System-contract invariants (#2595), nightly and on demand: block 0 of mainnet, apothem and
+  # System-contract invariants, nightly and on demand: block 0 of mainnet, apothem and
   # devnet, and the head of a live Apothem node when the XONE_INVARIANTS_RPC secret is set.
   invariants:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -169,7 +172,7 @@ jobs:
       - run: cargo build --release --locked -p xone
       - run: ci/invariants.sh target/release/xone
 
-  # Mutation testing of the consensus crates, nightly only, 8 shards of at most 60 minutes (issue #15).
+  # Mutation testing of the consensus crates, nightly only, 8 shards of at most 60 minutes.
   # Surviving mutants are a report (see the artifact), not a failure. Config: mutants.toml.
   mutants:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

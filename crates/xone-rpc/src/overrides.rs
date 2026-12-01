@@ -214,7 +214,7 @@ fn state_inner(
                     format!("account {to} is already overridden"),
                 ));
             }
-            // GAP-1287 (#3033): two precompiles may move to one address; the execution-apis
+            // two precompiles may move to one address; the execution-apis
             // fixture ethSimulate-move-two-accounts-to-same (geth) answers a result, not -38023
         }
     }

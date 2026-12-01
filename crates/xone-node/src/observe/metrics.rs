@@ -1,4 +1,4 @@
-//! Prometheus text exposition (format 0.0.4) and the health endpoints (XB-21).
+//! Prometheus text exposition (format 0.0.4) and the health endpoints.
 //!
 //! The node fills a [`Snapshot`] from its own counters; this module only formats and serves
 //! it, on its own thread with short socket timeouts, so a slow scraper cannot stall the node.
@@ -30,18 +30,18 @@ pub struct QueueStat {
     pub overflow_total: u64,
 }
 
-/// Producer counters shared with [`crate::services::stats::NodeStats`] (#994).
+/// Producer counters shared with [`crate::services::stats::NodeStats`].
 #[derive(Debug, Default)]
 pub struct Tallies {
     pub timeouts_total: AtomicU64,
     pub missed_eligible_turns_total: AtomicU64,
-    /// QC forensics proofs the BFT machine made: two diverging certificates (#2479).
+    /// QC forensics proofs the BFT machine made: two diverging certificates.
     pub forensics_proofs_total: AtomicU64,
-    /// #2608: totals over the blocks this node sealed and sent.
+    /// totals over the blocks this node sealed and sent.
     built: std::sync::Mutex<Built>,
 }
 
-/// #2608: what sealed blocks held, summed (`xone_built_*`).
+/// what sealed blocks held, summed (`xone_built_*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Built {
     pub blocks: u64,
@@ -152,7 +152,7 @@ impl Tallies {
         self.timeouts_total.fetch_add(1, Relaxed);
     }
 
-    /// #2608: one sealed block's counters.
+    /// one sealed block's counters.
     pub fn built(&self, b: &Built) {
         self.built
             .lock()
@@ -176,10 +176,10 @@ impl Tallies {
     }
 }
 
-/// #2335: the most ASN series of `xone_peers_by_asn`; smaller ones are summed as `other`.
+/// the most ASN series of `xone_peers_by_asn`; smaller ones are summed as `other`.
 pub const MAX_ASN_SERIES: usize = 64;
 
-/// #2335: connected peers per ASN, one entry per peer (`None`: the map does not cover it, label
+/// connected peers per ASN, one entry per peer (`None`: the map does not cover it, label
 /// `none`). The [`MAX_ASN_SERIES`] largest ASNs keep their label (ties by lower ASN), the rest
 /// are summed as `other`; ASN labels are in number order, then `none`, then `other`.
 pub fn peers_by_asn(asns: impl IntoIterator<Item = Option<u32>>) -> Vec<(String, u64)> {
@@ -209,11 +209,11 @@ pub fn peers_by_asn(asns: impl IntoIterator<Item = Option<u32>>) -> Vec<(String,
     out
 }
 
-/// Pool drops (#1512): why a transaction left the pool or never entered it. `rejected` is an
+/// Pool drops: why a transaction left the pool or never entered it. `rejected` is an
 /// admission refusal other than "already known"; the others are the pool lifecycle events.
 pub const TXPOOL_DROP_REASONS: [&str; 4] = ["rejected", "replaced", "evicted", "invalid"];
 
-/// Pool drop counters kept by the pool service (#1512), indexed like [`TXPOOL_DROP_REASONS`].
+/// Pool drop counters kept by the pool service, indexed like [`TXPOOL_DROP_REASONS`].
 #[derive(Debug, Default)]
 pub struct DropTallies(pub [AtomicU64; 4]);
 
@@ -229,10 +229,10 @@ impl DropTallies {
     }
 }
 
-/// Engine API outcomes (#1512): the status labels of `newPayload` and `forkchoiceUpdated`.
+/// Engine API outcomes: the status labels of `newPayload` and `forkchoiceUpdated`.
 pub const ENGINE_STATUSES: [&str; 5] = ["valid", "invalid", "syncing", "accepted", "error"];
 
-/// Engine API counters kept by the node core (#1512).
+/// Engine API counters kept by the node core.
 #[derive(Debug, Default)]
 pub struct EngineTallies {
     pub new_payload: [AtomicU64; 5],
@@ -241,50 +241,163 @@ pub struct EngineTallies {
     pub last_forkchoice: AtomicU64,
     /// Unix seconds of the last `newPayload` or `forkchoiceUpdated`; 0 before the first one.
     pub last_call: AtomicU64,
-    /// Unix seconds the consensus-client watcher started (#2640); 0 when it does not run (XDC
+    /// Unix seconds the consensus-client watcher started; 0 when it does not run (XDC
     /// chains, `--sync.beacon-light`), so `no_consensus_client` never applies there.
     pub watched_since: AtomicU64,
 }
 
-/// Upper bounds, seconds, of the block import histogram (`xone_block_import_seconds`).
-pub const IMPORT_BUCKETS_MS: [u64; 9] = [50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
+/// Upper bounds, milliseconds, of the block import histogram (`xone_block_import_seconds`). The 5, 10
+/// and 20 ms bounds resolve typical blocks, which all fall under 50 ms; the rest are unchanged.
+pub const IMPORT_BUCKETS_MS: [u64; 12] =
+    [5, 10, 20, 50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
-/// Gas and wall time of imported blocks (#1512): `rate(xone_gas_imported_total)` is gas/s.
+/// Upper bounds, milliseconds, of the witness precompute histogram (`xone_witness_record_seconds`).
+pub const WITNESS_BUCKETS_MS: [u64; 9] = [50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+/// `type` label values of `xone_txs_executed_total`, by transaction type 0 to 4; any other type
+/// (the frame transaction, 6) counts as `other`. Fixed, so the series count stays bounded.
+pub const TX_TYPES: [&str; 6] = [
+    "legacy",
+    "access_list",
+    "dynamic_fee",
+    "blob",
+    "set_code",
+    "other",
+];
+/// `status` label values: a receipt records success or failure only, so a revert and an
+/// exceptional halt both count as `failed`.
+pub const TX_STATUSES: [&str; 2] = ["success", "failed"];
+
+/// Gas and wall time of imported blocks: `rate(xone_gas_imported_total)` is gas/s.
 #[derive(Debug, Default)]
 pub struct ImportTallies {
+    /// Executed transactions by [`TX_TYPES`] then [`TX_STATUSES`].
+    pub txs: [[AtomicU64; 2]; 6],
     pub gas_total: AtomicU64,
-    pub buckets: [AtomicU64; 9],
+    pub buckets: [AtomicU64; 12],
     pub count: AtomicU64,
-    pub sum_ms: AtomicU64,
+    /// Microseconds, so the sum of many few-millisecond imports keeps its precision.
+    pub sum_us: AtomicU64,
+    /// Gas used by the last imported block (`xone_block_gas_used`).
+    pub last_gas: AtomicU64,
+    /// Import time of the last imported block, microseconds (`xone_block_import_last_seconds`).
+    pub last_us: AtomicU64,
+    /// Blocks first seen through `newPayload` or a p2p announcement, with the unix time in
+    /// milliseconds; the oldest go first past [`SEEN_CAP`].
+    seen: std::sync::Mutex<std::collections::VecDeque<(alloy_primitives::B256, u64)>>,
+    /// Unix milliseconds the current head was first seen, 0 before the first head
+    /// (`xone_head_block_received_timestamp_seconds`).
+    pub head_received_ms: AtomicU64,
+}
+
+/// Blocks [`ImportTallies::seen`] remembers: enough for the blocks above the head that peers
+/// announce while an import runs, small enough that a flood of announcements costs nothing.
+pub const SEEN_CAP: usize = 512;
+
+/// Unix time now, milliseconds.
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl ImportTallies {
+    /// `hash` arrived (a `newPayload`, a `NewBlock` or `NewBlockHashes` entry) at unix
+    /// milliseconds `at_ms`. Only the first arrival of a block counts.
+    pub fn seen(&self, hash: alloy_primitives::B256, at_ms: u64) {
+        let mut q = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.iter().any(|(h, _)| *h == hash) {
+            return;
+        }
+        if q.len() >= SEEN_CAP {
+            q.pop_front();
+        }
+        q.push_back((hash, at_ms));
+    }
+
+    /// `hash` became the head at unix milliseconds `at_ms`: the head's received time is its first
+    /// arrival, or `at_ms` for a block no one announced (a downloaded or a locally sealed block).
+    pub fn head(&self, hash: alloy_primitives::B256, at_ms: u64) {
+        let first = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .map_or(at_ms, |(_, t)| *t);
+        self.head_received_ms.store(first.min(at_ms), Relaxed);
+    }
+
     pub fn block(&self, gas: u64, took: Duration) {
-        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        // compared in microseconds: 5.9 ms is above the 5 ms bound, not truncated into it
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.last_gas.store(gas, Relaxed);
+        self.last_us.store(us, Relaxed);
         self.gas_total.fetch_add(gas, Relaxed);
         self.count.fetch_add(1, Relaxed);
-        self.sum_ms.fetch_add(ms, Relaxed);
+        self.sum_us.fetch_add(us, Relaxed);
         for (b, n) in IMPORT_BUCKETS_MS.iter().zip(&self.buckets) {
-            if ms <= *b {
+            if us <= b.saturating_mul(1000) {
                 n.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Count the transactions of one imported block from its encoded receipts. An undecodable
+    /// receipt is skipped: the block is already committed.
+    pub fn receipts(&self, raw: &[alloy_primitives::Bytes]) {
+        for r in raw {
+            if let Ok(r) = xone_consensus::verify::Receipt::decode(r) {
+                let t = usize::from(r.tx_type).min(5);
+                self.txs[t][usize::from(r.post_state_or_status.is_empty())].fetch_add(1, Relaxed);
             }
         }
     }
 
     pub fn snapshot(&self) -> ImportCounts {
         ImportCounts {
+            txs: std::array::from_fn(|t| std::array::from_fn(|s| self.txs[t][s].load(Relaxed))),
             gas_total: self.gas_total.load(Relaxed),
             buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
             count: self.count.load(Relaxed),
-            sum_ms: self.sum_ms.load(Relaxed),
+            sum_us: self.sum_us.load(Relaxed),
+            last_gas: self.last_gas.load(Relaxed),
+            last_us: self.last_us.load(Relaxed),
+            head_received_ms: self.head_received_ms.load(Relaxed),
         }
+    }
+}
+
+/// The events of `--mine.shadow` (`xone_mine_shadow_total{event}`): a fixed label set.
+pub const SIGN_SHADOW_EVENTS: [&str; 8] = [
+    "turn",
+    "on_time",
+    "header_valid",
+    "header_invalid",
+    "vote_signed",
+    "compared",
+    "tx_shared",
+    "tx_canonical",
+];
+
+/// The process-wide `--mine.shadow` counters, in [`SIGN_SHADOW_EVENTS`] order. Nothing a shadow turn builds
+/// is sent, so there is no "sent" event: the egress paths are closed in the producer, not counted here.
+pub static SIGN_SHADOW: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Adds `n` to a `--mine.shadow` event (`event` is one of [`SIGN_SHADOW_EVENTS`]).
+pub fn sign_shadow(event: &str, n: u64) {
+    if let Some(i) = SIGN_SHADOW_EVENTS.iter().position(|e| *e == event) {
+        SIGN_SHADOW[i].fetch_add(n, Relaxed);
     }
 }
 
 /// The finding kinds of the shadow replay (`xone_shadow_findings_total{kind}`).
 pub const SHADOW_KINDS: [&str; 6] = ["block", "status", "halt", "output", "logs", "state"];
 
-/// Live `--shadow-replay` (#2586): blocks replayed under the candidate spec, the findings no
+/// Live `--shadow-replay`: blocks replayed under the candidate spec, the findings no
 /// expectation rule explains (by kind), the explained ones, blocks not replayed, and whether the
 /// control arm stopped the replay.
 #[derive(Debug)]
@@ -354,12 +467,12 @@ pub struct ShadowCounts {
     pub stopped: u64,
 }
 
-/// `--witness.precompute` (#2614): `debug_executionWitness` answers from the cache (hit) or has to
+/// `--witness.precompute`: `debug_executionWitness` answers from the cache (hit) or has to
 /// execute (miss), and the wall time of making one witness after a block became the head.
 #[derive(Debug)]
 pub struct WitnessTallies {
     pub hits: AtomicU64,
-    /// Of `hits`, those read back from the datadir (`--witness.keep`, #2614).
+    /// Of `hits`, those read back from the datadir (`--witness.keep`).
     pub disk_hits: AtomicU64,
     pub misses: AtomicU64,
     pub buckets: [AtomicU64; 9],
@@ -383,7 +496,7 @@ impl WitnessTallies {
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         self.count.fetch_add(1, Relaxed);
         self.sum_ms.fetch_add(ms, Relaxed);
-        for (b, n) in IMPORT_BUCKETS_MS.iter().zip(&self.buckets) {
+        for (b, n) in WITNESS_BUCKETS_MS.iter().zip(&self.buckets) {
             if ms <= *b {
                 n.fetch_add(1, Relaxed);
             }
@@ -398,6 +511,7 @@ impl WitnessTallies {
             buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
             count: self.count.load(Relaxed),
             sum_ms: self.sum_ms.load(Relaxed),
+            evicted: xone_rpc::subscriptions::WITNESS_EVICTED.load(Relaxed),
         }
     }
 }
@@ -410,14 +524,21 @@ pub struct WitnessCounts {
     pub buckets: [u64; 9],
     pub count: u64,
     pub sum_ms: u64,
+    /// `executionWitnesses` inputs dropped from a full subscriber queue.
+    pub evicted: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCounts {
+    pub txs: [[u64; 2]; 6],
     pub gas_total: u64,
-    pub buckets: [u64; 9],
+    pub buckets: [u64; 12],
     pub count: u64,
-    pub sum_ms: u64,
+    pub sum_us: u64,
+    pub last_gas: u64,
+    pub last_us: u64,
+    /// 0: no head yet, no series.
+    pub head_received_ms: u64,
 }
 
 impl EngineTallies {
@@ -459,21 +580,21 @@ pub struct EngineCounts {
     pub last_call: u64,
     /// [`EngineTallies::watched_since`]: 0 when no consensus client is expected to drive the node.
     pub watched_since: u64,
-    /// Requests the authrpc listener refused at JWT authentication (#2640).
+    /// Requests the authrpc listener refused at JWT authentication.
     pub auth_failures: u64,
-    /// `engine_getBlobs*` versioned hashes (hit, miss), #1501.
+    /// `engine_getBlobs*` versioned hashes (hit, miss).
     pub get_blobs: (u64, u64),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Engine API outcomes and the last forkchoiceUpdated time (#1512).
+    /// Engine API outcomes and the last forkchoiceUpdated time.
     pub engine: EngineCounts,
-    /// Gas and import time of imported blocks (#1512).
+    /// Gas and import time of imported blocks.
     pub import: ImportCounts,
-    /// Witness cache hits and misses and precompute time (#2614).
+    /// Witness cache hits and misses and precompute time.
     pub witness: WitnessCounts,
-    /// Live shadow replay (#2586).
+    /// Live shadow replay.
     pub shadow: ShadowCounts,
     /// The one build stamp.
     pub version: String,
@@ -486,32 +607,37 @@ pub struct Snapshot {
     /// The initial sync is not done yet (Besu `initialSync`); `false` for a source that does not
     /// track it.
     pub initial_sync_pending: bool,
-    /// Block processing paused by `admin_pauseBlockProcessing` (#2278).
+    /// Block processing paused by `admin_pauseBlockProcessing`.
     pub paused: bool,
-    /// No peer is connected and the node is not a solo `--dev` producer (#2263).
+    /// No peer is connected and the node is not a solo `--dev` producer.
     pub no_peers: bool,
-    /// Per-stage checkpoint and lag behind the furthest local tip (#1204).
+    /// Per-stage checkpoint and lag behind the furthest local tip.
     /// Labels are only the five stable stage names.
     pub stages: Vec<(&'static str, u64, u64)>,
     pub peers: u64,
     /// Peers dropped for another hash (or no answer) at a required block.
     pub peers_required_block_refused_total: u64,
-    /// #2335 `xone_peers_by_asn`: connected peers per ASN label from [`peers_by_asn`]; `None`
+    /// `xone_peers_by_asn`: connected peers per ASN label from [`peers_by_asn`]; `None`
     /// without `--p2p.asmap` (no series).
     pub peers_by_asn: Option<Vec<(String, u64)>>,
-    /// #2351 `xone_txpool_blob_bytes`: sidecar bytes of pooled blob transactions; `None` on XDC
+    /// `xone_p2p_peer_clients`: connected peers per remote client family, in
+    /// [`xone_net::peers::meter::CLIENTS`] order.
+    pub peer_clients: [u64; xone_net::peers::meter::CLIENTS.len()],
+    /// `xone_txpool_blob_bytes`: sidecar bytes of pooled blob transactions; `None` on XDC
     /// networks (no blob transactions).
     pub txpool_blob_bytes: Option<u64>,
-    /// Peer traffic, handshakes, disconnects and queue pressure (#471).
+    /// Peer traffic, handshakes, disconnects and queue pressure.
     pub p2p: xone_net::peers::meter::MeterSnapshot,
+    /// Discovery packets by type and table-operation latency.
+    pub disc: xone_net::disc_meter::DiscSnapshot,
     pub txpool_pending: u64,
     pub txpool_queued: u64,
-    /// #1512: pool drops per [`TXPOOL_DROP_REASONS`].
+    /// pool drops per [`TXPOOL_DROP_REASONS`].
     pub txpool_dropped: [u64; 4],
     pub blocks_imported_total: u64,
     /// (class "c1".."c3" per ADR-007 section 4, running requests).
     pub rpc_in_flight: Vec<(&'static str, u64)>,
-    /// Per-method RPC calls and handler latency (#473), served methods only.
+    /// Per-method RPC calls and handler latency, served methods only.
     pub rpc_methods: Vec<(String, xone_rpc::method_stats::Stat)>,
     /// Calls of methods this node does not serve.
     pub rpc_unknown_total: u64,
@@ -523,18 +649,18 @@ pub struct Snapshot {
     pub timeouts_total: u64,
     pub missed_eligible_turns_total: u64,
     pub forensics_proofs_total: u64,
-    /// #2608: the `xone_built_*` totals.
+    /// the `xone_built_*` totals.
     pub built: Built,
     pub storage_bytes: u64,
-    /// MDBX read transactions held, the slot bound and the oldest one's age (#508).
+    /// MDBX read transactions held, the slot bound and the oldest one's age.
     pub db_readers: Option<xone_db::mdbx::ReaderStats>,
-    /// #474: per-table `(name, entries, bytes)` of chain.mdbx, from the B-tree headers.
+    /// per-table `(name, entries, bytes)` of chain.mdbx, from the B-tree headers.
     pub db_tables: Vec<(&'static str, u64, u64)>,
-    /// #474: `(commits, total ns, slowest ns)` of MDBX write transactions.
+    /// `(commits, total ns, slowest ns)` of MDBX write transactions.
     pub db_commits: (u64, u64, u64),
-    /// #2055: per-stage import time, blocks and gas ([`xone_sync::timing`]).
+    /// per-stage import time, blocks and gas ([`xone_sync::timing`]).
     pub sync_timing: xone_sync::timing::Splits,
-    /// #474: `(cache, hits, misses)` of the process caches with counters (signer recovery, pure
+    /// `(cache, hits, misses)` of the process caches with counters (signer recovery, pure
     /// precompile results).
     pub caches: Vec<(&'static str, u64, u64)>,
     pub log_suppressed_lines_total: u64,
@@ -545,7 +671,7 @@ pub struct Snapshot {
     /// Durability or signer-fencing fault, or shutdown in progress: never ready.
     pub degraded: bool,
     pub shutting_down: bool,
-    /// CPU, memory, descriptors and disk I/O of the process (#472); `None` fields are omitted.
+    /// CPU, memory, descriptors and disk I/O of the process; `None` fields are omitted.
     pub process: super::process::ProcessStats,
 }
 
@@ -561,7 +687,7 @@ impl Snapshot {
         self.not_ready_reasons(max_head_age_secs).is_empty()
     }
 
-    /// #2640: an Ethereum-rules node that a consensus client should drive has had no
+    /// an Ethereum-rules node that a consensus client should drive has had no
     /// `forkchoiceUpdated` for [`crate::services::cl_watch::CONSENSUS_SECS`] (counted from the
     /// watcher's start before the first one).
     pub fn no_consensus_client(&self) -> bool {
@@ -573,7 +699,7 @@ impl Snapshot {
                 > crate::services::cl_watch::CONSENSUS_SECS
     }
 
-    /// Every reason this snapshot is not ready (#718), as stable identifiers, in a fixed order;
+    /// Every reason this snapshot is not ready, as stable identifiers, in a fixed order;
     /// empty exactly when [`Self::ready`] is true. `no_head`, `stale_head`, `syncing`,
     /// `no_peers`, `degraded`, `paused`, `shutting_down`, `snapshot_verify_failed`,
     /// `no_consensus_client`.
@@ -615,7 +741,7 @@ fn esc(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// #1512: Engine API outcomes, the age of the last forkchoiceUpdated, gas imported and the block
+/// Engine API outcomes, the age of the last forkchoiceUpdated, gas imported and the block
 /// import time. The families are always declared so a dashboard query never names an unknown one.
 fn engine(o: &mut String, s: &Snapshot) {
     for (name, help, counts) in [
@@ -762,7 +888,7 @@ fn engine(o: &mut String, s: &Snapshot) {
         "histogram",
         "Wall time of making the witness of a new head (--witness.precompute).",
     );
-    for (b, n) in IMPORT_BUCKETS_MS.iter().zip(s.witness.buckets) {
+    for (b, n) in WITNESS_BUCKETS_MS.iter().zip(s.witness.buckets) {
         let _ = writeln!(
             o,
             "xone_witness_record_seconds_bucket{{le=\"{}.{:03}\"}} {n}",
@@ -780,6 +906,13 @@ fn engine(o: &mut String, s: &Snapshot) {
     );
     family(
         o,
+        "xone_witness_stream_evicted_total",
+        "counter",
+        "executionWitnesses inputs dropped from a full subscriber queue (oldest first).",
+    );
+    let _ = writeln!(o, "xone_witness_stream_evicted_total {}", s.witness.evicted);
+    family(
+        o,
         "xone_block_import_seconds",
         "histogram",
         "Wall time of one block import (execution, state root, commit).",
@@ -794,12 +927,66 @@ fn engine(o: &mut String, s: &Snapshot) {
     }
     let _ = writeln!(
         o,
-        "xone_block_import_seconds_bucket{{le=\"+Inf\"}} {}\nxone_block_import_seconds_sum {}.{:03}\nxone_block_import_seconds_count {}",
+        "xone_block_import_seconds_bucket{{le=\"+Inf\"}} {}\nxone_block_import_seconds_sum {}.{:06}\nxone_block_import_seconds_count {}",
         s.import.count,
-        s.import.sum_ms / 1000,
-        s.import.sum_ms % 1000,
+        s.import.sum_us / 1_000_000,
+        s.import.sum_us % 1_000_000,
         s.import.count
     );
+    family(
+        o,
+        "xone_block_import_last_seconds",
+        "gauge",
+        "Wall time of the last block import (execution, state root, commit, history).",
+    );
+    let _ = writeln!(
+        o,
+        "xone_block_import_last_seconds {}.{:06}",
+        s.import.last_us / 1_000_000,
+        s.import.last_us % 1_000_000
+    );
+    family(
+        o,
+        "xone_block_gas_used",
+        "gauge",
+        "Gas used by the last imported block.",
+    );
+    let _ = writeln!(o, "xone_block_gas_used {}", s.import.last_gas);
+    family(
+        o,
+        "xone_block_import_gas_total",
+        "counter",
+        "Gas of the blocks counted in xone_block_import_seconds: rate(gas) / rate(seconds_sum) is gas per second of import.",
+    );
+    let _ = writeln!(o, "xone_block_import_gas_total {}", s.import.gas_total);
+    if s.import.head_received_ms != 0 {
+        family(
+            o,
+            "xone_head_block_received_timestamp_seconds",
+            "gauge",
+            "Unix time the current head block first reached this node: its newPayload or p2p announcement, whichever came first; the import time for a block no one announced.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_head_block_received_timestamp_seconds {}.{:03}",
+            s.import.head_received_ms / 1000,
+            s.import.head_received_ms % 1000
+        );
+    }
+    family(
+        o,
+        "xone_txs_executed_total",
+        "counter",
+        "Transactions of imported blocks by type and result (success, failed: revert or halt).",
+    );
+    for (t, row) in TX_TYPES.iter().zip(s.import.txs) {
+        for (st, n) in TX_STATUSES.iter().zip(row) {
+            let _ = writeln!(
+                o,
+                "xone_txs_executed_total{{type=\"{t}\",status=\"{st}\"}} {n}"
+            );
+        }
+    }
 }
 
 fn family(o: &mut String, name: &str, kind: &str, help: &str) {
@@ -824,7 +1011,7 @@ pub fn stage_gauges(
         .collect()
 }
 
-/// Drop stages that never wrote a checkpoint while another stage has (#2083). The live import path
+/// Drop stages that never wrote a checkpoint while another stage has. The live import path
 /// writes only `execution`; a stage left at 0 would show a lag equal to the head and look stalled.
 pub fn written_stages(g: Vec<(&'static str, u64, u64)>) -> Vec<(&'static str, u64, u64)> {
     if g.iter().all(|(_, c, _)| *c == 0) {
@@ -833,7 +1020,7 @@ pub fn written_stages(g: Vec<(&'static str, u64, u64)>) -> Vec<(&'static str, u6
     g.into_iter().filter(|(_, c, _)| *c > 0).collect()
 }
 
-/// Snap-sync progress (#2083): the phase (0 idle, 1 accounts .. 7 verify), rows stored, the pivot
+/// Snap-sync progress: the phase (0 idle, 1 accounts .. 7 verify), rows stored, the pivot
 /// and when the last batch was stored, so an alert can tell a stall from slow progress.
 fn snap_series(o: &mut String) {
     let s = xone_snap::gauge::snapshot();
@@ -853,7 +1040,13 @@ fn snap_series(o: &mut String) {
     }
 }
 
-/// `--metrics.compat` (#2289): extra series under the names other clients' dashboards read,
+/// Prunes started by `--prune.trigger.free-space` (`xone_prune_triggered_total`).
+pub static PRUNE_TRIGGERED: AtomicU64 = AtomicU64::new(0);
+
+/// Watched pool transactions reported by `--txpool.censor.detect` (`xone_txpool_censorship_suspected_total`).
+pub static CENSORSHIP_SUSPECTED: AtomicU64 = AtomicU64::new(0);
+
+/// `--metrics.compat`: extra series under the names other clients' dashboards read,
 /// from the same values. Off (0) by default.
 static COMPAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub const COMPAT_GETH: u8 = 1;
@@ -931,7 +1124,107 @@ fn compat_series(o: &mut String, s: &Snapshot, bits: u8) {
     }
 }
 
+/// `--metrics.categories`: which families a scrape carries. Default: every category.
+pub const CATEGORIES: [&str; 7] = ["chain", "sync", "p2p", "txpool", "rpc", "db", "system"];
+static CATEGORY_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x7f);
+
+pub fn set_selection(bits: u8) {
+    CATEGORY_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `p2p,rpc` -> bits; an unknown name is refused with the accepted list.
+pub fn parse_categories(v: &str) -> Result<u8, String> {
+    let mut bits = 0;
+    for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let i = CATEGORIES
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("{name} (expected {})", CATEGORIES.join(", ")))?;
+        bits |= 1 << i;
+    }
+    Ok(bits)
+}
+
+/// Index into [`CATEGORIES`] of a family, by name prefix. `None` for a name no list covers; a
+/// scrape keeps such a family whatever is selected, and a test keeps the list complete.
+fn category(name: &str) -> Option<usize> {
+    const BY: [&[&str]; 7] = [
+        &[
+            "xone_head_",
+            "xone_block_import",
+            "xone_block_gas_used",
+            "xone_blocks_imported",
+            "xone_built_",
+            "xone_consensus_",
+            "xone_highest_qc",
+            "xone_timeouts",
+            "xone_missed_",
+            "xone_equivocations",
+            "xone_forensics",
+            "xone_gas_imported",
+            "xone_txs_executed",
+            "xone_slow_blocks",
+            "xone_invalid_block",
+            "xone_shadow_",
+            "xone_mine_",
+            "xone_witness_",
+            "xone_firehose_",
+            "xone_supply_",
+            "chain_head_",
+            "ethereum_blockchain_height",
+        ],
+        &["xone_sync_", "xone_syncing", "xone_snap", "xone_era_"],
+        &[
+            "xone_p2p_",
+            "xone_peers",
+            "xone_discv",
+            "ethereum_peer_count",
+            "p2p_",
+        ],
+        &["xone_txpool_", "txpool_"],
+        &["xone_rpc_", "xone_engine_"],
+        &["xone_db_", "xone_storage_", "xone_cache_", "xone_prune_"],
+        &[
+            "process_",
+            "xone_process_",
+            "xone_jemalloc_",
+            "xone_cgroup_",
+            "xone_log_",
+            "xone_otlp_",
+            "xone_queue_",
+            "xone_watchdog_",
+            "xone_unclean_",
+            "xone_build_info",
+        ],
+    ];
+    BY.iter()
+        .position(|ps| ps.iter().any(|p| name.starts_with(p)))
+}
+
+/// Drops the families of unselected categories.
+fn select(text: &str, bits: u8) -> String {
+    let mut o = String::with_capacity(text.len());
+    let mut keep = true;
+    for l in text.split_inclusive('\n') {
+        if let Some(r) = l.strip_prefix("# HELP ") {
+            let n = r.split(' ').next().unwrap_or("");
+            keep = category(n).is_none_or(|i| bits >> i & 1 == 1);
+        }
+        if keep {
+            o.push_str(l);
+        }
+    }
+    o
+}
+
 pub fn encode(s: &Snapshot) -> String {
+    select(
+        &encode_all(s),
+        CATEGORY_BITS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn encode_all(s: &Snapshot) -> String {
     let mut o = String::new();
     let g = |o: &mut String, n: &str, kind: &str, help: &str, v: u64| {
         family(o, n, kind, help);
@@ -994,6 +1287,15 @@ pub fn encode(s: &Snapshot) -> String {
         "Peers disconnected for another hash at a required block (--eth.requiredblocks).",
         s.peers_required_block_refused_total,
     );
+    family(
+        &mut o,
+        "xone_p2p_peer_clients",
+        "gauge",
+        "Connected peers by remote client family from the Hello name; other: any name outside the fixed set.",
+    );
+    for (client, n) in xone_net::peers::meter::CLIENTS.iter().zip(s.peer_clients) {
+        let _ = writeln!(o, "xone_p2p_peer_clients{{client=\"{client}\"}} {n}");
+    }
     if let Some(series) = &s.peers_by_asn {
         family(
             &mut o,
@@ -1015,6 +1317,7 @@ pub fn encode(s: &Snapshot) -> String {
         );
     }
     p2p(&mut o, &s.p2p);
+    disc(&mut o, &s.disc);
     g(
         &mut o,
         "xone_txpool_pending",
@@ -1194,6 +1497,32 @@ pub fn encode(s: &Snapshot) -> String {
         "Eligible mining turns that produced no block from this node.",
         s.missed_eligible_turns_total,
     );
+    let _ = writeln!(
+        o,
+        "# HELP xone_mine_shadow_total --mine.shadow turns by event: built, built on time, header valid or not against the canonical parent, votes signed, canonical blocks compared and the transactions shared with them. Nothing is broadcast."
+    );
+    let _ = writeln!(o, "# TYPE xone_mine_shadow_total counter");
+    for (e, n) in SIGN_SHADOW_EVENTS.iter().zip(&SIGN_SHADOW) {
+        let _ = writeln!(
+            o,
+            "xone_mine_shadow_total{{event=\"{e}\"}} {}",
+            n.load(Relaxed)
+        );
+    }
+    g(
+        &mut o,
+        "xone_prune_triggered_total",
+        "counter",
+        "Prunes started by --prune.trigger.free-space.",
+        PRUNE_TRIGGERED.load(Relaxed),
+    );
+    g(
+        &mut o,
+        "xone_txpool_censorship_suspected_total",
+        "counter",
+        "Watched pool transactions left out of blocks that had room for them (--txpool.censor.detect).",
+        CENSORSHIP_SUSPECTED.load(Relaxed),
+    );
     g(
         &mut o,
         "xone_forensics_proofs_total",
@@ -1205,33 +1534,33 @@ pub fn encode(s: &Snapshot) -> String {
         &mut o,
         "xone_era_blocks_total",
         "counter",
-        "Block bodies the Engine API backfill read from --era.path / --era.url files (#2623).",
+        "Block bodies the Engine API backfill read from --era.path / --era.url files.",
         crate::era_source::blocks(),
     );
     g(
         &mut o,
         "xone_era_file_failures_total",
         "counter",
-        "Era epoch files the backfill could not use (missing checksum, download or check failure); their blocks came from peers (#2623).",
+        "Era epoch files the backfill could not use (missing checksum, download or check failure); their blocks came from peers.",
         crate::era_source::failures(),
     );
     g(
         &mut o,
         "xone_firehose_blocks_total",
         "counter",
-        "Blocks printed by --vmtrace firehose (#2665).",
+        "Blocks printed by --vmtrace firehose.",
         crate::firehose::printed(),
     );
     g(
         &mut o,
         "xone_firehose_blocks_dropped_total",
         "counter",
-        "Blocks --vmtrace firehose dropped because its queue was full (#2665).",
+        "Blocks --vmtrace firehose dropped because its queue was full.",
         crate::firehose::dropped(),
     );
     {
         let (votes, proposals) = crate::evidence::counts();
-        o.push_str("# HELP xone_equivocations_total Signed equivocation evidence kept (#2606): two votes of one signer in one round, or two blocks of one leader in one round.\n# TYPE xone_equivocations_total counter\n");
+        o.push_str("# HELP xone_equivocations_total Signed equivocation evidence kept: two votes of one signer in one round, or two blocks of one leader in one round.\n# TYPE xone_equivocations_total counter\n");
         o.push_str(&format!(
             "xone_equivocations_total{{kind=\"vote\"}} {votes}\nxone_equivocations_total{{kind=\"proposal\"}} {proposals}\n"
         ));
@@ -1473,7 +1802,7 @@ pub fn encode(s: &Snapshot) -> String {
         );
     }
     process(&mut o, &s.process);
-    // #2695: crashes, OOM kills and kill -9 found in the datadir record at this start
+    // crashes, OOM kills and kill -9 found in the datadir record at this start
     family(
         &mut o,
         "xone_unclean_shutdowns_total",
@@ -1492,7 +1821,7 @@ pub fn encode(s: &Snapshot) -> String {
 
 /// The process series under the Prometheus client conventions (`process_*`), plus the disk I/O
 /// and cgroup budget of the node. A value the host does not expose is left out, never sent as 0.
-/// #2685: jemalloc byte counters, only when the binary runs jemalloc.
+/// jemalloc byte counters, only when the binary runs jemalloc.
 fn allocator(o: &mut String, p: &super::process::ProcessStats) {
     let Some(a) = p.alloc else { return };
     for (name, v) in a.fields() {
@@ -1605,7 +1934,7 @@ fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
 
 /// Whole time one connection may take to send its request line, and to take the answer.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
-/// Connections served at once (#470): a stalled scraper holds one of these, never the listener.
+/// Connections served at once: a stalled scraper holds one of these, never the listener.
 const MAX_CONCURRENT: usize = 8;
 
 fn serve_one(mut s: TcpStream, src: &dyn MetricsSource, max_age: u64) {
@@ -1631,13 +1960,13 @@ fn serve_one(mut s: TcpStream, src: &dyn MetricsSource, max_age: u64) {
     let (method, path) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
     let text = "text/plain; version=0.0.4; charset=utf-8";
     match (method, path) {
-        // geth serves Prometheus text on `/debug/metrics/prometheus` (#2265)
+        // geth serves Prometheus text on `/debug/metrics/prometheus`
         ("GET", "/metrics" | "/debug/metrics/prometheus") => {
             reply(&mut s, "200 OK", text, &encode(&src.snapshot()))
         }
         ("GET", "/livez") => reply(&mut s, "200 OK", "text/plain", "ok\n"),
         ("GET", "/readyz") => {
-            // #718: the body names every cause, one snapshot: `not ready: syncing shutting_down`
+            // the body names every cause, one snapshot: `not ready: syncing shutting_down`
             let why = src.snapshot().not_ready_reasons(max_age);
             if why.is_empty() {
                 reply(&mut s, "200 OK", "text/plain", "ready\n")
@@ -1701,7 +2030,7 @@ impl Service for MetricsServer {
         let th = thread::Builder::new()
             .name("metrics".into())
             .spawn(move || {
-                // #470: each connection on a thread of its own, at most MAX_CONCURRENT at once,
+                // each connection on a thread of its own, at most MAX_CONCURRENT at once,
                 // so a slow scrape never delays a readiness probe
                 let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -1756,6 +2085,61 @@ impl Service for MetricsServer {
     }
 }
 
+/// The discovery series: every label value comes from a fixed set in `xone_net::disc_meter`.
+fn disc(o: &mut String, d: &xone_net::disc_meter::DiscSnapshot) {
+    use xone_net::disc_meter::{BUCKETS_US, DIRS, OPS, V4_TYPES, V5_TYPES};
+    family(
+        o,
+        "xone_discv4_messages_total",
+        "counter",
+        "discv4 packets by direction and type (in: decoded and accepted).",
+    );
+    for (dir, row) in DIRS.iter().zip(&d.v4) {
+        for (ty, n) in V4_TYPES.iter().zip(row) {
+            let _ = writeln!(
+                o,
+                "xone_discv4_messages_total{{dir=\"{dir}\",type=\"{ty}\"}} {n}"
+            );
+        }
+    }
+    family(
+        o,
+        "xone_discv5_messages_total",
+        "counter",
+        "discv5 messages by direction and type: the ones the node sends and the events it receives.",
+    );
+    for (dir, row) in DIRS.iter().zip(&d.v5) {
+        for (ty, n) in V5_TYPES.iter().zip(row) {
+            let _ = writeln!(
+                o,
+                "xone_discv5_messages_total{{dir=\"{dir}\",type=\"{ty}\"}} {n}"
+            );
+        }
+    }
+    family(
+        o,
+        "xone_discv4_table_op_seconds",
+        "histogram",
+        "Wall time of one discv4 routing-table operation (lookup, insert, revalidate).",
+    );
+    for (op, (buckets, count, sum_us)) in OPS.iter().zip(&d.ops) {
+        for (b, n) in BUCKETS_US.iter().zip(buckets) {
+            let _ = writeln!(
+                o,
+                "xone_discv4_table_op_seconds_bucket{{op=\"{op}\",le=\"{}.{:06}\"}} {n}",
+                b / 1_000_000,
+                b % 1_000_000
+            );
+        }
+        let _ = writeln!(
+            o,
+            "xone_discv4_table_op_seconds_bucket{{op=\"{op}\",le=\"+Inf\"}} {count}\nxone_discv4_table_op_seconds_sum{{op=\"{op}\"}} {}.{:06}\nxone_discv4_table_op_seconds_count{{op=\"{op}\"}} {count}",
+            sum_us / 1_000_000,
+            sum_us % 1_000_000
+        );
+    }
+}
+
 /// The peer meter series: every label value comes from a fixed set, never a peer identity.
 fn p2p(o: &mut String, m: &xone_net::peers::meter::MeterSnapshot) {
     for (name, help, pick) in [
@@ -1803,14 +2187,15 @@ fn p2p(o: &mut String, m: &xone_net::peers::meter::MeterSnapshot) {
         o,
         "xone_p2p_disconnects_total",
         "counter",
-        "Ended peer sessions by disconnect reason and the side that ended them.",
+        "Ended peer sessions by disconnect reason, the side that ended them and the remote client family.",
     );
-    for (reason, side, n) in &m.disconnects {
+    for (reason, side, client, n) in &m.disconnects {
         let _ = writeln!(
             o,
-            "xone_p2p_disconnects_total{{reason=\"{}\",side=\"{}\"}} {n}",
+            "xone_p2p_disconnects_total{{reason=\"{}\",side=\"{}\",client=\"{}\"}} {n}",
             esc(reason),
-            esc(side)
+            esc(side),
+            esc(client)
         );
     }
     family(
@@ -1944,7 +2329,7 @@ mod tests {
         assert_eq!(s.stages[0].1, 40);
     }
 
-    /// #2335: two ASNs give two series, an uncovered peer is `none`, more than 64 ASNs are cut to
+    /// two ASNs give two series, an uncovered peer is `none`, more than 64 ASNs are cut to
     /// 64 plus `other`, and no map gives no series.
     #[test]
     fn peers_by_asn_is_bounded_and_absent_without_a_map() {
@@ -2000,7 +2385,7 @@ mod tests {
         }
     }
 
-    /// #473: per-method calls by outcome and a cumulative latency histogram.
+    /// per-method calls by outcome and a cumulative latency histogram.
     #[test]
     fn storage_and_cache_telemetry_series() {
         let mut s = snap();
@@ -2029,7 +2414,7 @@ mod tests {
         }
     }
 
-    /// #2083: the snap series are exported with their types.
+    /// the snap series are exported with their types.
     #[test]
     fn snap_progress_series() {
         xone_snap::gauge::add_accounts(1);
@@ -2082,7 +2467,7 @@ mod tests {
     }
 
     /// The label sets must not grow with the chain: the head hash is read through
-    /// `eth_getBlockByNumber("latest")`, never a metric label (issue #302).
+    /// `eth_getBlockByNumber("latest")`, never a metric label.
     #[test]
     fn label_sets_stay_bounded_across_heads() {
         let mut series = std::collections::BTreeSet::new();
@@ -2166,6 +2551,30 @@ mod tests {
     }
 
     #[test]
+    fn categories_select_families_and_every_family_has_one() {
+        let all = encode_all(&Snapshot::default());
+        let names = |t: &str| -> Vec<String> {
+            t.lines()
+                .filter_map(|l| l.strip_prefix("# TYPE "))
+                .map(|r| r.split(' ').next().unwrap().to_owned())
+                .collect()
+        };
+        for n in names(&all) {
+            assert!(category(&n).is_some(), "{n} has no category");
+        }
+        let sel = select(&all, parse_categories("p2p, rpc").unwrap());
+        check(&sel).unwrap();
+        let got = names(&sel);
+        assert!(got.contains(&"xone_peers".to_owned()));
+        assert!(!got.contains(&"xone_head_block_age_seconds".to_owned()));
+        for n in &got {
+            assert!([Some(2), Some(4)].contains(&category(n)), "{n} leaked");
+        }
+        assert_eq!(select(&all, 0x7f), all);
+        assert!(parse_categories("p2p,nope").is_err());
+    }
+
+    #[test]
     fn built_series_sum_sealed_blocks() {
         let t = Tallies::default();
         let one = Built {
@@ -2196,7 +2605,10 @@ mod tests {
         s.p2p = xone_net::peers::meter::MeterSnapshot {
             traffic: vec![("p2p", 1, 1, 2, 2), ("eth", 300, 3, 400, 4)],
             handshakes: vec![("ok", 5), ("busy", 1)],
-            disconnects: vec![("protocol_error", "local", 2), ("quitting", "remote", 1)],
+            disconnects: vec![
+                ("protocol_error", "local", "geth", 2),
+                ("quitting", "remote", "other", 1),
+            ],
             out_queue_full: 7,
             in_queue_full: 8,
         };
@@ -2208,9 +2620,31 @@ mod tests {
             "xone_p2p_egress_bytes_total{protocol=\"eth\"} 400",
             "xone_p2p_egress_messages_total{protocol=\"p2p\"} 2",
             "xone_p2p_handshakes_total{outcome=\"busy\"} 1",
-            "xone_p2p_disconnects_total{reason=\"protocol_error\",side=\"local\"} 2",
+            "xone_p2p_disconnects_total{reason=\"protocol_error\",side=\"local\",client=\"geth\"} 2",
+            "xone_p2p_peer_clients{client=\"xdc\"} 0",
             "xone_p2p_queue_full_total{queue=\"outbound\"} 7",
             "xone_p2p_queue_full_total{queue=\"inbound\"} 8",
+        ] {
+            assert!(text.contains(want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn discovery_series_render_with_fixed_labels() {
+        let mut s = snap();
+        s.disc.v4[0][2] = 3;
+        s.disc.v5[1][0] = 4;
+        s.disc.ops[1] = ([0, 1, 1, 1, 2, 2, 2, 2], 3, 1_000_740);
+        let text = encode(&s);
+        check(&text).unwrap();
+        for want in [
+            "xone_discv4_messages_total{dir=\"in\",type=\"findnode\"} 3",
+            "xone_discv4_messages_total{dir=\"out\",type=\"enrresponse\"} 0",
+            "xone_discv5_messages_total{dir=\"out\",type=\"findnode\"} 4",
+            "xone_discv4_table_op_seconds_bucket{op=\"insert\",le=\"0.000500\"} 1",
+            "xone_discv4_table_op_seconds_bucket{op=\"insert\",le=\"+Inf\"} 3",
+            "xone_discv4_table_op_seconds_sum{op=\"insert\"} 1.000740",
+            "xone_discv4_table_op_seconds_count{op=\"lookup\"} 0",
         ] {
             assert!(text.contains(want), "missing {want}");
         }
@@ -2325,7 +2759,7 @@ mod tests {
         assert!(t.elapsed() < REQUEST_DEADLINE + Duration::from_secs(1));
     }
 
-    /// #2685: jemalloc series only with allocator counters.
+    /// jemalloc series only with allocator counters.
     #[test]
     fn jemalloc_series_follow_the_allocator_hook() {
         let mut s = snap();
@@ -2387,7 +2821,7 @@ mod tests {
 mod readiness_reasons {
     use super::Snapshot;
 
-    /// #1064: the default 180 s limit is above one V2 timeoutPeriod (60 s), so a 61 s head is ready.
+    /// the default 180 s limit is above one V2 timeoutPeriod (60 s), so a 61 s head is ready.
     #[test]
     fn default_readyz_age_allows_one_timeout_round() {
         let fresh = Snapshot {
@@ -2455,7 +2889,7 @@ mod readiness_reasons {
             }),
             (false, vec!["shutting_down"])
         );
-        // #2278: an operator pause is its own cause
+        // an operator pause is its own cause
         assert_eq!(
             r(Snapshot {
                 paused: true,
@@ -2485,6 +2919,22 @@ mod readiness_reasons {
         let im = crate::observe::metrics::ImportTallies::default();
         im.block(21_000, std::time::Duration::from_millis(120));
         im.block(9_000, std::time::Duration::from_millis(3));
+        // a block of two legacy (one failed) and one dynamic-fee receipt
+        let rc = |ty: u8, ok: bool| {
+            let r = xone_consensus::verify::Receipt {
+                tx_type: ty,
+                post_state_or_status: if ok {
+                    vec![1].into()
+                } else {
+                    Default::default()
+                },
+                cumulative_gas_used: 21_000,
+                logs: vec![],
+                frame: None,
+            };
+            alloy_primitives::Bytes::from(r.encode_consensus())
+        };
+        im.receipts(&[rc(0, true), rc(0, false), rc(2, true)]);
         let s = Snapshot {
             now: 1_012,
             engine: crate::observe::metrics::EngineCounts {
@@ -2499,6 +2949,7 @@ mod readiness_reasons {
                 buckets: [0, 1, 1, 1, 1, 1, 1, 1, 1],
                 count: 1,
                 sum_ms: 75,
+                evicted: 0,
             },
             shadow: crate::observe::metrics::ShadowCounts {
                 blocks: 7,
@@ -2520,10 +2971,19 @@ mod readiness_reasons {
             "xone_engine_get_blobs_total{result=\"hit\"} 5",
             "xone_engine_get_blobs_total{result=\"miss\"} 2",
             "xone_gas_imported_total 30000",
-            "xone_block_import_seconds_bucket{le=\"0.050\"} 1",
-            "xone_block_import_seconds_bucket{le=\"0.250\"} 2",
-            "xone_block_import_seconds_bucket{le=\"+Inf\"} 2",
-            "xone_block_import_seconds_sum 0.123",
+            "xone_txs_executed_total{type=\"legacy\",status=\"success\"} 1",
+            "xone_txs_executed_total{type=\"legacy\",status=\"failed\"} 1",
+            "xone_txs_executed_total{type=\"dynamic_fee\",status=\"success\"} 1",
+            "xone_txs_executed_total{type=\"blob\",status=\"failed\"} 0",
+            "xone_block_import_seconds_bucket{le=\"0.005\"} 1\n",
+            "xone_block_import_seconds_bucket{le=\"0.010\"} 1\n",
+            "xone_block_import_seconds_bucket{le=\"0.020\"} 1\n",
+            "xone_block_import_seconds_bucket{le=\"0.050\"} 1\n",
+            "xone_block_import_seconds_bucket{le=\"0.100\"} 1\n",
+            "xone_block_import_seconds_bucket{le=\"0.250\"} 2\n",
+            "xone_block_import_seconds_bucket{le=\"16.000\"} 2\n",
+            "xone_block_import_seconds_bucket{le=\"+Inf\"} 2\n",
+            "xone_block_import_seconds_sum 0.123000\n",
             "# TYPE xone_block_import_seconds histogram",
             "xone_shadow_blocks_total 7",
             "xone_shadow_findings_total{kind=\"status\"} 2",
@@ -2543,9 +3003,127 @@ mod readiness_reasons {
         ] {
             assert!(out.contains(want), "missing {want}");
         }
+        // the bounds are in order and keep the old ones; the witness histogram is unchanged
+        let bounds: Vec<_> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("xone_block_import_seconds_bucket{le=\""))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                "0.005", "0.010", "0.020", "0.050", "0.100", "0.250", "0.500", "1.000", "2.000",
+                "4.000", "8.000", "16.000", "+Inf"
+            ]
+        );
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("xone_witness_record_seconds_bucket{"))
+                .count(),
+            10
+        );
         // before the first forkchoiceUpdated the age is declared but has no sample
         let empty = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot::default());
         assert!(empty.contains("# TYPE xone_engine_forkchoice_age_seconds gauge"));
         assert!(!empty.contains("xone_engine_forkchoice_age_seconds 0"));
+    }
+
+    /// A bound is compared in microseconds: exactly 5 ms is in the 5 ms bucket, 5.001 ms and
+    /// 5.9 ms are not (whole milliseconds would have put both in it), and the sum keeps the
+    /// microseconds.
+    #[test]
+    fn import_buckets_compare_microseconds() {
+        use std::time::Duration;
+        let im = crate::observe::metrics::ImportTallies::default();
+        im.block(0, Duration::from_millis(5));
+        im.block(0, Duration::from_micros(5_001));
+        im.block(0, Duration::from_micros(5_900));
+        im.block(0, Duration::from_micros(19_999));
+        im.block(0, Duration::from_secs(20));
+        let c = im.snapshot();
+        assert_eq!(c.buckets, [1, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(c.count, 5);
+        assert_eq!(c.sum_us, 5_000 + 5_001 + 5_900 + 19_999 + 20_000_000);
+    }
+
+    /// The per-block gauges follow the last block, the import gas counter sums every block, and
+    /// all four parity series are in the scrape with those values.
+    #[test]
+    fn last_block_gauges_and_import_gas_are_exported() {
+        use std::time::Duration;
+        let im = crate::observe::metrics::ImportTallies::default();
+        let empty = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot {
+            import: im.snapshot(),
+            ..Default::default()
+        });
+        for want in [
+            "# TYPE xone_block_gas_used gauge\nxone_block_gas_used 0\n",
+            "# TYPE xone_block_import_last_seconds gauge\nxone_block_import_last_seconds 0.000000\n",
+            "# TYPE xone_block_import_gas_total counter\nxone_block_import_gas_total 0\n",
+        ] {
+            assert!(empty.contains(want), "missing {want}");
+        }
+        // no head yet: the received time has no series
+        assert!(!empty.contains("xone_head_block_received_timestamp_seconds"));
+
+        im.block(21_000, Duration::from_micros(4_500));
+        im.block(1_234_567, Duration::from_micros(12_345));
+        let h = alloy_primitives::B256::repeat_byte(7);
+        im.seen(h, 1_764_560_000_250);
+        im.head(h, 1_764_560_000_900);
+        let out = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot {
+            import: im.snapshot(),
+            ..Default::default()
+        });
+        for want in [
+            "xone_block_gas_used 1234567\n",
+            "xone_block_import_last_seconds 0.012345\n",
+            "xone_block_import_gas_total 1255567\n",
+            "xone_gas_imported_total 1255567\n",
+            "xone_block_import_seconds_count 2\n",
+            "# TYPE xone_head_block_received_timestamp_seconds gauge\nxone_head_block_received_timestamp_seconds 1764560000.250\n",
+        ] {
+            assert!(out.contains(want), "missing {want}");
+        }
+        // every new family has a category, so --metrics.categories chain keeps them and p2p drops them
+        for name in [
+            "xone_block_gas_used",
+            "xone_block_import_last_seconds",
+            "xone_block_import_gas_total",
+            "xone_head_block_received_timestamp_seconds",
+        ] {
+            assert_eq!(super::category(name), Some(0), "{name}");
+        }
+    }
+
+    /// The received time of a head is its first arrival: a later announcement of the same block
+    /// does not move it, a head no one announced takes its import time, and the memory is bounded.
+    #[test]
+    fn head_received_is_the_first_arrival() {
+        use alloy_primitives::B256;
+        let im = crate::observe::metrics::ImportTallies::default();
+        let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        im.seen(a, 1_000);
+        im.seen(a, 2_000); // a second peer, later: ignored
+        im.head(a, 3_000);
+        assert_eq!(im.snapshot().head_received_ms, 1_000);
+        im.head(b, 4_000); // never announced (downloaded or sealed here)
+        assert_eq!(im.snapshot().head_received_ms, 4_000);
+        for i in 0..(crate::observe::metrics::SEEN_CAP as u64 + 10) {
+            let mut x = [0u8; 32];
+            x[..8].copy_from_slice(&i.to_be_bytes());
+            x[31] = 0xff;
+            im.seen(B256::from(x), 5_000 + i);
+        }
+        assert_eq!(
+            im.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            crate::observe::metrics::SEEN_CAP
+        );
+        // `a` was pushed out: becoming the head again now takes the head time
+        im.head(a, 9_000);
+        assert_eq!(im.snapshot().head_received_ms, 9_000);
     }
 }

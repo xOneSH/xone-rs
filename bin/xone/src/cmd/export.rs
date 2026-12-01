@@ -71,9 +71,9 @@ pub fn export_datadir(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
             return Err(format!("block number {last} larger than head block {head}"));
         }
         let path = m.get_one::<String>("file").map_or("", String::as_str);
-        // Written to a hidden sibling, flushed and synced, then renamed over `path` (#289).
+        // Written to a hidden sibling, flushed and synced, then renamed over `path`.
         let tmp = temp_path(path);
-        // `.gz`: a gzip archive, as geth writes it (#312)
+        // `.gz`: a gzip archive, as geth writes it
         let gz = xone_sync::archive::is_gz_name(Path::new(path));
         let mut w = open_partial(&tmp, gz)?;
         let written = (|| -> Result<(), String> {
@@ -130,7 +130,7 @@ pub fn export_datadir(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     }
 }
 
-/// GAP-1335: a stale partial file (or a link at its name) is removed, then the partial file is
+/// a stale partial file (or a link at its name) is removed, then the partial file is
 /// created new, so the export does not write through a link it did not make.
 fn open_partial(tmp: &str, gz: bool) -> Result<xone_sync::archive::BlockWriter, String> {
     match fs::remove_file(tmp) {
@@ -158,7 +158,7 @@ fn temp_path(path: &str) -> String {
 mod tests {
     use super::*;
 
-    /// GAP-1335: a link at the partial name is removed, not written through.
+    /// a link at the partial name is removed, not written through.
     #[test]
     fn audit_gap1335_a_link_at_the_partial_name_is_not_followed() {
         let d = std::env::temp_dir().join(format!("xone-gap1335-{}", std::process::id()));

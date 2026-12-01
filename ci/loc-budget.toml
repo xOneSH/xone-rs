@@ -1,17 +1,17 @@
 # Per-crate ceilings on counted Rust lines (ci/loc.py). Set 2026-11-14 from main plus 15 percent,
 # rounded up to 50. Raising a ceiling is a one-line reviewed change of this file.
 # Measured: xone-consensus 5005, xone-evm 1467, xone-signer 529, xone-primitives 766.
-# xone-signer raised to 1750 (2026-11-17): remote-signer hardening #1620-#1622 and the
-# Retry-After follow-up to #1621.
-# xone-evm raised to 2050 (2026-11-17): the bounded EIP-4844 fake_exponential (#1964).
-# xone-primitives raised to 1000 (2026-11-17): the PQ crypto-agility verify path and reserved ids (#1956).
-# xone-primitives raised to 1200 (2026-11-17): the inactive hybrid signature interface and its strict encoding (#1956, #1957).
-# xone-signer raised to 1950 (2026-11-18): the inactive xone-pq-1 PQ keystore format (#1960).
+# xone-signer raised to 1750 (2026-11-17): remote-signer hardening (chunked responses, retries, key-file modes) and the
+# Retry-After follow-up to the retry fix.
+# xone-evm raised to 2050 (2026-11-17): the bounded EIP-4844 fake_exponential.
+# xone-primitives raised to 1000 (2026-11-17): the PQ crypto-agility verify path and reserved ids.
+# xone-primitives raised to 1200 (2026-11-17): the inactive hybrid signature interface and its strict encoding.
+# xone-signer raised to 1950 (2026-11-18): the inactive xone-pq-1 PQ keystore format.
 # 2026-11-28: three ceilings were over because of feature growth, not drift.
-# xone-evm 2050 -> 4550: Ethereum ethtests rules (EIP-7610, DAO fork, transition networks, #2891) and the
-# Bogota frame-transaction family (EIP-8141, 8250, 7906, 8151, 4758, 8298; #3010-#3064), measured 4303.
-# xone-consensus 5880 -> 7300: pre-Merge difficulty and ommer rules (#2882), V2 equivocation evidence,
-# frame receipt decode (#3024), measured 6836. xone-primitives 1200 -> 1400: frame transaction types, measured 1311.
+# xone-evm 2050 -> 4550: Ethereum ethtests rules (EIP-7610, DAO fork, transition networks) and the
+# Bogota frame-transaction family (EIP-8141, 8250, 7906, 8151, 4758, 8298), measured 4303.
+# xone-consensus 5880 -> 7300: pre-Merge difficulty and ommer rules, V2 equivocation evidence,
+# frame receipt decode, measured 6836. xone-primitives 1200 -> 1400: frame transaction types, measured 1311.
 # Each is measured plus about 5 percent, rounded up to 50. Larger crates have no ceiling by design.
 [ceiling]
 xone-consensus = 7300

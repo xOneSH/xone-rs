@@ -1,4 +1,4 @@
-# WSL2: Linux binaries and Linux-backed node storage (#716)
+# WSL2: Linux binaries and Linux-backed node storage
 
 xone on Windows is the Linux binary, run inside WSL2 (Ubuntu 22.04 or 24.04). The datadir must
 sit on a Linux filesystem (`ext4` under `\\wsl$`), not on `/mnt/c` or another DrvFs mount.
@@ -53,5 +53,5 @@ is on (the default).
 
 ## 5. What this path does not cover
 
-Native Windows builds and Windows named-pipe IPC are #538.
+Native Windows builds and Windows named-pipe IPC are the native Windows build and IPC issue.
 This guide does not qualify a validator key stored on the Windows volume.

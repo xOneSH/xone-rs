@@ -1,4 +1,4 @@
-//! Machine-readable safety and liveness observations for fault campaigns (#827).
+//! Machine-readable safety and liveness observations for fault campaigns.
 //! Test-only: a campaign records stable assertion IDs, a run identity and the seed,
 //! and fails when an invariant is false or a required recovery path was never exercised.
 

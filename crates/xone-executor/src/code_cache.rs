@@ -50,7 +50,7 @@ impl CodeCache {
         self.analyse_recorded(hash, code, None)
     }
 
-    /// Like [`Self::analyse`], using a persisted analysis record when it verifies (#863).
+    /// Like [`Self::analyse`], using a persisted analysis record when it verifies.
     pub fn analyse_recorded(&self, hash: B256, code: Bytes, record: Option<&[u8]>) -> Bytecode {
         let len = code.len();
         let (b, _) = crate::analysis::bytecode_for(&hash, &code, record);

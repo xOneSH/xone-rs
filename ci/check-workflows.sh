@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Workflow hygiene (XOR-AUD-10, #2123): every `uses:` is pinned to a full commit hash (a tag can move)
+# Workflow hygiene: every `uses:` is pinned to a full commit hash (a tag can move)
 # and every workflow sets a `permissions:` block (the repository default may be read-write).
-# GAP-1257 (#2965): actionlint (with shellcheck at error level) and zizmor (medium and above, rule
+# actionlint (with shellcheck at error level) and zizmor (medium and above, rule
 # config in .github/zizmor.yml). A tool that is not installed is skipped with a message; its pinned
 # version is below. WORKFLOWS=<dir> checks another directory (ci/test-check-workflows.sh).
 set -euo pipefail

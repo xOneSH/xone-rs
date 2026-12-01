@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetch the pinned ethereum/tests suites (#2668). Usage: conformance/ethtests/fetch.sh
+# Fetch the pinned ethereum/tests suites. Usage: conformance/ethtests/fetch.sh
 # Downloads the two tarballs of PIN next to this script, checks their sha256 and extracts
 #   fixtures/BlockchainTests                          (ValidBlocks, InvalidBlocks)
 #   fixtures/LegacyTests/Constantinople/BlockchainTests

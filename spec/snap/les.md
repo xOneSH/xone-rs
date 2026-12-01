@@ -1,6 +1,6 @@
 # les/2: on-demand account and storage proofs
 
-Issue #1198. A light follower can request a bounded set of account or storage proofs over LES and verify them against a pinned state root.
+A light follower can request a bounded set of account or storage proofs over LES and verify them against a pinned state root.
 
 The node offers `les/2` with the official message count (22). Codes `0x0f` and `0x10` are `GetProofs` and `Proofs`:
 

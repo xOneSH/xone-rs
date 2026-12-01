@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-dashboard.py (#731): an optional local, read-only overview page for one xone node.
+"""xone-dashboard.py: an optional local, read-only overview page for one xone node.
 
     ops/xone-dashboard.py [--rpc http://127.0.0.1:8545] [--datadir /data/xone/NAME] [--port 8080]
                           [--listen 127.0.0.1]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-images.sh (#657): reclaim disk from old xone container images after upgrades.
+# xone-images.sh: reclaim disk from old xone container images after upgrades.
 #
 #   ops/xone-images.sh                 # preview: what would be removed and what is kept, and why
 #   ops/xone-images.sh --apply         # remove the listed images

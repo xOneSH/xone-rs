@@ -183,7 +183,7 @@ impl Priced {
     }
 
     /// `Discard`: pick the cheapest transactions that free `slots` slots, or none. Transactions of
-    /// `locals` (local and priority senders) are never picked (#2297, #2309).
+    /// `locals` (local and priority senders) are never picked.
     pub(crate) fn discard(
         &mut self,
         all: &Lookup,

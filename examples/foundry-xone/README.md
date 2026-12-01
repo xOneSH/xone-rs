@@ -1,4 +1,4 @@
-# Foundry on xone --dev (#668)
+# Foundry on xone --dev
 
 A small Foundry project that deploys and calls a contract on a local `xone --dev` node
 (chain 1337, HTTP `127.0.0.1:8545`). It uses the PUBLIC Hardhat/Anvil test key that

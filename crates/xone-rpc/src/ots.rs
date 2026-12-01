@@ -1,7 +1,7 @@
-//! Otterscan `ots_*` namespace, first slice (issue #183): the methods Otterscan needs to show
+//! Otterscan `ots_*` namespace, first slice: the methods Otterscan needs to show
 //! blocks and their transactions, in the shapes of Erigon and reth (`crates/rpc/rpc/src/otterscan.rs`).
 //! Served only when the API list names `ots`. Search walks the retained window, or reads the
-//! blocks of the optional `--ots.index` (#2663, off by default) when the backend has it; creator
+//! blocks of the optional `--ots.index` (off by default) when the backend has it; creator
 //! and sender+nonce binary-search the account history.
 
 use crate::{
@@ -23,7 +23,7 @@ const MAX_PAGE: usize = 1_000;
 
 pub fn register(r: &mut Registry) {
     r.add("ots_getApiLevel", Cost::C0, |_, _| Ok(json!(API_LEVEL)));
-    // Erigon/Reth `ots_getHeaderByNumber` (#2237): the header as `eth_getHeaderByNumber`
+    // Erigon/Reth `ots_getHeaderByNumber`: the header as `eth_getHeaderByNumber`
     // (Otterscan sends the number as a JSON number)
     r.add("ots_getHeaderByNumber", Cost::C1, |c, p| match p.opt(0) {
         Some(Value::Number(n)) => {
@@ -300,7 +300,7 @@ fn collect_traces(f: &crate::api::CallFrame, depth: u64, out: &mut Vec<Value>) {
 }
 
 /// The block walks below read the cancel flag once per block: a timed-out or dropped request ends
-/// its scan and returns its C2 permit (#1562).
+/// its scan and returns its C2 permit.
 fn check_cancel(c: &Ctx) -> Result<(), RpcError> {
     if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(RpcError::server("request cancelled"));
@@ -308,7 +308,7 @@ fn check_cancel(c: &Ctx) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Blocks one `ots_*` history walk may read (#1562 follow-up). The cancel flag bounds a walk
+/// Blocks one `ots_*` history walk may read (follow-up to the cancel check). The cancel flag bounds a walk
 /// by the request deadline; this bounds it when there is no deadline, and the error tells the
 /// client the range is too large instead of holding a C2 permit for the whole chain.
 const MAX_SCAN_BLOCKS: u64 = 1_000_000;
@@ -619,7 +619,7 @@ fn append_touching(
 ) -> Result<bool, RpcError> {
     check_cancel(c)?;
     // a pruned body or unreadable receipts is an error, not a block without matches: the page
-    // flags would claim a complete walk, and a log-only match would be lost (#1598)
+    // flags would claim a complete walk, and a log-only match would be lost
     c.be.chain.history(Class::Body, n)?;
     let Some(h) = c.be.chain.hash_by_number(n) else {
         return Ok(false);
@@ -665,8 +665,8 @@ fn append_touching(
 }
 
 /// Adds every hit of one block, then reports whether the page is full. A page is never cut inside
-/// a block: the next page starts at the next block, so a cut would skip the rest of this one
-/// (#1598). A page can therefore hold more than `size` entries, as in Erigon.
+/// a block: the next page starts at the next block, so a cut would skip the rest of this one.
+/// A page can therefore hold more than `size` entries, as in Erigon.
 fn push_whole_block(
     hits: Vec<(Value, Value)>,
     txs: &mut Vec<Value>,
@@ -692,7 +692,7 @@ mod tests {
     use super::{page_range, push_whole_block, Scan, MAX_SCAN_BLOCKS};
     use serde_json::{json, Value};
 
-    /// #1598: three hits in one block with page size 2 all go on the page.
+    /// three hits in one block with page size 2 all go on the page.
     #[test]
     fn a_page_holds_the_whole_last_block() {
         let hits: Vec<(Value, Value)> = (0..3).map(|i| (json!(i), json!(i))).collect();
@@ -709,7 +709,7 @@ mod tests {
         ));
     }
 
-    /// #1562 follow-up: a walk stops with a range error after its block budget.
+    /// Follow-up to the cancel check: a walk stops with a range error after its block budget.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_scan_stops_at_its_block_budget() {

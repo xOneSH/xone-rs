@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adopt an existing manual install into the instance registry (#694). It records; it does not initialise or start anything.
+"""Adopt an existing manual install into the instance registry. It records; it does not initialise or start anything.
 
   xone-adopt.py DATADIR --name NAME [--network apothem] [--service xone@NAME] [--yes]
 

@@ -1,4 +1,4 @@
-//! `xone rpcdaemon` (#540): a read-only JSON-RPC worker in a separate process.
+//! `xone rpcdaemon`: a read-only JSON-RPC worker in a separate process.
 //!
 //! It talks to the node's authenticated pinned state service and never writes
 //! the chain. Killing this process does not stop the node. Stale view IDs
@@ -62,11 +62,11 @@ fn run(m: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-/// GAP-1316: HTTP connections served at once; more are closed until one ends.
+/// HTTP connections served at once; more are closed until one ends.
 const MAX_CONNS: usize = 64;
-/// GAP-1316: a client that sends no request in this time is dropped.
+/// a client that sends no request in this time is dropped.
 const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
-/// GAP-1316: a state service that does not answer in this time fails the call.
+/// a state service that does not answer in this time fails the call.
 const STATE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// One busy slot, given back when the connection thread ends.
@@ -79,7 +79,7 @@ impl Drop for Slot {
 }
 
 /// Serves each connection on its own thread, so one slow or silent client does not stop the
-/// others (GAP-1316).
+/// others.
 fn serve(listener: TcpListener, url: Arc<str>, token: Arc<str>) {
     let busy = Arc::new(AtomicUsize::new(0));
     for inc in listener.incoming() {
@@ -318,7 +318,7 @@ fn parse_b256(s: &str) -> Option<B256> {
 mod tests {
     use super::*;
 
-    /// GAP-1316: a client that connects and sends nothing does not stop the next client.
+    /// a client that connects and sends nothing does not stop the next client.
     #[test]
     fn audit_gap1316_a_silent_client_does_not_block_the_others() {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");

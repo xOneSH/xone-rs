@@ -2,7 +2,7 @@
 //! reset on every new head of the chain, serving the RPC `PoolApi`.
 //!
 //! Newly executable transactions are packed with [`crate::services::txgossip`] and sent to peers
-//! (`Transactions` 0x02); [`PropStats`] records the effects (#1181). The default authority is
+//! (`Transactions` 0x02); [`PropStats`] records the effects. The default authority is
 //! [`Authority::Syncing`] until the producer sets it.
 
 use std::{
@@ -68,35 +68,35 @@ struct Inner {
     /// Consensus encodings of what the pool holds: the pool keeps decoded transactions only.
     /// [`Inner::release`] keeps it to the pool's live transactions after every mutation.
     raws: super::blob_store::Raws,
-    /// Arrival order of what the pool holds (#749, `--dev.order fifo`): a counter value per hash,
+    /// Arrival order of what the pool holds (`--dev.order fifo`): a counter value per hash,
     /// kept to the live transactions with `raws`.
     arrivals: HashMap<B256, u64>,
     next_arrival: u64,
-    /// #809: hashes of transactions refused for a reason no later state can change.
+    /// hashes of transactions refused for a reason no later state can change.
     invalid: Invalid,
-    /// #1501: blob versioned hash to the hash of the pooled transaction whose sidecar carries it.
+    /// blob versioned hash to the hash of the pooled transaction whose sidecar carries it.
     /// Kept to the live transactions with `raws`.
     blob_ix: HashMap<B256, B256>,
-    /// #2351: the pooled blob transactions (sender, nonce, sidecar bytes) and their byte total,
+    /// the pooled blob transactions (sender, nonce, sidecar bytes) and their byte total,
     /// kept to the live transactions with `raws`.
     blobs: HashMap<B256, BlobHeld>,
     blob_bytes: u64,
-    /// #2648: nonce-gapped blob transactions waiting for the missing nonce (geth `gapped`):
+    /// nonce-gapped blob transactions waiting for the missing nonce (geth `gapped`):
     /// hash to (arrival second, consensus encoding), at most [`MAX_GAPPED`], [`GAPPED_LIFETIME`] s.
     gapped: HashMap<B256, (u64, Bytes)>,
-    /// #2646 (geth `limbo`): the network wrapper of each blob transaction a block included, with
+    /// geth `limbo`: the network wrapper of each blob transaction a block included, with
     /// that block's number, kept until the block is finalized so a reorg can put it back.
     limbo: HashMap<B256, (u64, Bytes)>,
     limbo_bytes: u64,
 }
 
-/// #2648 geth `maxGapped` and `gappedLifetime` (`blobpool.go`).
+/// geth `maxGapped` and `gappedLifetime` (`blobpool.go`).
 const MAX_GAPPED: usize = 128;
 const GAPPED_LIFETIME: u64 = 60;
 /// geth `txpool.ErrAlreadyReserved`.
 const ALREADY_RESERVED: &str = "address already reserved";
 
-/// #2351: one pooled blob transaction.
+/// one pooled blob transaction.
 #[derive(Clone, Copy)]
 struct BlobHeld {
     from: Address,
@@ -113,7 +113,7 @@ fn jumps(x: u128) -> f64 {
     x.ln() / 1.125f64.ln()
 }
 
-/// #2647 geth `evictheap.go`: the priority of one sender, its lowest fee caps over its blob
+/// geth `evictheap.go`: the priority of one sender, its lowest fee caps over its blob
 /// transactions in fee jumps above the next base fee and blob base fee; lower is evicted first.
 fn priority<'a>(txs: impl Iterator<Item = &'a BlobHeld>, base: u128, blob_base: u128) -> f64 {
     let (f, b) = txs.fold((u128::MAX, u128::MAX), |(f, b), t| {
@@ -122,7 +122,7 @@ fn priority<'a>(txs: impl Iterator<Item = &'a BlobHeld>, base: u128, blob_base: 
     (jumps(f) - jumps(base)).min(jumps(b) - jumps(blob_base))
 }
 
-/// #2351 `--blobpool.datacap` and `--blobpool.maxperaccount`.
+/// `--blobpool.datacap` and `--blobpool.maxperaccount`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobLimits {
     /// Sidecar bytes the pool may hold; 0 is no cap.
@@ -132,7 +132,7 @@ pub struct BlobLimits {
 }
 
 impl Default for BlobLimits {
-    /// 1 GiB of sidecars (on disk under Ethereum rules, #1500), 16 per sender (geth `maxTxsPerAccount`, reth).
+    /// 1 GiB of sidecars (on disk under Ethereum rules), 16 per sender (geth `maxTxsPerAccount`, reth).
     fn default() -> Self {
         Self {
             datacap: 1 << 30,
@@ -149,7 +149,7 @@ fn sidecar_bytes(raw: &[u8]) -> Option<u64> {
 }
 
 impl Inner {
-    /// #2646: keep the wrapper of a blob transaction block `number` included. The limbo holds at
+    /// keep the wrapper of a blob transaction block `number` included. The limbo holds at
     /// most `cap` bytes (0: no cap); the oldest blocks go first.
     fn limbo_push(&mut self, h: B256, number: u64, raw: Bytes, cap: u64) {
         self.limbo_bytes += raw.len() as u64;
@@ -175,7 +175,7 @@ impl Inner {
         Some(raw)
     }
 
-    /// Keep the wire form of an admitted transaction; a type-3 one keeps its sidecar (#1500).
+    /// Keep the wire form of an admitted transaction; a type-3 one keeps its sidecar.
     fn keep(&mut self, h: B256, raw: &[u8]) {
         if let Some((_, commitments, _)) = xone_executor::tx::blob_sidecar(raw) {
             for c in &commitments {
@@ -185,7 +185,7 @@ impl Inner {
         self.raws.insert(h, Bytes::copy_from_slice(raw));
     }
 
-    /// #2351: count an admitted blob transaction against the limits.
+    /// count an admitted blob transaction against the limits.
     fn keep_blob(&mut self, h: B256, held: BlobHeld) {
         if let Some(old) = self.blobs.insert(h, held) {
             self.blob_bytes = self.blob_bytes.saturating_sub(old.bytes);
@@ -193,7 +193,7 @@ impl Inner {
         self.blob_bytes = self.blob_bytes.saturating_add(held.bytes);
     }
 
-    /// #2351: why `held` may not enter, given what the pool holds and `pending` (blob transactions
+    /// why `held` may not enter, given what the pool holds and `pending` (blob transactions
     /// of the same batch that passed this check). A replacement of a pooled sender and nonce is
     /// always let through to the pool's own replacement rules: it frees the bytes it replaces.
     fn blob_refusal(
@@ -223,7 +223,7 @@ impl Inner {
         None
     }
 
-    /// #2647: when `held` does not fit, the pooled blob transaction to evict for it: the highest
+    /// when `held` does not fit, the pooled blob transaction to evict for it: the highest
     /// nonce of the sender with the lowest priority, if that priority is below the newcomer's
     /// (its own pooled transactions counted). `fees` is the next base fee and blob base fee.
     fn blob_victim(&self, held: BlobHeld, fees: (u128, u128)) -> Option<B256> {
@@ -248,7 +248,7 @@ impl Inner {
     }
 }
 
-/// #809: a bounded negative cache of transactions whose refusal does not depend on the chain state
+/// a bounded negative cache of transactions whose refusal does not depend on the chain state
 /// (undecodable, bad signature or chain id, unsupported type, oversized, under the intrinsic or
 /// floor gas, tip above fee cap, nonce at its maximum). A repeat is answered from here without a
 /// signature recovery. Balance, nonce, price, pool-capacity and gas-limit refusals are never
@@ -289,7 +289,7 @@ impl Invalid {
 /// Whether a pool refusal holds whatever the state: what [`Invalid`] keeps and what a gossiping
 /// peer is charged for. Fork-gated refusals (`TypeNotSupported` before Berlin, London, EIP-1559,
 /// Cancun or Prague; `MaxInitCodeSize` from Shanghai) depend on the pool head and are valid
-/// once it passes the fork, so they are neither cached nor charged (#1640).
+/// once it passes the fork, so they are neither cached nor charged.
 fn permanent(e: &TxError) -> bool {
     matches!(
         e,
@@ -336,33 +336,35 @@ impl Inner {
 pub struct PoolShared {
     inner: Mutex<Inner>,
     core: Arc<Core>,
-    /// #1181: first-seen and gossip outcomes for `txpool_propagationStats`.
+    /// first-seen and gossip outcomes for `txpool_propagationStats`.
     stats: PropStats,
     /// The pool lifetime (`--txpool.lifetime`): a backup older than this is expired.
     lifetime_secs: u64,
     /// Outbound gossip; set once the net service is up.
     gossip: Mutex<Option<std::sync::Arc<super::txgossip::TxGossip>>>,
-    /// Shared with [`crate::devctl::DevControl`] on `--dev` so admission can impersonate (#737).
+    /// Shared with [`crate::devctl::DevControl`] on `--dev` so admission can impersonate.
     impersonate: Mutex<Option<Arc<crate::impersonate::Impersonation>>>,
-    /// #1512: admission refusals and lifecycle drops, for `xone_txpool_dropped_total`.
+    /// admission refusals and lifecycle drops, for `xone_txpool_dropped_total`.
     pub drops: crate::observe::metrics::DropTallies,
-    /// #2240: `--permissions.accounts`, the senders the pool admits. None: everyone.
+    /// `--permissions.accounts`, the senders the pool admits. None: everyone.
     allowlist: Mutex<Option<Arc<crate::permissions::AccountAllowlist>>>,
-    /// #2591 `--txpool.filter`.
+    /// `--txpool.filter`.
     filter: Mutex<Option<Arc<crate::txfilter::AddressFilter>>>,
-    /// #2297: local transactions; None with `--txpool.nolocals` (and until set).
+    /// local transactions; None with `--txpool.nolocals` (and until set).
     locals: Mutex<Option<locals::Locals>>,
-    /// #2351: the blob transaction limits.
+    /// `--txpool.censor.detect`; None: off.
+    censor: Mutex<Option<xone_builder::txpool::censor::Detector>>,
+    /// the blob transaction limits.
     blob_limits: Mutex<BlobLimits>,
-    /// #1500: blob wrappers a previous run left in the blob store, admitted again at start.
+    /// blob wrappers a previous run left in the blob store, admitted again at start.
     blob_left: Mutex<Vec<Bytes>>,
-    /// #2627 `--cache.prewarm-pool`.
+    /// `--cache.prewarm-pool`.
     prewarm: std::sync::atomic::AtomicBool,
-    /// #2627: pool transactions the warming ran in the EVM (all heads).
+    /// pool transactions the warming ran in the EVM (all heads).
     prewarm_runs: std::sync::atomic::AtomicU64,
 }
 
-/// #2627: transactions and wall time one head may spend on warming.
+/// transactions and wall time one head may spend on warming.
 const PREWARM_TXS: usize = 256;
 const PREWARM_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -427,7 +429,7 @@ impl PoolShared {
         };
         let mut pool = Pool::new(core.spec.clone(), cfg, Authority::Syncing, number, gas)
             .map_err(|e| e.to_string())?;
-        // #1500: the time forks of the head from the start, not from the first new block
+        // the time forks of the head from the start, not from the first new block
         pool.start_at(time, next_base).map_err(|e| e.to_string())?;
         pool.set_prefix_simulator(Arc::new(CoreSim { core: core.clone() }));
         Ok(Self {
@@ -453,6 +455,7 @@ impl PoolShared {
             allowlist: Mutex::new(None),
             filter: Mutex::new(None),
             locals: Mutex::new(None),
+            censor: Mutex::new(None),
             blob_limits: Mutex::new(BlobLimits::default()),
             blob_left: Mutex::new(Vec::new()),
             prewarm: std::sync::atomic::AtomicBool::new(false),
@@ -460,17 +463,17 @@ impl PoolShared {
         })
     }
 
-    /// #2627: turn pool warming on (`--cache.prewarm-pool`). Off by default.
+    /// turn pool warming on (`--cache.prewarm-pool`). Off by default.
     pub fn set_prewarm(&self, on: bool) {
         self.prewarm.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// #2627: pool transactions the warming has run in the EVM so far.
+    /// pool transactions the warming has run in the EVM so far.
     pub fn prewarm_runs(&self) -> u64 {
         self.prewarm_runs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// #2627: between payloads, read the state that the best pending transactions name, so the disk
+    /// between payloads, read the state that the best pending transactions name, so the disk
     /// caches are warm for the next block, then run each of them in the EVM on the head state as a
     /// call (nothing is written), so the slots their code reads are warm too. Best tip first.
     /// Stops at a new head or after `PREWARM_BUDGET`. Returns the number of keys read; 0 when off,
@@ -566,8 +569,8 @@ impl PoolShared {
         done
     }
 
-    /// #2351: `--blobpool.datacap` and `--blobpool.maxperaccount`.
-    /// #1500: keep the sidecars of pooled blob transactions in `dir`, not in memory. The wrappers a
+    /// `--blobpool.datacap` and `--blobpool.maxperaccount`.
+    /// keep the sidecars of pooled blob transactions in `dir`, not in memory. The wrappers a
     /// previous run left there are added back by [`Self::load_blob_store`].
     pub fn set_blob_store(&self, dir: &std::path::Path) -> std::io::Result<()> {
         let left = self.lock().raws.open_disk(dir)?;
@@ -578,7 +581,7 @@ impl PoolShared {
         Ok(())
     }
 
-    /// #1500: admit the wrappers the blob store kept over a restart, each revalidated on the head
+    /// admit the wrappers the blob store kept over a restart, each revalidated on the head
     /// state (KZG included) like an RPC submission, in nonce order. Returns (read, added).
     pub fn load_blob_store(&self) -> (usize, usize) {
         let left = std::mem::take(
@@ -598,7 +601,7 @@ impl PoolShared {
         (left.len(), ok)
     }
 
-    /// #1500: bytes and count of the blob wrappers held on disk.
+    /// bytes and count of the blob wrappers held on disk.
     pub fn blob_store_usage(&self) -> (u64, usize) {
         self.lock().raws.disk_usage()
     }
@@ -610,7 +613,7 @@ impl PoolShared {
             .unwrap_or_else(PoisonError::into_inner) = l;
     }
 
-    /// #2351 `xone_txpool_blob_bytes`: sidecar bytes of the pooled blob transactions.
+    /// `xone_txpool_blob_bytes`: sidecar bytes of the pooled blob transactions.
     pub fn blob_bytes(&self) -> u64 {
         self.lock().blob_bytes
     }
@@ -645,9 +648,9 @@ impl PoolShared {
         self.lock().pool.stats().0
     }
 
-    /// `--dev` only (#744): drops one pool transaction; `Ok(false)` when the pool does not hold it.
+    /// `--dev` only: drops one pool transaction; `Ok(false)` when the pool does not hold it.
     /// Drops one pending or queued transaction by hash. Production admin RPC and `--dev`
-    /// `anvil_dropTransaction` share this path (#1185, #744).
+    /// `anvil_dropTransaction` share this path.
     pub fn remove_pending(&self, hash: B256) -> Result<bool, String> {
         let mut g = self.lock();
         let r = self.on_head(|st| g.pool.drop_tx(st, hash))?;
@@ -658,7 +661,7 @@ impl PoolShared {
         Ok(r)
     }
 
-    /// #1217: set the minimum tip; `revalidate` drops already held transactions below it.
+    /// set the minimum tip; `revalidate` drops already held transactions below it.
     pub fn set_min_tip(&self, tip: u64, revalidate: bool) -> Result<u64, String> {
         let mut g = self.lock();
         self.on_head(|st| g.pool.set_min_tip(st, u128::from(tip), revalidate))?;
@@ -666,12 +669,12 @@ impl PoolShared {
         Ok(tip)
     }
 
-    /// `--dev` only (#744): drops one pool transaction; `Ok(false)` when the pool does not hold it.
+    /// `--dev` only: drops one pool transaction; `Ok(false)` when the pool does not hold it.
     pub fn dev_drop(&self, hash: B256) -> Result<bool, String> {
         self.remove_pending(hash)
     }
 
-    /// `--dev` only (#744): empties the pool; returns how many transactions went.
+    /// `--dev` only: empties the pool; returns how many transactions went.
     pub fn dev_drop_all(&self) -> Result<usize, String> {
         let mut g = self.lock();
         let n = self.on_head(|st| g.pool.drop_all(st))?;
@@ -679,13 +682,13 @@ impl PoolShared {
         Ok(n)
     }
 
-    /// #866: how many transactions the pool has admitted since the start: the generation an
+    /// how many transactions the pool has admitted since the start: the generation an
     /// operator clears up to (`admin_clearTxPool`).
     pub fn generation(&self) -> u64 {
         self.lock().next_arrival
     }
 
-    /// #866: removes the transactions admitted up to generation `upto` (all held now when
+    /// removes the transactions admitted up to generation `upto` (all held now when
     /// `None`) in one step under the pool lock; a transaction admitted after it stays.
     /// Later transactions of an affected sender go back to the queue, as for any removal. Returns
     /// the generation at the call and how many transactions went. The pool has no journal, so
@@ -707,7 +710,7 @@ impl PoolShared {
         Ok((generation, n))
     }
 
-    /// Attach the live peer set so new transactions are packed and sent (#1181).
+    /// Attach the live peer set so new transactions are packed and sent.
     pub fn set_gossip(&self, g: Arc<super::txgossip::TxGossip>) {
         *self.gossip.lock().unwrap_or_else(PoisonError::into_inner) = Some(g);
     }
@@ -724,7 +727,7 @@ impl PoolShared {
         }
     }
 
-    /// Wire the shared impersonation set used by `eth_sendTransaction` (#737).
+    /// Wire the shared impersonation set used by `eth_sendTransaction`.
     pub fn set_impersonation(&self, imp: Arc<crate::impersonate::Impersonation>) {
         *self
             .impersonate
@@ -742,7 +745,7 @@ impl PoolShared {
             .clone()
             .ok_or_else(|| "account impersonation is not active".to_string())?;
         crate::impersonate::admit(&imp, from, false, None)?;
-        // execution answers the dummy signature with `from` (#2270)
+        // execution answers the dummy signature with `from`
         let sighash = xone_executor::tx::legacy_sighash(raw)
             .ok_or_else(|| "an impersonated transaction must be legacy EIP-155".to_string())?;
         xone_executor::dev_patch::impersonate(sighash, from);
@@ -810,7 +813,7 @@ impl PoolShared {
         out
     }
 
-    /// #1512: admission refusals other than "already known" count as `rejected` drops.
+    /// admission refusals other than "already known" count as `rejected` drops.
     fn count_rejected(&self, out: &[Result<B256, String>]) {
         let known = TxError::AlreadyKnown.to_string();
         let n = out
@@ -823,7 +826,7 @@ impl PoolShared {
         }
     }
 
-    /// Admission with, per input, whether its refusal is [`permanent`] (#809).
+    /// Admission with, per input, whether its refusal is [`permanent`].
     /// `kzg`: verify blob proofs (false for p2p deliveries, which the chain service verified).
     fn admit(&self, head: B256, raws: &[&[u8]], kzg: bool) -> Vec<(Result<B256, String>, bool)> {
         let out = self.admit_or_check(head, raws, kzg, false);
@@ -831,7 +834,7 @@ impl PoolShared {
         out
     }
 
-    /// #2648: offer the buffered gapped blob transactions again, dropping the ones older than
+    /// offer the buffered gapped blob transactions again, dropping the ones older than
     /// [`GAPPED_LIFETIME`]; one that is still gapped keeps its arrival time.
     /// ponytail: re-decodes the whole buffer (at most 128) per admission and head; index by
     /// sender if that shows in a profile.
@@ -858,7 +861,7 @@ impl PoolShared {
         }
     }
 
-    /// [`Self::admit`], or with `check_only` the same checks without adding (#2333).
+    /// [`Self::admit`], or with `check_only` the same checks without adding.
     fn admit_or_check(
         &self,
         head: B256,
@@ -867,7 +870,7 @@ impl PoolShared {
         check_only: bool,
     ) -> Vec<(Result<B256, String>, bool)> {
         let hashes: Vec<B256> = raws.iter().map(|r| consensus_hash(r)).collect();
-        // #809: what the pool already holds, and what it refused for good, costs no recovery
+        // what the pool already holds, and what it refused for good, costs no recovery
         let (mut out, forks) = {
             let mut g = self.lock();
             let out: Vec<Option<(Result<B256, String>, bool)>> = hashes
@@ -882,7 +885,7 @@ impl PoolShared {
                 .collect();
             (out, g.pool.time_forks())
         };
-        // #1500: the blob sidecar by the head's fork, KZG-verified unless a p2p delivery already
+        // the blob sidecar by the head's fork, KZG-verified unless a p2p delivery already
         // was. Not cached as invalid: the same hash can come again with a good sidecar.
         if self.core.spec.ethereum_rules && forks[0] {
             for (i, raw) in raws.iter().enumerate() {
@@ -894,13 +897,13 @@ impl PoolShared {
             }
         }
         let todo: Vec<usize> = (0..raws.len()).filter(|i| out[*i].is_none()).collect();
-        // #808: decoding and sender recovery (the expensive part) run before the pool lock
+        // decoding and sender recovery (the expensive part) run before the pool lock
         let chain = self.core.spec.chain_id;
         let decoded: Vec<_> = todo
             .iter()
             .map(|i| PoolTx::decode(raws[*i], chain))
             .collect();
-        // #2240: Besu's account allowlist, a local admission policy (never a peer's fault).
+        // Besu's account allowlist, a local admission policy (never a peer's fault).
         let allow = self
             .allowlist
             .lock()
@@ -922,7 +925,7 @@ impl PoolShared {
                 })
                 .unzip(),
         };
-        // #2591: the operator's address filter, also a local admission policy
+        // the operator's address filter, also a local admission policy
         let filter = self
             .filter
             .lock()
@@ -967,7 +970,7 @@ impl PoolShared {
             }
             return out.into_iter().flatten().collect();
         }
-        // #2351: the blob sidecar limits, before the pool sees the transaction
+        // the blob sidecar limits, before the pool sees the transaction
         let lim = *self
             .blob_limits
             .lock()
@@ -1001,19 +1004,19 @@ impl PoolShared {
                     .filter(|b| b.from == from)
                     .count();
                 let Some(bytes) = sidecar_bytes(raws[i]) else {
-                    // #2648: a regular transaction from a sender that holds blob ones
+                    // a regular transaction from a sender that holds blob ones
                     if eth && own > 0 {
                         out[i] = Some((Err(ALREADY_RESERVED.to_owned()), false));
                         return None;
                     }
                     return Some((i, d));
                 };
-                // #2648: a blob transaction from a sender that holds regular ones
+                // a blob transaction from a sender that holds regular ones
                 if g.pool.count_from(&from) > g.blobs.values().filter(|b| b.from == from).count() {
                     out[i] = Some((Err(ALREADY_RESERVED.to_owned()), false));
                     return None;
                 }
-                // #2648: no nonce gap; a gapped one waits in the reorder buffer
+                // no nonce gap; a gapped one waits in the reorder buffer
                 let next = self.on_head(|st| g.pool.nonce(st, from)).unwrap_or(0);
                 let next = pending
                     .iter()
@@ -1038,7 +1041,7 @@ impl PoolShared {
                     fee_cap: t.fee_cap(),
                     blob_fee_cap: t.tx.blob_fee_cap.unwrap_or(0),
                 };
-                // #2647: a full pool evicts the worst blob transaction for a better paying one
+                // a full pool evicts the worst blob transaction for a better paying one
                 let mut e = g.blob_refusal(lim, b, &pending);
                 while e
                     .as_deref()
@@ -1158,7 +1161,7 @@ impl PoolShared {
         if evs.is_empty() {
             return;
         }
-        // #1512: the lifecycle events that take a transaction out of the pool
+        // the lifecycle events that take a transaction out of the pool
         for ev in evs {
             let st = ev.status();
             if matches!(st, Status::Replaced | Status::Evicted | Status::Invalid) {
@@ -1179,7 +1182,7 @@ impl PoolShared {
     }
 
     /// Transactions of a `Transactions` message; a refusal is the sender's business, not ours.
-    /// Returns how many were refused for a [`permanent`] reason (#809): what the sending peer is
+    /// Returns how many were refused for a [`permanent`] reason: what the sending peer is
     /// charged for. A temporary disagreement (balance, nonce, price, a full pool) costs it nothing.
     pub fn add_wire(&self, txs: &[Raw]) -> usize {
         let raws: Vec<Bytes> = txs.iter().map(from_wire).collect();
@@ -1190,8 +1193,8 @@ impl PoolShared {
         out.into_iter().filter(|(_, p)| *p).count()
     }
 
-    /// #2240: admit only the senders of `l` from now on.
-    /// #2591: the local address filter of `--txpool.filter`.
+    /// admit only the senders of `l` from now on.
+    /// the local address filter of `--txpool.filter`.
     pub fn set_filter(&self, f: Arc<crate::txfilter::AddressFilter>) {
         *self.filter.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
     }
@@ -1217,8 +1220,8 @@ impl PoolShared {
 
     /// The consensus encodings of everything the pool holds from `who` (executable and queued), by nonce.
     /// The producer sends them to its peers again with each new sign transaction: one sent while no peer
-    /// listened leaves a nonce gap that keeps every later one out of a block (#615).
-    /// The consensus encoding of a pooled transaction, if the pool still holds it (#1205).
+    /// listened leaves a nonce gap that keeps every later one out of a block.
+    /// The consensus encoding of a pooled transaction, if the pool still holds it.
     pub fn raw(&self, hash: &B256) -> Option<Bytes> {
         self.lock().raws.get(hash)
     }
@@ -1230,7 +1233,7 @@ impl PoolShared {
             .clone()
     }
 
-    /// [`Self::raw`] for a peer's `GetPooledTransactions`: a private transaction (#2651,
+    /// [`Self::raw`] for a peer's `GetPooledTransactions`: a private transaction (
     /// `--txpool.nolocalgossip`) is not served.
     pub fn raw_served(&self, hash: &B256) -> Option<Bytes> {
         if self.gossip_handle().is_some_and(|g| g.is_private(hash)) {
@@ -1240,7 +1243,7 @@ impl PoolShared {
     }
 
     /// [`Self::add_raws`] for local submissions: their hashes stay out of gossip with
-    /// `--txpool.nolocalgossip` (#2651).
+    /// `--txpool.nolocalgossip`.
     pub(super) fn add_local_raws(&self, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
         if let Some(g) = self.gossip_handle() {
             g.keep_private(raws.iter().map(|r| consensus_hash(r)));
@@ -1263,8 +1266,8 @@ impl PoolShared {
 
     /// The executable transactions for the block packer, with their consensus encodings. The time a transaction
     /// was first seen is not kept by the pool, so ties of price go by sender address.
-    /// The executable transactions and their encodings. With `arrival` (`--dev.order fifo`,
-    /// #749) each carries its arrival number as `seen`; otherwise `seen` is 0, as before.
+    /// The executable transactions and their encodings. With `arrival` (`--dev.order fifo`)
+    /// each carries its arrival number as `seen`; otherwise `seen` is 0, as before.
     pub fn pending_raws(
         &self,
         base_fee: u128,
@@ -1294,7 +1297,7 @@ impl PoolShared {
                 )
             })
             .collect();
-        // #817: the encodings of the candidates only. Queued transactions are not copied, and a held `Bytes`
+        // the encodings of the candidates only. Queued transactions are not copied, and a held `Bytes`
         // cannot change under its hash (a replacement inserts a new entry).
         let raws = p
             .values()
@@ -1309,6 +1312,55 @@ impl PoolShared {
     /// normal admission on the new head state (geth `legacypool.go:1736-1816`, `:1868-1872`). Number,
     /// hash and gas limit come from one read of the history, so one head is used throughout. Returns
     /// how many transactions were taken back.
+    /// `--txpool.censor.detect` with the watched addresses and the miss threshold.
+    pub fn set_censor(&self, addrs: Vec<Address>, blocks: u64) {
+        *self.censor.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(xone_builder::txpool::censor::Detector::new(addrs, blocks));
+    }
+
+    /// On a new head: feed the detector the head block and the pending transactions. Read-only.
+    pub fn censor_scan(&self) {
+        let mut c = self.censor.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(d) = c.as_mut() else { return };
+        let (number, used, limit, base, included) = {
+            let h = self.core.hist.read();
+            let t = h.tip();
+            (
+                h.tip_number(),
+                t.header.gas_used,
+                t.header.gas_limit,
+                pending_base_fee(&self.core.spec, &t.header),
+                t.body
+                    .transactions
+                    .iter()
+                    .map(alloy_primitives::keccak256)
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )
+        };
+        let pool: Vec<_> = self
+            .lock()
+            .pool
+            .pending(None, base.unwrap_or(0), None)
+            .into_values()
+            .flatten()
+            .map(|t| xone_builder::txpool::censor::Watched {
+                hash: t.hash,
+                from: t.tx.from,
+                to: t.tx.to,
+                gas: t.tx.gas,
+            })
+            .collect();
+        for r in d.on_block(number, used, limit, &included, &pool) {
+            crate::observe::metrics::CENSORSHIP_SUSPECTED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                target: "xone_node::pool",
+                tx = %r.hash, from = %r.from, to = ?r.to, misses = r.misses, block = r.block,
+                "censorship suspected: watched transaction left out of blocks that had room"
+            );
+        }
+    }
+
     pub fn reset(&self) -> usize {
         let (number, hash, gas, time, next_base, included) = {
             let h = self.core.hist.read();
@@ -1327,7 +1379,7 @@ impl PoolShared {
             )
         };
         let branch = self.core.take_branch();
-        // #815: the accounts the blocks since the last reset changed. A head that moved while they were taken
+        // the accounts the blocks since the last reset changed. A head that moved while they were taken
         // would leave its accounts out of the next set, so then this reset and the next are full.
         let touched = self.core.take_touched();
         let stable = self.core.head().1 == hash;
@@ -1337,7 +1389,7 @@ impl PoolShared {
         let touched = touched.filter(|_| stable && branch.is_none());
         let mut g = self.lock();
         let pool = &mut g.pool;
-        // Ethereum time forks and the EIP-1559 base fee come from the head header (#1500, #1504)
+        // Ethereum time forks and the EIP-1559 base fee come from the head header
         pool.set_head_info(time, next_base);
         // a pool that cannot reset keeps its transactions; the next head tries again
         let done = self.on_state(hash, |st| {
@@ -1345,14 +1397,14 @@ impl PoolShared {
                 Some(t) => pool.reset_touched(st, now(), number, gas, t).map(|_| ()),
                 None => pool.reset(st, now(), number, gas),
             };
-            // #2489: a 0x91 to 0x94 transaction keeps its nonce, so the state never drops it
+            // a 0x91 to 0x94 transaction keeps its nonce, so the state never drops it
             if r.is_ok() {
                 pool.drop_included_xdcx(st, &included);
             }
             r
         });
         let failed = !matches!(done, Ok(Ok(())));
-        // #2646: a blob transaction the head block included leaves the pool; its wrapper waits in
+        // a blob transaction the head block included leaves the pool; its wrapper waits in
         // the limbo until the block is final
         let cap = self
             .blob_limits
@@ -1374,7 +1426,7 @@ impl PoolShared {
         let (txs, new) = Self::take_new(&mut g);
         let life = Self::take_lifecycle(&mut g);
         drop(g);
-        // #2650: the senders of the included transactions earn inclusion score
+        // the senders of the included transactions earn inclusion score
         if let Some(gs) = self.gossip_handle() {
             gs.included(&included);
         }
@@ -1382,7 +1434,7 @@ impl PoolShared {
         self.publish_lifecycle(&life);
         self.promote_gapped(hash);
         if failed {
-            // #1641: the touched set and the branch delta were taken; the next reset is full and
+            // the touched set and the branch delta were taken; the next reset is full and
             // offers the lost transactions again
             tracing::warn!(target: "xone_node::pool", "pool reset at {number} failed; the next head resets in full");
             self.core.touched_invalid();
@@ -1392,7 +1444,7 @@ impl PoolShared {
             return 0;
         }
         let Some(b) = branch else { return 0 };
-        // #2646: a lost blob transaction comes back with its sidecar from the limbo
+        // a lost blob transaction comes back with its sidecar from the limbo
         let lost: Vec<Bytes> = {
             let mut g = self.lock();
             b.lost()
@@ -1414,20 +1466,20 @@ impl PoolShared {
             .count()
     }
 
-    /// #2646: block `number` is final; its blob transactions leave the limbo for good.
+    /// block `number` is final; its blob transactions leave the limbo for good.
     pub fn finalize(&self, number: u64) {
         let mut g = self.lock();
         g.limbo.retain(|_, (n, _)| *n > number);
         g.limbo_bytes = g.limbo.values().map(|(_, r)| r.len() as u64).sum();
     }
 
-    /// #2646: transactions in the limbo (tests).
+    /// transactions in the limbo (tests).
     #[cfg(test)]
     pub(crate) fn limbo_len(&self) -> usize {
         self.lock().limbo.len()
     }
 
-    /// #2649 geth `SendRawTransaction`: after Osaka a version-0 blob wrapper becomes version 1.
+    /// geth `SendRawTransaction`: after Osaka a version-0 blob wrapper becomes version 1.
     fn upcast<'a>(&self, raw: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         let osaka = self.core.spec.ethereum_rules
             && raw
@@ -1467,7 +1519,7 @@ impl PoolShared {
 /// geth `evictionInterval`: how often queued transactions are checked for expiry.
 const EVICTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// #1518: the pool backup, Ethereum rules only (XDC nodes keep a pool that starts empty).
+/// the pool backup, Ethereum rules only (XDC nodes keep a pool that starts empty).
 impl PoolShared {
     fn backup_enabled(&self) -> bool {
         self.core.spec.ethereum_rules
@@ -1490,7 +1542,7 @@ impl PoolShared {
             p.into_values()
                 .chain(q.into_values())
                 .flatten()
-                // #1500: the blob store keeps its own wrappers over a restart
+                // the blob store keeps its own wrappers over a restart
                 .filter(|t| !g.raws.on_disk(&t.hash))
                 .filter_map(|t| Some((g.raws.get(&t.hash)?.clone(), t.tip_cap())))
                 .collect()
@@ -1693,7 +1745,7 @@ impl PoolApi for PoolShared {
     }
 }
 
-/// How often the pool backup is rewritten while the node runs (#1518).
+/// How often the pool backup is rewritten while the node runs.
 const BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub struct PoolService {
@@ -1771,15 +1823,16 @@ impl Service for PoolService {
                             break;
                         }
                         // the watch coalesces: the latest head is processed, and a branch
-                        // switch's delta is taken once (`Core::take_branch`, #63)
+                        // switch's delta is taken once (`Core::take_branch`)
                         head.borrow_and_update();
                         let s = shared.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             s.reset();
                             s.resubmit_locals();
+                            s.censor_scan();
                         })
                         .await;
-                        // #2627: one background thread; the next head ends it (head check per chunk)
+                        // one background thread; the next head ends it (head check per chunk)
                         if shared.prewarm.load(std::sync::atomic::Ordering::Relaxed) {
                             let s = shared.clone();
                             std::thread::Builder::new()
@@ -1851,7 +1904,7 @@ mod tests {
         assert!(!permanent(&TxError::NonceTooLow { next: 2, tx: 1 }));
         assert!(!permanent(&TxError::Underpriced));
         assert!(!permanent(&TxError::AlreadyKnown));
-        // #1640: refusals that end at a fork are not cached or charged
+        // refusals that end at a fork are not cached or charged
         assert!(!permanent(&TxError::TypeNotSupported(
             "type 3 rejected, pool not yet in Cancun".into()
         )));

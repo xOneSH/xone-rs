@@ -1,4 +1,4 @@
-//! Pinned official execution-spec fixtures (#10). A missing or unfetched pin
+//! Pinned official execution-spec fixtures. A missing or unfetched pin
 //! cannot mark a gate green.
 
 use serde::Deserialize;
@@ -112,7 +112,7 @@ mod tests {
         assert!(!f.skips.is_empty());
         for s in f.skips {
             assert!(!s.reason.is_empty(), "{}", s.id);
-            // #2980: the Engine API stub of #1463 is gone; the skip names where the fixtures run
+            // the forkchoice-only Engine API stub is gone; the skip names where the fixtures run
             assert!(!s.reason.contains("stub"), "{}", s.id);
         }
     }

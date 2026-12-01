@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #443, ADR-011: an account deleted and created again in one block, over three blocks. The provider's
+//! ADR-011: an account deleted and created again in one block, over three blocks. The provider's
 //! root after each block equals the root of a state built from the live accounts alone, the flat table
 //! holds no slot of an old incarnation, a side view over the head diff reads none either, and unwinding
 //! restores every earlier block's root and slots.

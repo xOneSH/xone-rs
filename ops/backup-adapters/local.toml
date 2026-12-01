@@ -1,4 +1,4 @@
-# xone db backup/restore adapter (#2301): a local or mounted directory.
+# xone db backup/restore adapter: a local or mounted directory.
 # $FILE is the local file and $NAME the object name (parts/<sha256> or MANIFEST.json).
 put  = 'mkdir -p "$(dirname "/backups/xone/$NAME")" && cp "$FILE" "/backups/xone/$NAME"'
 get  = 'cp "/backups/xone/$NAME" "$FILE"'

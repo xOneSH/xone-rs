@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! `--vmtrace supply` (#2310): Apothem blocks 1..=905 (over the epoch switch at 900) imported with
+//! `--vmtrace supply`: Apothem blocks 1..=905 (over the epoch switch at 900) imported with
 //! the supply tracer on. The sum of the per-block net deltas equals the change of the total balance
 //! read back from the state, and every record names its block and parent.
 

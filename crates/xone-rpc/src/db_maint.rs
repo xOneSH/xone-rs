@@ -1,4 +1,4 @@
-//! Database and maintenance methods of Nethermind, geth, Besu and Reth (#2281).
+//! Database and maintenance methods of Nethermind, geth, Besu and Reth.
 //!
 //! - `debug_config` (Nethermind): every configured fork, see [`crate::eth::config_forks`].
 //! - `debug_getChainLevel(number)` (Nethermind): the canonical block and the side blocks held at a

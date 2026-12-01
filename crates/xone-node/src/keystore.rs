@@ -36,7 +36,7 @@ fn kdf(light: bool) -> Kdf {
     }
 }
 
-/// Where a password comes from (#622).
+/// Where a password comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasswordSource {
     /// The first line of a file (mode 0600): for automation.
@@ -205,7 +205,7 @@ fn claimed_address(json: &[u8]) -> Option<Address> {
     a.strip_prefix("0x").unwrap_or(a).parse().ok()
 }
 
-/// `account verify-backup` (#625): decrypts the keystore file `file` in memory with the
+/// `account verify-backup`: decrypts the keystore file `file` in memory with the
 /// password of `password_file` and returns the address of the key. Fails when the password is
 /// wrong, when the file's own `address` field disagrees with the key, or when the key is not
 /// `expect`. Nothing is written: no keystore file, no safety record, no transaction.
@@ -250,8 +250,8 @@ fn read_keystore(file: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// [`verify_backup`] on bytes already read, so a caller can install exactly what was checked
-/// (GAP-1340). `file` names the source in messages only.
+/// [`verify_backup`] on bytes already read, so a caller can install exactly what was checked.
+/// `file` names the source in messages only.
 fn verify_bytes(
     file: &Path,
     json: &[u8],
@@ -285,7 +285,7 @@ fn verify_bytes(
     Ok(got)
 }
 
-/// `account import-keystore` (#624): copies an existing encrypted V3 keystore file into `dir`
+/// `account import-keystore`: copies an existing encrypted V3 keystore file into `dir`
 /// byte for byte, after checking that it unlocks with the password of `password_file` and that
 /// its address field matches the key (no raw key is ever written or needed). Refuses an address
 /// `dir` already holds. The copy is written as a hidden temporary file with mode 0600, synced,
@@ -297,7 +297,7 @@ pub fn import_keystore(
 ) -> Result<Account, String> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    // GAP-1340: one read; the bytes checked are the bytes installed
+    // one read; the bytes checked are the bytes installed
     let raw = read_keystore(file)?;
     let address = verify_bytes(file, &raw, password_file, None)?;
     if list(dir)?.iter().any(|a| a.address == address) {

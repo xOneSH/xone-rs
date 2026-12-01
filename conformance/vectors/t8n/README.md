@@ -1,4 +1,4 @@
-# t8n vectors (issue #230)
+# t8n vectors
 
 Each directory is one `evm t8n` run: the inputs (`alloc.json`, `env.json`, `txs.rlp`, `args.json` with
 the fork and chain id) and the outputs of the pinned geth-XDC `evm` (`conformance/PIN`, `go build

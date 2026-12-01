@@ -144,32 +144,41 @@ pub enum Kind {
     },
     /// geth `DownloaderAPI.Syncing`; the transport feeds it ([`syncing_status`]).
     Syncing,
-    /// `admin_peerEvents` (#163): `{type, peer}` when a peer is added or dropped.
+    /// `admin_peerEvents`: `{type, peer}` when a peer is added or dropped.
     PeerEvents,
-    /// The block is on the device (store durability is `Durable`) (#793).
+    /// The block is on the device (store durability is `Durable`).
     Persisted,
-    /// The highest QC-committed V2 block moved (the `finalized` tag) (#793).
+    /// The highest QC-committed V2 block moved (the `finalized` tag).
     Finalized,
-    /// Transaction lifecycle stream (`txLifecycle`) (#810): hashes and reasons only.
+    /// Transaction lifecycle stream (`txLifecycle`): hashes and reasons only.
     TxLifecycle,
-    /// `xdposEvents` (#2593): XDPoS V2 consensus events seen in canonical blocks; the mask holds
+    /// `xdposEvents`: XDPoS V2 consensus events seen in canonical blocks; the mask holds
     /// the selected [`XDPOS_KINDS`] bits.
     Xdpos(u8),
-    /// geth `debug_subscribe("traceChain", start, end, config?)` (#2654): a per-subscription feed
+    /// geth `debug_subscribe("traceChain", start, end, config?)`: a per-subscription feed
     /// (the transport's `trace_feeds`) sends one notification per block; no publisher fans to it.
     TraceChain {
         start: u64,
         end: u64,
         config: Option<Value>,
     },
-    /// geth `transactionReceipts` (#2234): per new canonical block, the receipts (as
+    /// geth `transactionReceipts`: per new canonical block, the receipts (as
     /// `eth_getTransactionReceipt`) of its transactions, or of the listed ones only. `chain_id`
     /// is the listener's, set by the transport.
     Receipts {
         hashes: Vec<B256>,
         chain_id: u64,
     },
+    /// `executionWitnesses` (Erigon's name): per new canonical block, its EIP-8025 `StatelessInput`
+    /// as hex SSZ, from the witness `--witness.precompute` made ([`Hub::publish_witness`]).
+    ExecutionWitnesses,
 }
+
+/// Inputs one `executionWitnesses` subscriber may have queued; a full queue drops the oldest.
+pub const WITNESS_QUEUE: usize = 16;
+
+/// `executionWitnesses` inputs dropped from a full queue (`xone_witness_stream_evicted_total`).
+pub static WITNESS_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// geth `maxTxHashes` of one `transactionReceipts` subscription.
 pub const MAX_RECEIPT_HASHES: usize = 200;
@@ -232,6 +241,8 @@ struct Sub {
     tx: Sender<String>,
     /// Notifications start once the `eth_subscribe` reply is queued ([`Hub::activate`]).
     active: bool,
+    /// `executionWitnesses` only: (number, input) not yet sent, oldest first, at most [`WITNESS_QUEUE`].
+    queue: std::collections::VecDeque<(u64, String)>,
 }
 
 /// Why [`Hub::subscribe_bounded`] refused.
@@ -239,6 +250,8 @@ struct Sub {
 pub enum SubRefused {
     PerConnection(usize),
     Total(usize),
+    /// `executionWitnesses` without `--witness.precompute`.
+    WitnessOff,
 }
 
 #[derive(Default)]
@@ -248,6 +261,10 @@ pub struct Hub {
     ticks: (Mutex<u64>, Condvar),
     /// Requests inside `eth_sendRawTransactionSync`, see [`Hub::sync_slot`].
     sync_waiters: AtomicUsize,
+    /// `--rpc.xdc-prefix`: geth-XDC writes pushed logs, heads and transactions with `xdc` too.
+    xdc_prefix: bool,
+    /// `--witness.precompute` is on: `executionWitnesses` can be served ([`Hub::enable_witness_stream`]).
+    witness_stream: std::sync::atomic::AtomicBool,
 }
 
 /// One waiting `eth_sendRawTransactionSync` request; the slot frees on drop.
@@ -260,6 +277,13 @@ impl Drop for SyncSlot<'_> {
 }
 
 impl Hub {
+    pub fn with_xdc_prefix(xdc_prefix: bool) -> Self {
+        Self {
+            xdc_prefix,
+            ..Self::default()
+        }
+    }
+
     /// The number of blocks published so far.
     pub fn ticks(&self) -> u64 {
         *self.ticks.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -305,6 +329,7 @@ impl Hub {
             kind,
             tx,
             active: true,
+            queue: Default::default(),
         });
         id
     }
@@ -320,6 +345,10 @@ impl Hub {
         per_conn: usize,
         total: usize,
     ) -> Result<String, SubRefused> {
+        if matches!(kind, Kind::ExecutionWitnesses) && !self.witness_stream.load(Ordering::Relaxed)
+        {
+            return Err(SubRefused::WitnessOff);
+        }
         let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
         if g.1.len() >= total {
             return Err(SubRefused::Total(total));
@@ -335,6 +364,7 @@ impl Hub {
             kind,
             tx,
             active: false,
+            queue: Default::default(),
         });
         Ok(id)
     }
@@ -363,6 +393,48 @@ impl Hub {
             s.active = true;
         }
         true
+    }
+
+    /// Allow `executionWitnesses` subscriptions: the node precomputes each head's witness.
+    pub fn enable_witness_stream(&self) {
+        self.witness_stream.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_witness_subs(&self) -> bool {
+        let g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        g.1.iter()
+            .any(|s| matches!(s.kind, Kind::ExecutionWitnesses))
+    }
+
+    /// The `StatelessInput` (`input`, hex) of the canonical block `number` to every
+    /// `executionWitnesses` subscriber. Queued inputs at or above `number` belong to orphaned
+    /// blocks (a reorg) and go; a full queue drops its oldest ([`WITNESS_EVICTED`]); then as much
+    /// of the queue as the connection takes goes out. A closed connection is removed. A queue the
+    /// connection leaves full waits for the next block.
+    pub fn publish_witness(&self, number: u64, input: &str) {
+        let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        g.1.retain_mut(|s| {
+            if !s.active || !matches!(s.kind, Kind::ExecutionWitnesses) {
+                return true;
+            }
+            s.queue.retain(|(n, _)| *n < number);
+            if s.queue.len() >= WITNESS_QUEUE {
+                s.queue.pop_front();
+                WITNESS_EVICTED.fetch_add(1, Ordering::Relaxed);
+            }
+            s.queue.push_back((number, input.to_owned()));
+            while let Some((_, r)) = s.queue.front() {
+                let msg = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": s.id, "result": r}});
+                match s.tx.try_send(unmarked(&msg)) {
+                    Ok(()) => {
+                        s.queue.pop_front();
+                    }
+                    Err(TrySendError::Full(_)) => break,
+                    Err(TrySendError::Closed(_)) => return false,
+                }
+            }
+            true
+        });
     }
 
     pub fn unsubscribe(&self, conn: u64, id: &str) -> bool {
@@ -426,9 +498,12 @@ impl Hub {
             if !s.active {
                 return true;
             }
-            let Some(result) = pick(&s.kind) else { return true };
+            let Some(mut result) = pick(&s.kind) else { return true };
+            if self.xdc_prefix {
+                crate::json::xdc_prefix_result("eth_subscribe", &mut result);
+            }
             let msg = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": s.id, "result": result}});
-            match s.tx.try_send(msg.to_string()) {
+            match s.tx.try_send(unmarked(&msg)) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     dropped.push(s.id.clone());
@@ -467,7 +542,7 @@ impl Hub {
         self.fan(|k| matches!(k, Kind::TxLifecycle).then(|| ev.clone()))
     }
 
-    /// The XDPoS V2 events one canonical block shows (#2593), in this order: `timeout` when the
+    /// The XDPoS V2 events one canonical block shows, in this order: `timeout` when the
     /// block's round skips past its QC round (a timeout certificate opened it), `qc` for the
     /// certificate the block carries, `epoch` when it is an epoch-switch block. Blocks at or below
     /// the V2 switch and chains without V2 publish nothing. `commit` comes from
@@ -526,7 +601,7 @@ impl Hub {
         dropped
     }
 
-    /// `commit` (#2593): the QC-committed (finalized) block moved to `number`/`hash` at `round`.
+    /// `commit`: the QC-committed (finalized) block moved to `number`/`hash` at `round`.
     pub fn publish_xdpos_commit(&self, number: u64, hash: B256, round: u64) -> Vec<String> {
         let ev = json!({"kind": "commit", "blockNumber": format!("{number:#x}"), "blockHash": h256(hash),
             "round": format!("{round:#x}"), "observedAtMs": now_ms()});
@@ -750,6 +825,7 @@ pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
                 go_json_kind(v)
             ))),
         },
+        Some("executionWitnesses") => Ok(Kind::ExecutionWitnesses),
         Some("transactionReceipts") => parse_receipts_query(params.get(1)),
         Some("logs") => match params.get(1) {
             None | Some(Value::Null) => Ok(Kind::Logs(LogFilter::default())),
@@ -916,6 +992,61 @@ mod tests {
     }
 
     #[test]
+    fn execution_witnesses_refuse_without_precompute_then_queue_evict_and_reorg() {
+        let hub = Hub::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let go = |conn, cap| {
+            let (tx, rx) = mpsc::channel(cap);
+            let id = hub
+                .subscribe_bounded(conn, Kind::ExecutionWitnesses, tx.clone(), 9, 9)
+                .unwrap();
+            assert!(hub.reply_then_activate(conn, &[id], &tx, None));
+            rx
+        };
+        let got = |rx: &mut mpsc::Receiver<String>| -> String {
+            let m: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            m["params"]["result"].as_str().unwrap().to_owned()
+        };
+        // refused while --witness.precompute is off
+        let off = hub.subscribe_bounded(1, Kind::ExecutionWitnesses, tx, 9, 9);
+        assert_eq!(off, Err(SubRefused::WitnessOff));
+        hub.enable_witness_stream();
+        // push order
+        let mut rx = go(1, 8);
+        for n in 1..=3 {
+            hub.publish_witness(n, &format!("{n}"));
+        }
+        assert_eq!([got(&mut rx), got(&mut rx), got(&mut rx)], ["1", "2", "3"]);
+        // bound: a consumer that takes one message queues at most WITNESS_QUEUE, oldest dropped
+        let mut slow = go(2, 1);
+        let before = WITNESS_EVICTED.load(Ordering::Relaxed);
+        let last = u64::try_from(WITNESS_QUEUE).unwrap() + 3;
+        for n in 1..=last {
+            hub.publish_witness(n, &format!("{n}"));
+        }
+        assert_eq!(WITNESS_EVICTED.load(Ordering::Relaxed) - before, 2);
+        assert_eq!(got(&mut slow), "1");
+        hub.publish_witness(last + 1, "x");
+        assert_eq!(got(&mut slow), "5"); // 2, 3 and 4 were dropped
+                                         // reorg: the queued inputs of orphaned blocks go, the new canonical one follows
+        let mut re = go(3, 1);
+        for (n, v) in [
+            (10, "a10"),
+            (11, "a11"),
+            (12, "a12"),
+            (11, "b11"),
+            (12, "b12"),
+        ] {
+            hub.publish_witness(n, v);
+        }
+        assert_eq!(got(&mut re), "a10");
+        hub.publish_witness(13, "b13");
+        assert_eq!(got(&mut re), "b11");
+        hub.publish_witness(14, "b14");
+        assert_eq!(got(&mut re), "b12");
+    }
+
+    #[test]
     fn log_filter_semantics() {
         let a = Address::repeat_byte(1);
         let (t1, t2) = (B256::repeat_byte(1), B256::repeat_byte(2));
@@ -944,6 +1075,34 @@ mod tests {
         assert_eq!(m["params"]["result"]["removed"], json!(true));
         hub.drop_conn(7);
         assert!(hub.is_empty());
+    }
+
+    /// `--rpc.xdc-prefix`: a pushed log or head has the `xdc` addresses geth-XDC writes; with the
+    /// flag off the push is byte-identical to before.
+    #[test]
+    fn pushes_follow_the_xdc_prefix_flag() {
+        let a = "0x00000000000000000000000000000000000000ab";
+        let push = |on: bool| {
+            let hub = Hub::with_xdc_prefix(on);
+            let (tx, mut rx) = mpsc::channel(8);
+            hub.subscribe(1, Kind::Logs(LogFilter::default()), tx.clone());
+            hub.subscribe(1, Kind::NewHeads, tx);
+            let ev = LogEvent {
+                address: Address::ZERO,
+                topics: vec![],
+                json: json!({"address": a, "topics": []}),
+            };
+            hub.publish_logs(&[ev], false);
+            let _ = hub.publish_head(&json!({"miner": a, "hash": a}));
+            (rx.try_recv().unwrap(), rx.try_recv().unwrap())
+        };
+        let (l_off, h_off) = push(false);
+        let (l_on, h_on) = push(true);
+        assert!(!l_off.contains("xdc") && !h_off.contains("xdc"));
+        assert_eq!(l_on.replace("\"xdc", "\"0x"), l_off);
+        assert!(l_on.contains(&a.replacen("0x", "xdc", 1)));
+        // only `miner` is an address key of a header; `hash` stays
+        assert_eq!(h_on.replacen("\"miner\":\"xdc", "\"miner\":\"0x", 1), h_off);
     }
 }
 
@@ -1164,4 +1323,9 @@ mod grammar_tests {
         hub.publish_xdpos_block(&spec, &at, B256::ZERO);
         assert!(arx.try_recv().is_err());
     }
+}
+
+/// A notification as text, with [`crate::json::bigint`] marks restored to numbers.
+fn unmarked(msg: &Value) -> String {
+    String::from_utf8_lossy(&crate::json::unmark(msg.to_string().into_bytes())).into_owned()
 }

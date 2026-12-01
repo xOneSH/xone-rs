@@ -1,9 +1,9 @@
-//! Built-in bootnodes of the XDC networks (issue #619), so a node started directly (no wrapper,
+//! Built-in bootnodes of the XDC networks, so a node started directly (no wrapper,
 //! no repository checkout) finds seed peers. Used only when the operator gave no `--bootnodes`,
 //! discovery is on and peers are allowed; a custom chain (any genesis other than the built-in
 //! mainnet, Apothem, devnet or net2040 genesis) never inherits them.
 //!
-//! Every XDC list starts with the `seed.xdc.dev` nodes of that network (#2961), so a fresh node
+//! Every XDC list starts with the `seed.xdc.dev` nodes of that network, so a fresh node
 //! finds peers in seconds; the upstream lists follow as the fallback. The name is resolved when
 //! discovery starts, and a name that does not resolve is skipped.
 //!
@@ -35,7 +35,7 @@ fn genesis_of(n: Network) -> Option<B256> {
     n.genesis().ok()?.hash(&n.spec()).ok()
 }
 
-/// The built-in seed list of a named network (`xone p2p check --network`, #660).
+/// The built-in seed list of a named network (`xone p2p check --network`).
 pub fn of(n: Network) -> Vec<&'static str> {
     genesis_of(n).map_or_else(Vec::new, |g| defaults(n.spec().chain_id, g))
 }
@@ -70,7 +70,7 @@ pub fn defaults(network_id: u64, genesis: B256) -> Vec<&'static str> {
 }
 
 /// The discv5 boot ENRs (geth `V5Bootnodes` role) of an Ethereum network, when the network id
-/// and the genesis hash both match; empty for the XDC networks and any custom chain (#1505).
+/// and the genesis hash both match; empty for the XDC networks and any custom chain.
 pub fn v5_enrs(network_id: u64, genesis: B256) -> Vec<&'static str> {
     EthereumNetwork::ALL
         .into_iter()
@@ -87,7 +87,7 @@ pub fn v5_enrs(network_id: u64, genesis: B256) -> Vec<&'static str> {
 /// geth `params.KnownDNSNetwork` signing key of the ethdisco.net trees (EIP-1459).
 const ETHDISCO: &str = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@";
 
-/// The default DNS discovery trees (#1505): the `all.<network>.ethdisco.net` tree that geth
+/// The default DNS discovery trees: the `all.<network>.ethdisco.net` tree that geth
 /// `KnownDNSNetwork` uses for an Ethereum network, when the network id and the genesis hash both
 /// match. Empty for the XDC networks and any custom chain.
 pub fn dns_trees(network_id: u64, genesis: B256) -> Vec<String> {
@@ -124,7 +124,7 @@ mod tests {
             }
             assert!(defaults(net.chain_id(), B256::ZERO).is_empty());
         }
-        // #2961: every XDC network leads with its seed.xdc.dev node(s).
+        // every XDC network leads with its seed.xdc.dev node(s).
         for (id, n) in [
             (50, Network::Mainnet),
             (51, Network::Apothem),

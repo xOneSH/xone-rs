@@ -1,4 +1,4 @@
-//! Versioned JSON-lines progress events for installation frontends (#706).
+//! Versioned JSON-lines progress events for installation frontends.
 //!
 //! Human-readable output stays on a separate writer. Events use fixed English
 //! field names and step identifiers so parsing does not depend on locale.

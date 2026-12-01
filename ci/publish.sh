@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Publish dist/ from ci/release.sh to the xone.sh download bucket and to Docker Hub (#3031).
+# Publish dist/ from ci/release.sh to the xone.sh download bucket and to Docker Hub.
 #
-#   [XONE_UNSIGNED=1] ci/publish.sh v0.2.8 [--dry-run] [--skip-docker] [--skip-r2]
+#   [XONE_MINISIGN_PUBKEY=<primary public key>] ci/publish.sh v0.2.11 [--dry-run] [--skip-docker] [--skip-r2]
 #   ci/publish.sh --probe-r2
 #
-# Adds raw installer binaries (xone-rs-v<ver>-linux-amd64, -linux-arm64, and
-# -darwin-arm64 when that tarball is present), SHA256SUMS and latest.json,
-# uploads them to r2://$R2_BUCKET/xone/v<ver>/ (served as https://dl.xone.sh/...),
-# then builds and pushes docker.io/xonesh/xone:<ver> and :latest for
+# Publishes dist/ exactly as ci/release.sh wrote and signed it; nothing in dist/ is written or
+# changed. First it checks `sha256sum -c SHA256SUMS` and `minisign -V` of SHA256SUMS.minisig with
+# the pinned primary public key (keys/xone-release.minisign.pub, or XONE_MINISIGN_PUBKEY until that
+# file is published) and stops if either fails, or if dist/ is a ci/release.sh dry run
+# (DRY-RUN-NOT-FOR-RELEASE). Then it uploads every file listed in SHA256SUMS (tarballs, packages,
+# raw installer binaries, SBOM, provenance), SHA256SUMS, SHA256SUMS.minisig and a latest.json made
+# from SHA256SUMS in a temp directory, to r2://$R2_BUCKET/xone/v<ver>/ (served as
+# https://dl.xone.sh/...), then builds and pushes docker.io/xonesh/xone:<ver> and :latest (never a
+# commit-SHA tag; the commit is the org.opencontainers.image.revision label) for
 # linux/amd64,linux/arm64 and checks both platforms with imagetools inspect.
 #
 # Credentials are read from the environment, never from the repository:
@@ -15,9 +20,6 @@
 #   DOCKERHUB_USERNAME  DOCKERHUB_TOKEN
 # CLOUDFLARE_API_TOKEN is accepted only as a wrangler fallback when the R2 S3
 # keys are unset (see docs/ops/release.md).
-#
-# Until the release signing key exists (#2680), set XONE_UNSIGNED=1: SHA256SUMS
-# is written, SHA256SUMS.sig is not uploaded, and a warning is printed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -87,95 +89,44 @@ PREFIX="xone/$TAG"
 
 [ -d "$DIST" ] || die "dist directory $DIST is missing (run ci/release.sh first)"
 
-# Map a musl/darwin tarball to the installer platform name.
-raw_name_for() { # raw_name_for <tarball-basename>
-  local base=$1
-  case "$base" in
-    "xone-$VERSION-linux-x86_64-musl.tar.gz") echo "xone-rs-$TAG-linux-amd64" ;;
-    "xone-$VERSION-linux-aarch64-musl.tar.gz") echo "xone-rs-$TAG-linux-arm64" ;;
-    "xone-$VERSION-darwin-arm64.tar.gz") echo "xone-rs-$TAG-darwin-arm64" ;;
-    *) echo "" ;;
-  esac
-}
+# A dry run of ci/release.sh is never published.
+[ ! -e "$DIST/DRY-RUN-NOT-FOR-RELEASE" ] || die "$DIST is a ci/release.sh dry run (DRY-RUN-NOT-FOR-RELEASE): not a release"
 
-extract_raw() { # extract_raw <tarball> <out>
-  local tarball=$1 out=$2 tmp bin
-  tmp=$(mktemp -d)
-  tar -xzf "$tarball" -C "$tmp"
-  bin=$(find "$tmp" -type f -name xone | head -n 1)
-  if [ -z "$bin" ] || [ ! -f "$bin" ]; then
-    die "no xone binary in $tarball"
-  fi
-  install -m755 "$bin" "$out"
-  rm -rf "$tmp"
-}
-
-UNSIGNED="${XONE_UNSIGNED:-}"
-if [ -f "$DIST/SHA256SUMS.sig" ] && [ "$UNSIGNED" != 1 ]; then
-  if [ -n "${XONE_RELEASE_KEY:-}" ]; then
-    warn "will rewrite SHA256SUMS to include raw binaries and re-sign with XONE_RELEASE_KEY"
-  else
-    die "SHA256SUMS.sig is present; rewriting SHA256SUMS would stale it. Set XONE_UNSIGNED=1 until #2680, or set XONE_RELEASE_KEY to re-sign"
-  fi
-fi
-if [ "$UNSIGNED" = 1 ]; then
-  warn "XONE_UNSIGNED=1: SHA256SUMS will be published without SHA256SUMS.sig (#2680)"
-fi
-
-required=(
-  "xone-$VERSION-linux-x86_64-musl.tar.gz"
-  "xone-$VERSION-linux-aarch64-musl.tar.gz"
-)
-for f in "${required[@]}"; do
-  [ -f "$DIST/$f" ] || die "missing $DIST/$f"
+# dist/ is published exactly as ci/release.sh wrote and signed it: this script writes nothing
+# into it. SHA256SUMS must verify against the files, and SHA256SUMS.minisig against the pinned
+# primary public key; anything else stops the publish.
+[ -f "$DIST/SHA256SUMS" ] || die "SHA256SUMS does not verify: $DIST/SHA256SUMS is missing"
+mapfile -t sum_files < <(awk 'NF {print $2}' "$DIST/SHA256SUMS")
+[ ${#sum_files[@]} -gt 0 ] || die "SHA256SUMS does not verify: it lists no files"
+for f in "${sum_files[@]}"; do
+  [[ "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "SHA256SUMS does not verify: '$f' is not a plain file name"
 done
-
-# Optional darwin tarball from ci/release-macos.sh.
-optional=(
-  "xone-$VERSION-darwin-arm64.tar.gz"
-)
-
-raw_files=()
-for f in "${required[@]}" "${optional[@]}"; do
-  [ -f "$DIST/$f" ] || continue
-  raw=$(raw_name_for "$f")
-  [ -n "$raw" ] || continue
-  extract_raw "$DIST/$f" "$DIST/$raw"
-  raw_files+=("$raw")
-done
-[ ${#raw_files[@]} -ge 2 ] || die "expected linux-amd64 and linux-arm64 raw binaries"
-
-# Keep existing hashes honest, then rewrite SHA256SUMS to include the raw files.
-if [ -f "$DIST/SHA256SUMS" ]; then
-  # Only check rows whose files still exist; ignore rows we are about to add.
-  (cd "$DIST" && awk '{print $2}' SHA256SUMS | while read -r name; do
-    [ -n "$name" ] || continue
-    [ -f "$name" ] || continue
-    grep -E "  ${name}$" SHA256SUMS | sha256sum -c - >/dev/null
-  done) || die "existing SHA256SUMS does not match the files in $DIST"
+(cd "$DIST" && sha256sum --strict --quiet -c SHA256SUMS >/dev/null 2>&1) \
+  || die "SHA256SUMS does not verify against the files in $DIST"
+pinned=keys/xone-release.minisign.pub
+if [ -f "$pinned" ]; then
+  PUB=$(grep -v '^untrusted comment:' "$pinned" | head -n1 | tr -d '[:space:]')
+  [ -z "${XONE_MINISIGN_PUBKEY:-}" ] || [ "$XONE_MINISIGN_PUBKEY" = "$PUB" ] \
+    || die "SHA256SUMS.minisig does not verify: XONE_MINISIGN_PUBKEY differs from the pinned $pinned"
+else
+  PUB="${XONE_MINISIGN_PUBKEY:-}"
 fi
+[[ "$PUB" =~ ^[A-Za-z0-9+/]{56}$ ]] \
+  || die "SHA256SUMS.minisig does not verify: no pinned primary public key ($pinned or XONE_MINISIGN_PUBKEY)"
+[ -f "$DIST/SHA256SUMS.minisig" ] || die "SHA256SUMS.minisig does not verify: it is missing (an unsigned dist/ is not published)"
+need_cmd minisign
+minisign -V -q -P "$PUB" -m "$DIST/SHA256SUMS" -x "$DIST/SHA256SUMS.minisig" >/dev/null 2>&1 \
+  || die "SHA256SUMS.minisig does not verify with the pinned primary public key"
+echo "publish: SHA256SUMS and SHA256SUMS.minisig verify (${#sum_files[@]} files)"
 
-# Files listed in SHA256SUMS: every regular file except latest.json, the
-# signature, and buildx metadata.
-mapfile -t sum_files < <(cd "$DIST" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | grep -Ev '^(latest\.json|SHA256SUMS|SHA256SUMS\.sig|image-metadata\.json)$')
-[ ${#sum_files[@]} -gt 0 ] || die "no files to checksum in $DIST"
-(cd "$DIST" && sha256sum "${sum_files[@]}" > SHA256SUMS)
-
-if [ "$UNSIGNED" = 1 ]; then
-  rm -f "$DIST/SHA256SUMS.sig"
-elif [ -n "${XONE_RELEASE_KEY:-}" ]; then
-  need_cmd gpg
-  gpg --batch --yes --local-user "$XONE_RELEASE_KEY" --detach-sign -o "$DIST/SHA256SUMS.sig" "$DIST/SHA256SUMS"
-  gpg --batch --verify "$DIST/SHA256SUMS.sig" "$DIST/SHA256SUMS" >/dev/null 2>&1 || die "SHA256SUMS.sig does not verify"
-fi
-
-# latest.json: version, files and sha256. Built from SHA256SUMS.
-python3 -I - "$DIST" "$VERSION" "$TAG" << 'PY'
+# latest.json (derived from the signed SHA256SUMS) and the image metadata are written outside dist/.
+meta=$(mktemp -d)
+trap 'rm -rf "$meta"' EXIT
+python3 -I - "$DIST/SHA256SUMS" "$VERSION" "$TAG" "$meta/latest.json" << 'PY'
 import json, sys
-from pathlib import Path
-dist, version, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+sums, version, tag, out = sys.argv[1:]
 files = []
-for line in (dist / "SHA256SUMS").read_text().splitlines():
+for line in open(sums).read().splitlines():
     if not line.strip():
         continue
     digest, name = line.split(None, 1)
@@ -186,16 +137,13 @@ payload = {
     "base": f"https://dl.xone.sh/xone/{tag}",
     "files": files,
 }
-(dist / "latest.json").write_text(json.dumps(payload, indent=2) + "\n")
+open(out, "w").write(json.dumps(payload, indent=2) + "\n")
 PY
 
-upload_list=("${sum_files[@]}" SHA256SUMS latest.json)
-if [ -f "$DIST/SHA256SUMS.sig" ]; then
-  upload_list+=(SHA256SUMS.sig)
-fi
-
-echo "publish: prepared ${#raw_files[@]} raw binaries and ${#upload_list[@]} objects under $PREFIX"
-for f in "${upload_list[@]}"; do
+# Upload order: the listed files, then SHA256SUMS and its signature, then latest.json last.
+upload_list=("${sum_files[@]}" SHA256SUMS SHA256SUMS.minisig)
+echo "publish: ${#upload_list[@]} objects from $DIST and latest.json under $PREFIX"
+for f in "${upload_list[@]}" latest.json; do
   echo "  $PREFIX/$f"
 done
 
@@ -211,17 +159,21 @@ if [ "$SKIP_R2" != 1 ]; then
     for f in "${upload_list[@]}"; do
       r2_put "$PREFIX/$f" "$DIST/$f"
     done
-    echo "publish: uploaded ${#upload_list[@]} objects to s3://$R2_BUCKET/$PREFIX/"
+    r2_put "$PREFIX/latest.json" "$meta/latest.json"
+    echo "publish: uploaded $(( ${#upload_list[@]} + 1 )) objects to s3://$R2_BUCKET/$PREFIX/"
   fi
 fi
 
 if [ "$SKIP_DOCKER" != 1 ]; then
+  # Version tag, plus latest for a non-pre-release. Never a commit-SHA tag: the commit is in the
+  # org.opencontainers.image.revision label.
   tags=(-t "$IMAGE:$VERSION")
   if [[ "$VERSION" != *-* ]]; then
     tags+=(-t "$IMAGE:latest")
   fi
+  REVISION=$(git rev-parse HEAD)
   if [ "$DRY" = 1 ]; then
-    echo "publish: dry-run: skip docker buildx build --platform $PLATFORMS -f Dockerfile --build-arg VERSION=$VERSION ${tags[*]} --push dist"
+    echo "publish: dry-run: skip docker buildx build --platform $PLATFORMS -f Dockerfile --build-arg VERSION=$VERSION --label org.opencontainers.image.revision=$REVISION ${tags[*]} --push dist"
   else
     need_cmd docker
     if [ -n "${DOCKERHUB_TOKEN:-}" ]; then
@@ -230,7 +182,10 @@ if [ "$SKIP_DOCKER" != 1 ]; then
       printf '%s\n' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin >/dev/null
     fi
     docker buildx build --platform "$PLATFORMS" -f Dockerfile --build-arg VERSION="$VERSION" \
-      "${tags[@]}" --metadata-file "$DIST/image-metadata.json" --push "$DIST"
+      --label "org.opencontainers.image.revision=$REVISION" \
+      "${tags[@]}" --metadata-file "$meta/image-metadata.json" --push "$DIST"
+    echo "publish: image metadata (digest) in $meta/image-metadata.json:"
+    cat "$meta/image-metadata.json"
     out=$(docker buildx imagetools inspect "$IMAGE:$VERSION")
     echo "$out"
     echo "$out" | grep -q "linux/amd64" || die "$IMAGE:$VERSION is missing linux/amd64"

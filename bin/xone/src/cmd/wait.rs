@@ -1,4 +1,4 @@
-//! `xone wait-ready` (issue #620): wait for an already running node to become ready, with a
+//! `xone wait-ready`: wait for an already running node to become ready, with a
 //! bounded deadline, a network identity check and a machine-readable final status. Setup
 //! automation runs it after starting a node; it never touches a datadir.
 //!

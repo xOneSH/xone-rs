@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Link check of the mdBook over spec/ and docs/adr/ (issue #591); `mdbook build` itself is not needed.
+"""Link check of the mdBook over spec/ and docs/adr/; `mdbook build` itself is not needed.
 Fails when a page is missing from docs/book/SUMMARY.md, a SUMMARY link has no file, or a relative
 link inside a page points at a file that does not exist. Usage: check-book.py [repo-root]"""
 import os, re, sys

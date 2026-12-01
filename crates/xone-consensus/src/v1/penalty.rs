@@ -10,7 +10,7 @@
 //!   `LimitPenaltyEpoch + 1` epochs ago, back among the candidates, that signed none of the last
 //!   `RangeReturnSigner` blocks) is appended to this list, and below `TIPRandomize` it is the
 //!   whole answer (`hooks.go:297-301`). That part needs block bodies (sign transactions) and is
-//!   XB-10; [`PenaltyEra::ComebackOnly`] returns nothing here.
+//!   separate; [`PenaltyEra::ComebackOnly`] returns nothing here.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +29,7 @@ pub enum PenaltyEra {
     BlockSigners,
     /// From `TIPSigning` and `TIPRandomize`: sign counts are block creators.
     Creators,
-    /// From `TIPSigning`, below `TIPRandomize`: only comebacks (XB-10) are penalised.
+    /// From `TIPSigning`, below `TIPRandomize`: only comebacks are penalised.
     ComebackOnly,
 }
 

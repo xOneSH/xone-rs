@@ -1,4 +1,4 @@
-//! Impersonate a local test account without its private key (#737).
+//! Impersonate a local test account without its private key.
 //!
 //! Registered only on a `--dev` node. Public profiles never get these methods.
 //! Signature admission is bypassed only for an address that is currently
@@ -121,7 +121,7 @@ mod tests {
         Address::repeat_byte(n)
     }
 
-    /// #1765: a poisoned lock (a panic elsewhere while holding it) does not panic the reader.
+    /// a poisoned lock (a panic elsewhere while holding it) does not panic the reader.
     #[test]
     fn a_poisoned_lock_still_lists() {
         let im = std::sync::Arc::new(Impersonation::new());

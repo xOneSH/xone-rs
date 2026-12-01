@@ -1,4 +1,4 @@
-//! snap/1 for xOne (XB-17), and the snap/2 access-list catch-up ([`access`], #2081): the message codec ([`codec`]), range-proof verification over alloy-trie
+//! snap/1 for xOne, and the snap/2 access-list catch-up ([`access`]): the message codec ([`codec`]), range-proof verification over alloy-trie
 //! ([`proof`], [`mpt`]), the server over a state snapshot with the ADR-007 Q15 bounds
 //! ([`server`]), and the client state-sync driver with healing, resumable progress and the
 //! pre-pivot completeness check ([`client`]), xpre/1 preimages ([`preimage`]), and xpre/2 witness hashes ([`witness`]). Specification: `spec/snap/`.

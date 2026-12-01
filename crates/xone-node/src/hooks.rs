@@ -1,4 +1,4 @@
-//! In-process live chain-event hooks for indexers (#187). Import never waits on a hook
+//! In-process live chain-event hooks for indexers. Import never waits on a hook
 //! and a hook error never changes the chain.
 
 use alloy_primitives::{Bytes, B256};

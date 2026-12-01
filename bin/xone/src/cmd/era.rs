@@ -1,6 +1,6 @@
-//! `xone import-era <dir|url>`, `xone download-era <url> <dir>` (#2302), `xone export-era --from --to <dir>`,
-//! `xone import-erae <dir> [--remote-url]`, `xone download-erae <url> <dir>` (#2382),
-//! `xone export-erae --from --to <dir>` (#2377) and `xone init-state` (#1509):
+//! `xone import-era <dir|url>`, `xone download-era <url> <dir>`, `xone export-era --from --to <dir>`,
+//! `xone import-erae <dir> [--remote-url]`, `xone download-erae <url> <dir>`,
+//! `xone export-erae --from --to <dir>` and `xone init-state`:
 //! era1 and EraE history archives, Ethereum networks only. Import verifies every file and then
 //! sends each block through `Core::import_run`, the follower's validation and durable commit.
 
@@ -34,7 +34,7 @@ fn era_of(name: &str) -> Option<u64> {
 use xone_node::era_source::{checksum_for, listing_files};
 use xone_node::fetch::Kind;
 
-/// GAP-1332: `--download.max-size` of a downloading command, else `kind`'s default maximum.
+/// `--download.max-size` of a downloading command, else `kind`'s default maximum.
 pub(super) fn download_max_size(m: &ArgMatches, kind: Kind) -> Result<u64, String> {
     match m.try_get_one::<String>("download.max-size").ok().flatten() {
         None => Ok(kind.default_max()),
@@ -172,7 +172,7 @@ fn range(v: &str) -> Result<(u64, u64), String> {
     }
 }
 
-/// `xone download-era <url> <dir>` (#2302): the era1 files of a mirror, or the eras of `--epoch`
+/// `xone download-era <url> <dir>`: the era1 files of a mirror, or the eras of `--epoch`
 /// (or holding the blocks of `--block`), into `dir`. Each file is checked against the sha256 of
 /// `--checksums` or of the mirror's `checksums.txt`; a file without one is refused. An interrupted
 /// transfer resumes with HTTP Range on the next run. `--import` then imports them (`import-era`).
@@ -303,7 +303,7 @@ pub fn export_era(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     }
 }
 
-/// `xone download-erae <url> <dir>` (#2382): the EraE files of a mirror, or the eras of `--epoch`
+/// `xone download-erae <url> <dir>`: the EraE files of a mirror, or the eras of `--epoch`
 /// (or holding the blocks of `--block`), into `dir`. Each file is checked against the sha256 of
 /// `--checksums` or of the mirror's `checksums_sha256.txt`; a file without one is refused. An
 /// interrupted transfer resumes with HTTP Range on the next run. `--import` then imports them
@@ -398,7 +398,7 @@ pub fn import_erae(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     }
 }
 
-/// `xone import-era-cl <dir> [--from] [--to]` (#2625).
+/// `xone import-era-cl <dir> [--from] [--to]`.
 pub fn import_era_cl(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     let run = || -> Result<String, String> {
         let s = |k: &str| m.get_one::<String>(k).map(String::as_str);
@@ -454,7 +454,7 @@ pub fn export_erae(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     }
 }
 
-/// `xone init-state <jsonl> --block <rlp> [--receipts <rlp>]` (#1509): the state of one block from
+/// `xone init-state <jsonl> --block <rlp> [--receipts <rlp>]`: the state of one block from
 /// a dump, installed as an anchored datadir (`xone_node::eth_install`).
 pub fn init_state(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     match run_init_state(m, cfg) {

@@ -1,6 +1,6 @@
-# PQ transaction type and exposed-key migration (#1959)
+# PQ transaction type and exposed-key migration
 
-Groundwork only. Nothing in this document is active on XDC, Apothem or Ethereum. The transaction decoder refuses the reserved type byte exactly as it refuses any unassigned type (`crates/xone-executor/tests/tx.rs::the_reserved_pq_type_is_refused_as_unknown`), and every envelope that exists today (types `0x00` to `0x04`) decodes byte for byte as before. Activation is the fork of #1961 ([apothem-activation.md](apothem-activation.md)).
+Groundwork only. Nothing in this document is active on XDC, Apothem or Ethereum. The transaction decoder refuses the reserved type byte exactly as it refuses any unassigned type (`crates/xone-executor/tests/tx.rs::the_reserved_pq_type_is_refused_as_unknown`), and every envelope that exists today (types `0x00` to `0x04`) decodes byte for byte as before. Activation is the fork of the PQ fork activation plan ([apothem-activation.md](apothem-activation.md)).
 
 This follows the direction in [proposals/accounts-wallets.md](proposals/accounts-wallets.md): a key registry with per-account modes `classical → hybrid → pq-only`, one way only, and AND (never OR) in `hybrid`.
 
@@ -43,7 +43,7 @@ A `classical` account that does nothing keeps working as today. Forcing a move i
 
 ## 4. Size and gas arithmetic
 
-Arithmetic, not a measurement. It is pinned by `crates/xone-primitives/src/pq_tx.rs` tests (`auth_bytes_and_gas_per_scheme`), with sizes from FIPS 204 and FIPS 205 Table 2. "Auth bytes" replace today's `y r s` (about 67 B). The gas is an upper bound at 16 gas per byte (EIP-2028, all bytes non-zero). The verification gas is separate: it needs the CPU numbers of the cost lab (#1962, [lab-results-2026-11-11.md](lab-results-2026-11-11.md)) and is not chosen here.
+Arithmetic, not a measurement. It is pinned by `crates/xone-primitives/src/pq_tx.rs` tests (`auth_bytes_and_gas_per_scheme`), with sizes from FIPS 204 and FIPS 205 Table 2. "Auth bytes" replace today's `y r s` (about 67 B). The gas is an upper bound at 16 gas per byte (EIP-2028, all bytes non-zero). The verification gas is separate: it needs the CPU numbers of the cost lab ([lab-results-2026-11-11.md](lab-results-2026-11-11.md)) and is not chosen here.
 
 | Scheme | Auth bytes, registered key | Auth bytes, first use (`mode 0`) | Byte gas, registered | Byte gas, first use |
 | --- | ---: | ---: | ---: | ---: |
@@ -59,7 +59,7 @@ Today a type 2 transfer is 21,000 gas and about 110 B. A hybrid ML-DSA-65 transf
 
 **Precompiles.**
 - `0x01` (`ecrecover`) and in-contract `ecrecover` stay as they are, for history and for `classical` accounts.
-- The fork adds one verifier precompile, `PQ_VERIFY(pq_alg, public_key_or_address, digest, context, signature) → bool`. Its address and gas are set by #1961 from the cost lab. It is not present before the fork.
+- The fork adds one verifier precompile, `PQ_VERIFY(pq_alg, public_key_or_address, digest, context, signature) → bool`. Its address and gas are set by the PQ fork activation plan from the cost lab. It is not present before the fork.
 - A contract that authorises by `ecrecover` alone keeps a classical path for a `hybrid` account. Wallets and dapps must check the registry mode (a view on the registry) and require `PQ_VERIFY` for registered accounts. The activation release notes name this.
 
 **EIP-7702.** After an account is `hybrid` or `pq-only`, an EIP-7702 authorization tuple signed only with secp256k1 for that account is **invalid**. Otherwise a classical signature could delegate the account's code and bypass the PQ rule. A PQ authorization form (the same tuple with a hybrid `auth`) is part of the fork, and until then registered accounts cannot be delegated.
@@ -74,7 +74,7 @@ Today a type 2 transfer is 21,000 gas and about 110 B. A hybrid ML-DSA-65 transf
 - The precompile `0x01` (`ecrecover`), byte for byte.
 - The pool, which refuses type `0x50` as an unknown type.
 
-## 7. Left for the activation fork (#1961)
+## 7. Left for the activation fork
 
 - The final type byte and the registry location: a system contract or an account field.
 - The verification gas per scheme, from the cost lab on the assigned hardware, and the `PQ_VERIFY` address.

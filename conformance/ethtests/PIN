@@ -1,4 +1,4 @@
-# ethereum/tests and its LegacyTests submodule (#2668), the hand-written blockchain tests that
+# ethereum/tests and its LegacyTests submodule, the hand-written blockchain tests that
 # predate EEST. fetch.sh downloads the GitHub tarball of each commit (no submodule clone, not
 # vendored) and checks its sha256 before it extracts anything.
 tests_commit: c67e485ff8b5be9abc8ad15345ec21aa22e290d9

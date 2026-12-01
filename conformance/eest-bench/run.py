@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the EEST benchmark fixtures with `xone evm blocktest --state.eth` (#2670).
+"""Run the EEST benchmark fixtures with `xone evm blocktest --state.eth`.
 
 Usage: run.py <xone> [--dir D] [--jobs N] [--out results.json] [--update]
               [--compare old.json] [--slowdown PCT]

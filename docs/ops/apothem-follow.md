@@ -43,7 +43,7 @@ below it; an unwind deletes the rows above its target.
 
 ### Proof on net2040 (second instance, from genesis)
 
-Build `xOne/v0.1.0-af707ce7-dirty-12112026` (this branch), beside the live node, which was not touched:
+Build `xOne/v0.1.0` (built 12 Nov 2026, dirty tree) (this branch), beside the live node, which was not touched:
 
 ```
 $DATA/xone-net2040/mdbx2-xone --network net2040 --datadir $DATA/xone-net2040/mdbx-data2 \
@@ -143,14 +143,14 @@ xone --network apothem --datadir $DATA/xone-apothem/data --port 30307 \
      --ethstats "$XONE_ETHSTATS"
 ```
 
-The build measured here (v0.1.0) has no built-in boot list. Main has one since #619 (`crates/xone-node/src/services/net.rs:442-453`, `crate::bootnodes::defaults`: used when no `--bootnodes` is given, discovery is on and `--maxpeers` is above 0). Started without `--bootnodes` it had no peer after 3 minutes (its
+The build measured here (v0.1.0) has no built-in boot list. Main has one since the built-in network bootnodes issue (`crates/xone-node/src/services/net.rs:442-453`, `crate::bootnodes::defaults`: used when no `--bootnodes` is given, discovery is on and `--maxpeers` is above 0). Started without `--bootnodes` it had no peer after 3 minutes (its
 discv4 loop seeds its table only from `--bootnodes`, `services/net.rs::discovery`). With the 28 bootnodes of geth-XDC (`params/bootnodes.go`
 `XDCApothemBootnodes` at 6fc8e8c2) the first peer connected within seconds and 8 were connected after
 80 minutes.
 
 ### Run
 
-First start from an empty datadir at 01:11:47 UTC on 2026-11-12, build `xOne/v0.1.0-af707ce7-dirty-12112026`.
+First start from an empty datadir at 01:11:47 UTC on 2026-11-12, build `xOne/v0.1.0` (built 12 Nov 2026, dirty tree).
 Block 1,064,000 at 02:34:31 UTC: 214 blocks per second on average over the first million V1 blocks
 (sign transactions in the EVM, the V1 checkpoint rewards and the checkpoint lists), on the shared host
 with the net2040 trial node and the workspace tests beside it. Resident memory 1.1 to 1.2 GB (RssAnon
@@ -207,13 +207,13 @@ Import rate after the restart (`sample.log`, head and peers each minute): 1,066,
   been reached by the replay harness's pivot windows (RUNS.md), not yet by this follower.
 * The stop does not wait for a checkpoint being written: a SIGTERM during the state checkpoint of a
   thousandth block ends with exit 3 and the restart opens at that checkpoint (nothing is lost; 20 s).
-* The v0.1.0 follower has no built-in Apothem boot list; it takes `--bootnodes`. Main embeds one (#619, `services/net.rs:442-453`).
+* The v0.1.0 follower has no built-in Apothem boot list; it takes `--bootnodes`. Main embeds one (`services/net.rs:442-453`).
 * The state (flat tables and trie) is still in memory, as before: it grows with the state, not the
   chain (Apothem's state at 83.6 million blocks is 325,043 accounts and 8.6 million slots, RUNS.md).
 * Minimal mode keeps its pruned blocks' `TxLookup` rows; a lookup of such a transaction finds no body
   and answers null.
 
-## No peers: `xone p2p check` (#660)
+## No peers: `xone p2p check`
 
 When the node stays at 0 peers, probe the seeds it uses instead of reading discovery logs:
 

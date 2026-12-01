@@ -1,4 +1,4 @@
-"""Leader vectors (XB-11): 50 consecutive V2 blocks around an epoch switch, with the masternode list of each epoch
+"""Leader vectors: 50 consecutive V2 blocks around an epoch switch, with the masternode list of each epoch
 (XDPoS_getMasternodesByNumber) and the round (header extraData) and author (coinbase) of every block.
 
   python3 -I leader.py apothem ../leader-apothem.json

@@ -1,5 +1,5 @@
 //! `web3_*`. `web3_clientVersion` is the build's one stamp. `web3_sha3` returns the
-//! Keccak-256 digest of one hexadecimal byte string (#1214).
+//! Keccak-256 digest of one hexadecimal byte string.
 
 use crate::{
     json,

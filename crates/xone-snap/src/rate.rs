@@ -6,7 +6,7 @@
 use std::{collections::HashMap, hash::Hash, time::Duration};
 
 /// Smallest and largest response a request asks for (geth `minRequestSize`; the largest is what
-/// geth's server answers, `softResponseLimit`, GAP-1222).
+/// geth's server answers, `softResponseLimit`).
 pub const MIN_REQUEST: u64 = 64 * 1024;
 pub const MAX_REQUEST: u64 = 2 * 1024 * 1024;
 /// A request is sized to be answered in about this long (geth `targetRTT`).

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! The producer signs every sign block imported since the last head it saw, not only the tip (issue #132; xOneTS
+//! The producer signs every sign block imported since the last head it saw, not only the tip (xOneTS
 //! `packages/node/test/gate-d.test.ts` test 15, defect 15 of the TS Gate D rehearsal).
 
 mod common;

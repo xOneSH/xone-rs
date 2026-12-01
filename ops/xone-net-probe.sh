@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-net-probe.sh (#646): is this host's network good enough for a long first sync?
+# xone-net-probe.sh: is this host's network good enough for a long first sync?
 #
 #   ops/xone-net-probe.sh [--network apothem] [--url URL] [--bytes 50] [--time 20]
 #

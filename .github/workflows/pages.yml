@@ -1,4 +1,4 @@
-# #2696: build the operator book (docs/operator) and publish it to the gh-pages branch, which
+# build the operator book (docs/operator) and publish it to the gh-pages branch, which
 # GitHub Pages serves at https://xdcindia.github.io/xOneRS/ once Pages is set to deploy from that
 # branch (repository settings, owner only). mdbook is a pinned release checked by sha256; only
 # GITHUB_TOKEN is used.

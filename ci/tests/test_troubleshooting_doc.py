@@ -1,4 +1,4 @@
-"""#682: every row of the troubleshooting guide names a detection command and a recovery, the
+"""Every row of the troubleshooting guide names a detection command and a recovery, the
 tools it names exist, and it never advises turning validation off."""
 import re
 import unittest

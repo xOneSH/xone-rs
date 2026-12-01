@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Run a read-only JSON-RPC worker in a separate process against the node's authenticated pinned state service (#540). Killing this process does not stop the node. Remote access requires --rpc.state-token (or <datadir>/rpc-state.token). Stale view IDs after a reorg are refused.
+Run a read-only JSON-RPC worker in a separate process against the node's authenticated pinned state service. Killing this process does not stop the node. Remote access requires --rpc.state-token (or <datadir>/rpc-state.token). Stale view IDs after a reorg are refused.
 
 Usage: xone rpcdaemon [OPTIONS] --rpc.state-url <addr-or-path>
 

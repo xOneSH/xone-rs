@@ -1,4 +1,4 @@
-//! `eth_getProof` answers as witness material (#2613 `--state proofs`).
+//! `eth_getProof` answers as witness material (`--state proofs`).
 //!
 //! `xone verify stateless --state proofs` builds the witness of a block from the proofs of the
 //! accounts and slots it accesses, for endpoints that serve no `debug_executionWitness` (geth-XDC).

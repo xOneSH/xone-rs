@@ -1,4 +1,4 @@
-# Republish v0.1.x as musl static binaries (#894)
+# Republish v0.1.x as musl static binaries
 
 The release gate in `ci/release.sh` requires a static musl tarball, SBOM, SHA256SUMS and a signature for every published tag. The v0.1.0 GitHub release assets do not meet that gate.
 

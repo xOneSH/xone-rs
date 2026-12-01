@@ -33,7 +33,7 @@ pub fn run<S: Store, E: BlockExecutor, H: HeaderCheck>(
             (from, hs)
         };
         let bodies = src.bodies(&hs, lim.body_bytes)?;
-        // #1611: a source may return a prefix, never more. A longer answer would store bodies with no
+        // a source may return a prefix, never more. A longer answer would store bodies with no
         // staged header and move the Bodies checkpoint past Headers.
         if bodies.len() > hs.len() {
             return Err(SyncError::TooManyBodies {

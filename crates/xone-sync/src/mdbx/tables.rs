@@ -1,9 +1,9 @@
 //! The one list of the MDBX tables of `chain.mdbx` with the type of each key and value and the
-//! codec that writes them (issue #590, addendum A6). The table names are `xone_db::mdbx::T`; this
+//! codec that writes them (addendum A6). The table names are `xone_db::mdbx::T`; this
 //! file says what is in a row. A table that is added to `T` and not listed here, or listed twice,
 //! fails `the_list_has_every_table_once_and_matches_the_database`.
 //!
-//! Pinned byte vectors of every public stored codec live in `codec.rs` (`stored_encodings_match_the_pinned_vectors`, #590).
+//! Pinned byte vectors of every public stored codec live in `codec.rs` (`stored_encodings_match_the_pinned_vectors`).
 //! A change of encoding fails that test.
 
 use xone_db::mdbx::T;
@@ -27,7 +27,7 @@ const fn row(t: T, key: &'static str, value: &'static str, codec: &'static str) 
 }
 
 /// Every table, in the order of [`T::ALL`].
-pub const TABLES: [Table; 35] = [
+pub const TABLES: [Table; 36] = [
     row(
         T::Meta,
         "ascii name",
@@ -200,7 +200,7 @@ pub const TABLES: [Table; 35] = [
     row(
         T::SelectiveReceipts,
         "block u64 BE || index u32 BE",
-        "receipt MarshalBinary",
+        "0xff || block hash(32) || tx hash(32) || log offset u64 BE || receipt MarshalBinary; or a bare receipt (old format)",
         "raw",
     ),
     row(
@@ -232,6 +232,12 @@ pub const TABLES: [Table; 35] = [
         "block u64 BE || block hash",
         "WIT1 || the JSON of debug_executionWitness for that block (state, codes, keys, headers, and xdpos on XDC chains)",
         "xone_rpc::exec_witness::to_json / from_json",
+    ),
+    row(
+        T::Rewards,
+        "paying block u64 BE",
+        "block hash B256 || reward record JSON",
+        "xone-node services::core (reward row)",
     ),
 ];
 

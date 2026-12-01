@@ -1,10 +1,10 @@
 #!/bin/bash
-# Fetch the pinned execution-spec fixtures (#10). Does not mark a gate green.
+# Fetch the pinned execution-spec fixtures. Does not mark a gate green.
 # Usage: conformance/eest/fetch.sh [dest-dir]
 # Downloads fixtures.tar.gz next to this script, verifies the PIN sha256, and
 # extracts fixtures/state_tests into dest-dir (default: conformance/eest/fixtures).
 # Set FETCH_BLOCKCHAIN=1 to also extract fixtures/blockchain_tests (~6.4 GB).
-# Set FETCH_BLOCKCHAIN_FORKS="for_paris for_cancun" to extract only those directories (#1497).
+# Set FETCH_BLOCKCHAIN_FORKS="for_paris for_cancun" to extract only those directories.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEST="${1:-$ROOT/fixtures}"
@@ -49,11 +49,11 @@ echo "sha256 ok: $GOT"
 
 mkdir -p "$DEST"
 # The archive members are fixtures/state_tests/... and fixtures/blockchain_tests/...
-# Engine fixtures stay unextracted (#214 / blobs / size).
+# Engine fixtures stay unextracted (Engine API runs in Hive / blobs / size).
 echo "extracting fixtures/state_tests into $ROOT (visible as $DEST/state_tests when DEST is $ROOT/fixtures)"
 tar xzf "$ARCHIVE" -C "$ROOT" fixtures/state_tests
 echo "done: $DEST/state_tests"
-# #2632: the transaction fixtures are small (about 200 files); `xone evm t9n` runs them
+# the transaction fixtures are small (about 200 files); `xone evm t9n` runs them
 tar xzf "$ARCHIVE" -C "$ROOT" fixtures/transaction_tests
 echo "done: $DEST/transaction_tests"
 if [[ "${FETCH_BLOCKCHAIN:-}" == "1" ]]; then

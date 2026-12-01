@@ -100,13 +100,13 @@ const APOTHEM_CHAIN_ID: u64 = 51;
 const APOTHEM_DENYLIST_BLOCK: u64 = 23_779_191;
 /// geth-XDC `BlackListHFNumber` on mainnet, the base of every chain ID not named here.
 const MAINNET_DENYLIST_BLOCK: u64 = 38_383_838;
-/// The devnet and puppeth chain IDs whose `BlackListHFNumber` is 0 (#1737).
+/// The devnet and puppeth chain IDs whose `BlackListHFNumber` is 0.
 const DEVNET_CHAIN_IDS: [u64; 5] = [551, 5050, 5151, 5551, 99_999];
 
 impl ChainSpec {
     /// The first block that applies the denylist: the genesis `denylistBlock` row when it is set
     /// (rule A7), else [`default_denylist_block`]. `None` when the row holds geth's far-future
-    /// placeholder. An Ethereum-rules chain has no default (#1618): the XDC address list applies
+    /// placeholder. An Ethereum-rules chain has no default: the XDC address list applies
     /// there only when its genesis schedules it.
     pub fn denylist_block(&self) -> Option<u64> {
         match self.denylist {
@@ -132,7 +132,7 @@ impl ChainSpec {
 mod tests {
     use super::*;
 
-    /// #1618: no default denylist under Ethereum rules, for any chain id; XDC networks unchanged.
+    /// no default denylist under Ethereum rules, for any chain id; XDC networks unchanged.
     #[test]
     fn ethereum_rules_have_no_default_denylist() {
         for id in [1u64, 5151, 51, 50] {

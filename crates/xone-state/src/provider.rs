@@ -54,7 +54,7 @@ pub enum CommitError {
 /// Reads of one state. There is no mutating method: this is the only thing the executor's
 /// prewarm and parallel readers receive.
 pub trait StateRead {
-    /// This view as a `Sync` reader, when it is one: parallel workers then read it directly (#2358).
+    /// This view as a `Sync` reader, when it is one: parallel workers then read it directly.
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         None
     }
@@ -67,20 +67,20 @@ pub trait StateRead {
         Err(Missing::NoRoot)
     }
 
-    /// #1463: like [`Self::root_with`], but a view with side overlays composes them with `diff`
+    /// like [`Self::root_with`], but a view with side overlays composes them with `diff`
     /// and asks the trie of the canonical block below them. Only [`SideRoots`] calls it, and only
     /// the Engine API path (Ethereum rules) wraps a state in it.
     fn root_with_side(&self, diff: &StateDiff) -> Result<B256, Missing> {
         self.root_with(diff)
     }
 
-    /// A bounded root worker on this view's immutable parent rows (#845).
+    /// A bounded root worker on this view's immutable parent rows.
     /// Default is none: only the head view of a provider has a persisted trie.
     fn root_task(&self) -> Option<crate::RootTask> {
         None
     }
 
-    /// #1511: warm the parent rows of `keys` (an account, and a slot of it when `Some`) before
+    /// warm the parent rows of `keys` (an account, and a slot of it when `Some`) before
     /// execution reads them. Never changes a read result; the default does nothing.
     fn warm(&self, _keys: &[(Address, Option<B256>)]) {}
 }
@@ -88,7 +88,7 @@ pub trait StateRead {
 /// The head's incremental trie, and the diffs whose root was asked for but that are not committed,
 /// oldest first: the trie already holds them, with what each overwrote, so the commit of the same
 /// diff costs nothing. Two are held while a block's root is asked over its parent's diff before that
-/// parent is committed (#2051).
+/// parent is committed.
 struct Head {
     trie: StateTrie,
     pending: Vec<(StateDiff, B256, Undo, KeyHashes)>,
@@ -133,7 +133,7 @@ impl Head {
         self.apply_keys(diff, keys.clone())
     }
 
-    /// #2051: the root after `parent` then `diff` on top of the head, `parent` being the diff of a block
+    /// the root after `parent` then `diff` on top of the head, `parent` being the diff of a block
     /// not committed yet. Each is applied on its own, in the order commits apply them, and `parent`
     /// stays held for its own commit.
     fn root_over(&mut self, parent: &StateDiff, diff: &StateDiff) -> B256 {
@@ -189,13 +189,13 @@ impl<F> StateProvider<F> {
         self.head_trie().root_with(diff)
     }
 
-    /// The key hashes from a state-root that already applied `diff` on the head trie (refs #2401).
+    /// The key hashes from a state-root that already applied `diff` on the head trie.
     pub fn pending_key_hashes(&self, diff: &StateDiff) -> Option<KeyHashes> {
         self.head_trie().pending_keys(diff)
     }
 
     /// State root after `diff` on top of canonical block `number`, which may be below the head
-    /// but must be in the retained window (#1280). Later changesets are applied to the head trie
+    /// but must be in the retained window. Later changesets are applied to the head trie
     /// in reverse and undone afterwards, so the committed head is unchanged.
     fn root_with_at(&self, number: u64, diff: &StateDiff) -> Result<B256, Missing> {
         let head_n = self.head().0;
@@ -324,7 +324,7 @@ impl<F: FlatWrite> StateProvider<F> {
         (root, h.trie.collect())
     }
 
-    /// #2852: the storage roots in the head trie's leaves of the accounts whose slots `keys.diff`
+    /// the storage roots in the head trie's leaves of the accounts whose slots `keys.diff`
     /// changes. The diff carries the root the executor read, the one before the block.
     pub fn storage_roots(&mut self, keys: &KeyHashes) -> BTreeMap<B256, B256> {
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -579,7 +579,7 @@ impl<F: FlatRead> StateRead for StateView<'_, F> {
         if !self.overlays.is_empty() {
             return Err(Missing::NoRoot);
         }
-        // #1280: a retained canonical parent (the highest-QC block while the head has no QC)
+        // a retained canonical parent (the highest-QC block while the head has no QC)
         // must still be able to compute a state root, so a leader can build a sibling.
         self.provider.root_with_at(self.number, diff)
     }
@@ -588,7 +588,7 @@ impl<F: FlatRead> StateRead for StateView<'_, F> {
         if self.overlays.is_empty() {
             return self.root_with(diff);
         }
-        // #2051: a block over the head's child that is not committed yet: the parent's diff stays in the trie
+        // a block over the head's child that is not committed yet: the parent's diff stays in the trie
         if let [parent] = self.overlays.as_slice() {
             if self.number == self.provider.head().0 {
                 return Ok(self.provider.head_trie().root_over(parent, diff));
@@ -666,7 +666,7 @@ impl<F: FlatRead> StateView<'_, F> {
 }
 
 /// A [`StateRead`] that applies one or more uncommitted diffs on top of a published base,
-/// newest last in `diffs`. Used to execute block N+1 while N commits (#247).
+/// newest last in `diffs`. Used to execute block N+1 while N commits.
 pub struct OverlayRead<B> {
     pub base: B,
     pub diffs: Vec<crate::StateDiff>,
@@ -769,7 +769,7 @@ impl StateRead for Box<dyn StateRead + Send> {
     }
 }
 
-/// #1463: a state whose [`StateRead::root_with`] also roots a view with side overlays (a payload
+/// a state whose [`StateRead::root_with`] also roots a view with side overlays (a payload
 /// whose parent is a side block that was executed). Reads are unchanged. Used only for Engine API
 /// payloads under Ethereum rules; XDC import never wraps a state in it.
 pub struct SideRoots<'a>(pub &'a dyn StateRead);

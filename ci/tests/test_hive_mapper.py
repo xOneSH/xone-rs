@@ -1,4 +1,4 @@
-"""The Hive genesis mapper leaves short alloc storage keys and values to the loader (#1974)."""
+"""The Hive genesis mapper leaves short alloc storage keys and values to the loader."""
 import json
 from pathlib import Path
 import subprocess

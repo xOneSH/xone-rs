@@ -1,4 +1,4 @@
-# OSS-Fuzz project file for google/oss-fuzz projects/xoners (GAP-1261, #2970).
+# OSS-Fuzz project file for google/oss-fuzz projects/xoners.
 # primary_contact and auto_ccs are set when the project is submitted (security contact in SECURITY.md).
 homepage: "https://github.com/xOneSH/xone-rs"
 language: rust

@@ -1,4 +1,4 @@
-"""Compare two RPC endpoints on one pinned request set (issue #2968).
+"""Compare two RPC endpoints on one pinned request set.
 
 Run as: python3 -I bench/rpc/compare.py URL_A URL_B REQUESTS.jsonl --rate R[,R2,...] [--duration S]
         [--baseline PREVIOUS.json] [--threshold 0.20] [--slo-ms 1000] [--out FILE.json] [--md FILE.md]

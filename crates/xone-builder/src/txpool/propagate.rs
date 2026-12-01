@@ -157,7 +157,7 @@ fn choose_peers(
     scored.into_iter().take(n).map(|(_, id)| id).collect()
 }
 
-/// How many peers get a transaction whole (#2651, `--txpool.gossip.mode`); the rest get its hash.
+/// How many peers get a transaction whole (`--txpool.gossip.mode`); the rest get its hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Fanout {
     /// `ceil(sqrt(n))`, as geth.
@@ -174,7 +174,7 @@ fn blob_carrying(t: &PoolTx) -> bool {
 }
 
 /// geth `BroadcastTransactions`: a large transaction or a blob transaction (EIP-4844 / EIP-8141,
-/// its sidecar is not in `size`) is only announced, never pushed whole (#1500).
+/// its sidecar is not in `size`) is only announced, never pushed whole.
 fn pushable(t: &PoolTx) -> bool {
     t.size <= MAX_TX_BROADCAST_SIZE && !blob_carrying(t)
 }

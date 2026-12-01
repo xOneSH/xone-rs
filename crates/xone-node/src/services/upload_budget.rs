@@ -1,4 +1,4 @@
-//! #2308 `--p2p.maxupload <GiB/day>`: a daily budget for bulk serving, as Bitcoin Core
+//! `--p2p.maxupload <GiB/day>`: a daily budget for bulk serving, as Bitcoin Core
 //! `-maxuploadtarget`. Block bodies, receipts and snap answers count against it. When it is spent,
 //! those requests get the protocol's empty answer (the peer asks another peer) until the 24 h
 //! window rolls over. Headers, new blocks, votes, timeouts and transactions are never limited.

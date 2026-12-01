@@ -6,7 +6,7 @@
 //! * [`snapshot`]: the signer snapshot and its `apply` across blocks;
 //! * [`turn`]: in-turn rule, difficulty and the creator checks of `verifySeal`;
 //! * [`checkpoint`]: the masternode list of a checkpoint header;
-//! * [`penalty`]: the V1 penalty list (comeback and sticky parts are XB-10);
+//! * [`penalty`]: the V1 penalty list (comeback and sticky parts are separate);
 //! * [`double_validation`]: M1 creator and M2 validator;
 //! * [`switch`]: the hand-off to V2.
 
@@ -33,7 +33,7 @@ pub fn checkpoint_number(number: u64, epoch: u64) -> Result<u64, HeaderError> {
 
 /// geth `verifyCascadingFields`, `consensus/XDPoS/xdpos.go:981`: a block needs at least `period`
 /// seconds after its parent. `period` is the genesis `XDPoS.period`; no constant stands in for
-/// it (xOneGo #682).
+/// it.
 pub fn check_timestamp(parent_time: u64, time: u64, period: u64) -> Result<(), HeaderError> {
     if parent_time.wrapping_add(period) > time {
         return Err(HeaderError::InvalidTimestamp {

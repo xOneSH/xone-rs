@@ -1,4 +1,4 @@
-//! #2303 `--rpc.historical <url>`: a read below the node's history or state floor is forwarded to
+//! `--rpc.historical <url>`: a read below the node's history or state floor is forwarded to
 //! an archive endpoint, as Nitro `--execution.rpc.classic-redirect` and op-geth
 //! `--rollup.historicalrpc`. Only the reads in [`FORWARDABLE`] go, and only when the local answer
 //! is the typed missing-history refusal ([`is_below_floor`]). A write, an admin call or any other

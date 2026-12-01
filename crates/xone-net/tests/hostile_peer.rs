@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! A scripted hostile peer against a real `xone --dev` node on loopback (XOR-AUD-07, #2120).
+//! A scripted hostile peer against a real `xone --dev` node on loopback.
 //!
 //! Needs a built node, named at compile time: `XONE_BIN=/path/to/xone cargo test -p xone-net --test hostile_peer -- --nocapture`.
 //! Without `XONE_BIN` every test returns at once. Each case prints how the node reacted; the test fails

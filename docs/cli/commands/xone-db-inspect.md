@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Dump rows of one chain.mdbx table as hex key/value lines (#176). Read-only; works while the node runs.
+Dump rows of one chain.mdbx table as hex key/value lines. Read-only; works while the node runs.
 
 Usage: xone db inspect [OPTIONS] --table <name>
 

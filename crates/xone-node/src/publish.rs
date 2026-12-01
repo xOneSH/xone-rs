@@ -1,5 +1,5 @@
 //! `xone snapshot publish`: stream an authenticated XSNAP to object storage, then write
-//! catalog and publish-last metadata (#712). The archive is hashed as it is uploaded;
+//! catalog and publish-last metadata. The archive is hashed as it is uploaded;
 //! metadata is written only after a GET of the object matches that digest and length.
 //! Importers must still use the immutable archive URL and an independently supplied pin,
 //! never the latest pointer alone.
@@ -181,7 +181,7 @@ pub fn cancel_flag() -> std::sync::Arc<AtomicBool> {
     f
 }
 
-/// `localhost` or a loopback IP address. GAP-1320: a name that only starts with `127.` (such as
+/// `localhost` or a loopback IP address. A name that only starts with `127.` (such as
 /// `127.example.com`) is a remote host and does not get plaintext HTTP.
 fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -394,7 +394,7 @@ fn verify_remote(
     verify_body(&mut *s, key, length, digest, cancel)
 }
 
-/// GAP-1315: hashes the GET reply as it arrives. An archive is larger than any reply body this
+/// hashes the GET reply as it arrives. An archive is larger than any reply body this
 /// client keeps in memory, so the verify of a real snapshot never reads it whole.
 fn verify_body(
     s: &mut dyn Read,
@@ -1168,7 +1168,7 @@ mod tests {
         up.finish()
     }
 
-    /// GAP-1320: only loopback addresses and `localhost` count as loopback.
+    /// only loopback addresses and `localhost` count as loopback.
     #[test]
     fn audit_gap1320_a_127_prefixed_name_is_not_loopback() {
         for h in ["localhost", "127.0.0.1", "127.8.9.10", "::1", "[::1]"] {
@@ -1197,7 +1197,7 @@ mod tests {
         assert!(d.contains("<redacted>"));
     }
 
-    /// GAP-1315: the verify GET hashes a reply larger than the 64 MiB body cap without keeping it,
+    /// the verify GET hashes a reply larger than the 64 MiB body cap without keeping it,
     /// and still refuses a reply whose bytes differ.
     #[test]
     fn audit_gap1315_verify_streams_an_archive_past_the_body_cap() {

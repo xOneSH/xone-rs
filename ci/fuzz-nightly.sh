@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly-style fuzz run (#2082): build every cargo-fuzz target in fuzz/ and run each for a fixed
+# Nightly-style fuzz run: build every cargo-fuzz target in fuzz/ and run each for a fixed
 # time. Fails on the first crash and leaves the input in fuzz/artifacts/<target>/.
 #
 #   ci/fuzz-nightly.sh [seconds-per-target] [target ...]

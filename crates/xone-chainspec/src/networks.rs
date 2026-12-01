@@ -295,9 +295,9 @@ fn spec_of(raw: RawNetwork) -> Result<ChainSpec, Error> {
 
 /// Gap G2: geth `SetNetworkConstants` (`consensus/XDPoS/network_constants.go`) values that the
 /// generated fork table does not carry (`IsTIPIncreaseMasternodes` is unset there). Applied by
-/// chain id, as geth does. Issue #997: without this, mainnet rejects checkpoint 5,001,300.
+/// chain id, as geth does. Without this, mainnet rejects checkpoint 5,001,300.
 ///
-/// #1573, #1574: an XDPoS chain id that is not built in gets geth-XDC's custom-chain backfill
+/// an XDPoS chain id that is not built in gets geth-XDC's custom-chain backfill
 /// (`core/genesis.go` `hydrateLegacyCompatibleCustomChainConfig`, source `params.LocalnetChainConfig`):
 /// a missing `tipIncreaseMasternodesBlock` is 0 and a missing `maxMasternodesV2` is 108. xOneGo's
 /// `DefaultPrivateConfig` has the same cap (`MaxMasternodes: 108`). Before, the cap stayed 0, so the body
@@ -395,7 +395,7 @@ const EXP_TIMEOUT_KEYS: &[&str] = &["base", "maxExponent"];
 
 /// Official XDC-Subnet V2Config JSON (puppeth / params.V2Config) lists only the timeout,
 /// period and certificate fields. Fill the mainnet-only fields so `RawV2Config` can load
-/// the file without changing those values on a non-subnet genesis (#2376).
+/// the file without changing those values on a non-subnet genesis.
 fn fill_official_subnet_v2_defaults(v2: &mut serde_json::Map<String, Value>) {
     let Some(all) = v2.get_mut("allConfigs").and_then(Value::as_object_mut) else {
         return;
@@ -417,7 +417,7 @@ fn fill_official_subnet_v2_defaults(v2: &mut serde_json::Map<String, Value>) {
 
 const TRC21_ISSUER_KEY: &str = "trc21IssuerSMC";
 
-/// #1576: rename the keys of a genesis `config` (fork rows, `chainId`, the Ethereum markers and every
+/// rename the keys of a genesis `config` (fork rows, `chainId`, the Ethereum markers and every
 /// level of `XDPoS`) that differ from geth's names only in case, as Go's decoder matches them.
 fn fold_config_keys(cfg: &mut serde_json::Map<String, Value>) -> Result<(), Error> {
     use crate::genesis::fold_keys;
@@ -465,7 +465,7 @@ fn fold_config_keys(cfg: &mut serde_json::Map<String, Value>) -> Result<(), Erro
     Ok(())
 }
 
-/// #1575: the `config` key that names the rule set of a custom genesis explicitly, `"xdc"` or
+/// the `config` key that names the rule set of a custom genesis explicitly, `"xdc"` or
 /// `"ethereum"`. When it is absent the shape of the file decides, as before (see [`ethereum_marker`]).
 pub const RULES_KEY: &str = "xoneRules";
 
@@ -488,7 +488,7 @@ fn rules_of(
     }
 }
 
-/// Why a custom genesis runs under Ethereum rules (#1350, #1463), or `None` for XDC rules: a short
+/// Why a custom genesis runs under Ethereum rules, or `None` for XDC rules: a short
 /// `extraData` (not XDPoS vanity + seal) or one Ethereum marker key in `config`.
 fn ethereum_marker(extra_len: usize, config: &serde_json::Map<String, Value>) -> Option<String> {
     if extra_len < 32 + 65 {
@@ -511,7 +511,7 @@ fn ethereum_marker(extra_len: usize, config: &serde_json::Map<String, Value>) ->
 }
 
 impl ChainSpec {
-    /// #1575: why [`Self::from_genesis_json`] gives `json` Ethereum rules although it has an `XDPoS`
+    /// why [`Self::from_genesis_json`] gives `json` Ethereum rules although it has an `XDPoS`
     /// section, so the node can say so at start. `None` for XDC rules, a file without `XDPoS`, or a
     /// file that does not parse.
     pub fn xdpos_genesis_ethereum_reason(json: &str) -> Option<String> {
@@ -535,7 +535,7 @@ impl ChainSpec {
     /// The result is the same value the built-in loader gives for the same data.
     pub fn from_genesis_json(json: &str) -> Result<Self, Error> {
         let mut file: Value = serde_json::from_str(json)?;
-        // geth matches keys without regard to case (#1576)
+        // geth matches keys without regard to case
         if let Some(top) = file.as_object_mut() {
             crate::genesis::fold_keys(top, crate::genesis::GENESIS_KEYS)?;
             if let Some(cfg) = top.get_mut("config").and_then(Value::as_object_mut) {
@@ -548,11 +548,11 @@ impl ChainSpec {
             .and_then(Value::as_object)
             .ok_or(Error::MissingConfig("config"))?;
         let genesis = Genesis::from_json(json)?;
-        // A short extraData is a public Ethereum genesis (Hive), not XDPoS vanity+seal (#1350).
+        // A short extraData is a public Ethereum genesis (Hive), not XDPoS vanity+seal.
         // Engine API tests also use Clique-length extraData (32+20+65) with
-        // mergeNetsplitBlock / TTD / timestamp forks (refs #1463). Official XDC
+        // mergeNetsplitBlock / TTD / timestamp forks. Official XDC
         // genesis files do not set those keys, so XDC rules stay unchanged.
-        // #1575: an explicit `xoneRules` key decides; without it the shape decides as below.
+        // an explicit `xoneRules` key decides; without it the shape decides as below.
         let ethereum = rules_of(genesis.extra_data.len(), config)?.is_some();
         // A private Ethereum genesis (local post-Merge devnet, some Hive fixtures)
         // has TTD / time-fork keys and no XDPoS table. Load it the same way as
@@ -563,7 +563,7 @@ impl ChainSpec {
         }
         // Public Ethereum *Block keys (daoFork, arrowGlacier, ...) are ForkID-only;
         // they are not XDPoS table rows. Skip them so Hive testers that declare
-        // them still load (#1363). Only an Ethereum genesis may skip them; on an
+        // them still load. Only an Ethereum genesis may skip them; on an
         // XDC genesis they stay typed errors.
         let modelled: std::collections::HashSet<&str> = ChainSpec::FORK_KEYS
             .iter()
@@ -610,7 +610,7 @@ impl ChainSpec {
             if blocks.get(key).is_none_or(Value::is_null) {
                 // Official puppeth subnet genesis only lists the early EVM ladder
                 // (Homestead..Byzantium). Missing XDC TIP and later EVM rows stay
-                // never-active, as geth does with a nil pointer (#2376).
+                // never-active, as geth does with a nil pointer.
                 let network_name = config
                     .get("XDPoS")
                     .and_then(Value::as_object)
@@ -663,7 +663,7 @@ impl ChainSpec {
             .ok_or(Error::MissingConfig("XDPoS"))?;
         let x = xdpos.as_object_mut().ok_or(Error::MissingConfig("XDPoS"))?;
         // Official XDC-Subnet (`puppeth` default name `xdc-subnet`): a non-empty
-        // `networkName` selects the subnet header layout and epoch rule (#2376).
+        // `networkName` selects the subnet header layout and epoch rule.
         let network_name = x
             .get("networkName")
             .and_then(Value::as_str)
@@ -759,7 +759,7 @@ impl ChainSpec {
         spec.xdpos.subnet = subnet;
         spec.xdpos.network_name = network_name;
         // the reward code refuses a zero foundation wallet at the second reward checkpoint (block
-        // 1800 at epoch 900): refuse it at load, where it costs nothing (#1579). An Ethereum
+        // 1800 at epoch 900): refuse it at load, where it costs nothing. An Ethereum
         // genesis pays no XDPoS reward.
         if !ethereum {
             spec.xdpos.validate()?;
@@ -774,7 +774,7 @@ impl ChainSpec {
         if ethereum {
             spec.ethereum_rules = true;
             // geth activates EIP-1559 at London; xOneRS's eip1559Block is an XDC
-            // row that Hive genesis files omit (refs #1463).
+            // row that Hive genesis files omit.
             if spec.eip1559 == ForkBlock::Never {
                 spec.eip1559 = spec.london;
             }

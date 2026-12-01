@@ -1,4 +1,4 @@
-# Move an Ethereum node from geth or reth to xone (#2698)
+# Move an Ethereum node from geth or reth to xone
 
 For Ethereum mainnet, Sepolia and Hoodi (`--chain`). For XDC chains see
 [migrate-from-geth-xdc](migrate-from-geth-xdc.md). Start commands, the Lighthouse pairing and the
@@ -20,7 +20,7 @@ The rest of this page is the side-by-side path.
 Keep the old EL and CL as they are. Give xone its own datadir, its own ports and its own JWT secret:
 
 ```sh
-openssl rand -hex 32 > /data/xone-jwt.hex
+openssl rand -hex 32 | tr -d '\n' > /data/xone-jwt.hex && chmod 600 /data/xone-jwt.hex
 xone --chain mainnet --datadir /data/xone-mainnet \
   --port 30304 \
   --http --http.addr 127.0.0.1 --http.port 18545 --http.api eth,net,web3 \

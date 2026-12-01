@@ -319,7 +319,7 @@ impl MemStore {
         })
     }
 
-    /// Fault injection on a running store: the record of a block is lost (#1564 test).
+    /// Fault injection on a running store: the record of a block is lost (adopt test).
     pub fn damage_record(&mut self, hash: B256) {
         self.d.damage_record(hash);
     }

@@ -1,4 +1,4 @@
-//! Authenticated pinned-state protocol for a separate read-only RPC worker (#540).
+//! Authenticated pinned-state protocol for a separate read-only RPC worker.
 //!
 //! The node remains the only chain writer (ADR-005). A worker process holds
 //! only pinned view IDs. After a reorg the generation advances and every
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 #[allow(
     clippy::disallowed_types,
-    reason = "the process-wide view table that import publication bumps on a reorg; an injected handle replaces it with the other process statics (#596)"
+    reason = "the process-wide view table that import publication bumps on a reorg; an injected handle replaces it with the other process statics"
 )]
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -229,7 +229,7 @@ impl LookupError {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "the process-wide view table that import publication bumps on a reorg; an injected handle replaces it with the other process statics (#596)"
+    reason = "the process-wide view table that import publication bumps on a reorg; an injected handle replaces it with the other process statics"
 )]
 static INSTALLED: OnceLock<std::sync::Arc<ViewTable>> = OnceLock::new();
 
@@ -250,7 +250,7 @@ pub fn installed() -> Option<std::sync::Arc<ViewTable>> {
 }
 
 /// Write one framed JSON message.
-/// GAP-1321: the warning for a state-service TCP address (`host:port`) that is not loopback. The
+/// the warning for a state-service TCP address (`host:port`) that is not loopback. The
 /// protocol has no encryption, so the token of the `hello` and every reply cross the network in
 /// clear. `None` for a loopback address or `localhost`.
 pub fn plaintext_warning(side: &str, addr: &str) -> Option<String> {
@@ -346,7 +346,7 @@ pub fn balance_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// SEC-1304: a frame above the cap is refused before its buffer is allocated.
+    /// a frame above the cap is refused before its buffer is allocated.
     #[test]
     fn audit_sec1304_a_frame_above_the_cap_is_refused() {
         let big = u32::try_from(MAX_HELLO + 1)
@@ -363,7 +363,7 @@ mod tests {
         ));
     }
 
-    /// GAP-1321: plain TCP off loopback is warned about; loopback is not.
+    /// plain TCP off loopback is warned about; loopback is not.
     #[test]
     fn audit_gap1321_plain_tcp_off_loopback_is_warned() {
         for a in ["127.0.0.1:8546", "[::1]:8546", "localhost:8546"] {

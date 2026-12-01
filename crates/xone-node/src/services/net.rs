@@ -39,7 +39,7 @@ use crate::{
     lifecycle::{Service, ServiceError},
 };
 
-/// The enrtree URLs to resolve (#1505). An explicit `--discovery.dns` list wins; `none` turns
+/// The enrtree URLs to resolve. An explicit `--discovery.dns` list wins; `none` turns
 /// DNS discovery off. With no list, discovery on and peers allowed, an Ethereum network uses
 /// the geth default ethdisco tree; the XDC networks and custom chains have none.
 fn dns_urls(p2p: &crate::config::P2p, network_id: u64, genesis: B256) -> Vec<String> {
@@ -67,7 +67,7 @@ fn discv5_on(p2p: &crate::config::P2p, network_id: u64, genesis: B256) -> bool {
 }
 
 /// A `--bootnodes` entry: an `enode://` URL, or an `enr:` record that seeds discv5 and is
-/// dialled at its TCP address (#2975). A record without a TCP address only seeds discv5.
+/// dialled at its TCP address. A record without a TCP address only seeds discv5.
 fn parse_boot(b: &str) -> Result<(Option<Enode>, Option<discv5::Enr>), String> {
     if !b.starts_with("enr:") {
         return Ok((
@@ -149,7 +149,7 @@ fn unix_now() -> u64 {
 /// Records a completed outbound handshake in the peer table.
 fn remember(pf: &SharedPeerFile, peers: &Peers, id: PeerId, addr: SocketAddr) {
     if let Some(pf) = pf {
-        // the handshake is done: the Hello says whether the peer serves snap (GAP-1216)
+        // the handshake is done: the Hello says whether the peer serves snap
         let snap = peers
             .snapshot()
             .iter()
@@ -175,8 +175,8 @@ fn save(pf: &SharedPeerFile) {
     }
 }
 
-/// The node's p2p identity: `<datadir>/nodekey` (hex), created on first start with mode 0600
-/// (#1592). Only a missing file makes a new key: any other read error, or a key that does not
+/// The node's p2p identity: `<datadir>/nodekey` (hex), created on first start with mode 0600.
+/// Only a missing file makes a new key: any other read error, or a key that does not
 /// parse, is an error and leaves the file as it is.
 pub fn load_or_create_key(datadir: &Path) -> Result<SecretKey, String> {
     let path = datadir.join("nodekey");
@@ -231,7 +231,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// `--nat` (issue #167): how the advertised address is chosen.
+/// `--nat`: how the advertised address is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nat {
     /// `none`: the listen address (loopback when unspecified), never changed.
@@ -247,7 +247,7 @@ pub enum Nat {
     Pmp { gateway: Option<IpAddr> },
 }
 
-/// The NAT mode a start uses. GAP-1319: `--p2p.onlynet proxy` without `--nat` maps no router port
+/// The NAT mode a start uses. `--p2p.onlynet proxy` without `--nat` maps no router port
 /// and asks no gateway for the public address (Bitcoin Core turns UPnP and NAT-PMP off with a
 /// proxy); an explicit `--nat` is kept.
 pub fn nat_for(p2p: &crate::config::P2p) -> Result<Nat, String> {
@@ -284,7 +284,7 @@ pub fn parse_nat(v: Option<&str>) -> Result<Nat, String> {
     }
 }
 
-/// Configuration kept on the handle so `admin_startNetwork` can rebuild listeners (#1188).
+/// Configuration kept on the handle so `admin_startNetwork` can rebuild listeners.
 #[derive(Clone)]
 struct NetBind {
     key: SecretKey,
@@ -299,7 +299,7 @@ struct NetBind {
     discovery_dns: Vec<String>,
     standard_ping: bool,
     discv5: bool,
-    /// `--discovery.v4`; false sends and answers no discv4 packet (#2975).
+    /// `--discovery.v4`; false sends and answers no discv4 packet.
     discv4: bool,
     v5_boots: Vec<discv5::Enr>,
 }
@@ -309,10 +309,10 @@ struct NetBind {
 pub struct NetHandle {
     pub peers: Peers,
     pub id: PeerId,
-    /// The advertised enode URL; `--nat any` updates its IP from the discovery pongs (issue #167).
+    /// The advertised enode URL; `--nat any` updates its IP from the discovery pongs.
     pub enode: Arc<std::sync::RwLock<String>>,
     /// Our signed discv4 ENR in text form (`enr:…`), refreshed each discovery tick; empty while
-    /// discovery is off (`admin_nodeInfo.enr`, #2635).
+    /// discovery is off (`admin_nodeInfo.enr`).
     pub enr: Arc<std::sync::RwLock<String>>,
     pub listen: String,
     pub name: String,
@@ -322,26 +322,26 @@ pub struct NetHandle {
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// The persistent peer table (`peerfile.rs`); None with `--peers.nopersist`.
     peer_file: SharedPeerFile,
-    /// One redial job per peer identity (#296): the endpoint it dials and its task.
+    /// One redial job per peer identity: the endpoint it dials and its task.
     dials: Arc<Mutex<Dials>>,
-    /// False with `--maxpeers 0` (#451): no listener, no discovery and no dials, at start or
+    /// False with `--maxpeers 0`: no listener, no discovery and no dials, at start or
     /// through `admin_addPeer`.
     networking: bool,
-    /// Bound TCP port after `start`, 0 when networking is off or not yet listening (#1177).
+    /// Bound TCP port after `start`, 0 when networking is off or not yet listening.
     pub listener_port: std::sync::Arc<AtomicU16>,
-    /// Bound UDP discovery port after `start`, 0 when discovery is off (#1177).
+    /// Bound UDP discovery port after `start`, 0 when discovery is off.
     pub discovery_port: std::sync::Arc<AtomicU16>,
-    /// The discv4 table buckets as of the last discovery tick (`debug_discoveryV4Table`, #2235).
+    /// The discv4 table buckets as of the last discovery tick (`debug_discoveryV4Table`).
     pub disc_table: DiscTable,
-    /// Shared with discv4 so `perm_*` and SIGHUP apply without a restart (#199).
+    /// Shared with discv4 so `perm_*` and SIGHUP apply without a restart.
     disc_allow: Arc<RwLock<Option<HashSet<PeerId>>>>,
     /// File-backed allowlist; `None` when `--permissions.nodes` was not set.
     allow: Option<Arc<AllowCtl>>,
-    /// Listener, discovery and dial configuration for a runtime start (#1188).
+    /// Listener, discovery and dial configuration for a runtime start.
     bind: Arc<NetBind>,
     /// `admin_stopNetwork` has paused peer networking; the process and RPC stay up.
     paused: Arc<AtomicBool>,
-    /// A snap sync is waiting for its first snap/1 peer (GAP-1216): discovery dials more nodes per tick
+    /// A snap sync is waiting for its first snap/1 peer: discovery dials more nodes per tick
     /// and frees the slots of outbound peers that only offer eth.
     pub want_snap: Arc<AtomicBool>,
 }
@@ -353,12 +353,12 @@ const NETWORKING_PAUSED: &str = "networking is paused";
 
 /// At most this many peers are redialled; `admin_addPeer` beyond it is refused.
 const MAX_DIALS: usize = 1024;
-/// `--discovery.dns` endpoints dialled once per pass (every 600 s), and at once (#1593). They are
+/// `--discovery.dns` endpoints dialled once per pass (every 600 s), and at once. They are
 /// not redial jobs: a large tree cannot fill [`MAX_DIALS`] or keep dialling nodes that are gone.
 const DNS_DIALS_PER_PASS: usize = 64;
 const DNS_DIAL_CONCURRENCY: usize = 16;
 
-/// The endpoints one DNS pass dials (#1593): not connected, at most `free` (the open peer slots)
+/// The endpoints one DNS pass dials: not connected, at most `free` (the open peer slots)
 /// and [`DNS_DIALS_PER_PASS`], from an offset that moves each pass so a large tree is covered
 /// over several passes.
 fn dns_pick(eps: &[Enode], connected: &[PeerId], free: usize, pass: usize) -> Vec<Enode> {
@@ -395,7 +395,7 @@ const DIAL_HUNT: Duration = Duration::from_secs(1);
 /// Sleeps `d`; while a snap sync waits for a snap/1 peer the sleep ends after [`DIAL_HUNT`] at most:
 /// a boot node that serves snap and answered `TooManyPeers` (its inbound slots are full of peers that
 /// dial it all the time) is asked again as soon as a slot may be free, not after minutes of backoff
-/// (GAP-1216: the boot node connected 3 minutes late).
+/// (the boot node connected 3 minutes late).
 async fn backoff_sleep(d: Duration, hunting: &AtomicBool) {
     let mut left = d;
     let mut slept = Duration::ZERO;
@@ -499,7 +499,7 @@ impl NetHandle {
         self.paused.store(false, Ordering::SeqCst);
         self.peers.set_closed(false);
         if let Err(e) = self.launch() {
-            // undo the half start (listener, accept loop, dials) so a retry starts again (#1639)
+            // undo the half start (listener, accept loop, dials) so a retry starts again
             let _ = self.stop_network();
             return Err(e);
         }
@@ -572,7 +572,7 @@ impl NetHandle {
         Ok(())
     }
 
-    /// One `--discovery.dns` pass (#1593): dial each endpoint [`dns_pick`] chooses once, at most
+    /// One `--discovery.dns` pass: dial each endpoint [`dns_pick`] chooses once, at most
     /// [`DNS_DIAL_CONCURRENCY`] at a time; a success is remembered in the peer file. No redial job
     /// is created.
     async fn dns_dial_pass(&self, eps: Vec<Enode>, pass: usize) {
@@ -633,8 +633,8 @@ impl NetHandle {
         let start = self.bind.advertised.clone();
         let tcp = self.bind.listen.port();
         let udp = self.bind.udp.map(|a| a.port()).unwrap_or(tcp);
-        // Probe, then probe again at half of each granted lease so the mappings do not lapse
-        // (#1586). A failed renewal is logged and retried each minute; a node that never got a
+        // Probe, then probe again at half of each granted lease so the mappings do not lapse.
+        // A failed renewal is logged and retried each minute; a node that never got a
         // mapping probes once. The task ends with stop_network and the node.
         self.spawn(async move {
             let mut mapped = false;
@@ -817,7 +817,7 @@ impl NetHandle {
                         let u = url.clone();
                         let seq = last[i];
                         let p = h.peers.clone();
-                        // a record whose `eth` fork id EIP-2124 refuses is not dialed (#1505)
+                        // a record whose `eth` fork id EIP-2124 refuses is not dialed
                         let got = tokio::task::spawn_blocking(move || {
                             xone_net::enrtree::resolve_url_with(&u, seq, |e| p.enr_eth_ok(e))
                         })
@@ -897,7 +897,7 @@ impl NetHandle {
 }
 
 impl NetHandle {
-    /// `admin_banPeer` (#867): `who` is an enode URL or a 128-hex node id. Its redial loop ends,
+    /// `admin_banPeer`: `who` is an enode URL or a 128-hex node id. Its redial loop ends,
     /// its session closes, and it is refused in and out until unbanned. Static and trusted marks
     /// stay (they apply again after an unban).
     pub fn ban(&self, who: &str) -> Result<bool, String> {
@@ -906,7 +906,7 @@ impl NetHandle {
         self.peers.ban(id)
     }
 
-    /// `admin_unbanPeer` (#867): true when `who` was banned.
+    /// `admin_unbanPeer`: true when `who` was banned.
     pub fn unban(&self, who: &str) -> Result<bool, String> {
         Ok(self.peers.unban(&node_id(who)?))
     }
@@ -920,7 +920,7 @@ impl NetHandle {
             .collect()
     }
 
-    /// `perm_getNodesAllowlist` (#199).
+    /// `perm_getNodesAllowlist`.
     pub fn nodes_allowlist(&self) -> Result<Vec<String>, String> {
         self.allow.as_ref().map(|a| a.urls()).ok_or_else(|| {
             "node permissioning is not enabled; start with --permissions.nodes".into()
@@ -968,7 +968,7 @@ fn node_id(who: &str) -> Result<PeerId, String> {
 }
 
 #[cfg(test)]
-/// Reads the node allowlist (issue #199). The file must exist; every static and trusted node
+/// Reads the node allowlist. The file must exist; every static and trusted node
 /// (`targets` marked true) must be listed.
 fn allowlist(file: &Path, targets: &[(Enode, bool)]) -> Result<Vec<PeerId>, String> {
     load_allowlist(file, targets).map(|(_, ids)| ids)
@@ -1003,7 +1003,7 @@ fn load_allowlist(
     Ok((urls, ids))
 }
 
-/// Runtime node allowlist (#199): the file is the source of truth, rewritten atomically on
+/// Runtime node allowlist: the file is the source of truth, rewritten atomically on
 /// `perm_*` and reloaded on SIGHUP.
 pub struct AllowCtl {
     path: PathBuf,
@@ -1141,8 +1141,8 @@ impl NetService {
             boots.extend(enode);
             user_v5.extend(enr);
         }
-        // #619: no explicit list, discovery on and peers allowed: seed from the built-in list
-        // of the XDC network, seed.xdc.dev first (#2961; empty for any other chain).
+        // no explicit list, discovery on and peers allowed: seed from the built-in list
+        // of the XDC network, seed.xdc.dev first (empty for any other chain).
         if boots.is_empty()
             && user_v5.is_empty()
             && !cfg.p2p.discovery_off()
@@ -1189,7 +1189,7 @@ impl NetService {
             && targets
                 .iter()
                 .all(|(e, _)| e.host.parse::<IpAddr>().is_ok_and(|a| a.is_loopback()));
-        // `--nat`: refused before anything opens when the value is not a documented one (#167)
+        // `--nat`: refused before anything opens when the value is not a documented one
         let nat = nat_for(&cfg.p2p)?;
         let id = xone_net::rlpx::peer_id(&key);
         let (listen, udp, enode) =
@@ -1257,7 +1257,7 @@ impl NetService {
         self.h.clone()
     }
 
-    /// #2869: stops the listener, discovery and dials but keeps the sessions and their runtime, for
+    /// stops the listener, discovery and dials but keeps the sessions and their runtime, for
     /// a new net service over the same [`Peers`]. `None` when the service had already stopped.
     pub fn release(&mut self) -> Option<Runtime> {
         self.h.abort_dials();
@@ -1276,14 +1276,14 @@ impl NetService {
 }
 
 /// geth `p2p/server.go` `inboundThrottleTime`: a public address may start one inbound handshake
-/// in this window (#450).
+/// in this window.
 const INBOUND_THROTTLE: Duration = Duration::from_secs(30);
 /// Source addresses remembered for the throttle; beyond it the oldest entry is forgotten.
 const INBOUND_HISTORY_MAX: usize = 4096;
 
 /// The address as the throttle keys it: an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4
 /// address, so one host cannot double its share by switching socket families. An IPv6 address is
-/// masked to its /64 (one end-site subnet, #1585), so a host cannot get a fresh key per connection
+/// masked to its /64 (one end-site subnet), so a host cannot get a fresh key per connection
 /// by taking a new address from its own prefix.
 fn source_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
@@ -1350,7 +1350,7 @@ async fn accept_loop(l: TcpListener, peers: Peers) {
             sleep(Duration::from_millis(100)).await;
             continue;
         };
-        // #450: a public address that just tried is closed before any handshake work
+        // a public address that just tried is closed before any handshake work
         if !throttle.admit(from.ip(), std::time::Instant::now()) {
             drop(tcp);
             continue;
@@ -1364,7 +1364,7 @@ async fn accept_loop(l: TcpListener, peers: Peers) {
 }
 
 /// Nodes dialled per tick while a snap sync waits for its first snap/1 peer (16 otherwise): few
-/// nodes of the network serve snap, so the sample must be wide (GAP-1216).
+/// nodes of the network serve snap, so the sample must be wide.
 const SNAP_HUNT_DIALS: usize = 64;
 /// Slots of outbound eth-only peers freed per tick when the table is nearly full during that wait.
 const SNAP_HUNT_FREE: usize = 8;
@@ -1375,7 +1375,7 @@ const REDIAL_COOLDOWN_MS: u64 = 30_000;
 /// so live cooldowns stay far below this; the bound only matters under table churn.
 const DIAL_HISTORY_MAX: usize = 4096;
 
-/// When each discovered identity was last dialled, bounded in size (#447). Expired entries are
+/// When each discovered identity was last dialled, bounded in size. Expired entries are
 /// released when room is needed; an identity still in its cooldown is never forgotten to make
 /// room for another, the new identity waits instead.
 #[derive(Debug, Default)]
@@ -1414,8 +1414,8 @@ impl DialHistory {
 }
 
 /// The advertised enode URL shared with the NAT probe, the enode it starts from, and whether
-/// `--nat any` lets discovery rewrite its IP from pongs (#167). Discovery copies the current URL
-/// into the discv4 ENR each tick (#1623).
+/// `--nat any` lets discovery rewrite its IP from pongs. Discovery copies the current URL
+/// into the discv4 ENR each tick.
 struct Advertise {
     enode: Arc<std::sync::RwLock<String>>,
     enr: Arc<std::sync::RwLock<String>>,
@@ -1426,12 +1426,12 @@ struct Advertise {
 /// What `--discovery.v5` needs to put a signed local ENR on the shared UDP socket.
 struct Discv5Bind {
     boots: Vec<discv5::Enr>,
-    /// false: discv5 only; discv4 packets are neither sent nor answered (#2975).
+    /// false: discv5 only; discv4 packets are neither sent nor answered.
     discv4: bool,
     key: SecretKey,
     advertised: Enode,
     tcp: u16,
-    /// `--netrestrict` (GAP-1318): nodes outside it are kept out of the discv5 table.
+    /// `--netrestrict`: nodes outside it are kept out of the discv5 table.
     restrict: Option<xone_net::netrestrict::NetRestrict>,
 }
 
@@ -1503,7 +1503,9 @@ async fn discovery(
     }
     let mut tick = interval(Duration::from_secs(5));
     let mut tried = DialHistory::default();
-    // discv5 lookup answers come back here and feed the dialer (#1505)
+    let dm = peers.disc_meter();
+    d = d.with_meter(dm.clone());
+    // discv5 lookup answers come back here and feed the dialer
     let (lk_tx, mut lk_rx) = tokio::sync::mpsc::channel::<Vec<discv5::Enr>>(8);
     let mut v5_eth = None;
     let mut buf = vec![0u8; 2048];
@@ -1521,6 +1523,13 @@ async fn discovery(
                     None => std::future::pending().await,
                 }
             } => {
+                use xone_net::disc_meter::{IN, OUT};
+                match &ev {
+                    Some(Event::TalkRequest(_)) => dm.v5(IN, 2),
+                    Some(Event::SessionEstablished(..)) => dm.v5(IN, 3),
+                    Some(Event::NodeInserted { .. }) => dm.v5(IN, 4),
+                    _ => {}
+                }
                 match ev {
                     Some(Event::UnrecognizedFrame(frame)) if v4 => {
                         let _ = d.handle(now(), frame.src_address, &frame.packet, &mut sock_t);
@@ -1528,7 +1537,7 @@ async fn discovery(
                     Some(Event::TalkRequest(_req)) => {
                         // empty TALKRESP is sent on drop
                     }
-                    // GAP-1318: a node outside --netrestrict leaves the table (it is then neither
+                    // a node outside --netrestrict leaves the table (it is then neither
                     // pinged nor named in a NODES answer); the dialer refuses it as before
                     Some(Event::NodeInserted { node_id, .. }) => {
                         if let Some(svc) = discv5_svc.as_ref() {
@@ -1553,6 +1562,7 @@ async fn discovery(
                         // (5 minutes). Hive FindnodeResults waits 60s for a revalidation
                         // PING, so ping immediately once the session exists.
                         if let Some(svc) = discv5_svc.as_ref() {
+                            dm.v5(OUT, 1);
                             let fut = svc.send_ping(enr);
                             tokio::spawn(async move {
                                 let _ = fut.await;
@@ -1588,8 +1598,8 @@ async fn discovery(
                 d.expire(t);
                 *table_out.lock().unwrap_or_else(PoisonError::into_inner) = d.table().buckets();
                 // Ethereum rules: both ENRs carry our current fork id under `eth`; discv5 also
-                // looks up a random target and dials what it finds (#1505)
-                // GAP-1329: an ENR update of a table node sends no event, so the table is
+                // looks up a random target and dials what it finds
+                // an ENR update of a table node sends no event, so the table is
                 // checked against --netrestrict on every tick
                 if let (Some(r), Some(svc)) = (v5_restrict.as_ref(), discv5_svc.as_ref()) {
                     for id in v5_outside(r, &svc.table_entries_enr()) {
@@ -1605,6 +1615,7 @@ async fn discovery(
                     if peers.peer_ids().len() < max {
                         let mut id = [0u8; 32];
                         if getrandom::fill(&mut id).is_ok() {
+                            dm.v5(xone_net::disc_meter::OUT, 0);
                             let fut = svc.find_node(enr::NodeId::new(&id));
                             let tx = lk_tx.clone();
                             tokio::spawn(async move {
@@ -1629,7 +1640,7 @@ async fn discovery(
                         }
                     }
                 }
-                // the ENR carries the advertised address, whoever set it (NAT probe, pongs) (#1623)
+                // the ENR carries the advertised address, whoever set it (NAT probe, pongs)
                 let cur = advertise.enode.read().unwrap_or_else(PoisonError::into_inner).clone();
                 if let Ok(e) = cur.parse::<Enode>() {
                     if let Ok(ip) = e.host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -1690,7 +1701,7 @@ async fn discovery(
     }
 }
 
-/// GAP-1329: the table nodes whose ENR is not inside `--netrestrict`.
+/// the table nodes whose ENR is not inside `--netrestrict`.
 fn v5_outside(r: &xone_net::netrestrict::NetRestrict, enrs: &[discv5::Enr]) -> Vec<enr::NodeId> {
     enrs.iter()
         .filter(|e| !v5_enr_allowed(Some(r), e))
@@ -1698,7 +1709,7 @@ fn v5_outside(r: &xone_net::netrestrict::NetRestrict, enrs: &[discv5::Enr]) -> V
         .collect()
 }
 
-/// GAP-1318: whether every address of `enr` is inside `--netrestrict`; with a restriction, an
+/// whether every address of `enr` is inside `--netrestrict`; with a restriction, an
 /// ENR without an address is refused.
 fn v5_enr_allowed(r: Option<&xone_net::netrestrict::NetRestrict>, enr: &discv5::Enr) -> bool {
     let Some(r) = r else { return true };
@@ -1712,7 +1723,7 @@ fn v5_enr_allowed(r: Option<&xone_net::netrestrict::NetRestrict>, enr: &discv5::
 }
 
 /// Where to dial a node discv5 found: its node id and TCP address, unless `accept` refuses the
-/// fork id of its ENR `eth` entry (`None` when it has none) or it has no usable address (#1505).
+/// fork id of its ENR `eth` entry (`None` when it has none) or it has no usable address.
 fn v5_dial_target(
     enr: &discv5::Enr,
     accept: impl Fn(Option<xone_net::eth::StatusForkId>) -> bool,
@@ -1801,7 +1812,7 @@ impl Service for NetService {
             return Err(err("net service restarted".into()));
         };
         if !self.h.networking {
-            // `--maxpeers 0` (#451): a node that admits no peer opens no port and dials nobody;
+            // `--maxpeers 0`: a node that admits no peer opens no port and dials nobody;
             // local RPC and offline work run as usual
             tracing::info!(target: "net", "networking disabled (--maxpeers 0): no listener, discovery or dials");
             return Ok(());
@@ -1865,7 +1876,7 @@ mod throttle_tests {
         assert_eq!(source_key(mapped), v4);
         assert!(t.admit(mapped, now));
         assert!(!t.admit(v4, now));
-        // a public IPv6 address is keyed by its /64 (#1585)
+        // a public IPv6 address is keyed by its /64
         let v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
         assert!(t.admit(v6, now) && !t.admit(v6, now));
         let same64: IpAddr = "2001:4860:4860:0:dead:beef:1:2".parse().unwrap();
@@ -1890,7 +1901,7 @@ mod throttle_tests {
 
     #[test]
     fn throttle_history_is_bounded() {
-        // one address per /64: the throttle keys IPv6 on its /64 (#1585)
+        // one address per /64: the throttle keys IPv6 on its /64
         let mut t = InboundThrottle::default();
         let now = std::time::Instant::now();
         for i in 0..(INBOUND_HISTORY_MAX as u32 + 100) {
@@ -1914,7 +1925,7 @@ mod throttle_tests {
 mod dial_tests {
     use super::*;
 
-    /// GAP-1216: a snap sync that waits for a snap peer ends a long redial sleep after a second; any other sleep lasts as long as it was asked to.
+    /// a snap sync that waits for a snap peer ends a long redial sleep after a second; any other sleep lasts as long as it was asked to.
     #[test]
     fn a_redial_sleep_is_cut_short_only_while_a_snap_sync_waits() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1977,7 +1988,7 @@ mod dial_tests {
 
 #[cfg(test)]
 mod tests {
-    /// #1505: a node found by a discv5 lookup is dialed at its ENR address with its node id; one whose
+    /// a node found by a discv5 lookup is dialed at its ENR address with its node id; one whose
     /// `eth` fork id the filter refuses is not; a record without `eth` follows the filter's answer
     /// for `None`.
     #[test]
@@ -2019,7 +2030,7 @@ mod tests {
     use super::*;
     use crate::config::P2p;
 
-    /// #2975: an `enr:` boot record seeds discv5 and is dialled at its TCP address; an enode URL
+    /// an `enr:` boot record seeds discv5 and is dialled at its TCP address; an enode URL
     /// is unchanged; a bad record is refused at start.
     #[test]
     fn enr_bootnodes_seed_discv5_and_dial_tcp() {
@@ -2056,7 +2067,7 @@ mod tests {
         assert!(parse_boot("enr:-not-a-record").is_err());
     }
 
-    /// #2975: discv5 starts by itself with `--discovery.v4=false` or an `enr:` boot record.
+    /// discv5 starts by itself with `--discovery.v4=false` or an `enr:` boot record.
     #[test]
     fn discv5_starts_for_v4_off_or_enr_boots() {
         let g = B256::ZERO;
@@ -2142,7 +2153,7 @@ mod tests {
         assert!(discv5_on(&P2p { discv5: true, ..on }, 50, xg));
     }
 
-    /// GAP-1319: a proxy-only node probes no NAT unless `--nat` asks for it.
+    /// a proxy-only node probes no NAT unless `--nat` asks for it.
     #[test]
     fn audit_gap1319_proxy_only_nodes_probe_no_nat() {
         let proxy = |nat: Option<&str>| P2p {
@@ -2155,7 +2166,7 @@ mod tests {
         assert_eq!(nat_for(&p2p(None, None, None)), Ok(Nat::Auto));
     }
 
-    /// GAP-1318: discv5 keeps only ENRs whose addresses are all inside --netrestrict.
+    /// discv5 keeps only ENRs whose addresses are all inside --netrestrict.
     #[test]
     fn audit_gap1318_discv5_enrs_outside_netrestrict_are_refused() {
         let key = CombinedKey::secp256k1_from_bytes(&mut [7u8; 32]).unwrap();
@@ -2175,7 +2186,7 @@ mod tests {
         let mixed = enr(Some([10, 1, 2, 3]), Some("2001:db8::1".parse().unwrap()));
         let bare = enr(None, None);
         assert!(v5_enr_allowed(Some(&r), &inside));
-        // GAP-1329: the tick sweep names exactly the entries outside the networks
+        // the tick sweep names exactly the entries outside the networks
         let gone = v5_outside(
             &r,
             &[inside.clone(), outside.clone(), mixed.clone(), bare.clone()],
@@ -2497,7 +2508,7 @@ mod peer_file_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// #1639: a failed discovery bind in start_network leaves nothing half started.
+    /// a failed discovery bind in start_network leaves nothing half started.
     #[test]
     fn a_failed_start_network_rolls_back_and_a_retry_starts() {
         let root = std::env::temp_dir().join(format!("xone-netretry-{}", std::process::id()));
@@ -2718,7 +2729,7 @@ mod nat_tests {
 mod partial_start_tests {
     use super::*;
 
-    /// #446: a UDP bind failure after the TCP listener is up fails the start, and the stop that
+    /// a UDP bind failure after the TCP listener is up fails the start, and the stop that
     /// follows releases the TCP port and every task, so a retry can bind the same endpoints.
     #[test]
     fn a_failed_udp_bind_releases_the_tcp_listener() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wycheproof mldsa_{44,65,87}_verify_test.json -> the TSV the lab test reads (#2979).
+"""Wycheproof mldsa_{44,65,87}_verify_test.json -> the TSV the lab test reads.
 Usage: wycheproof-tsv.py <dir with the three JSON files> [--subset] > out.tsv
 Without --subset every empty-context case is written; run the lab test on it with
 PQ_LAB_WYCHEPROOF_TSV=out.tsv cargo test -p pq-lab mldsa_wycheproof.

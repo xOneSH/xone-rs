@@ -1,6 +1,6 @@
 # XDPoS V2 consensus events (`xdposEvents`)
 
-`eth_subscribe("xdposEvents", {"kinds": [...]})` streams XDPoS V2 consensus events over WebSocket or IPC (#2593), so tools need not poll the `XDPoS_` methods. `kinds` selects any of `qc`, `commit`, `timeout` and `epoch`; leave it out for all four. An unknown kind or an empty list is `-32602`. The events come from each canonical V2 block, so every node serves them, not only masternodes. Code: `crates/xone-rpc/src/subscriptions.rs` (`Hub::publish_xdpos_block`, `Hub::publish_xdpos_commit`).
+`eth_subscribe("xdposEvents", {"kinds": [...]})` streams XDPoS V2 consensus events over WebSocket or IPC, so tools need not poll the `XDPoS_` methods. `kinds` selects any of `qc`, `commit`, `timeout` and `epoch`; leave it out for all four. An unknown kind or an empty list is `-32602`. The events come from each canonical V2 block, so every node serves them, not only masternodes. Code: `crates/xone-rpc/src/subscriptions.rs` (`Hub::publish_xdpos_block`, `Hub::publish_xdpos_commit`).
 
 | `kind` | Fields | When |
 |---|---|---|

@@ -1,4 +1,4 @@
-"""#650: snapshot catalog selection refuses wrong network/format, pins the digest, never falls back."""
+"""Snapshot catalog selection refuses wrong network/format, pins the digest, never falls back."""
 import hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 

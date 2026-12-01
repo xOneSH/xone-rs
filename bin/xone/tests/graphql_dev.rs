@@ -1,4 +1,4 @@
-//! #172: EIP-1767 GraphQL against a local `xone --dev --graphql` node.
+//! EIP-1767 GraphQL against a local `xone --dev --graphql` node.
 
 mod fixture;
 

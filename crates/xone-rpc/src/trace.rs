@@ -25,10 +25,10 @@ pub fn register(r: &mut Registry) {
     r.add("trace_replayBlockTransactions", Cost::C3, replay_block);
     r.add("trace_call", Cost::C3, trace_call);
     r.add("trace_callMany", Cost::C3, trace_call_many);
-    // Nethermind (#2236): the `eth_simulateV1` blocks with OpenEthereum traces in place of `calls`
+    // Nethermind: the `eth_simulateV1` blocks with OpenEthereum traces in place of `calls`
     r.add("trace_simulateV1", Cost::C3, simulate_v1);
     r.add("trace_rawTransaction", Cost::C3, raw_transaction);
-    // Reth (#2236): per-opcode counts and gas; null for an unknown transaction or block
+    // Reth: per-opcode counts and gas; null for an unknown transaction or block
     r.add("trace_transactionOpcodeGas", Cost::C3, |c, p| {
         let h = p.hash(0)?;
         let Some((bh, i)) = c.be.chain.tx_location(h) else {
@@ -102,7 +102,7 @@ fn trace_block(c: &Ctx, p: &Params) -> R {
     Ok(Value::Array(all))
 }
 
-/// Erigon `newRewardTrace`: one `reward` trace per block or uncle beneficiary (#2661).
+/// Erigon `newRewardTrace`: one `reward` trace per block or uncle beneficiary.
 fn reward_traces(spec: &xone_chainspec::ChainSpec, b: &crate::api::BlockView) -> Vec<Value> {
     xone_executor::ethereum_block_rewards(spec, &b.header, &b.uncles)
         .into_iter()
@@ -250,7 +250,7 @@ fn count_of(o: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>
 /// `trace_filter({fromBlock, toBlock, fromAddress, toAddress, mode, after, count})`: the flat traces
 /// of the blocks in the range that match the address sets, skipping `after` and stopping at
 /// `count`. The range is bounded like `eth_getLogs` (`logs_blocks`). With an address set and
-/// `--ots.index.frames` only the blocks the index gives re-execute (#2663); every block is still
+/// `--ots.index.frames` only the blocks the index gives re-execute; every block is still
 /// read for its reward traces, which need only the header. Without the index every block
 /// re-executes.
 fn trace_filter(c: &Ctx, p: &Params) -> R {
@@ -294,7 +294,7 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
     let mut skip = count_of(o, "after")?.unwrap_or(0);
     let mut room = count_of(o, "count")?;
     let mut out = Vec::new();
-    // the reply is bounded while it is built, not after (#1599)
+    // the reply is bounded while it is built, not after
     let mut bytes = 0usize;
     for n in from..=to.min(head) {
         if room == Some(0) {
@@ -349,7 +349,7 @@ const PRESTATE: Tracer = Tracer::Prestate(xone_executor::trace::PrestateConfig {
     include_empty: false,
 });
 
-/// `trace`, `stateDiff` and `vmTrace` from a `traceType` list (#1173).
+/// `trace`, `stateDiff` and `vmTrace` from a `traceType` list.
 fn wanted(p: &Params, i: usize) -> Result<(bool, bool, bool), RpcError> {
     wanted_of(p.opt(i))
 }
@@ -544,7 +544,7 @@ fn replay_block(c: &Ctx, p: &Params) -> R {
     let Some(b) = block_of(c, r)? else {
         return Ok(Value::Null);
     };
-    // One run per trace kind for the whole block (#2660), not one run per transaction.
+    // One run per trace kind for the whole block, not one run per transaction.
     let cancelled = || {
         if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             Err(RpcError::server("request cancelled"))
@@ -635,7 +635,7 @@ fn trace_call(c: &Ctx, p: &Params) -> R {
     )?;
     let (want_trace, want_diff, want_vm) = wanted(p, 1)?;
     let r = p.block_ref_or_latest(2)?;
-    // Optional state and block overrides (#1172), same objects as debug_traceCall / eth_call.
+    // Optional state and block overrides, same objects as debug_traceCall / eth_call.
     req.overrides.accounts =
         crate::overrides::state(p.opt(3), 3, c.be.chain.spec().ethereum_rules)?;
     req.overrides.block = crate::overrides::block(p.opt(4), 4)?;
@@ -687,7 +687,7 @@ fn trace_call(c: &Ctx, p: &Params) -> R {
     Ok(Value::Object(out))
 }
 
-/// `trace_callMany([[call, traceTypes], ...], block)` (OpenEthereum, #1515): the calls run in
+/// `trace_callMany([[call, traceTypes], ...], block)` (OpenEthereum): the calls run in
 /// order on one throw-away state, each on the effects of the ones before it; one
 /// `{output, trace, stateDiff, vmTrace}` per call.
 fn trace_call_many(c: &Ctx, p: &Params) -> R {
@@ -720,7 +720,7 @@ fn trace_call_many(c: &Ctx, p: &Params) -> R {
     sequence_traces(c, r, items, &kinds)
 }
 
-/// `trace_rawTransaction(rawTx, traceTypes)` (OpenEthereum, #1515): a signed transaction traced
+/// `trace_rawTransaction(rawTx, traceTypes)` (OpenEthereum): a signed transaction traced
 /// on the latest state as `trace_call` traces a call, without sending it.
 fn raw_transaction(c: &Ctx, p: &Params) -> R {
     let s = p

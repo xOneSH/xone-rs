@@ -41,7 +41,7 @@ const MIN_DISTANCE: usize = 239;
 /// Pings and findnodes in flight; more are dropped, not queued.
 pub const MAX_PENDING: usize = 256;
 /// Of [`MAX_PENDING`], the pings that answer an inbound Ping from a stranger (bond-back) may hold
-/// at most this many (#1584), so a stream of Pings from new keys cannot take the slots that
+/// at most this many, so a stream of Pings from new keys cannot take the slots that
 /// revalidation and Neighbors need.
 pub const MAX_BOND_BACK: usize = MAX_PENDING / 4;
 /// Bond-back pings in flight to one public subnet ([`subnet`]: /24, /48).
@@ -50,7 +50,7 @@ pub const MAX_BOND_BACK_PER_SUBNET: usize = 8;
 /// no longer authorizes a FindNode reply, and a ping from that node is answered with a new ping.
 pub const BOND_EXPIRATION_MS: u64 = 24 * 60 * 60 * 1000;
 /// Bonds kept outside the table (geth keeps them in its node database): a pong proves an
-/// endpoint even when the subnet limits or a full bucket keep the node out of the table (#2035).
+/// endpoint even when the subnet limits or a full bucket keep the node out of the table.
 pub const MAX_BONDS: usize = 4_096;
 /// A table entry not proven for this long is due for revalidation (one probe per call of
 /// [`Discv4::revalidate`]).
@@ -250,6 +250,18 @@ pub enum Packet {
 }
 
 impl Packet {
+    /// Index in [`crate::disc_meter::V4_TYPES`].
+    fn slot(&self) -> usize {
+        match self {
+            Packet::Ping { .. } => 0,
+            Packet::Pong { .. } => 1,
+            Packet::FindNode { .. } => 2,
+            Packet::Neighbors { .. } => 3,
+            Packet::EnrRequest { .. } => 4,
+            Packet::EnrResponse { .. } => 5,
+        }
+    }
+
     pub fn kind(&self) -> u8 {
         match self {
             Packet::Ping { .. } => PING_XDC,
@@ -421,7 +433,7 @@ fn decode_typed(data: &[u8], xdc_ping: bool) -> Result<(Packet, PeerId, B256), D
 fn expired(expiration: u64, now_ms: u64) -> bool {
     // geth `v4wire.Expired`: `time.Unix(int64(ts), 0).Before(now)`. Hive PastExpiration
     // sets `Expiration: -futureExpiration()`, which wraps the uint64 so the high bit is
-    // set; as i64 that is a time in the past (#1396).
+    // set; as i64 that is a time in the past.
     let expiration = i64::from_le_bytes(expiration.to_le_bytes());
     let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
     expiration < now
@@ -459,7 +471,7 @@ fn encode_local_enr(
     let compressed = pk.serialize();
     let mut content = Vec::new();
     seq.encode(&mut content);
-    // EIP-2124 `eth` entry: `[[hash, next]]`; "eth" sorts before "id" (#1505)
+    // EIP-2124 `eth` entry: `[[hash, next]]`; "eth" sorts before "id"
     if let Some(f) = eth {
         b"eth".as_slice().encode(&mut content);
         content.extend_from_slice(&enr_eth_value(f));
@@ -594,7 +606,7 @@ impl Table {
     }
 
     /// The bucket members, nearest bucket first, as `(node, last pong in Unix ms, revalidation
-    /// pings unanswered since)`; replacements are not listed (geth `DiscoveryV4Table`, #2235).
+    /// pings unanswered since)`; replacements are not listed (geth `DiscoveryV4Table`).
     pub fn buckets(&self) -> Vec<Vec<(Node, u64, u8)>> {
         self.buckets
             .iter()
@@ -739,7 +751,7 @@ impl Table {
         all.into_iter().take(n).map(|(_, e)| e.clone()).collect()
     }
 
-    /// `n` nodes of the whole table in an order fixed by `seed` (issue #477; geth feeds its dial
+    /// `n` nodes of the whole table in an order fixed by `seed` (geth feeds its dial
     /// scheduler random table nodes). The same table and seed give the same nodes; another seed
     /// gives another sample, so every node is eventually offered, not only the nearest to one point.
     pub fn sample(&self, seed: u64, n: usize) -> Vec<Node> {
@@ -818,7 +830,7 @@ fn relay_ok(sender: IpAddr, addr: IpAddr) -> bool {
 
 /// How long a pong's statement of our address counts (geth `p2p/enode` `iptrackWindow`).
 pub const IP_WINDOW_MS: u64 = 5 * 60 * 1_000;
-/// Distinct reporters that must agree before an address is predicted (issue #167).
+/// Distinct reporters that must agree before an address is predicted.
 pub const IP_MIN_STATEMENTS: usize = 3;
 
 /// Our external IP as the pongs of other nodes state it (geth `p2p/netutil/iptrack.go`): the
@@ -876,26 +888,27 @@ pub struct Discv4 {
     finds: HashMap<PeerId, PendingFind>,
     restrict: Option<crate::netrestrict::NetRestrict>,
     ips: IpTracker,
-    /// Node-id allowlist (#199). `None` is off; when `Some`, unlisted ids get no reply and
+    /// Node-id allowlist. `None` is off; when `Some`, unlisted ids get no reply and
     /// are never inserted or pinged.
     allow: Arc<RwLock<Option<HashSet<PeerId>>>>,
     /// When true (default), outgoing pings are type 5 (`UseXDCPing`). When false, they are
-    /// the public discv4 type 1, so Hive testers do not read them as ENRREQUEST (#1362).
+    /// the public discv4 type 1, so Hive testers do not read them as ENRREQUEST.
     xdc_ping: bool,
-    /// Pings not sent because their quota was full (#1584).
+    /// Pings not sent because their quota was full.
     dropped_pings: u64,
-    /// Endpoint and time of each verified pong, table member or not (#2035): without it a node the
+    /// Endpoint and time of each verified pong, table member or not: without it a node the
     /// table refuses is never bonded, so each of its pings is answered with a bond-back ping and two
     /// such nodes ping each other in a loop that burns the CPU in signing and recovery.
     bonds: HashMap<PeerId, (SocketAddr, u64)>,
     /// The address our ENR carries (ip, udp, tcp): the advertised one once
-    /// [`Discv4::set_advertised`] is called, else the bind address (#1623).
+    /// [`Discv4::set_advertised`] is called, else the bind address.
     enr_addr: (IpAddr, u16, u16),
     /// The ENR sequence (EIP-778): starts at the Unix time in milliseconds, so a restart signs a
-    /// higher one, and rises whenever `enr_addr` changes (#1623).
+    /// higher one, and rises whenever `enr_addr` changes.
     enr_seq: u64,
     /// Fork id our ENR carries under `eth` (Ethereum rules only).
     enr_eth: Option<crate::eth::StatusForkId>,
+    meter: Arc<crate::disc_meter::DiscMeter>,
 }
 
 impl Discv4 {
@@ -953,7 +966,14 @@ impl Discv4 {
             enr_addr: (local.ip(), local.port(), tcp_port),
             enr_seq: unix_ms(),
             enr_eth: None,
+            meter: Arc::default(),
         }
+    }
+
+    /// Counts packets and table operations in `m` (shared with the metrics endpoint).
+    pub fn with_meter(mut self, m: Arc<crate::disc_meter::DiscMeter>) -> Self {
+        self.meter = m;
+        self
     }
 
     /// Puts the EIP-2124 fork id in our ENR (`None` removes it); the sequence rises on a change.
@@ -975,7 +995,7 @@ impl Discv4 {
     }
 
     /// The address peers should use for us (the advertised IP and ports, e.g. after a NAT probe):
-    /// the ENR carries it, and its sequence rises when it changes (#1623).
+    /// the ENR carries it, and its sequence rises when it changes.
     pub fn set_advertised(&mut self, ip: IpAddr, udp: u16, tcp: u16) {
         if self.enr_addr != (ip, udp, tcp) {
             self.enr_addr = (ip, udp, tcp);
@@ -999,7 +1019,7 @@ impl Discv4 {
         &self.table
     }
 
-    /// Our external IP as at least [`IP_MIN_STATEMENTS`] bonded nodes see it (issue #167).
+    /// Our external IP as at least [`IP_MIN_STATEMENTS`] bonded nodes see it.
     pub fn external_ip(&mut self, now_ms: u64) -> Option<IpAddr> {
         self.ips.predict(now_ms)
     }
@@ -1108,6 +1128,7 @@ impl Discv4 {
                 bond_back,
             },
         );
+        self.meter.v4(crate::disc_meter::OUT, 0);
         t.send(to, data);
     }
 
@@ -1131,6 +1152,7 @@ impl Discv4 {
                 received: 0,
             },
         );
+        self.meter.v4(crate::disc_meter::OUT, 2);
         t.send(to.addr, data);
     }
 
@@ -1153,11 +1175,13 @@ impl Discv4 {
     /// timer after [`Self::expire`]: one ping per call bounds the refresh traffic, and a member
     /// that stays silent is replaced after [`MAX_FAILS`] calls.
     pub fn revalidate(&mut self, now_ms: u64, t: &mut impl Transport) {
+        let t0 = std::time::Instant::now();
         if let Some(n) = self.table.stalest(now_ms) {
             if !self.pings.contains_key(&n.id) {
                 self.ping_with_tcp(now_ms, n.addr, n.id, n.tcp, false, t);
             }
         }
+        self.meter.op(2, t0.elapsed());
     }
 
     /// Process one datagram. An `Err` is a dropped packet; nothing is sent for it.
@@ -1178,6 +1202,7 @@ impl Discv4 {
         if !self.node_allowed(&id) {
             return Err(DiscError::NotAllowed);
         }
+        self.meter.v4(crate::disc_meter::IN, packet.slot());
         match packet {
             Packet::Ping {
                 from: ep,
@@ -1195,6 +1220,7 @@ impl Discv4 {
                         expiration: Self::expiration(now_ms),
                     },
                 );
+                self.meter.v4(crate::disc_meter::OUT, 1);
                 t.send(from, pong);
                 // Bond back unless a current bond proves this endpoint (`v4_udp.go:704-711`).
                 if self.proven(&id, now_ms) != Some(from) {
@@ -1221,7 +1247,9 @@ impl Discv4 {
                 };
                 self.pings.remove(&id);
                 self.bond(id, node.addr, now_ms);
+                let t0 = std::time::Instant::now();
                 self.table.insert(node, now_ms);
+                self.meter.op(1, t0.elapsed());
                 // a verified pong: its `to` is our address as this node sees it
                 if let Some(ip) = to.ip_addr() {
                     if relay_ok(from.ip(), ip) {
@@ -1240,9 +1268,10 @@ impl Discv4 {
                 if self.proven(&id, now_ms).is_none_or(|a| a.ip() != from.ip()) {
                     return Err(DiscError::UnknownNode);
                 }
-                let nodes: Vec<WireNode> = self
-                    .table
-                    .closest(&keccak256(target), BUCKET_SIZE)
+                let t0 = std::time::Instant::now();
+                let near = self.table.closest(&keccak256(target), BUCKET_SIZE);
+                self.meter.op(0, t0.elapsed());
+                let nodes: Vec<WireNode> = near
                     .into_iter()
                     .filter(|n| self.node_allowed(&n.id) && relay_ok(from.ip(), n.addr.ip()))
                     .map(|n| {
@@ -1268,6 +1297,7 @@ impl Discv4 {
                             expiration: exp,
                         },
                     );
+                    self.meter.v4(crate::disc_meter::OUT, 3);
                     t.send(from, p);
                 }
                 Ok(())
@@ -1287,6 +1317,7 @@ impl Discv4 {
                         record,
                     },
                 );
+                self.meter.v4(crate::disc_meter::OUT, 5);
                 t.send(from, p);
                 Ok(())
             }
@@ -1429,7 +1460,7 @@ mod tests {
         assert_eq!((n1.addr, n1.tcp), (addr(1), 40_001)); // listener learns the tcp port of the ping
     }
 
-    /// #2035: two nodes whose tables refuse each other (one public /24 already at its share) bond
+    /// two nodes whose tables refuse each other (one public /24 already at its share) bond
     /// once; before the bond record they pinged each other back for ever.
     #[test]
     fn nodes_the_table_refuses_still_bond_once() {
@@ -1500,6 +1531,33 @@ mod tests {
         assert!(net.nodes[&addr(1)].table().get(&net.id(3)).is_some());
         assert!(net.nodes[&addr(3)].table().get(&net.id(1)).is_some());
         let _ = id2;
+    }
+
+    #[test]
+    fn meter_counts_each_packet_type_by_direction() {
+        use crate::disc_meter::{IN, OUT};
+        let mut net = Net::new(2);
+        net.ping(1, 2);
+        net.run();
+        let t = net.id(2);
+        net.find(1, 2, t);
+        net.run();
+        let (a, b) = (
+            net.nodes[&addr(1)].meter.snapshot(),
+            net.nodes[&addr(2)].meter.snapshot(),
+        );
+        // [ping, pong, findnode, neighbors, enrrequest, enrresponse]; 1 asks, 2 answers, and 2
+        // bonds back with a ping of its own that 1 answers
+        assert_eq!(
+            (a.v4[OUT], a.v4[IN]),
+            ([1, 1, 1, 0, 0, 0], [1, 1, 0, 1, 0, 0])
+        );
+        assert_eq!(
+            (b.v4[OUT], b.v4[IN]),
+            ([1, 1, 0, 1, 0, 0], [1, 1, 1, 0, 0, 0])
+        );
+        assert!(a.ops[1].1 >= 1, "the pong inserted node 2: {:?}", a.ops);
+        assert_eq!(b.ops[0].1, 1, "one lookup answered the findnode");
     }
 
     #[test]
@@ -1738,7 +1796,7 @@ mod tests {
         assert!(t.len() <= BUCKETS * BUCKET_SIZE, "{}", t.len());
         assert_eq!(t.len(), accepted);
         assert_eq!(t.closest(&B256::ZERO, 5).len(), 5);
-        // #477: a seeded sample is reproducible, differs by seed, and reaches nodes outside the
+        // a seeded sample is reproducible, differs by seed, and reaches nodes outside the
         // 16 nearest to the zero hash
         let ids = |v: Vec<Node>| v.into_iter().map(|n| n.id).collect::<Vec<_>>();
         assert_eq!(ids(t.sample(7, 16)), ids(t.sample(7, 16)));
@@ -1866,7 +1924,7 @@ mod tests {
         assert!(d.table.is_empty(), "{}", d.table.len());
     }
 
-    /// #1623: the ENR carries the advertised address, and its sequence rises when it changes.
+    /// the ENR carries the advertised address, and its sequence rises when it changes.
     #[test]
     fn enr_follows_the_advertised_address_with_a_rising_sequence() {
         // [sig, seq, k, v, ...]: the sequence and the value of `key`
@@ -1912,7 +1970,7 @@ mod tests {
         assert!(fields(&d.local_enr()).0 > s1);
     }
 
-    /// #1584: a stream of Pings from new keys fills only the bond-back quota; revalidation and
+    /// a stream of Pings from new keys fills only the bond-back quota; revalidation and
     /// our own pings still go out, and the dropped bond-backs are counted.
     #[test]
     fn inbound_pings_cannot_starve_revalidation() {

@@ -1,4 +1,4 @@
-//! Exporters of the XB-08 vectors in `conformance/vectors/special/` from the Apothem archive. Every
+//! Exporters of the special-transaction vectors in `conformance/vectors/special/` from the Apothem archive. Every
 //! expected value in them is an archive answer (receipts, balances, headers, `eth_call` results,
 //! `prestateTracer` storage); nothing is derived by xone code except where a vector says so (the
 //! batching of reads and the receipts-root self-check that drops a block whose archive receipts do

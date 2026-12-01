@@ -1,4 +1,4 @@
-//! Blocks proven invalid by execution (#825): a bounded, memory-only record by block hash, so a block
+//! Blocks proven invalid by execution: a bounded, memory-only record by block hash, so a block
 //! delivered again (by any peer) or a descendant of it is refused without executing anything.
 //!
 //! Only failures that follow from the block's own committed contents and its parent state are

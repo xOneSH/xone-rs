@@ -21,11 +21,11 @@ revm = { version = "=43.0.3", default-features = false, features = [
     # EIP-4844 point evaluation (0x0a), Ethereum rules only, on blst (the "blst" feature below):
     # with revm's "c-kzg" feature the precompile first loads c-kzg's trusted setup with
     # precompute 8 (about 2.5 s), which a short run such as `xone evm blocktest` pays in full;
-    # the blst path needs only the tau point and costs the same per call (#2946).
+    # the blst path needs only the tau point and costs the same per call.
     # Blob proofs (kzg.rs) still use the c-kzg crate directly.
     "portable",
-    # 0x01 on libsecp256k1 (the node core's ecrecover since #243) and 0x0b-0x11 on blst instead of
-    # k256 and arkworks (#2598); equal results: tests/precompile_backends.rs
+    # 0x01 on libsecp256k1 (the node core's ecrecover) and 0x0b-0x11 on blst instead of
+    # k256 and arkworks; equal results: tests/precompile_backends.rs
     "secp256k1",
     "blst",
 ] }

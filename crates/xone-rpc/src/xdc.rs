@@ -1,5 +1,5 @@
 //! The `xdc` namespace of geth-XDC (`eth/backend.go`, `ethapi.NewBlockChainAPI` registered a second time
-//! under `xdc`, refs #894 of the oracle repository): every `BlockChainAPI` method that this node serves
+//! under `xdc`, refs XDPoSChain #894): every `BlockChainAPI` method that this node serves
 //! under `eth_` answers also under `xdc_`, through the one table below (the handlers move, they are not
 //! copied), and `getStateHealStatus` (`internal/ethapi/api_xdc.go:643`) under `xdc_` and `eth_`.
 
@@ -63,7 +63,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("xdc_getRewardByHash", "eth_getRewardByHash"),
     ("xdc_getStakerROI", "eth_getStakerROI"),
     ("xdc_getStakerROIMasternode", "eth_getStakerROIMasternode"),
-    // #2234: the rest of geth-XDC `BlockChainAPI` (xdc.24 `internal/ethapi/api.go`)
+    // the rest of geth-XDC `BlockChainAPI` (xdc.24 `internal/ethapi/api.go`)
     ("xdc_config", "eth_config"),
     ("xdc_capabilities", "eth_capabilities"),
     ("xdc_createAccessList", "eth_createAccessList"),
@@ -104,7 +104,7 @@ pub const MAX_OUTCOME_BLOCKS: u64 = 32;
 /// The most account and storage changes, over all its blocks, one answer carries.
 pub const MAX_OUTCOME_CHANGES: usize = 20_000;
 
-/// `xdc_getBlockExecutionOutcomes(from, to)` (#792, an xOne extension, version 1): for each
+/// `xdc_getBlockExecutionOutcomes(from, to)` (an xOne extension, version 1): for each
 /// canonical block of `from..=to` (at most [`MAX_OUTCOME_BLOCKS`]), what its execution committed:
 /// the block identifiers, its receipts (as `eth_getBlockReceipts`), every account it wrote with its
 /// state after the block (`null`: deleted) and every storage slot it wrote with its new value.
@@ -233,7 +233,7 @@ pub(crate) fn balance_diff(
     Ok((header, changes))
 }
 
-/// `xdc_getBalanceChanges(block)` (#791, an xOne extension): every account whose balance or
+/// `xdc_getBalanceChanges(block)` (an xOne extension): every account whose balance or
 /// existence block `block` changed, from the block's state diff, with its balance on the parent's
 /// post-state and on the block's. Transfers, fees, rewards, contract creation, self-destruct and
 /// system writes are all in the diff; a write the block reverted leaves the balance equal and is

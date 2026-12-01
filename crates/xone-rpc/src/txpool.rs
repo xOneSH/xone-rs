@@ -15,7 +15,7 @@ pub fn register(r: &mut Registry) {
         let (p, qd) = c.be.pool.status();
         Ok(json!({"pending": q(u64::try_from(p).unwrap_or(u64::MAX)), "queued": q(u64::try_from(qd).unwrap_or(u64::MAX))}))
     });
-    // #812: why a transaction is queued and what makes it executable; mined ones from the chain
+    // why a transaction is queued and what makes it executable; mined ones from the chain
     r.add("txpool_getLifecycle", Cost::C1, |c, p| {
         let h = p.hash(0)?;
         let mut v = c.be.pool.lifecycle(h).unwrap_or(serde_json::json!(null));
@@ -50,14 +50,14 @@ pub fn register(r: &mut Registry) {
         render(c, |raw, id| tx_json(raw, id, None))
     });
     r.add("txpool_inspect", Cost::C2, |c, _| render(c, inspect_line));
-    // #1181: first-seen and full vs announced propagation, no peer secrets
+    // first-seen and full vs announced propagation, no peer secrets
     r.add("txpool_propagationStats", Cost::C1, |c, _| {
         Ok(c.be.pool.propagation_stats())
     });
     r.add("txpool_newPropagationStats", Cost::C1, |c, _| {
         Ok(c.be.pool.new_propagation_stats())
     });
-    // #156: geth `TxPoolAPI.ContentFrom`, the pending and queued transactions of one sender by nonce
+    // geth `TxPoolAPI.ContentFrom`, the pending and queued transactions of one sender by nonce
     r.add("txpool_contentFrom", Cost::C1, |c, p| {
         let from = p.address(0)?;
         let id = c.be.chain.spec().chain_id;

@@ -24,7 +24,7 @@ use xone_primitives::{Header, SealError};
 /// The creator of a block, which geth uses as the EVM coinbase: the seal signer of a V1 header, the
 /// `validator` signature signer of a V2 header (above the V2 switch block).
 pub fn block_author(spec: &ChainSpec, h: &Header) -> Result<Address, SealError> {
-    // Public Ethereum headers have no XDPoS seal; the coinbase is the author (#1350).
+    // Public Ethereum headers have no XDPoS seal; the coinbase is the author.
     if h.ethereum_layout {
         return Ok(h.coinbase);
     }
@@ -86,7 +86,7 @@ pub fn trc21_gas_price(spec: &ChainSpec, number: u64) -> u128 {
 const GAS_PRICE_50X: u128 = 12_500_000_000;
 /// geth-XDC `common.TRC21GasPrice`: 0.25 gwei.
 const TRC21_GAS_PRICE: u128 = 250_000_000;
-/// geth-XDC `common.TRC21GasPriceBefore`: 2500 wei (#1739).
+/// geth-XDC `common.TRC21GasPriceBefore`: 2500 wei.
 const TRC21_GAS_PRICE_BEFORE: u128 = 2500;
 
 #[cfg(test)]

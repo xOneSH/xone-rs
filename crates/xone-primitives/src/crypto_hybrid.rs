@@ -1,8 +1,8 @@
-//! Hybrid (classical + post-quantum) signatures behind the reserved ids (#1956, #1957, #1961).
+//! Hybrid (classical + post-quantum) signatures behind the reserved ids.
 //! Groundwork only: nothing here is active. [`verify_hybrid`] takes the activation rule as an
 //! argument, and the only rule in this crate, [`never_active`], refuses every PQ id with
 //! [`CryptoError::Reserved`]. No PQ implementation ships: a [`PqVerifier`] is supplied by the
-//! caller (a lab build today, a reviewed crate after the hard fork of #1961). No consensus, wire
+//! caller (a lab build today, a reviewed crate after the PQ hard fork). No consensus, wire
 //! or storage byte of XDC, Apothem or Ethereum changes.
 //!
 //! Rule: a hybrid signature verifies only when both parts verify (AND), so it is never weaker than
@@ -52,7 +52,7 @@ pub fn hybrid_signature_len(id: u16) -> Option<usize> {
     pq_sizes(id).map(|s| HYBRID_FRAMING + CLASSICAL_SIG + s.signature)
 }
 
-/// The activation rule of this build: no PQ id is active (until the hard fork of #1961).
+/// The activation rule of this build: no PQ id is active (until the PQ hard fork).
 pub fn never_active(_id: u16) -> bool {
     false
 }

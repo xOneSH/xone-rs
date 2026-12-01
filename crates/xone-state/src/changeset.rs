@@ -17,7 +17,7 @@ use xone_primitives::WideBalanceError;
 pub struct StateDiff {
     pub accounts: BTreeMap<Address, Option<Account>>,
     pub storage: BTreeMap<(Address, B256), U256>,
-    /// Accounts whose storage is wiped before this diff's slot writes (ADR-011, #443).
+    /// Accounts whose storage is wiped before this diff's slot writes (ADR-011).
     /// An account listed as `None` is already wiped and need not appear here. An account
     /// listed as `Some` and in `wiped` was deleted and recreated in the same block.
     pub wiped: BTreeSet<Address>,
@@ -29,7 +29,7 @@ pub struct StateDiff {
 pub struct HashedDiff {
     pub accounts: BTreeMap<B256, Option<Account>>,
     pub storage: BTreeMap<(B256, B256), U256>,
-    /// Hashed addresses whose storage is wiped before slot writes (ADR-011, #443).
+    /// Hashed addresses whose storage is wiped before slot writes (ADR-011).
     pub wiped: BTreeSet<B256>,
 }
 
@@ -38,8 +38,8 @@ pub struct HashedDiff {
 /// purpose: reverting is writing it back.
 pub type ChangeSet = HashedDiff;
 
-/// Hashed keys for one [`StateDiff`], with each address and each slot hashed only once
-/// (refs #2401). `write_diff` and the incremental trie share this so the commit path does
+/// Hashed keys for one [`StateDiff`], with each address and each slot hashed only once.
+/// `write_diff` and the incremental trie share this so the commit path does
 /// not hash the same key again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyHashes {
@@ -80,7 +80,7 @@ impl StateDiff {
         self.key_hashes().diff
     }
 
-    /// #1463: `self` followed by `later` as one diff on `self`'s parent, so a root can be asked
+    /// `self` followed by `later` as one diff on `self`'s parent, so a root can be asked
     /// for a block whose parent is a side block (the side diffs, oldest first, then the block's).
     /// A deletion or wipe in `later` drops the earlier slot writes of that account; a
     /// recreation after an earlier deletion keeps the wipe of the parent's slots.

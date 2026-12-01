@@ -41,7 +41,7 @@ pub fn encode_block(header: &Header, body: &Body) -> Vec<u8> {
     payload.extend_from_slice(&txs);
     body.uncles.encode(&mut payload);
     // Post-Shanghai (geth `exportBlock`): a fourth list of withdrawals. XDC bodies after
-    // Shanghai carry this too, often empty (#1431). Omit the field when the body has none.
+    // Shanghai carry this too, often empty. Omit the field when the body has none.
     if let Some(w) = &body.withdrawals {
         let mut items = Vec::new();
         for item in w {
@@ -100,7 +100,7 @@ mod tests {
     }
 
     /// A V1 XDC header: 32-byte vanity plus 65-byte seal. `Header::default()` has
-    /// empty `extra_data`, so decode would pick the Ethereum layout (#1350).
+    /// empty `extra_data`, so decode would pick the Ethereum layout.
     fn xdc_header() -> Header {
         Header {
             ethereum_layout: false,

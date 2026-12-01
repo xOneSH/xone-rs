@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Storage plans that print host commands for you to review (#701 #746). Nothing here formats or shrinks anything.
+"""Storage plans that print host commands for you to review (bind-mount ownership, volume extension). Nothing here formats or shrinks anything.
 
   xone-storage.py chown-plan DIR [--uid 10001] [--rootless USER] [--yes]
       Ownership of the new bind-mount directory DIR for the non-root image. Prints one non-recursive chown.

@@ -1,8 +1,8 @@
-# Ethereum Mgas/s on the box (#1498, first numbers)
+# Ethereum Mgas/s on the box (first numbers)
 
 Status: first measurement, one host, one run each. It is not the three-run record that `docs/perf.md` section 4 asks for, and there is no reth or nethermind run on the same host. Nothing here claims parity or a lead.
 
-Host: 8 vCPU, 15 GiB RAM, one virtual disk (ext4, shared with other jobs), kernel 6.12.113, Intel Xeon (virtualised). Build: `xOneRS/v0.1.0-6534d431` release. Date 2026-11-19.
+Host: 8 vCPU, 15 GiB RAM, one virtual disk (ext4, shared with other jobs), kernel 6.12.113, Intel Xeon (virtualised). Build: a `xOneRS/v0.1.0` release build of `main`. Date 2026-11-19.
 
 ## 1. Full pipeline on Sepolia history (`xone bench sync`)
 
@@ -34,7 +34,7 @@ What can be compared: row 1 (full pipeline, 28.4 Mgas/s) against Reth's live-syn
 
 Reth v2.11.0 and nethermind 1.39.3 on this host; Hoodi; mainnet blocks (the box holds mainnet era1 epochs 0 to 4 only: below 0.01 Mgas per block); three runs and the spread; a nightly regression gate; the mainnet sync-time projection. A heavy-block replay needs either a mainnet or Hoodi range with state, or EEST benchmark fixtures; neither is on the box.
 
-## Commit path: incremental trie settle (#1498 follow-up)
+## Commit path: incremental trie settle (the Ethereum performance measurement issue follow-up)
 
 Profile of the Sepolia dense range (blocks 1,392,641 to 1,432,640, state built from genesis, 20k-block
 sample): `publish.trie_finish` was 8.8 s of 57 s in the commit thread. It walked every resident account-trie

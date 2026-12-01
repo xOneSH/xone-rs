@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Export a block execution witness or replay a block from one, without the original database (#467).
+Export a block execution witness or replay a block from one, without the original database.
 
 Usage: xone evm witness <COMMAND>
 

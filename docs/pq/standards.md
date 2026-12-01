@@ -1,6 +1,6 @@
 # PQ standards pins
 
-Work item: [#18](https://github.com/XDCIndia/xOne/issues/18) (XA-13), post-quantum track A. Research only. No activation, no security claim implied. Selecting a scheme for the protocol is a non-goal.
+Work item: the PQ standards register and cost lab issue, post-quantum track A. Research only. No activation, no security claim implied. Selecting a scheme for the protocol is a non-goal.
 
 Wording rule. The NIST algorithms below are called "quantum-resistant under stated assumptions". They are never called "quantum proof". NIST itself says ML-KEM "is believed to be secure, even against adversaries who possess a quantum computer" [S1]. A FIPS algorithm name is not a validated module (see section 7).
 
@@ -91,11 +91,11 @@ ML-KEM is a key-encapsulation mechanism. It does not sign and does not authentic
 
 ## 4. SP 800-230 (draft), related to FIPS 205
 
-NIST SP 800-230, "Additional SLH-DSA Parameter Sets for Limited-Signature Use Cases", initial public draft dated 2026-04-13 [S7]. Comments closed 2026-06-12; the page notes that the public comments are available (planning note 2026-07-01). It specifies six more parameter sets for categories 1, 3 and 5 with a limit of 2^24 signatures per key, "not approved for general-purpose use", aimed at software, firmware and certificate signing. It is a draft. It is not a pin for any use. It is listed because release signing (#20) may look at it.
+NIST SP 800-230, "Additional SLH-DSA Parameter Sets for Limited-Signature Use Cases", initial public draft dated 2026-04-13 [S7]. Comments closed 2026-06-12; the page notes that the public comments are available (planning note 2026-07-01). It specifies six more parameter sets for categories 1, 3 and 5 with a limit of 2^24 signatures per key, "not approved for general-purpose use", aimed at software, firmware and certificate signing. It is a draft. It is not a pin for any use. It is listed because release signing may look at it.
 
 ## 5. SP 800-208: stateful hash-based signatures
 
-Only for the case that a stateful scheme is considered for release or snapshot signing (#20).
+Only for the case that a stateful scheme is considered for release or snapshot signing.
 
 - The standard approves LMS and HSS, and XMSS and XMSS^MT. Published October 2020 [S4].
 - Section 1.2 (PDF p. 10): an attacker who gets two signatures made with the same one-time key can forge signatures. The signer must "ensure that no individual OTS key is ever used to sign more than one message".
@@ -130,7 +130,7 @@ Reading for XDC. These are NIST's dates for NIST standards and for federal syste
 
 ## 8. Open question Q1: truncated addresses
 
-`threat-model.md` asks #18 to source any statement about the 160-bit address (`keccak256(pubkey)[12:]`) before making it. What can be said from primary sources, and what cannot:
+`threat-model.md` asks the PQ standards register and cost lab issue to source any statement about the 160-bit address (`keccak256(pubkey)[12:]`) before making it. What can be said from primary sources, and what cannot:
 
 - NIST defines post-quantum security by reference primitives: key search on AES-128 for category 1, collision search on SHA-256 for category 2 (IR 8547 Table 1) [S5]. NIST assigns categories to full-length standardized hashes (Table 8). It does not assign one to a 160-bit truncation of Keccak-256. No NIST statement about a 160-bit truncated address was found.
 - Arithmetic, not a finding. A generic search for a preimage of a 160-bit value takes 2^160 evaluations classically. Grover's algorithm needs about the square root of the search space, so 2^80 sequential iterations [S8]. A generic classical collision search on 160 bits takes about 2^80 evaluations (birthday bound). The quantum collision algorithm of Brassard, Hoyer and Tapp gives a cube-root speed-up in query count [S9]; its practical cost depends on memory assumptions that are disputed. These are query counts. They are not costs of a real machine and they do not include the cost of a Keccak circuit.

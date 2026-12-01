@@ -19,7 +19,7 @@ and no preimages, and the xOne state is keyed by hash too (ADR-005 amendment 202
 `HashedStorages`), so the download fills the datadir as it is. Until a snap/1 peer connects the start waits
 (never a fallback to full sync) and, after each 120 s without one, logs `snap: no snap/1 server after N s …`
 with how to name a snap server (`--bootnodes`, `static-nodes.json`, `peers.json`). Public discovery on XDC
-mainnet rarely finds a snap/1 server (#2779), so a cold start is fastest with one named by the operator. Headers, bodies and receipts come from the
+mainnet rarely finds a snap/1 server, so a cold start is fastest with one named by the operator. Headers, bodies and receipts come from the
 same peer; every peer may be a witness for the pin.
 
 ## The pivot
@@ -42,10 +42,10 @@ same peer; every peer may be a witness for the pin.
      operator's pin. The pin must name the pivot's epoch-switch header (or `P`), so take the most recent
      epoch-switch block from a node or explorer you trust just before the start
      ([docs/ops/snapshot.md](../../docs/ops/snapshot.md), "Trust: the pins file").
-   - **XDC mainnet (chain 50) requires it** (SEC-1302, #3070): without `--snap.pins` the start is refused with
+   - **XDC mainnet (chain 50) requires it**: without `--snap.pins` the start is refused with
      `SnapSyncError::PinsRequired` before any peer is dialled. Use `--syncmode full` or
      `snapshot import --pins` otherwise. A pins file with no entries (empty, or only blank and comment
-     lines) is refused the same way with `SnapSyncError::PinsEmpty` (GAP-1342); on the other XDC networks
+     lines) is refused the same way with `SnapSyncError::PinsEmpty`; on the other XDC networks
      it gets the peer-header warning.
    - Other XDC networks (Apothem, devnet, net2040) without it: the switch header is taken from the connected
      peers (a peer vote, `Witnesses`, `Disputed`), and the start logs a warning. This is weaker than geth,
@@ -54,7 +54,7 @@ same peer; every peer may be a witness for the pin.
    The pin source (the file, or the peer ids and the hash they served) is in the log line of the pivot and in
    `<datadir>/xone/snap-pivot.txt`.
 5. A V1 pivot or a V1 gap pool (the first V2 epoch) is refused (`SnapSyncError::V1`).
-6. **Total difficulty** (#119): `td(P)` is the source's Status td at its Status head `H`, less the difficulty
+6. **Total difficulty**: `td(P)` is the source's Status td at its Status head `H`, less the difficulty
    of the linked headers `P + 1 ..= H` (plus `H + 1 ..= P` when the Status is older than `P`). geth-XDC puts
    the stored TD of its head in Status (`xdcHandshakeTD`, `eth/protocols/eth/handshake.go:87-104`), counted
    from genesis, and a V2 block adds 1 (`engine_v2/engine.go:859-861`). The install writes `td(P)` into the

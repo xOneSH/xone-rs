@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-geth's state transition tool (t8n): apply the transactions of --input.txs to --input.alloc in the block of --input.env and write the result and the post alloc in geth's formats. Frontier to ConstantinopleFix, txs.rlp input (issue #230 part 1). Exit codes as geth: 2 EVM, 3 config, 10 JSON, 11 IO, 12 RLP.
+geth's state transition tool (t8n): apply the transactions of --input.txs to --input.alloc in the block of --input.env and write the result and the post alloc in geth's formats. Frontier to ConstantinopleFix, txs.rlp input (the standalone EVM tool issue part 1). Exit codes as geth: 2 EVM, 3 config, 10 JSON, 11 IO, 12 RLP.
 
 Usage: xone evm t8n [OPTIONS]
 
@@ -36,7 +36,7 @@ Options:
           [default: alloc.json]
 
       --state.eth
-          Use Ethereum fork rules so official EEST fixtures can run (#10).
+          Use Ethereum fork rules so official EEST fixtures can run.
 
   -h, --help
           Print help

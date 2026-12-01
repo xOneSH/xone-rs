@@ -1,4 +1,4 @@
-//! Versioned raw-or-compressed contract-code record (#865, first part). Pure codec: the
+//! Versioned raw-or-compressed contract-code record (first part). Pure codec: the
 //! `Bytecodes` table, the migration and the readers are not changed here.
 //!
 //! Record: `[1][0][code]` is raw; `[1][1][len u32 LE][deflate]` is compressed, where `len` is the
@@ -101,7 +101,7 @@ pub struct ConvertReport {
     pub consumed: usize,
 }
 
-/// One bounded, resumable step of a conversion (#865). It looks at up to `max_rows` rows of
+/// One bounded, resumable step of a conversion. It looks at up to `max_rows` rows of
 /// `(code hash, stored value)` in key order and calls `put(hash, record)` only for a row that
 /// shrinks as a compressed record. A pre-format row that stays raw is left as it is (it keeps
 /// reading through the legacy path), a row that already is a valid record is not touched, and a

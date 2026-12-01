@@ -1,4 +1,4 @@
-//! #734: the Solidity console (`console.log` of Hardhat and Foundry), decoded by a read-only
+//! the Solidity console (`console.log` of Hardhat and Foundry), decoded by a read-only
 //! inspector for local development traces.
 //!
 //! A contract logs by calling the account `0x000000000000000000636F6e736F6c652e6c6f67` with an

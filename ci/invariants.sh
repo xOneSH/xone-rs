@@ -1,5 +1,5 @@
 #!/bin/bash
-# #2595: `xone invariants` at the genesis of each built-in XDC network (a node started on an empty
+# `xone invariants` at the genesis of each built-in XDC network (a node started on an empty
 # datadir with no peers), and at the head of a live test network when XONE_INVARIANTS_RPC is set
 # (an http:// RPC of an Apothem node). Usage: ci/invariants.sh <xone-binary>
 set -euo pipefail

@@ -1,4 +1,4 @@
-//! #2298: a snapshot export source that holds no chain lock.
+//! a snapshot export source that holds no chain lock.
 //!
 //! [`StoreReader::detached_export`] opens one MDBX read transaction and keeps it for the whole
 //! export, so the export sees one consistent version of the tables while the node keeps committing

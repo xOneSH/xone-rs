@@ -19,7 +19,7 @@ pub trait FlatRead: Sync {
     /// Non-zero slots of one account, in key order.
     fn hashed_slots(&self, ha: B256) -> Box<dyn Iterator<Item = (B256, U256)> + '_>;
 
-    /// #1511: bring the rows of `keys` (hashed account, and hashed slot when `Some`) close, in
+    /// bring the rows of `keys` (hashed account, and hashed slot when `Some`) close, in
     /// parallel where the backend can, before execution reads them. It returns nothing and must
     /// not change what any later read returns: a backend with nothing to warm does nothing.
     fn warm(&self, _keys: &[(B256, Option<B256>)]) {}
@@ -215,7 +215,7 @@ mod index_tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// #2465 timing: point reads through the hash index vs the ordered map, 1M slots.
+    /// Timing: point reads through the hash index vs the ordered map, 1M slots.
     /// `cargo test -p xone-state --release --lib point_read_timing -- --ignored --nocapture`
     #[test]
     #[ignore]

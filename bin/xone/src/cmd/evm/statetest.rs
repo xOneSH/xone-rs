@@ -1,4 +1,4 @@
-//! `xone evm statetest <file>` (GAP-0057 part 3, skeleton): the GeneralStateTests / EEST
+//! `xone evm statetest <file>` (standalone EVM tool, state-test part, skeleton): the GeneralStateTests / EEST
 //! `state_test` fixture format on the t8n executor path.
 //!
 //! For each test, each post fork the build supports and each post entry, the transaction is built
@@ -10,11 +10,11 @@
 //! a fork this build cannot run (`unsupported fork`). A transaction without `txbytes` is built and signed
 //! from its fields with the type geth's `toMessage` picks (legacy, access-list, fee-market, blob or
 //! set-code). A post entry with `expectException` passes only if the
-//! transaction is rejected and the state root is the untouched pre-state's. The skip list is the documented XDC skip list of #26 and grows with #230.
+//! transaction is rejected and the state root is the untouched pre-state's. The skip list is the documented XDC skip list of the revm integration and grows with the standalone EVM tool.
 //!
 //! A directory runs every `*.json` under it; only failures are listed. `txbytes` (EEST) is used when present.
 //!
-//! `--json` (#2666) prints the EIP-3155 trace of each case to stderr as geth's `evm statetest --json`:
+//! `--json` prints the EIP-3155 trace of each case to stderr as geth's `evm statetest --json`:
 //! one object per opcode, the `{"output","gasUsed"}` summary, then `{"stateRoot"}`; goevmlab
 //! (`docs/developers/goevmlab.md`) compares it with other clients.
 //!
@@ -175,7 +175,7 @@ fn check_with(
             .as_object()
             .ok_or_else(|| bad("no post section"))?;
         for (fork, entries) in post {
-            // a ladder fork, or a network built on one (#2977: Bogota is Amsterdam plus `bogota`)
+            // a ladder fork, or a network built on one (Bogota is Amsterdam plus `bogota`)
             let (net, base) = match LADDER.iter().find(|(n, _)| n == fork) {
                 Some((n, _)) => (None, *n),
                 None => match network_spec(fork, t.get("config"), chain_id, eth)? {
@@ -199,7 +199,7 @@ fn check_with(
                     .or_default() += entries.as_array().map_or(1, Vec::len);
                 continue;
             }
-            // #2668: EIP-1283 Constantinople, removed by Petersburg before mainnet (see blocktest)
+            // EIP-1283 Constantinople, removed by Petersburg before mainnet (see blocktest)
             if eth && fork == "Constantinople" {
                 *skips
                     .entry(
@@ -267,7 +267,7 @@ fn check_with(
 }
 
 /// The BLOCKHASH answers of a state test, the same as geth's `vmTestBlockHash`: block `n` hashes
-/// to keccak256 of its decimal number. The fixtures carry no block hashes (#2668).
+/// to keccak256 of its decimal number. The fixtures carry no block hashes.
 fn vm_test_hashes(number: u64) -> BTreeMap<u64, alloy_primitives::B256> {
     (number.saturating_sub(256)..number)
         .map(|n| (n, keccak256(n.to_string().as_bytes())))

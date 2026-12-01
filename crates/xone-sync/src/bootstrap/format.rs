@@ -37,9 +37,9 @@ pub enum Kind {
     Headers = 6,
     Bodies = 7,
     Receipts = 8,
-    /// Hashed account keys when the exporter has no address preimage (#517).
+    /// Hashed account keys when the exporter has no address preimage.
     HashedAccounts = 9,
-    /// Hashed storage keys when the exporter has no slot preimage (#517).
+    /// Hashed storage keys when the exporter has no slot preimage.
     HashedStorage = 10,
     Trailer = 255,
 }

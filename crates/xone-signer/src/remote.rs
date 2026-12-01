@@ -1,13 +1,14 @@
-//! Remote-signer client interface, an in-process test double, and the HTTP transport (#1165).
+//! Remote-signer client interface, an in-process test double, and the HTTP transport.
 //!
 //! Only the safety unit may call a [`RemoteSigner`]. The fencing token is a monotonically
 //! increasing `u64` that the signer ratchets: it refuses any token below the highest it has
 //! seen. ADR-010 section 8 decided on a quiet window instead of a token and says a lease
-//! "is another gate in front of `Fence::open`"; #40 asks for a token on the wire.
+//! "is another gate in front of `Fence::open`"; key custody asks for a token on the wire.
 //!
 //! The network transport posts a versioned XDC signing envelope (`algorithm`, `domain`,
-//! `digest`, `fence`) to an `http://` or `https://` URL (#1166). Non-loopback hosts require
-//! HTTPS unless `--signer.allow-http` is set. A request is retried only for a connect
+//! `digest`, `fence`) to an `http://` or `https://` URL. Non-loopback hosts require
+//! HTTPS unless `--signer.allow-http` is set. That flag is a development override and is
+//! refused on public mainnets by the node. A request is retried only for a connect
 //! failure or HTTP 429/503; a timeout or drop after the request has been written is an
 //! ambiguous outcome and is not retried.
 
@@ -88,12 +89,12 @@ pub enum Refusal {
 pub trait RemoteSigner {
     fn algorithm(&self) -> AlgorithmId;
     fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal>;
-    /// Reachability check that never requests a signature (Teku `/upcheck`, #1167).
+    /// Reachability check that never requests a signature (Teku `/upcheck`).
     fn health(&self) -> Result<(), Refusal> {
         Ok(())
     }
 
-    /// Public keys the remote will sign for, as XDC addresses (#1168). Default: none.
+    /// Public keys the remote will sign for, as XDC addresses. Default: none.
     fn accounts(&self) -> Result<Vec<Address>, Refusal> {
         Ok(Vec::new())
     }
@@ -102,16 +103,19 @@ pub trait RemoteSigner {
 /// Path of the non-signing health probe on the same host as `--signer.remote`.
 pub const HEALTH_PATH: &str = "/upcheck";
 
-/// Path of the public-key discovery list on the same host as `--signer.remote` (#1168).
+/// Path of the public-key discovery list on the same host as `--signer.remote`.
 pub const PUBLIC_KEYS_PATH: &str = "/v1/publicKeys";
 
 /// Maximum number of keys accepted from a discovery response.
 pub const MAX_PUBLIC_KEYS: usize = 256;
 
-/// TLS and plaintext policy for [`HttpRemoteSigner`] (#1166).
+/// TLS and plaintext policy for [`HttpRemoteSigner`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TlsOptions {
-    /// Extra CA PEM added on top of the webpki roots.
+    /// PEM of CA certificates trusted for an `https://` signer.
+    ///
+    /// When set, only these certificates are trust roots. When unset, the
+    /// public webpki roots are used.
     pub ca_path: Option<PathBuf>,
     /// Client certificate PEM (mutual TLS). Requires [`Self::key_path`].
     pub cert_path: Option<PathBuf>,
@@ -120,6 +124,7 @@ pub struct TlsOptions {
     /// File whose first line is the key password. The password is never stored on this struct.
     pub key_password_path: Option<PathBuf>,
     /// Development-only: allow `http://` to a non-loopback host.
+    /// The node refuses this flag on public mainnets.
     pub allow_http: bool,
 }
 
@@ -164,7 +169,7 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 }
 
 /// The client key is read through `read_secret_file`: a file wider than 0600 is refused, as the
-/// keystore and node key are (#1622). Encrypted keys are not opened by this build, so the
+/// keystore and node key are. Encrypted keys are not opened by this build, so the
 /// password file is never read.
 fn load_key(path: &Path, password_path: Option<&Path>) -> Result<PrivateKeyDer<'static>, String> {
     const MAX_KEY_BYTES: u64 = 1 << 20;
@@ -182,17 +187,25 @@ fn load_key(path: &Path, password_path: Option<&Path>) -> Result<PrivateKeyDer<'
     PrivateKeyDer::from_pem_slice(&data).map_err(|e| format!("cannot parse TLS key file: {e}"))
 }
 
-fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
-    let mut roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
+/// Trust roots for a remote-signer TLS client: the CA file alone when it is set, otherwise
+/// the public webpki roots.
+fn trust_roots(opts: &TlsOptions) -> Result<RootCertStore, String> {
     if let Some(ca) = &opts.ca_path {
+        let mut roots = RootCertStore::empty();
         for c in load_certs(ca)? {
             roots
                 .add(c)
                 .map_err(|e| format!("cannot trust TLS CA: {e}"))?;
         }
+        return Ok(roots);
     }
+    Ok(RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    })
+}
+
+fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
+    let roots = trust_roots(opts)?;
     let builder =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -247,7 +260,7 @@ impl<S: Signer> RemoteSigner for InProcessSigner<S> {
     }
 }
 
-fn domain_from_tag(tag: &str) -> Result<Domain, Refusal> {
+pub(crate) fn domain_from_tag(tag: &str) -> Result<Domain, Refusal> {
     DOMAINS
         .iter()
         .copied()
@@ -288,7 +301,7 @@ struct Target {
     path: String,
 }
 
-/// HTTP or HTTPS client for a remote signer (#1165, #1166).
+/// HTTP or HTTPS client for a remote signer.
 #[derive(Debug, Clone)]
 pub struct HttpRemoteSigner {
     /// Redacted URL for logs and errors (no userinfo).
@@ -298,7 +311,7 @@ pub struct HttpRemoteSigner {
     retries: u32,
     algorithm: AlgorithmId,
     expected: Option<Address>,
-    /// Unix milliseconds of the last successful `/upcheck` (#1167). Zero if never.
+    /// Unix milliseconds of the last successful `/upcheck`. Zero if never.
     last_ok_ms: Arc<AtomicU64>,
     tls: Option<Arc<ClientConfig>>,
 }
@@ -371,8 +384,7 @@ fn parse_signer_url(url: &str, allow_http: bool) -> Result<Target, String> {
     };
     if rest.contains('@') {
         return Err(
-            "credentials in the signer URL are not accepted; use TLS client certificates (#1166)"
-                .into(),
+            "credentials in the signer URL are not accepted; use TLS client certificates".into(),
         );
     }
     let (hostport, path) = match rest.split_once('/') {
@@ -534,7 +546,7 @@ impl RemoteSigner for HttpRemoteSigner {
 }
 
 impl HttpRemoteSigner {
-    /// Confirm that `--signer.address` appears exactly once in the remote's key list (#1168).
+    /// Confirm that `--signer.address` appears exactly once in the remote's key list.
     pub fn verify_holder(&self) -> Result<Address, Refusal> {
         let expected = self
             .expected
@@ -643,18 +655,20 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, Refusal> {
 }
 
 fn address_from_secp(bytes: &[u8]) -> Result<Address, Refusal> {
-    use k256::ecdsa::VerifyingKey;
-    let key = if bytes.len() == 64 {
-        let mut sec1 = Vec::with_capacity(65);
+    let bad = || Refusal::Protocol("public key is not a valid secp256k1 point".into());
+    let mut sec1 = Vec::with_capacity(65);
+    if bytes.len() == 64 {
         sec1.push(0x04);
-        sec1.extend_from_slice(bytes);
-        VerifyingKey::from_sec1_bytes(&sec1)
-    } else {
-        VerifyingKey::from_sec1_bytes(bytes)
     }
-    .map_err(|_| Refusal::Protocol("public key is not a valid secp256k1 point".into()))?;
-    let point = key.to_encoded_point(false);
-    let hash = keccak256(&point.as_bytes()[1..]);
+    sec1.extend_from_slice(bytes);
+    // SEC1 compressed (0x02/0x03, 33 bytes) or uncompressed (0x04, 65 bytes) only: libsecp256k1
+    // also parses the hybrid 0x06/0x07 form, which is not accepted here.
+    match (sec1.len(), sec1.first()) {
+        (33, Some(0x02 | 0x03)) | (65, Some(0x04)) => {}
+        _ => return Err(bad()),
+    }
+    let key = secp256k1::PublicKey::from_slice(&sec1).map_err(|_| bad())?;
+    let hash = keccak256(&key.serialize_uncompressed()[1..]);
     Ok(Address::from_slice(&hash[12..]))
 }
 
@@ -677,14 +691,14 @@ fn tls_io(e: std::io::Error, body_started: bool) -> PostError {
     io_after_start(e, body_started)
 }
 
-/// The wait before retry `attempt + 1` after a 429, a 503 or a transient failure (#1621): 100 ms
+/// The wait before retry `attempt + 1` after a 429, a 503 or a transient failure: 100 ms
 /// doubling per attempt, at most 500 ms and never more than the request timeout.
 fn retry_wait(attempt: u32, timeout: Duration) -> Duration {
     let step = Duration::from_millis(100).saturating_mul(1u32 << attempt.saturating_sub(1).min(8));
     step.min(Duration::from_millis(500)).min(timeout)
 }
 
-/// The wait before a retry after a 429 or 503 (#1621 follow-up): the signer's `Retry-After`
+/// The wait before a retry after a 429 or 503 (retry follow-up): the signer's `Retry-After`
 /// when it asks for longer than the backoff, still at most 500 ms and never more than the
 /// request timeout, so a signer cannot push a signing attempt past the slot.
 fn retry_wait_after(attempt: u32, retry_after: Option<Duration>, timeout: Duration) -> Duration {
@@ -710,7 +724,7 @@ fn parse_retry_after(buf: &[u8]) -> Option<Duration> {
     })
 }
 
-/// Each resolved address in order until one connects (#1621), so a dead first address does not
+/// Each resolved address in order until one connects, so a dead first address does not
 /// fail every attempt.
 fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, PostError> {
     let mut last = PostError::Transient("no address".into());
@@ -896,7 +910,7 @@ fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
                     PostError::Protocol("HTTP Content-Length is unreadable".into())
                 })?);
         } else if n.eq_ignore_ascii_case("transfer-encoding") {
-            // #1620: only chunked is understood; another coding is not read as plain bytes
+            // only chunked is understood; another coding is not read as plain bytes
             if v.trim().eq_ignore_ascii_case("chunked") {
                 chunked = true;
             } else {
@@ -912,7 +926,7 @@ fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
     }
     let body = match len {
         Some(n) if n <= body.len() => body[..n].to_vec(),
-        // #1620: a cut reply is an error, not a short body
+        // a cut reply is an error, not a short body
         Some(_) => {
             return Err(PostError::Protocol(
                 "response body is shorter than Content-Length".into(),
@@ -924,7 +938,7 @@ fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
 }
 
 /// A `Transfer-Encoding: chunked` body (RFC 9112 section 7.1): hex size lines, data, CRLF, a
-/// final zero chunk. Extensions are ignored, trailers are not read (#1620).
+/// final zero chunk. Extensions are ignored, trailers are not read.
 fn dechunk(mut b: &[u8]) -> Result<Vec<u8>, PostError> {
     let bad = || PostError::Protocol("HTTP chunked body is malformed".into());
     let mut out = Vec::new();
@@ -1029,7 +1043,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    /// #1620: chunked replies decode; a cut body and an unknown coding are protocol errors.
+    /// chunked replies decode; a cut body and an unknown coding are protocol errors.
     #[test]
     fn parse_http_decodes_chunked_and_refuses_short_bodies() {
         let ok = |r: Result<(u16, Vec<u8>), PostError>| match r {
@@ -1056,7 +1070,7 @@ mod tests {
         );
     }
 
-    /// #1621: retries wait a growing, capped step; a dead first address falls through to the next.
+    /// retries wait a growing, capped step; a dead first address falls through to the next.
     #[test]
     fn retries_wait_and_every_address_is_tried() {
         let t = Duration::from_secs(5);
@@ -1249,7 +1263,7 @@ mod tests {
         let _ = h.join();
     }
 
-    /// #1621 follow-up: `Retry-After` delta-seconds stretch the wait, capped at 500 ms and
+    /// Retry follow-up: `Retry-After` delta-seconds stretch the wait, capped at 500 ms and
     /// the timeout; an HTTP-date falls back to the backoff.
     #[test]
     fn retry_after_is_read_and_capped() {
@@ -1898,6 +1912,44 @@ mod tests {
         let _ = h.join();
     }
 
+    /// `--signer.tls-ca` is the only trust root, so a server certificate signed
+    /// by a different CA is refused (the existing untrusted case in
+    /// `trusted_https_health_succeeds_and_untrusted_or_expired_are_refused`).
+    #[test]
+    fn a_custom_ca_refuses_a_server_cert_signed_by_a_different_ca() {
+        let files = mint_tls();
+        let only_ca = TlsOptions {
+            ca_path: Some(files.ca.clone()),
+            ..TlsOptions::default()
+        };
+        let roots = trust_roots(&only_ca).unwrap();
+        assert_eq!(roots.len(), 1, "the CA file is the only root");
+        assert_ne!(
+            roots.len(),
+            webpki_roots::TLS_SERVER_ROOTS.len(),
+            "public roots must not be loaded with --signer.tls-ca"
+        );
+        assert_eq!(
+            trust_roots(&TlsOptions::default()).unwrap().len(),
+            webpki_roots::TLS_SERVER_ROOTS.len()
+        );
+
+        let (port, h) = serve_tls(
+            1,
+            pem_certs(&files.other),
+            pem_key(&files.other_key),
+            None,
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let err = HttpRemoteSigner::with_tls(&url, DEFAULT_TIMEOUT, 0, None, &only_ca)
+            .unwrap()
+            .health()
+            .unwrap_err();
+        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        let _ = h.join();
+    }
+
     #[test]
     fn client_certificate_is_required_when_the_server_asks() {
         let files = mint_tls();
@@ -2053,6 +2105,33 @@ mod tests {
         h.join().unwrap();
     }
 
+    /// Public-key forms: 64-byte raw, 65-byte 0x04 and 33-byte 0x02/0x03 map to the same address
+    /// as the k256 parser did; the hybrid 0x06/0x07 form, a bad tag and an off-curve point are refused.
+    #[test]
+    fn public_key_forms_match_the_k256_parser() {
+        for i in 1u8..=16 {
+            let sk = k256::ecdsa::SigningKey::from_slice(&[i; 32]).unwrap();
+            let un = sk.verifying_key().to_encoded_point(false);
+            let co = sk.verifying_key().to_encoded_point(true);
+            let want = Address::from_slice(&keccak256(&un.as_bytes()[1..])[12..]);
+            assert_eq!(address_from_secp(&un.as_bytes()[1..]).unwrap(), want);
+            assert_eq!(address_from_secp(un.as_bytes()).unwrap(), want);
+            assert_eq!(address_from_secp(co.as_bytes()).unwrap(), want);
+            let mut hybrid = un.as_bytes().to_vec();
+            hybrid[0] = if hybrid[64] & 1 == 1 { 0x07 } else { 0x06 };
+            assert!(k256::ecdsa::VerifyingKey::from_sec1_bytes(&hybrid).is_err());
+            assert!(address_from_secp(&hybrid).is_err());
+            let mut tag = co.as_bytes().to_vec();
+            tag[0] = 0x04;
+            assert!(address_from_secp(&tag).is_err());
+        }
+        let mut off = vec![0x04];
+        off.extend_from_slice(&[1u8; 64]);
+        assert!(k256::ecdsa::VerifyingKey::from_sec1_bytes(&off).is_err());
+        assert!(address_from_secp(&off).is_err());
+        assert!(address_from_secp(&off[1..]).is_err());
+    }
+
     #[test]
     fn accounts_map_secp256k1_pubkeys_and_objects() {
         let local = LocalSigner::generate().unwrap();
@@ -2064,7 +2143,7 @@ mod tests {
         h.join().unwrap();
     }
 
-    /// #2439: a list of exactly `MAX_PUBLIC_KEYS` is accepted; a bare 64- or 65-byte public key
+    /// a list of exactly `MAX_PUBLIC_KEYS` is accepted; a bare 64- or 65-byte public key
     /// string maps to its address; an `address` object gives that address and a bad one is refused.
     #[test]
     fn key_lists_take_the_cap_public_key_strings_and_address_objects() {
@@ -2092,7 +2171,7 @@ mod tests {
         assert!(parse_key_item(&serde_json::json!({ "address": "0x12" })).is_err());
     }
 
-    /// #2439: TLS and certificate failures are protocol errors; a timeout before the body is a
+    /// TLS and certificate failures are protocol errors; a timeout before the body is a
     /// timeout, after it ambiguous; a dropped connection before the body is transient.
     #[test]
     fn io_errors_are_classified() {
@@ -2149,7 +2228,7 @@ mod tests {
         (addr, h)
     }
 
-    /// #2439: a GET names the non-default port in `Host` and carries no body headers.
+    /// a GET names the non-default port in `Host` and carries no body headers.
     #[test]
     fn a_get_names_the_port_and_carries_no_body_headers() {
         let (addr, h) = serve_raw(
@@ -2166,7 +2245,7 @@ mod tests {
         assert!(!req.to_ascii_lowercase().contains("content-"), "{req}");
     }
 
-    /// #2439: a reply of exactly 1 MiB is read; one byte more is a protocol error.
+    /// a reply of exactly 1 MiB is read; one byte more is a protocol error.
     #[test]
     fn a_reply_of_one_mib_is_read_and_one_byte_more_is_refused() {
         const MIB: usize = 1_048_576;
@@ -2195,7 +2274,7 @@ mod tests {
         }
     }
 
-    /// #2439: `health` and `accounts` wait `retry_wait` before a retry and not after the last
+    /// `health` and `accounts` wait `retry_wait` before a retry and not after the last
     /// attempt: with no retries a refused connection returns at once; with one retry a signer
     /// that comes up 30 ms later answers the second attempt, made after the 100 ms wait.
     #[test]

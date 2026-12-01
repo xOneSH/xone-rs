@@ -1,6 +1,6 @@
 {
   "research_date": "2026-11-10",
-  "repository_base_commit": "2a3d5840b7b0b98c80799248348396ccdc3e7a45",
+  "repository_base": "the initial commit of the repository, 10 Nov 2026",
   "scope": "Representative primary-source architecture review; no benchmark reproduction or exhaustive source audit.",
   "sources": [
     {

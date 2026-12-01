@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dev-network soak with random valid transactions (#2672).
+# Dev-network soak with random valid transactions.
 # Usage: ci/soak.sh <xone-binary> [minutes]
 # Starts `xone --dev` (loopback RPC only), sends tx-fuzz `livefuzzer spam` transactions (random
 # calldata and contract code from the dev chain's funded test key) for <minutes>, and checks that

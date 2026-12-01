@@ -1,4 +1,4 @@
-//! `debug_memStats` (#2037): the geth answer shape (`internal/debug/api.go` `MemStats`, a Go
+//! `debug_memStats`: the geth answer shape (`internal/debug/api.go` `MemStats`, a Go
 //! `runtime.MemStats`) filled from what procfs reports for this process (a host without procfs answers -32000). There is no garbage
 //! collector, so the GC fields are zero and `EnableGC` is false. `Alloc`, `TotalAlloc`,
 //! `HeapAlloc` and `HeapInuse` are the resident anonymous memory (`RssAnon`, the heap and the
@@ -44,7 +44,7 @@ pub fn shape(status: &str) -> Value {
     })
 }
 
-/// Byte counters of the binary's allocator (#2685): jemalloc `stats.*` after an epoch advance.
+/// Byte counters of the binary's allocator: jemalloc `stats.*` after an epoch advance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocStats {
     pub allocated: u64,
@@ -69,7 +69,7 @@ impl AllocStats {
     }
 }
 
-/// Allocator hooks the binary installs (#2685). Library crates keep the system allocator, so the
+/// Allocator hooks the binary installs. Library crates keep the system allocator, so the
 /// binary passes plain functions in at start; without them nothing changes.
 #[derive(Clone, Copy, Debug)]
 pub struct AllocHooks {

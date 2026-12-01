@@ -1,4 +1,4 @@
-# leanXMSS sign and verify timing at the pq-devnet-0 leanVM pin (#2983). Its own workspace: leanVM
+# leanXMSS sign and verify timing at the pq-devnet-0 leanVM pin. Its own workspace: leanVM
 # needs a newer toolchain than xOneRS, and nothing in the xOneRS workspace may depend on it.
 # Run: labs/pq/leanvm/run.sh (also runs leanVM's own aggregation bench at the same pin).
 [package]
@@ -6,7 +6,6 @@ name = "pq-lab-leanvm"
 version = "0.0.0"
 edition = "2024"
 publish = false
-license = "AGPL-3.0-or-later"
 
 [workspace]
 

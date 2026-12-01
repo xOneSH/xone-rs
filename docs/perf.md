@@ -1,8 +1,8 @@
-# Performance measurement contract (XA-08, issue #13)
+# Performance measurement contract
 
 Status: contract only. No benchmark has been run for this document. Every number below is either arithmetic from a cited input or a **target, not result**. Baseline numbers are produced later, on a host the owner assigns, by the procedure in `bench/README.md`.
 
-Sources used: `period: 2`, `epoch: 900` and the V2 `allConfigs` (`minePeriod: 2`, `timeoutPeriod`, `certificateThreshold`) in `crates/xone-chainspec/generated/forks.json` (pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`); issue #1 Revision 1 sections 7 and 8; `docs/reviews/2026-11-10-architecture-scale-pq-review.md` ("What milliseconds and nanoseconds can mean", "Do not confuse rate and latency").
+Sources used: `period: 2`, `epoch: 900` and the V2 `allConfigs` (`minePeriod: 2`, `timeoutPeriod`, `certificateThreshold`) in `crates/xone-chainspec/generated/forks.json` (pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`); the rebuild plan Revision 1 sections 7 and 8; `docs/reviews/2026-11-10-architecture-scale-pq-review.md` ("What milliseconds and nanoseconds can mean", "Do not confuse rate and latency").
 
 ## 1. Rules
 
@@ -49,7 +49,7 @@ The A2 footprint table in the plan compared a cgroup figure with RSS. It must be
 - Open-loop: requests or blocks are issued on a schedule independent of response time. Latency is measured from the **intended** send time, so queueing delay is counted (coordinated-omission-aware). A load generator that waits for a response before sending the next request is closed-loop and is rejected, except for the sequential block-replay workloads where the unit is "import this block range"; those report per-block import latency and are labelled replay.
 - Three load levels per workload that has a rate: below saturation (about 50 percent of the measured knee), near (about 90 percent), above (about 120 percent). The knee is found by a ramp run first and recorded. Above saturation the pass criterion is bounded queues and recovery, not latency.
 - Soak: at least 1 h at the near-saturation level for the baseline, longer for endurance claims.
-- Repeat rule: three runs per setup, each from the same declared state. Report all three values and the spread (max minus min, and as a percentage of the median). Pass: the three agree within the tolerance in the workload spec (`tolerance_pct`, default 10 percent for p50, 20 percent for p99; owner may change). If not, find the noise source, fix the setup, rerun (issue #13 loop). Record the load generator's own limits (its max rate with a null target).
+- Repeat rule: three runs per setup, each from the same declared state. Report all three values and the spread (max minus min, and as a percentage of the median). Pass: the three agree within the tolerance in the workload spec (`tolerance_pct`, default 10 percent for p50, 20 percent for p99; owner may change). If not, find the noise source, fix the setup, rerun (the reproducible measurement contract issue loop). Record the load generator's own limits (its max rate with a null target).
 - The first run after a restart is cold and is reported separately from warm runs.
 
 ## 5. Workloads
@@ -119,8 +119,8 @@ Replaces "1,800 blocks, 100 percent of turns" (G5).
 
 **Why 1,800 blocks is not enough.** Arithmetic:
 
-- 1,800 blocks / 97 validators = 18.56 turns per validator (about 18-19; with 96 it is 18.75). Source of the validator count: issue #13 ("about 96-97 masternodes"); the set size is read from the epoch header at run time, and Apothem V2 allows up to 108 in the chainspec.
-- The tracker's window: 1,078 blocks gave 11-12 turns (1,078 / 94 = 11.5), consistent with the same arithmetic. Issue #1 Revision 1 quotes 17-20 turns per client for the window.
+- 1,800 blocks / 97 validators = 18.56 turns per validator (about 18-19; with 96 it is 18.75). Source of the validator count: the reproducible measurement contract issue ("about 96-97 masternodes"); the set size is read from the epoch header at run time, and Apothem V2 allows up to 108 in the chainspec.
+- The tracker's window: 1,078 blocks gave 11-12 turns (1,078 / 94 = 11.5), consistent with the same arithmetic. The rebuild plan Revision 1 quotes 17-20 turns per client for the window.
 - With n eligible turns and 0 misses, the one-sided 95 percent upper bound on the miss rate p solves (1-p)^n = 0.05, so p = 1 - 0.05^(1/n), about 3/n (rule of three). n = 18: 15.3 percent exact (16.7 percent by 3/n). n = 19: 14.6 percent. n = 200: 1.49 percent (3/n = 1.5 percent).
 - So a clean 1,800-block run only shows the miss rate is below about 15 percent with 95 percent confidence. It cannot support a claim such as 99 percent reliability. Reaching a 1.5 percent bound needs about 200 turns, which is the proposed minimum. Zero misses is never reported as a reliability guarantee.
 - Time cost: with about 97 validators and 2 s rounds one validator gets a turn about every 194 s. 200 turns is about 38,800 s = 10.8 h only if no rounds are lost; the 72 h minimum is for epoch changes, restarts and fault coverage, not for the turn count alone. Epoch changes: an epoch is 900 rounds (2 s each, so 1,800 s = 30 min when no round times out; a timed-out round has no block and waits longer, and real Apothem epochs hold 848 to 892 blocks), so 3 epoch changes occur within 1.5 h; they are in the minimums for the cases (penalty, reward, set change) they cross, not for time.

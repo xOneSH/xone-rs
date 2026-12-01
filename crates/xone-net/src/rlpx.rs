@@ -53,16 +53,16 @@ impl Cap {
 /// (`matchProtocols`, `p2p/peer.go:438-459`: sorted by name, each gets the next `Length` codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sub {
-    /// les/2, official length 22 (`les/protocol.go`). xOne serves GetProofsV2 / ProofsV2 (#1198).
+    /// les/2, official length 22 (`les/protocol.go`). xOne serves GetProofsV2 / ProofsV2.
     Les,
     /// snap/1, 8 messages (`eth/protocols/snap/protocol.go:45`).
     Snap,
-    /// snap/2 (EIP-8189), 10 messages: snap/1 plus GetAccessLists / AccessLists (#1361).
+    /// snap/2 (EIP-8189), 10 messages: snap/1 plus GetAccessLists / AccessLists.
     Snap2,
     /// xpre/1, xOne's preimage extension (`spec/snap/preimages.md`): 2 messages. Not in geth;
     /// a peer that does not offer it never sees its codes.
     Xpre,
-    /// xpre/2: xpre/1 plus GetBlockWitnessHashes / BlockWitnessHashes (#1197). 4 messages.
+    /// xpre/2: xpre/1 plus GetBlockWitnessHashes / BlockWitnessHashes. 4 messages.
     Xpre2,
 }
 
@@ -125,13 +125,13 @@ impl Sub {
 }
 
 /// The eth-relative first code of each capability both sides offer, after the eth codes.
-/// #1957 groundwork: the Hello capability that would announce hybrid key establishment
+/// Hybrid PQ handshake groundwork: the Hello capability that would announce hybrid key establishment
 /// (secp256k1 ECDH AND ML-KEM-768, `docs/pq/hybrid-kem.md`). Not advertised by this build on any
 /// network, and the session key is always today's ECIES one.
 pub const PQ_HYBRID_CAP: &str = "xpq";
 
 /// The activation rule of this build for [`PQ_HYBRID_CAP`]: off. Turning it on is the Apothem
-/// plan of #1961, not a flag an operator can set.
+/// plan of the PQ hard fork, not a flag an operator can set.
 pub const fn pq_hybrid_enabled() -> bool {
     false
 }
@@ -365,11 +365,11 @@ pub struct Conn<Io> {
     pub eth_version: u64,
     /// The other shared capabilities and their first eth-relative code.
     pub subs: Vec<(Sub, u64)>,
-    /// When the last frame of any kind (base or eth) arrived (#453).
+    /// When the last frame of any kind (base or eth) arrived.
     last_rx: Instant,
     /// Pong frames received: a ping is answered only when this count moves.
     pongs: u64,
-    /// Traffic counters (#471); set by the peer set after the handshake.
+    /// Traffic counters; set by the peer set after the handshake.
     meter: Option<std::sync::Arc<crate::peers::meter::Meter>>,
 }
 
@@ -508,6 +508,23 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
 mod tests {
     use super::*;
 
+    /// Pins the advertised eth list and the XDPoSChain `main` interop: that client
+    /// offers XDC 166/165/164/100 and no 101, so the shared version is 100. xOne offers no
+    /// 164-166; see docs/ops/xdc-eth-versions.md.
+    #[test]
+    fn default_eth_caps_and_xdpos_main_fallback_to_100() {
+        let ours: Vec<Cap> = crate::eth::default_versions()
+            .into_iter()
+            .map(Cap::eth)
+            .collect();
+        let v: Vec<u64> = ours.iter().map(|c| c.version).collect();
+        assert_eq!(v, [101, 100, 72, 71, 70, 69, 68, 67, 66]);
+        let main: Vec<Cap> = [166, 165, 164, 100].map(Cap::eth).into();
+        assert_eq!(shared_eth(&ours, &main), Some(100));
+        let old: Vec<Cap> = [101, 100].map(Cap::eth).into();
+        assert_eq!(shared_eth(&ours, &old), Some(101));
+    }
+
     #[test]
     fn disconnect_reason_round_trips_and_tolerates_shapes() {
         for c in (0..=11).chain([0x10]) {
@@ -583,7 +600,7 @@ mod tests {
             shared_eth(&h.caps, &[Cap::eth(101), Cap::eth(100)]),
             Some(101)
         );
-        // #1349: a Hive tester that only offers eth/72 must still match.
+        // a Hive tester that only offers eth/72 must still match.
         let ours = [Cap::eth(101), Cap::eth(100), Cap::eth(72), Cap::eth(68)];
         assert_eq!(shared_eth(&ours, &[Cap::eth(72)]), Some(72));
         assert_eq!(
@@ -596,7 +613,7 @@ mod tests {
         assert_eq!(shared_eth(&h.caps, &[Cap::eth(63)]), None);
     }
 
-    /// #1957: a peer that advertises the hybrid capability still negotiates eth and the same
+    /// a peer that advertises the hybrid capability still negotiates eth and the same
     /// sub-protocols as without it, and no hybrid session is used while the build disables it.
     #[test]
     fn pq_hybrid_capability_is_ignored_while_disabled() {

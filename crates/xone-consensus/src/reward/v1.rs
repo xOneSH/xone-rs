@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, U256};
 use xone_chainspec::ChainSpec;
 
-use super::{inflation, pay, Counts, Holders, RewardMap, RewardWindow, Split, ETHER};
+use super::{
+    fold, inflation, pay, put_tier, Counts, Holders, Record, RewardMap, RewardWindow, Split, ETHER,
+};
 use crate::chain::Error;
 
 /// The reward period: `RewardCheckpoint`, or the epoch when it is zero (`engine_v2_hooks.go:62-65`).
@@ -64,13 +66,13 @@ pub(super) fn flat(
     holders: &Holders,
     parent_root: B256,
     receipts: bool,
-) -> Result<RewardMap, Error> {
+) -> Result<(RewardMap, Record), Error> {
     let foundation = spec.xdpos.foundation_wallet;
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }
     if number <= checkpoint_period(spec) {
-        return Ok(RewardMap::new());
+        return Ok((RewardMap::new(), Record::new()));
     }
     let chain_reward = inflation(
         spec,
@@ -79,16 +81,27 @@ pub(super) fn flat(
     );
     let counts = window.flat_counts(spec, receipts);
     let mut out = RewardMap::new();
+    let mut by_signer = BTreeMap::new();
+    let paid = payout(chain_reward, &counts);
     pay(
         holders,
         number,
         parent_root,
         foundation,
-        &payout(chain_reward, &counts),
+        &paid,
         Split::Flat,
-        &mut out,
+        &mut by_signer,
     )?;
-    Ok(out)
+    fold(&by_signer, &mut out);
+    let mut rec = Record::new();
+    put_tier(
+        &mut rec,
+        ("signers", "rewards"),
+        &counts.signs,
+        &paid,
+        &by_signer,
+    );
+    Ok((out, rec))
 }
 
 /// The reward map of V1 checkpoint `number`. `window` must be the one [`locate`] describes and
@@ -100,6 +113,17 @@ pub fn rewards(
     holders: &Holders,
     parent_root: B256,
 ) -> Result<RewardMap, Error> {
+    rewards_record(spec, number, window, holders, parent_root).map(|r| r.0)
+}
+
+/// [`rewards`] and the `--store-reward` record of the payout.
+pub fn rewards_record(
+    spec: &ChainSpec,
+    number: u64,
+    window: &RewardWindow,
+    holders: &Holders,
+    parent_root: B256,
+) -> Result<(RewardMap, Record), Error> {
     let at = locate(spec, number)?;
     if (window.start(), window.end()) != (at.start, at.end) {
         return Err(Error::NotContiguous {

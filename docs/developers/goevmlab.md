@@ -1,4 +1,4 @@
-# Differential fuzzing with goevmlab (#2666)
+# Differential fuzzing with goevmlab
 
 `xone evm statetest --json <fixture>` prints an EIP-3155 trace to stderr, in the format of geth's `evm statetest --json`:
 one JSON object per opcode (`pc`, `op`, `gas`, `gasCost`, `memSize`, `stack`, `depth`, `refund`, `opName`, and `error` when there is one),

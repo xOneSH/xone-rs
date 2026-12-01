@@ -1,4 +1,4 @@
-//! Peer traffic and connection lifecycle counters (#471, after geth `p2p/metrics.go`).
+//! Peer traffic and connection lifecycle counters (after geth `p2p/metrics.go`).
 //!
 //! Every label set is fixed and small: protocol, handshake outcome, disconnect reason and
 //! side, queue. Peer identities are never labels, so churn does not grow the series.
@@ -30,6 +30,37 @@ const REASONS: [DisconnectReason; 13] = [
     DisconnectReason::SubprotocolError,
 ];
 
+/// Remote client families; any other Hello name is `other`, so the label set stays fixed.
+pub const CLIENTS: [&str; 8] = [
+    "geth",
+    "xdc",
+    "erigon",
+    "reth",
+    "nethermind",
+    "besu",
+    "xone",
+    "other",
+];
+
+/// The [`CLIENTS`] slot of a Hello client name (case-insensitive substring of its first 64
+/// characters; first match wins, so `XDC` and `xone` names are not taken for `geth`).
+pub fn client_family(name: &str) -> usize {
+    let n = name.chars().take(64).collect::<String>().to_lowercase();
+    [
+        "xdc",
+        "xone",
+        "erigon",
+        "reth",
+        "nethermind",
+        "besu",
+        "geth",
+    ]
+    .iter()
+    .find(|f| n.contains(*f))
+    .and_then(|f| CLIENTS.iter().position(|c| c == f))
+    .unwrap_or(CLIENTS.len() - 1)
+}
+
 /// Which side ended the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -58,7 +89,7 @@ pub struct Meter {
     ingress: Dir,
     egress: Dir,
     handshakes: [AtomicU64; 6],
-    disconnects: [[AtomicU64; 13]; 2],
+    disconnects: [[[AtomicU64; 13]; 2]; CLIENTS.len()],
     /// Messages dropped because a peer's outbound queue was full.
     out_queue_full: AtomicU64,
     /// Inbound messages the per-peer queue shed or refused.
@@ -72,8 +103,8 @@ pub struct MeterSnapshot {
     pub traffic: Vec<(&'static str, u64, u64, u64, u64)>,
     /// (outcome, count)
     pub handshakes: Vec<(&'static str, u64)>,
-    /// (reason, side "local"/"remote", count); only reasons seen at least once.
-    pub disconnects: Vec<(&'static str, &'static str, u64)>,
+    /// (reason, side "local"/"remote", client family, count); only series seen at least once.
+    pub disconnects: Vec<(&'static str, &'static str, &'static str, u64)>,
     pub out_queue_full: u64,
     pub in_queue_full: u64,
 }
@@ -130,9 +161,9 @@ impl Meter {
         }
     }
 
-    pub(crate) fn disconnect(&self, r: DisconnectReason, side: Side) {
+    pub(crate) fn disconnect(&self, r: DisconnectReason, side: Side, client: &str) {
         if let Some(i) = REASONS.iter().position(|x| *x == r) {
-            self.disconnects[side.index()][i].fetch_add(1, Relaxed);
+            self.disconnects[client_family(client)][side.index()][i].fetch_add(1, Relaxed);
         }
     }
 
@@ -147,11 +178,13 @@ impl Meter {
     pub fn snapshot(&self) -> MeterSnapshot {
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut disconnects = Vec::new();
-        for (side, name) in [(Side::Local, "local"), (Side::Remote, "remote")] {
-            for (i, r) in REASONS.iter().enumerate() {
-                let n = l(&self.disconnects[side.index()][i]);
-                if n > 0 {
-                    disconnects.push((reason_label(*r), name, n));
+        for (c, client) in CLIENTS.iter().enumerate() {
+            for (side, name) in [(Side::Local, "local"), (Side::Remote, "remote")] {
+                for (i, r) in REASONS.iter().enumerate() {
+                    let n = l(&self.disconnects[c][side.index()][i]);
+                    if n > 0 {
+                        disconnects.push((reason_label(*r), name, *client, n));
+                    }
                 }
             }
         }
@@ -207,6 +240,29 @@ mod tests {
         let snap = meter.snapshot();
         assert_eq!(snap.traffic.len(), PROTOCOLS.len());
         assert_eq!(snap.traffic[4].0, "les");
+    }
+
+    #[test]
+    fn client_names_fold_into_the_fixed_set() {
+        let at = |n: &str| CLIENTS[client_family(n)];
+        assert_eq!(at("Geth/v1.13.5-stable/linux-amd64/go1.21"), "geth");
+        assert_eq!(at("XDC/v2.6.8-stable/linux-amd64/go1.22"), "xdc");
+        assert_eq!(at("xone/0.1.0/linux/rust1.80"), "xone");
+        assert_eq!(at("Nethermind/v1.25/linux"), "nethermind");
+        assert_eq!(at("reth/v1.0.0"), "reth");
+        for hostile in ["", "\"} evil{a=\"", "\u{0}\n", &"x".repeat(100_000)] {
+            assert_eq!(at(hostile), "other");
+        }
+        let m = Meter::default();
+        m.disconnect(DisconnectReason::Quitting, Side::Remote, "Besu/v24");
+        m.disconnect(DisconnectReason::Quitting, Side::Remote, "weird\"client");
+        assert_eq!(
+            m.snapshot().disconnects,
+            vec![
+                ("quitting", "remote", "besu", 1),
+                ("quitting", "remote", "other", 1)
+            ]
+        );
     }
 
     #[test]

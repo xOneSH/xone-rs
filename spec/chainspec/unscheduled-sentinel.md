@@ -33,4 +33,4 @@ mainnet (50) and apothem (51). Devnets leave these four `nil`.
 
 ## Legacy
 
-The comments on these rows say "scheduled with legacy" (#1721-#1723). The legacy XDPoSChain behaviour for the four forks is not checked here.
+The comments on these rows say "scheduled with legacy". The legacy XDPoSChain behaviour for the four forks is not checked here.

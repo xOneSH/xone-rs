@@ -1,4 +1,4 @@
-//! `xone signer set-identity` and `xone signer clear-identity` (#2300 / GAP-0444):
+//! `xone signer set-identity` and `xone signer clear-identity`:
 //! switch or clear a running node's validator signing identity over local IPC without a restart.
 
 use std::{

@@ -1,4 +1,4 @@
-# Block construction (XB-23)
+# Block construction
 
 ## Rule
 
@@ -29,8 +29,8 @@ Order is not consensus: a valid producer may order differently. **Given the orde
 
 ## Packing by executed gas
 
-The first selection counts each transaction at its declared gas. The producer then selects again, charging each executed transaction the gas its receipt shows, fills the room the declared limits left, and executes the larger body. A pass that fails execution or adds nothing is dropped and the last executed body stands, so a block never exceeds its gas limit or carries a refused transaction; refused sender and nonce pairs stay excluded across passes (#963, closes #485).
+The first selection counts each transaction at its declared gas. The producer then selects again, charging each executed transaction the gas its receipt shows, fills the room the declared limits left, and executes the larger body. A pass that fails execution or adds nothing is dropped and the last executed body stands, so a block never exceeds its gas limit or carries a refused transaction; refused sender and nonce pairs stay excluded across passes (packing by executed gas).
 
 ## Not covered
 
-V1 checkpoint `Validators` (M2 tokens) are built only for one masternode (Go's `math/rand` source is not ported); the V1 penalty list before TIPSigning (0x89 state) and the comeback part (XB-10) are not built.
+V1 checkpoint `Validators` (M2 tokens) are built only for one masternode (Go's `math/rand` source is not ported); the V1 penalty list before TIPSigning (0x89 state) and the comeback part are not built.

@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Show a running node's sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing (#659).
+Show a running node's sync progress over its RPC: empty, syncing (block, target, %), caught up or stale head, and why it is not progressing.
 
 Usage: xone sync-status [OPTIONS]
 

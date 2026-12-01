@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Commit rules of plan #1 B7 (issue #593). For every non-merge commit in <range> (default
+# Commit rules of the rebuild plan B7. For every non-merge commit in <range> (default
 # origin/main..HEAD): a maintainer commit (author email of a maintainer identity) has a maintainer
 # author and committer and exactly the three B7 Co-authored-by trailers. A commit by an outside
 # contributor is not held to the identity and trailer rules (the CLA in its pull request covers it).
@@ -22,12 +22,29 @@ want=$(printf '%s\n' \
   'Co-authored-by: MestryOmkar <36405230+MestryOmkar@users.noreply.github.com>')
 # a tool or an AI named as author, helper or generator
 attr='claude|anthropic|chatgpt|openai|copilot|gemini|generated (with|by)|ai[- ]generated|co-authored-by:.*(bot|\[bot\])'
+# Known exceptions: commits already in this repository's history that were merged without these
+# rules and stay as they are (no history rewrite). They are listed in ci/check-commits.exceptions,
+# one full 40-character SHA per line (`#` starts a comment), matched exactly; each passes every
+# check below. The file is optional: without it no commit is excepted. Add nothing for a new
+# commit; fix the commit instead.
+known_exceptions=()
+exceptions_file="$(dirname "${BASH_SOURCE[0]}")/check-commits.exceptions"
+if [ -f "$exceptions_file" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}; line=${line//[[:space:]]/}
+    [ -z "$line" ] && continue
+    [[ "$line" =~ ^[0-9a-f]{40}$ ]] || { echo "$exceptions_file: not a full commit SHA: $line"; exit 2; }
+    known_exceptions+=("$line")
+  done < "$exceptions_file"
+fi
+is_exception() { local e; for e in ${known_exceptions[@]+"${known_exceptions[@]}"}; do [ "$1" = "$e" ] && return 0; done; return 1; }
 fail=0
 commits=$(git rev-list --no-merges "$range")
 for c in $commits; do
+  is_exception "$c" && continue
   s=$(git log -1 --format=%h "$c")
   # Security audit findings are one commit each, subject `XOR-INT-NN: ...`, written under the owner's own
-  # identity with no trailers (epic #2125). They are not held to the B7 identity and trailer rules.
+  # identity with no trailers (the security audit programme). They are not held to the B7 identity and trailer rules.
   case "$(git log -1 --format=%s "$c")" in XOR-INT-*) continue ;; esac
   if git log -1 --format=%ae "$c" | grep -Eiq -- "$maint_email"; then
     grep -qxF -- "$(git log -1 --format='%an <%ae>' "$c")" <<<"$IDS" || { echo "$s: author is not a maintainer identity"; fail=1; }

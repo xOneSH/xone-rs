@@ -1,7 +1,7 @@
 //! Safety store interface (ADR-010). A separate store from chaindata: it holds
 //! the durable signer record. Import and export of the versioned XDC slashing-protection
 //! interchange (`xdc-1`) live in `xone_consensus::v2::interchange`; this crate stays the
-//! byte store. The CLI is `xone account safety-export` and `safety-import` (#1169).
+//! byte store. The CLI is `xone account safety-export` and `safety-import`.
 //! the signer's non-reversible record and is never touched by unwind, set-head,
 //! restore or snapshot import. The store treats intent and record as opaque
 //! bytes; `xone-consensus` owns their encoding.
@@ -43,7 +43,7 @@ pub trait SafetyStore {
     fn persist_intent(&mut self, intent: &[u8], record: &[u8]) -> Result<Ack, StoreError>;
 }
 
-/// One runtime signer identity transition recorded beside the safety store (#2300).
+/// One runtime signer identity transition recorded beside the safety store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignerSwapEvent {
     pub timestamp: u64,
@@ -83,7 +83,7 @@ fn parse_addr_field(line: &str, key: &str) -> Option<Option<[u8; 20]>> {
     Some(Some(out))
 }
 
-/// Append a durable signer swap record to `<dir>/signer-swaps.log` and fsync file and directory (#2300).
+/// Append a durable signer swap record to `<dir>/signer-swaps.log` and fsync file and directory.
 pub fn record_signer_swap(dir: &std::path::Path, ev: &SignerSwapEvent) -> Result<(), StoreError> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|_| StoreError::Io)?;

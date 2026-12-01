@@ -1,5 +1,5 @@
-//! #1957 lab prototype: hybrid session key from secp256k1 ECDH AND ML-KEM-768, and the ML-KEM
-//! timings for #1962. Research only, never linked by a shipping crate (`tests/no_ship.rs`).
+//! Lab prototype of the hybrid handshake: hybrid session key from secp256k1 ECDH AND ML-KEM-768, and the ML-KEM
+//! timings for the PQ benchmarks. Research only, never linked by a shipping crate (`tests/no_ship.rs`).
 //!
 //! Combiner: the SP 800-56C Rev. 2 one-step KDF (section 4.1, option 1, H = SHA-256) over the
 //! concatenated secret `Z = Z_ecdh || K_mlkem`, the hybrid form SP 800-227 section 4.6 and SP

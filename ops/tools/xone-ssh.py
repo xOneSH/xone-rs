@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SSH helpers for node hosts (#649 #740).
+"""SSH helpers for node hosts (scoped RPC tunnel, hardened access recipe).
 
   xone-ssh.py tunnel [USER@]HOST [--remote-port 8545] [--local-port N] [--dry-run]
       Forwards 127.0.0.1:LOCAL to the node's loopback RPC on HOST. The host key must already be in known_hosts

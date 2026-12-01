@@ -1,4 +1,4 @@
-//! Advance SNAP state by one verified block access list (#826).
+//! Advance SNAP state by one verified block access list.
 //!
 //! The path is optional: a caller that has no BAL, a pre-fork header, or a
 //! refused delta keeps ordinary execution or trie healing. Full block-validation

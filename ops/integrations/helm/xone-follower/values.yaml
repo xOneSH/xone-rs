@@ -7,7 +7,7 @@ image:
 # apothem or net2040. mainnet is refused as not qualified.
 network: apothem
 
-# Ethereum execution-client mode (#2638): set chain to mainnet, sepolia or hoodi and network to "".
+# Ethereum execution-client mode: set chain to mainnet, sepolia or hoodi and network to "".
 # xone then starts with --chain, mounts the JWT secret and serves the Engine API inside the cluster.
 chain: ""
 engine:

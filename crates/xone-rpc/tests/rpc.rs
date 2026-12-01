@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure report
-//! XB-22 acceptance tests over an in-memory backend: case-sensitive PascalCase names, `xdc` input,
+//! RPC acceptance tests over an in-memory backend: case-sensitive PascalCase names, `xdc` input,
 //! batches, `-32601`, quotas and `-32005`, the typed unsupported-history error, the exact XDPoS
 //! method set and the three transports.
 
@@ -28,25 +28,25 @@ struct Chain {
     spec: ChainSpec,
     /// Blocks below this number are out of retention.
     floor: AtomicU64,
-    /// Times the store was asked for receipts (#488).
+    /// Times the store was asked for receipts.
     receipt_reads: AtomicU64,
     /// When true, every `hash_by_number` call uses a new header salt (a reorg).
     reorg: AtomicBool,
-    /// When true, the current head hash is not yet readable as a block (#1229).
+    /// When true, the current head hash is not yet readable as a block.
     hide_head: AtomicBool,
     salt: AtomicU64,
     generation: AtomicU64,
-    /// When true, a receipts read publishes a new store generation (#797).
+    /// When true, a receipts read publishes a new store generation.
     bump_on_receipt: AtomicBool,
-    /// Optional raw transactions for a block number (#1092).
+    /// Optional raw transactions for a block number.
     tx_bodies: Mutex<BTreeMap<u64, Vec<Bytes>>>,
-    /// Optional raw receipts for a block number (#1195).
+    /// Optional raw receipts for a block number.
     receipt_bodies: Mutex<BTreeMap<u64, Vec<Bytes>>>,
-    /// #1211 durable checkpoint spacing.
+    /// Durable checkpoint spacing.
     flush: AtomicU64,
-    /// `finalized()`; `u64::MAX` is none (#1597).
+    /// `finalized()`; `u64::MAX` is none.
     finalized_at: AtomicU64,
-    /// Optional stored flat traces for one block (#2378).
+    /// Optional stored flat traces for one block.
     stored: Mutex<Option<(B256, Vec<Value>)>>,
     fcu_known: Mutex<Option<B256>>,
     fcu_applied: Mutex<Vec<B256>>,
@@ -55,13 +55,13 @@ struct Chain {
     engine_answer: Mutex<Option<EngineStatus>>,
     engine_seen: Mutex<Vec<EngineNewPayload>>,
     engine_built: Mutex<Option<EngineBuilt>>,
-    /// Times a block body was read (#2664).
+    /// Times a block body was read.
     block_reads: AtomicU64,
-    /// Blocks per address, when the `--ots.index` stand-in is on (#2663).
+    /// Blocks per address, when the `--ots.index` stand-in is on.
     ots_idx: Mutex<Option<BTreeMap<Address, std::collections::BTreeSet<u64>>>>,
-    /// `(address, block)` -> transaction positions, the `--ots.index.frames` stand-in (#2663).
+    /// `(address, block)` -> transaction positions, the `--ots.index.frames` stand-in.
     ots_frames: Mutex<BTreeMap<(Address, u64), Vec<usize>>>,
-    /// Blocks the `trace_filter` index stand-in gives, when on (#2663).
+    /// Blocks the `trace_filter` index stand-in gives, when on.
     trace_idx: Mutex<Option<std::collections::BTreeSet<u64>>>,
 }
 
@@ -110,7 +110,7 @@ fn header(n: u64) -> Header {
     }
 }
 
-/// Unsealed next block used by the default test backend (#1174).
+/// Unsealed next block used by the default test backend.
 fn pending_view() -> BlockView {
     let header = Header {
         number: 101,
@@ -128,7 +128,7 @@ fn pending_view() -> BlockView {
     }
 }
 
-/// Accounts block 10 wrote, for `xdc_getBalanceChanges` (#791).
+/// Accounts block 10 wrote, for `xdc_getBalanceChanges`.
 const WROTE: [Address; 4] = [
     Address::repeat_byte(0xa1),
     Address::repeat_byte(0xa2),
@@ -136,7 +136,7 @@ const WROTE: [Address; 4] = [
     Address::repeat_byte(0xa4),
 ];
 
-/// Canned post-state for debug state inspection (#162).
+/// Canned post-state for debug state inspection.
 const INSPECT: Address = Address::repeat_byte(0xd1);
 const INSPECT2: Address = Address::repeat_byte(0xd2);
 const INSPECT_SLOT: B256 = B256::with_last_byte(1);
@@ -689,7 +689,7 @@ impl StateRead for S {
         U256::ZERO
     }
 }
-/// #2662/#2664: `HIST_SENDER` has nonce 1 from block 3 on; `HIST_CHILD` has code from block 9.
+/// `HIST_SENDER` has nonce 1 from block 3 on; `HIST_CHILD` has code from block 9.
 const HIST_SENDER: Address = Address::new([
     0x3f, 0xab, 0x18, 0x46, 0x22, 0xdc, 0x19, 0xb6, 0x10, 0x93, 0x49, 0xb9, 0x48, 0x11, 0x49, 0x3b,
     0xf2, 0xa4, 0x53, 0x62,
@@ -719,7 +719,7 @@ impl StateRead for HistS {
         S.storage(a, k)
     }
 }
-/// Head state plus two executable pool transactions (#1174).
+/// Head state plus two executable pool transactions.
 struct PendS;
 impl StateRead for PendS {
     fn account(&self, a: Address) -> Option<Account> {
@@ -739,7 +739,7 @@ impl StateRead for PendS {
     }
 }
 impl StateApi for St {
-    /// #2577: one log of 0xc0 per transaction of block 5 when 0xc0 has overridden code, none otherwise.
+    /// one log of 0xc0 per transaction of block 5 when 0xc0 has overridden code, none otherwise.
     fn overlay_logs(
         &self,
         block: B256,
@@ -815,7 +815,7 @@ impl StateApi for St {
         Ok(())
     }
     fn code(&self, h: B256) -> Option<Bytes> {
-        // #794: one good entry and one whose bytes do not match their key
+        // one good entry and one whose bytes do not match their key
         if h == keccak256([0x60, 0x01]) {
             Some(Bytes::from_static(&[0x60, 0x01]))
         } else if h == B256::repeat_byte(0xcc) {
@@ -825,7 +825,7 @@ impl StateApi for St {
         }
     }
     fn preimage(&self, h: B256) -> Option<Bytes> {
-        // #1170
+        // debug_preimage
         if h == keccak256(b"slot") {
             Some(Bytes::from_static(b"slot"))
         } else if h == B256::repeat_byte(0xee) {
@@ -861,7 +861,7 @@ impl StateApi for St {
         tracer: &Tracer,
         _: &AtomicBool,
     ) -> Result<Vec<TraceOut>, RpcError> {
-        // #2660: block 7 has three transactions, each with its own output byte; runs are logged.
+        // block 7 has three transactions, each with its own output byte; runs are logged.
         if hash == Chain::header_on(7, 0).hash() {
             TRACE_RUNS.lock().unwrap().push(index);
             let one = |i: usize| match sample_trace(tracer) {
@@ -876,7 +876,7 @@ impl StateApi for St {
                 None => (0..3).map(one).collect(),
             });
         }
-        // #2662: block 9, transaction 1 calls a factory that runs CREATE2 for HIST_CHILD
+        // block 9, transaction 1 calls a factory that runs CREATE2 for HIST_CHILD
         if hash == header(9).hash() {
             let frame = |kind: &str, from, to| xone_rpc::api::CallFrame {
                 kind: kind.into(),
@@ -1260,6 +1260,28 @@ static POOL_ROUND: AtomicU64 = AtomicU64::new(7);
 struct Cons;
 
 impl ConsensusApi for Cons {
+    fn reward_by_hash(&self, hash: B256) -> Option<serde_json::Value> {
+        (hash == B256::repeat_byte(0x77)).then(|| {
+            json!({"signers": {"0xaa": {"sign": "2", "reward": "115792089237316195423570985008687907853269984665640564039457584007913129639935"}},
+                   "rewards": {"0xaa": {"0xbb": "5"}}})
+        })
+    }
+    fn reward_rows(&self, begin: u64, end: u64) -> Result<Vec<(u64, serde_json::Value)>, RpcError> {
+        if (begin, end) != (1, 2) {
+            return Err(RpcError::server("reward folder not configured; start node with --store-reward to enable reward history"));
+        }
+        let me = format!("{ACCT:#x}");
+        Ok(vec![
+            (
+                1,
+                json!({"signers": {&me: {"sign": "2", "reward": "10"}}, "rewards": {&me: {"0xbb": "5", "0xcc": "3"}}}),
+            ),
+            (
+                2,
+                json!({"signers": {}, "signersObserver": {&me: {"sign": "1", "reward": "7"}}, "rewardsObserver": {&me: {"0xbb": "1"}}}),
+            ),
+        ])
+    }
     fn snapshot(&self, hash: B256) -> Result<Snapshot, RpcError> {
         Ok(Snapshot::new(
             1,
@@ -1352,7 +1374,7 @@ fn req(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
-/// #222: `eth_config` has no timestamp fork to report on a block-gated chain (as the archive); the
+/// `eth_config` has no timestamp fork to report on a block-gated chain (as the archive); the
 /// `eth_capabilities` floors are the ones the typed refusal names, and both need no state read.
 #[test]
 fn eth_config_and_capabilities_follow_the_retention() {
@@ -1363,7 +1385,7 @@ fn eth_config_and_capabilities_follow_the_retention() {
     );
     let c = ask(&r, req(2, "eth_capabilities", json!([])))["result"].clone();
     assert_eq!(c["head"]["number"], "0x64");
-    // eth_getProof is served since #1097, so the state proofs follow the same floor as the state
+    // eth_getProof is served, so the state proofs follow the same floor as the state
     for k in ["state", "stateproofs", "tx", "logs", "receipts", "blocks"] {
         assert_eq!(
             c[k],
@@ -1388,8 +1410,8 @@ fn eth_config_and_capabilities_follow_the_retention() {
     assert_eq!(e["error"]["code"], -32602, "{e}");
 }
 
-/// #1194: values and proofs come from one pinned state view.
-/// #1506: on Ethereum rules `next` and `last` describe the scheduled forks after the head, each
+/// values and proofs come from one pinned state view.
+/// on Ethereum rules `next` and `last` describe the scheduled forks after the head, each
 /// with its own fork id, blob schedule, precompiles and system contracts; XDC stays three nulls.
 #[test]
 fn eth_config_reports_the_next_and_last_scheduled_forks() {
@@ -1434,7 +1456,7 @@ fn eth_config_reports_the_next_and_last_scheduled_forks() {
     );
 }
 
-/// #1968 execution-apis `get-storage-proof-key-63-digits` / `-duplicate-keys`: under
+/// execution-apis `get-storage-proof-key-63-digits` / `-duplicate-keys`: under
 /// `ethereum_rules` a 63-digit key decodes to 32 bytes and is echoed as 32 bytes, and every
 /// requested key, duplicates included, gets its own entry in request order. XDC keeps the compact
 /// echo of a key that is not 66 characters.
@@ -1502,7 +1524,7 @@ fn get_account_with_proof_returns_values_and_proofs() {
     );
     assert_eq!(v["result"]["storageProof"][0]["key"], full, "{v}");
     assert_eq!(v["result"]["storageProof"][1]["key"], "0x1", "{v}");
-    // #1600: eth_getProof has the eth_getMultiProof slot budget (256)
+    // eth_getProof has the eth_getMultiProof slot budget (256)
     let keys = |n: u64| {
         (0..n)
             .map(|i| format!("{:#x}", B256::from(U256::from(i))))
@@ -1595,7 +1617,7 @@ fn get_account_with_proof_returns_values_and_proofs() {
     );
 }
 
-/// #168: `eth_getCheckpointFromEpoch` follows geth's rules (`api_xdc.go:539`). The archives of
+/// `eth_getCheckpointFromEpoch` follows geth's rules (`api_xdc.go:539`). The archives of
 /// Apothem and net2040 are an older build that does not serve it (-32601), so there is no vector;
 /// the cases are the pinned source's: epochs 0 and 1 are checkpoint 0, V1 epochs `Epoch * (n - 1)`,
 /// a tag is the head's epoch, and a failed V2 lookup is `[0, epoch]`, not an error.
@@ -1679,7 +1701,7 @@ fn the_xdpos_method_set_is_exactly_the_issue_list() {
         "proposals",
         "propose",
         "discard",
-        // #2606
+        // V2 vote equivocation evidence
         "getEvidence",
     ];
     let mut want: Vec<String> = want.iter().map(|m| format!("XDPoS_{m}")).collect();
@@ -1770,7 +1792,7 @@ fn admin_operator_methods_answer_or_refuse_with_the_reason() {
     );
 }
 
-/// #2281: Nethermind `debug_config` on Ethereum mainnet: every fork in activation order with its
+/// Nethermind `debug_config` on Ethereum mainnet: every fork in activation order with its
 /// EIP-2124 hash (the published mainnet values), the head's fork marked active.
 #[test]
 fn debug_config_lists_every_mainnet_fork_with_its_fork_id() {
@@ -1808,7 +1830,7 @@ fn debug_config_lists_every_mainnet_fork_with_its_fork_id() {
     assert_eq!(forks[0]["active"], true);
 }
 
-/// #2283: geth `ExchangeTransitionConfigurationV1` against mainnet's terminal total difficulty,
+/// geth `ExchangeTransitionConfigurationV1` against mainnet's terminal total difficulty,
 /// and `engine_hasBlobs` on a backend with an empty blob pool.
 #[test]
 fn engine_transition_configuration_and_has_blobs() {
@@ -2099,7 +2121,7 @@ fn notifications_get_no_response_and_batch_errors_match_inputs() {
     assert_eq!(p["error"]["code"], -32700);
 }
 
-// #2723: `earliest` is the first retained block (geth `HistoryPruningCutoff`), 0 with full history.
+// `earliest` is the first retained block (geth `HistoryPruningCutoff`), 0 with full history.
 #[test]
 fn earliest_tag_is_the_history_floor() {
     let r = rpc_with(Limits::default(), 50);
@@ -2217,6 +2239,8 @@ fn audit_f19639_a_v1_epoch_is_by_block_number() {
     let r = rpc();
     let e = xone_chainspec::apothem().xdpos.epoch;
     let i = ask(&r, req(1, "XDPoS_getBlockInfoByEpochNum", json!([3])));
+    assert!(i.get("error").is_none(), "{i}");
+    assert_eq!(i["result"]["hash"], format!("0x{}", "0".repeat(64)), "{i}");
     assert_eq!(i["result"]["firstBlock"], 3 * e, "{i}");
     assert_eq!(i["result"]["lastBlock"], 3 * e + e - 1);
     assert_eq!(i["result"]["round"], 3 * e);
@@ -2261,6 +2285,48 @@ fn audit_f19805_reward_by_account_is_a_typed_error_not_a_reward() {
     }
 }
 
+/// geth `GetRewardByAccount` (`consensus/XDPoS/api.go:488`): per-epoch rows with the tier of the account, and the totals.
+#[test]
+fn reward_by_account_reads_the_stored_records() {
+    let r = rpc();
+    let who = format!("{ACCT:#x}");
+    let a = ask(
+        &r,
+        req(1, "XDPoS_getRewardByAccount", json!([who, "0x1", "0x2"])),
+    );
+    let got = &a["result"];
+    assert_eq!(got["EpochRewards"][0]["AccountStatus"], "MasterNode", "{a}");
+    assert_eq!(got["EpochRewards"][0]["AccountReward"], 10, "{a}");
+    assert_eq!(
+        got["EpochRewards"][1]["AccountStatus"], "ObserverNode",
+        "{a}"
+    );
+    assert_eq!(got["Total"]["TotalAccountReward"], 17, "{a}");
+    assert_eq!(
+        got["Total"]["TotalDelegatedReward"],
+        json!({"0xbb": 6, "0xcc": 3}),
+        "{a}"
+    );
+    assert_eq!(
+        (
+            got["Total"]["StartBlockNum"].clone(),
+            got["Total"]["EndBlockNum"].clone()
+        ),
+        (json!(1), json!(2))
+    );
+    let bad = ask(
+        &r,
+        req(2, "XDPoS_getRewardByAccount", json!([who, "0x2", "0x1"])),
+    );
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("illegal block numbers: begin(2) > end(1)"),
+        "{bad}"
+    );
+}
+
 #[test]
 fn quota_bucket_rejects_with_32005_and_a_retry_hint() {
     let l = Limits {
@@ -2300,7 +2366,7 @@ fn quota_bucket_rejects_with_32005_and_a_retry_hint() {
         .expect("json");
         let rep = r.serve(&conn2, batch).await;
         let v: Value = serde_json::from_slice(&rep.body.expect("body")).expect("json");
-        // A whole-message refusal is answered per request under its own id (#266; geth answers a
+        // A whole-message refusal is answered per request under its own id (geth answers a
         // batch element by element when the response is too large).
         let items = v.as_array().expect("one reply per request");
         assert_eq!(items.len(), 3);
@@ -2347,7 +2413,7 @@ fn load_shedding_rejects_c2_and_c3_with_node_busy_and_keeps_c0_c1() {
     .is_some());
 }
 
-/// #3026: head-only methods are answered on the transport task and the rest on a worker; the
+/// head-only methods are answered on the transport task and the rest on a worker; the
 /// bytes are the same as the direct dispatch either way.
 #[test]
 fn served_bytes_match_direct_dispatch_inline_or_pooled() {
@@ -2778,7 +2844,7 @@ async fn ipc_serves_a_json_stream() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // #60: the socket serves every namespace, so only its owner may connect (geth `ipc_unix.go`)
+    // the socket serves every namespace, so only its owner may connect (geth `ipc_unix.go`)
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&path)
         .expect("socket")
@@ -2791,7 +2857,7 @@ async fn ipc_serves_a_json_stream() {
     s.write_all(req(1, "net_version", json!([])).to_string().as_bytes())
         .await
         .expect("write");
-    // #495: every response is one newline-terminated line, a batch included
+    // every response is one newline-terminated line, a batch included
     let (rd, mut wr) = s.into_split();
     let mut lines = tokio::io::BufReader::new(rd).lines();
     let v: Value =
@@ -2811,7 +2877,7 @@ async fn ipc_serves_a_json_stream() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #462: when the response writer fails, the session ends and drops its subscriptions.
+/// when the response writer fails, the session ends and drops its subscriptions.
 #[tokio::test]
 async fn ipc_session_ends_when_its_writer_fails() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2880,7 +2946,7 @@ fn get_logs_rejects_a_range_beyond_the_head() {
     );
 }
 
-/// #2730: geth-XDC v1.17.10-xdc.26 serves a span (`to - from`) up to the limit, 10,000 by default,
+/// geth-XDC v1.17.10-xdc.26 serves a span (`to - from`) up to the limit, 10,000 by default,
 /// and refuses a wider one with `exceed maximum block range 10000` (no colon).
 #[test]
 fn get_logs_range_limit_matches_geth_xdc() {
@@ -2981,7 +3047,7 @@ fn unknown_namespace_is_refused_and_defaults_hide_privileged_methods() {
     );
 }
 
-/// #2037: the methods other net2040 clients answer, with the geth answer shapes.
+/// the methods other net2040 clients answer, with the geth answer shapes.
 #[test]
 fn parity_methods_answer_as_geth() {
     let r = rpc_api(&["eth", "debug", "personal"], Default::default());
@@ -3159,7 +3225,7 @@ fn state_heal_status_matches_the_oracle_idle_shape() {
     }
 }
 
-// --- #60: authentication, WebSocket limits and forwarding headers on the real listeners ---
+// --- RPC transport security: authentication, WebSocket limits and forwarding headers on the real listeners ---
 
 const JWT_KEY: [u8; 32] = [0x5a; 32];
 
@@ -3303,7 +3369,7 @@ async fn http_with_a_jwt_secret_refuses_every_bad_credential_before_dispatch() {
     h.abort();
 }
 
-/// #1556: WebSocket subscriptions pass the per-principal ACL and the token's `methods` claim.
+/// WebSocket subscriptions pass the per-principal ACL and the token's `methods` claim.
 #[tokio::test]
 async fn websocket_subscriptions_follow_the_method_acl() {
     use futures_util::{SinkExt, StreamExt};
@@ -3487,7 +3553,7 @@ async fn a_plain_http_request_to_the_websocket_port_is_not_dispatched() {
     h.abort();
 }
 
-/// Otterscan `ots_*` first slice (issue #183): served only when listed, Erigon shapes.
+/// Otterscan `ots_*` first slice: served only when listed, Erigon shapes.
 #[test]
 fn ots_namespace_shapes() {
     let off = rpc_api(&["eth"], Default::default());
@@ -3520,7 +3586,7 @@ fn ots_namespace_shapes() {
     assert!(ask(&r, req(1, "ots_getBlockDetails", json!([500])))["result"].is_null());
 }
 
-/// #2089: the `erigon` namespace is served only when listed, in the shapes of the Erigon docs:
+/// the `erigon` namespace is served only when listed, in the shapes of the Erigon docs:
 /// headers equal the `eth` ones, `erigon_getLogsByHash` is one array of logs per transaction, and
 /// `erigon_forks` is `{genesis, heightForks, timeForks}`.
 #[test]
@@ -3970,7 +4036,7 @@ async fn http_cors_preflight_and_responses_follow_corsdomain() {
     h.abort();
 }
 
-/// #291: the WebSocket bound holds for subscriptions and fragmented messages, answers with close
+/// the WebSocket bound holds for subscriptions and fragmented messages, answers with close
 /// code 1009, and a message at the bound is served.
 #[tokio::test]
 async fn websocket_message_bound_covers_subscriptions_and_fragments() {
@@ -4070,7 +4136,7 @@ async fn websocket_message_bound_covers_subscriptions_and_fragments() {
     h.abort();
 }
 
-/// #267: subscriptions go through the transport's namespaces, the envelope check and a bounded
+/// subscriptions go through the transport's namespaces, the envelope check and a bounded
 /// count that unsubscribe frees; a batch of subscriptions is admitted like single ones.
 #[tokio::test]
 async fn subscriptions_follow_the_transport_policy_and_are_bounded() {
@@ -4176,7 +4242,7 @@ async fn subscriptions_follow_the_transport_policy_and_are_bounded() {
     h.abort();
 }
 
-/// #256: geth's percentile validation, zero count, the head bound and the next block's fee.
+/// geth's percentile validation, zero count, the head bound and the next block's fee.
 #[test]
 fn fee_history_validates_percentiles_and_evaluates_the_next_fee() {
     let mut spec = xone_chainspec::apothem();
@@ -4237,7 +4303,7 @@ fn fee_history_validates_percentiles_and_evaluates_the_next_fee() {
     assert_eq!(fees[2], format!("{:#x}", 625_000_000_000u64), "{v}");
 }
 
-/// #1503: on Ethereum rules the next fee is EIP-1559's (the mock headers carry no base fee, so
+/// on Ethereum rules the next fee is EIP-1559's (the mock headers carry no base fee, so
 /// the first London fee), not the XDC tier; the XDC answer for the same range is unchanged.
 #[test]
 fn fee_history_uses_eip1559_on_ethereum_rules_and_the_tier_on_xdc() {
@@ -4269,7 +4335,7 @@ fn fee_history_uses_eip1559_on_ethereum_rules_and_the_tier_on_xdc() {
     assert_eq!(e["result"]["blobGasUsedRatio"], json!([0.0, 0.0]));
 }
 
-/// #156: the standard read-only methods geth-XDC serves.
+/// the standard read-only methods geth-XDC serves.
 #[test]
 fn standard_read_methods_answer_like_geth() {
     let r = rpc();
@@ -4459,7 +4525,7 @@ fn new_filter_validates_its_criteria() {
     assert!(r.filters.is_empty());
 }
 
-/// RPC recorder (issue #197): dispatched requests become JSON lines; admin and signing calls never.
+/// RPC recorder: dispatched requests become JSON lines; admin and signing calls never.
 #[test]
 fn recorder_writes_requests_but_never_admin_or_signing_calls() {
     use xone_rpc::record::{Recorder, FILE};
@@ -4530,7 +4596,7 @@ fn recorder_rotates_by_size() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1174: pending is a real execution view, not an alias of latest.
+/// pending is a real execution view, not an alias of latest.
 #[test]
 fn pending_view_differs_from_latest_and_does_not_seal_or_store() {
     let r = rpc();
@@ -4599,7 +4665,7 @@ fn pending_view_differs_from_latest_and_does_not_seal_or_store() {
     );
 }
 
-/// #156 remainder: `eth_pendingTransactions` and the `syncing` subscription.
+/// Standard read-only methods, remainder: `eth_pendingTransactions` and the `syncing` subscription.
 #[test]
 fn pending_transactions_and_syncing_subscription_answer_like_geth() {
     let r = rpc();
@@ -4641,7 +4707,7 @@ fn account_info_has_the_oracle_shape_and_zero_hashes_for_a_missing_account() {
     assert_eq!(got["result"]["balance"], "0x3e8");
     assert_eq!(got["result"]["nonce"], "0x3");
     assert_eq!(got["result"]["codeSize"], "0x0");
-    // the zero address is refused as in the oracle, other masternodes get its fixed error
+    // the zero address is refused as in the oracle, other masternodes follow the epoch records
     let z = ask(
         &r,
         req(
@@ -4659,10 +4725,8 @@ fn account_info_has_the_oracle_shape_and_zero_hashes_for_a_missing_account() {
             json!([format!("{ACCT:#x}")]),
         ),
     );
-    assert_eq!(
-        m["error"]["message"],
-        "GetStakerROIMasternode: voter reward data not available in this client"
-    );
+    // no checkpoint before the head's epoch: geth answers 0
+    assert_eq!(m["result"], 0, "{m}");
     let roi = ask(&r, req(4, "eth_getStakerROI", json!([])));
     assert!(roi["result"].is_f64() || roi["result"] == 0, "{roi}");
 }
@@ -4723,6 +4787,19 @@ fn storage_values_and_reward_by_hash_follow_the_oracle() {
     // no reward files: the oracle's empty object
     let rw = ask(&r, req(4, "eth_getRewardByHash", json!([z])));
     assert_eq!(rw["result"], json!({}));
+    // a stored record: the amounts are JSON numbers, `*big.Int` as geth writes them
+    let h = format!("{:#x}", B256::repeat_byte(0x77));
+    let raw = String::from_utf8(
+        r.handle_bytes(
+            req(5, "eth_getRewardByHash", json!([h]))
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("a response"),
+    )
+    .unwrap();
+    assert!(raw.contains(r#""reward":115792089237316195423570985008687907853269984665640564039457584007913129639935,"sign":2"#), "{raw}");
+    assert!(raw.contains(r#""0xbb":5"#), "{raw}");
 }
 
 #[test]
@@ -4752,7 +4829,7 @@ fn proof_and_v2_block_by_hash_answer_like_their_siblings() {
     assert_eq!(miss["result"]["error"], "block not found");
 }
 
-/// #173: eth_sendRawTransactionSync through the RPC entry point: a refused transaction is the
+/// eth_sendRawTransactionSync through the RPC entry point: a refused transaction is the
 /// pool's error at once; an accepted one that no block includes ends with error 4 and its hash
 /// at `timeoutMs`.
 #[test]
@@ -4839,7 +4916,7 @@ fn send_raw_transaction_sync_refuses_or_times_out() {
     assert_eq!(e["error"]["code"], -32602, "{e}");
 }
 
-/// #494: eth_gasPrice is geth's sampled tip plus the head's base fee, never below the pool's
+/// eth_gasPrice is geth's sampled tip plus the head's base fee, never below the pool's
 /// admission price, and stable while the head does not move.
 #[test]
 fn gas_price_is_the_sampled_tip_plus_base_fee_and_never_below_the_pool() {
@@ -4856,7 +4933,7 @@ fn gas_price_is_the_sampled_tip_plus_base_fee_and_never_below_the_pool() {
     assert_eq!(q(&call("eth_gasPrice")), price);
 }
 
-/// #502: a WebSocket server that pings every 100 ms and waits 200 ms for each Pong.
+/// a WebSocket server that pings every 100 ms and waits 200 ms for each Pong.
 async fn ping_ws() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let lim = Limits {
         ws_ping_interval: Duration::from_millis(100),
@@ -4936,7 +5013,7 @@ async fn websocket_client_that_never_answers_pings_is_closed() {
     h.abort();
 }
 
-/// #458: a batch stops running members once its answers pass `response_bytes`; the rest get
+/// a batch stops running members once its answers pass `response_bytes`; the rest get
 /// "response too large" under their own ids, and notifications still get nothing.
 #[test]
 fn batch_answers_stop_at_the_response_byte_budget() {
@@ -4968,7 +5045,7 @@ fn batch_answers_stop_at_the_response_byte_budget() {
     assert!(ran <= 200, "{ran}");
 }
 
-/// #461: a client that writes requests but never reads its answers stops being read once the
+/// a client that writes requests but never reads its answers stops being read once the
 /// in-flight answers are waiting on the full output queue; finished answers do not pile up.
 #[tokio::test]
 async fn ipc_stops_reading_a_client_that_never_reads_its_answers() {
@@ -5007,7 +5084,7 @@ async fn ipc_stops_reading_a_client_that_never_reads_its_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #498: with a prefix, HTTP and WebSocket RPC are served under it only; other paths get 404.
+/// with a prefix, HTTP and WebSocket RPC are served under it only; other paths get 404.
 #[tokio::test]
 async fn rpc_is_served_under_the_configured_url_prefix_only() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5063,7 +5140,7 @@ async fn rpc_is_served_under_the_configured_url_prefix_only() {
     h.abort();
 }
 
-/// #488: the second request for the receipts of a block is answered from the cache, not the store.
+/// the second request for the receipts of a block is answered from the cache, not the store.
 #[test]
 fn a_repeated_receipt_query_does_not_read_the_store_again() {
     let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
@@ -5084,7 +5161,7 @@ fn a_repeated_receipt_query_does_not_read_the_store_again() {
     assert_eq!(chain.receipt_reads.load(Ordering::Relaxed), 2);
 }
 
-/// #2732: the message text of the error answers, as recorded from geth-XDC v1.17.10-xdc.26 on
+/// the message text of the error answers, as recorded from geth-XDC v1.17.10-xdc.26 on
 /// mainnet (the codes were already equal): the `invalid argument N: ` of the argument decoder and
 /// the Go text of the failed decode.
 #[test]
@@ -5188,7 +5265,7 @@ fn error_messages_are_geth_xdcs() {
     }
 }
 
-/// #2727: `eth_getBlockReceipts` resolves an EIP-1898 object exactly; it answered with the head's
+/// `eth_getBlockReceipts` resolves an EIP-1898 object exactly; it answered with the head's
 /// receipts. Block 60 has one transaction, block 61 has two, the head (100) none.
 #[test]
 fn block_receipts_resolves_an_object_selector_exactly() {
@@ -5279,7 +5356,7 @@ fn block_receipts_resolves_an_object_selector_exactly() {
     assert_eq!(moved["error"]["message"], "hash is not currently canonical");
 }
 
-/// #794: code by hash: shared code, empty code, unknown hash, corrupt entry, pruned state.
+/// code by hash: shared code, empty code, unknown hash, corrupt entry, pruned state.
 #[test]
 fn debug_code_by_hash_tells_the_cases_apart() {
     let r = rpc();
@@ -5308,7 +5385,7 @@ fn debug_code_by_hash_tells_the_cases_apart() {
     assert!(old.get("error").is_some(), "{old}");
 }
 
-/// #1170: `debug_preimage` returns a stored preimage, errors on an unknown or corrupt entry.
+/// `debug_preimage` returns a stored preimage, errors on an unknown or corrupt entry.
 #[test]
 fn debug_preimage_returns_a_stored_preimage() {
     let r = rpc();
@@ -5337,7 +5414,7 @@ fn debug_preimage_returns_a_stored_preimage() {
     assert!(extra.get("error").is_some(), "{extra}");
 }
 
-/// #1517: `erc7562Tracer` is a tracer of `debug_traceCall`: its config is read (`withLog`,
+/// `erc7562Tracer` is a tracer of `debug_traceCall`: its config is read (`withLog`,
 /// `ignoredOpcodes` as hex quantities, the default list when absent) and a bad one is `-32602`.
 #[test]
 fn erc7562_tracer_is_accepted_with_its_config() {
@@ -5373,7 +5450,7 @@ fn erc7562_tracer_is_accepted_with_its_config() {
     }
 }
 
-/// #154: a struct-logger trace through `debug_traceCall`: the `limit` of the trace config stops the
+/// a struct-logger trace through `debug_traceCall`: the `limit` of the trace config stops the
 /// steps, and a trace above the response byte budget is `-32003`, not a truncated answer.
 #[test]
 fn struct_logger_limit_and_the_response_budget() {
@@ -5454,7 +5531,7 @@ fn struct_logger_limit_and_the_response_budget() {
         response_bytes: 50_000,
         ..Limits::default()
     });
-    // (a lone request is cut by the transport; a batch member is counted here, see #458)
+    // (a lone request is cut by the transport; a batch member is counted here)
     let v = ask(
         &small,
         json!([req(3, "debug_traceCall", json!([call, "latest"]))]),
@@ -5462,7 +5539,7 @@ fn struct_logger_limit_and_the_response_budget() {
     assert_eq!(v[0]["error"]["code"], -32003, "{}", v[0]["error"]);
 }
 
-/// #1473: `debug_traceSequence` accepts `muxTracer` like `debug_traceCall`: one object per
+/// `debug_traceSequence` accepts `muxTracer` like `debug_traceCall`: one object per
 /// item, keyed by sub-tracer name; an empty mux gives `{}` per item.
 #[test]
 fn trace_sequence_runs_mux_tracer_per_item() {
@@ -5499,7 +5576,7 @@ fn trace_sequence_runs_mux_tracer_per_item() {
     assert_eq!(v["result"], json!([{}]));
 }
 
-/// #163: `admin_datadir` (geth `adminAPI.Datadir`) answers the data directory; it is an `admin_`
+/// `admin_datadir` (geth `adminAPI.Datadir`) answers the data directory; it is an `admin_`
 /// method, so a listener without the admin namespace refuses it.
 #[test]
 fn admin_datadir_answers_the_data_directory_on_the_admin_namespace_only() {
@@ -5519,7 +5596,7 @@ fn admin_datadir_answers_the_data_directory_on_the_admin_namespace_only() {
     );
 }
 
-/// #493: read-only members of a batch overlap up to `batch_parallel`; a send runs alone, after
+/// read-only members of a batch overlap up to `batch_parallel`; a send runs alone, after
 /// everything before it and before everything after it; ids stay in order; `1` is sequential.
 #[test]
 fn batch_readers_overlap_and_sends_keep_their_order() {
@@ -5653,7 +5730,7 @@ fn batch_readers_overlap_and_sends_keep_their_order() {
     assert_eq!(sh.peak.load(Ordering::SeqCst), 1);
 }
 
-/// #791: `xdc_getBalanceChanges` lists the accounts whose balance or existence changed between
+/// `xdc_getBalanceChanges` lists the accounts whose balance or existence changed between
 /// the parent's state and the block's, exact above 2^256; an account written back to its value is
 /// left out, and a parent below the window is the typed history error.
 #[test]
@@ -5719,7 +5796,7 @@ fn balance_changes_compare_the_parent_and_the_block_state() {
     Arc::get_mut(&mut r).expect("unshared").reg =
         xone_rpc::policy::registry(&["xdc".to_owned(), "reth".to_owned()])
             .expect("known namespace");
-    // #2089: reth's map of the post-block balance of every account whose balance changed
+    // reth's map of the post-block balance of every account whose balance changed
     let rb = ask(&r, req(7, "reth_getBalanceChangesInBlock", json!(["0xa"])));
     let m = rb["result"].as_object().expect("map");
     assert_eq!(m.len(), 3, "{rb}");
@@ -5758,7 +5835,7 @@ fn balance_changes_compare_the_parent_and_the_block_state() {
     assert_eq!(e["error"]["data"]["class"], "State", "{e}");
     let g = ask(&r, req(3, "xdc_getBalanceChanges", json!(["0x0"])));
     assert!(g.get("error").is_some(), "{g}");
-    // #792: the committed outcome of block 10, bounded and typed
+    // the committed outcome of block 10, bounded and typed
     let o = ask(
         &r,
         req(4, "xdc_getBlockExecutionOutcomes", json!(["0xa", "0xa"])),
@@ -5790,7 +5867,7 @@ fn balance_changes_compare_the_parent_and_the_block_state() {
     assert!(back.get("error").is_some(), "{back}");
 }
 
-/// #181: `trace_filter` bounds its range like `eth_getLogs`, refuses an inverted range and an
+/// `trace_filter` bounds its range like `eth_getLogs`, refuses an inverted range and an
 /// unknown mode, and answers a list for a range of blocks without transactions.
 #[test]
 fn trace_filter_bounds_its_range_and_checks_its_arguments() {
@@ -5828,7 +5905,7 @@ fn trace_filter_bounds_its_range_and_checks_its_arguments() {
     assert_eq!(f(json!({"after": -1}))["error"]["code"], -32602);
 }
 
-/// #2663: with an address set and the call-frame index, trace_filter re-executes only the
+/// with an address set and the call-frame index, trace_filter re-executes only the
 /// blocks the index gives and answers what the full replay answers; without an address set
 /// the index is not asked.
 #[test]
@@ -5887,7 +5964,7 @@ fn trace_filter_with_the_index_replays_only_its_blocks() {
     );
 }
 
-/// #1599: trace_filter stops at response_bytes and logs_results while it builds the reply.
+/// trace_filter stops at response_bytes and logs_results while it builds the reply.
 #[test]
 fn trace_filter_bounds_its_reply_while_building_it() {
     let with = |l: Limits| {
@@ -6151,7 +6228,7 @@ fn trace_replay_and_call_return_parity_objects() {
     )["result"]
         .clone();
     assert_eq!(block, json!([]));
-    // #2659: every element carries the hash of the transaction at its index.
+    // every element carries the hash of the transaction at its index.
     let raw = Bytes::from_static(&[0xc9, 1, 2]);
     let chain = Chain::new(xone_chainspec::apothem(), 0);
     chain.tx_bodies.lock().unwrap().insert(5, vec![raw.clone()]);
@@ -6201,7 +6278,7 @@ fn trace_replay_and_call_return_parity_objects() {
     assert_eq!(call["stateDiff"][acct.as_str()]["nonce"]["*"]["to"], "0x4");
 }
 
-/// #2660: one run per trace kind for the whole block, and the same answer as the per-transaction path.
+/// one run per trace kind for the whole block, and the same answer as the per-transaction path.
 #[test]
 fn trace_replay_block_runs_once_and_matches_per_transaction_replay() {
     let txs: Vec<Bytes> = (1..=3u8).map(|i| Bytes::from(vec![0xc9, i, 2])).collect();
@@ -6358,7 +6435,7 @@ fn perm_methods_are_admin_class_and_hidden_from_default_http_lists() {
     assert_eq!(add["error"]["code"], -32000, "{add}");
     let arity = ask(&r, req(3, "perm_getNodesAllowlist", json!([1])));
     assert_eq!(arity["error"]["code"], -32602, "{arity}");
-    // #2240: the account allowlist answers Besu's errors while `--permissions.accounts` is off.
+    // the account allowlist answers Besu's errors while `--permissions.accounts` is off.
     for (m, params, msg) in [
         (
             "perm_getAccountsAllowlist",
@@ -6447,7 +6524,7 @@ fn simulate_methods_are_registered_and_limits_reject_oversized_requests() {
     );
 }
 
-/// #1603: a WebSocket client that never sends the upgrade loses its slot at the header deadline.
+/// a WebSocket client that never sends the upgrade loses its slot at the header deadline.
 #[tokio::test]
 async fn a_silent_ws_client_releases_its_slot_at_the_header_deadline() {
     let l = Limits {
@@ -6474,7 +6551,7 @@ async fn a_silent_ws_client_releases_its_slot_at_the_header_deadline() {
     h.abort();
 }
 
-/// #1601: eth_callMany accepts the node's chain id and refuses another one.
+/// eth_callMany accepts the node's chain id and refuses another one.
 #[test]
 fn call_many_checks_the_chain_id_against_the_node() {
     let r = rpc();
@@ -6521,7 +6598,7 @@ fn divergence_trace_methods_are_registered_and_trace_chain_caps_its_range() {
     );
 }
 
-/// #500: HTTP and WebSocket on one listener keep separate namespaces and connection budgets.
+/// HTTP and WebSocket on one listener keep separate namespaces and connection budgets.
 #[tokio::test]
 async fn http_and_ws_share_one_port_with_separate_policy_and_budgets() {
     use futures_util::{SinkExt, StreamExt};
@@ -6570,7 +6647,7 @@ async fn http_and_ws_share_one_port_with_separate_policy_and_budgets() {
     h.abort();
 }
 
-/// #1143: on a shared port, stopWS leaves HTTP up and closes open sessions;
+/// on a shared port, stopWS leaves HTTP up and closes open sessions;
 /// stopHTTP leaves WS up and refuses new HTTP.
 #[tokio::test]
 async fn shared_port_stop_one_protocol_leaves_the_other() {
@@ -6745,7 +6822,7 @@ fn a_generation_bump_mid_logs_scan_is_retried_not_mixed() {
     );
 }
 
-/// #1185: an operator can drop one pending transaction by hash.
+/// an operator can drop one pending transaction by hash.
 #[test]
 fn admin_remove_pending_transaction_drops_one_hash() {
     let r = rpc();
@@ -6766,7 +6843,7 @@ fn admin_remove_pending_transaction_drops_one_hash() {
     assert_eq!(bad["error"]["code"], -32602);
 }
 
-/// #1214: web3_sha3 is Keccak-256 of one hexutil.Bytes argument.
+/// web3_sha3 is Keccak-256 of one hexutil.Bytes argument.
 #[test]
 fn web3_sha3_hashes_hex_input() {
     let r = rpc();
@@ -6801,7 +6878,7 @@ fn web3_sha3_hashes_hex_input() {
     );
 }
 
-/// #1215: admin_logging is a read-only view of the active default and per-module levels.
+/// admin_logging is a read-only view of the active default and per-module levels.
 #[test]
 fn admin_logging_reads_active_levels() {
     LAST_VERBOSITY.store(99, std::sync::atomic::Ordering::SeqCst);
@@ -6833,17 +6910,14 @@ fn admin_logging_reads_active_levels() {
     );
 }
 
-/// #1177: admin_nodeInfo and admin_peers report real ports, flags, and negotiated versions.
+/// admin_nodeInfo and admin_peers report real ports, flags, and negotiated versions.
 #[test]
 fn admin_node_info_and_peers_use_live_metadata() {
     let r = rpc();
     let info = ask(&r, req(1, "admin_nodeInfo", json!([])));
     assert_eq!(info["result"]["ports"]["listener"], 30303);
     assert_eq!(info["result"]["ports"]["discovery"], 30301);
-    assert_eq!(
-        info["result"]["enr"], "enr:-test",
-        "#2635: geth's enr field"
-    );
+    assert_eq!(info["result"]["enr"], "enr:-test", "geth's enr field");
     let peers = ask(&r, req(2, "admin_peers", json!([])));
     let p = &peers["result"][0];
     assert_eq!(p["network"]["trusted"], true);
@@ -6860,7 +6934,7 @@ fn admin_node_info_and_peers_use_live_metadata() {
     );
 }
 
-/// #1186: admin_setGasFloor stores a floor at most the ceiling and returns the effective target.
+/// admin_setGasFloor stores a floor at most the ceiling and returns the effective target.
 #[test]
 fn admin_set_gas_floor_respects_the_ceiling() {
     let _guard = GAS_LIMITS_TEST.lock().expect("gas-limit test lock");
@@ -6882,7 +6956,7 @@ fn admin_set_gas_floor_respects_the_ceiling() {
     );
 }
 
-/// #1216: admin_setGasCeil updates the ceiling and refuses a value below the floor.
+/// admin_setGasCeil updates the ceiling and refuses a value below the floor.
 #[test]
 fn admin_set_gas_ceil_respects_the_floor() {
     let _guard = GAS_LIMITS_TEST.lock().expect("gas-limit test lock");
@@ -6902,7 +6976,7 @@ fn admin_set_gas_ceil_respects_the_floor() {
     );
 }
 
-/// #1217: admin_setMinTip applies to future admission; revalidate is opt-in.
+/// admin_setMinTip applies to future admission; revalidate is opt-in.
 #[test]
 fn admin_set_min_tip_preserves_held_transactions_unless_asked() {
     MIN_TIP.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -6933,7 +7007,7 @@ fn admin_set_min_tip_preserves_held_transactions_unless_asked() {
     );
 }
 
-/// #1187: miner_start / miner_stop are served only with the admin namespace; start rechecks safeguards.
+/// miner_start / miner_stop are served only with the admin namespace; start rechecks safeguards.
 #[test]
 fn miner_start_and_stop_pause_production_without_losing_history() {
     MINER_CONFIGURED.store(1, Ordering::SeqCst);
@@ -7000,7 +7074,7 @@ fn miner_start_and_stop_pause_production_without_losing_history() {
     );
 }
 
-/// #1188: admin_startNetwork / admin_stopNetwork are admin-only; --maxpeers 0 is refused.
+/// admin_startNetwork / admin_stopNetwork are admin-only; --maxpeers 0 is refused.
 #[test]
 fn admin_start_and_stop_network_pause_peers_and_keep_rpc() {
     NET_PAUSED.store(0, Ordering::SeqCst);
@@ -7037,7 +7111,7 @@ fn admin_start_and_stop_network_pause_peers_and_keep_rpc() {
     );
 }
 
-/// #1183: drop non-reserved peers without changing bans; accept restores admission.
+/// drop non-reserved peers without changing bans; accept restores admission.
 #[test]
 fn admin_drop_and_accept_non_reserved_peers() {
     UNRESERVED_DENIED.store(0, Ordering::SeqCst);
@@ -7060,7 +7134,7 @@ fn admin_drop_and_accept_non_reserved_peers() {
     );
 }
 
-/// #1180: admin_chainStatus reports retained history, the head, and ancient gaps.
+/// admin_chainStatus reports retained history, the head, and ancient gaps.
 #[test]
 fn admin_chain_status_reports_gaps_and_continuous_history() {
     let r = rpc(); // floor 0: continuous from genesis to 100
@@ -7090,7 +7164,7 @@ fn admin_chain_status_reports_gaps_and_continuous_history() {
     );
 }
 
-/// #1210: debug_printBlock is a bounded text view of the header and transaction hashes.
+/// debug_printBlock is a bounded text view of the header and transaction hashes.
 #[test]
 fn debug_print_block_lists_xdc_fields_and_tx_hashes() {
     let r = rpc();
@@ -7126,7 +7200,7 @@ fn debug_print_block_lists_xdc_fields_and_tx_hashes() {
     );
 }
 
-/// #1181: current vs recent propagation views; peer ids only, no connection tokens.
+/// current vs recent propagation views; peer ids only, no connection tokens.
 #[test]
 fn txpool_propagation_stats_current_and_recent() {
     let r = rpc();
@@ -7147,7 +7221,7 @@ fn txpool_propagation_stats_current_and_recent() {
     );
 }
 
-/// #1182: txpool_getLifecycle returns retained status by hash, or null if unknown.
+/// txpool_getLifecycle returns retained status by hash, or null if unknown.
 #[test]
 fn txpool_get_lifecycle_returns_history_by_hash() {
     let r = rpc();
@@ -7169,7 +7243,7 @@ fn txpool_get_lifecycle_returns_history_by_hash() {
     );
 }
 
-/// #1211: debug_getTrieFlushInterval / debug_setTrieFlushInterval read and change checkpoint spacing.
+/// debug_getTrieFlushInterval / debug_setTrieFlushInterval read and change checkpoint spacing.
 #[test]
 fn debug_trie_flush_interval_is_readable_and_updatable() {
     let r = rpc();
@@ -7191,7 +7265,7 @@ fn debug_trie_flush_interval_is_readable_and_updatable() {
     );
 }
 
-/// #1212: debug_getAccessibleState walks a range in either direction and skips pruned state.
+/// debug_getAccessibleState walks a range in either direction and skips pruned state.
 #[test]
 fn debug_get_accessible_state_searches_a_range_in_either_direction() {
     let full = rpc();
@@ -7250,7 +7324,7 @@ fn debug_get_accessible_state_searches_a_range_in_either_direction() {
     assert!(miss.contains("no accessible state"), "{miss}");
 }
 
-/// #1213: eth_gasPriceHistogram needs usable recent prices; empty blocks are insufficient.
+/// eth_gasPriceHistogram needs usable recent prices; empty blocks are insufficient.
 #[test]
 fn eth_gas_price_histogram_requires_usable_samples() {
     let r = rpc();
@@ -7271,7 +7345,7 @@ fn eth_gas_price_histogram_requires_usable_samples() {
     );
 }
 
-/// #1208: debug_dbAncients / debug_dbAncient read sealed segment records only.
+/// debug_dbAncients / debug_dbAncient read sealed segment records only.
 #[test]
 fn debug_db_ancient_reads_frozen_records_and_rejects_unsealed_or_unknown() {
     let r = rpc();
@@ -7302,7 +7376,7 @@ fn debug_db_ancient_reads_frozen_records_and_rejects_unsealed_or_unknown() {
     );
 }
 
-/// #1229: eth_getBlockByNumber("latest") must not return null if a prior head is readable.
+/// eth_getBlockByNumber("latest") must not return null if a prior head is readable.
 #[test]
 fn latest_block_by_number_is_never_null_when_the_head_is_not_yet_readable() {
     let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
@@ -7326,7 +7400,7 @@ fn latest_block_by_number_is_never_null_when_the_head_is_not_yet_readable() {
     assert_eq!(header["result"]["number"], "0x63");
 }
 
-/// #1597: an unreadable finalized or safe block is null, not the head.
+/// an unreadable finalized or safe block is null, not the head.
 #[test]
 fn an_unreadable_finalized_block_is_null_not_the_head() {
     let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
@@ -7351,7 +7425,7 @@ fn an_unreadable_finalized_block_is_null_not_the_head() {
     assert_eq!(latest["result"]["number"], "0x63", "{latest}");
 }
 
-/// #1209: debug_dbGet uses a single <table>/<hex> key and one table lookup.
+/// debug_dbGet uses a single <table>/<hex> key and one table lookup.
 #[test]
 fn debug_db_get_uses_a_table_and_hex_key_and_does_not_scan() {
     let r = rpc();
@@ -7378,7 +7452,7 @@ fn debug_db_get_uses_a_table_and_hex_key_and_does_not_scan() {
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
 }
 
-/// Issue #172: geth `graphql/graphql_test.go` query shapes against the in-memory backend.
+/// geth `graphql/graphql_test.go` query shapes against the in-memory backend.
 fn gql(r: &Arc<Rpc>, query: &str) -> Value {
     let conn = r.new_conn(8);
     let body = serde_json::to_vec(&json!({"query": query})).expect("body");
@@ -7386,7 +7460,7 @@ fn gql(r: &Arc<Rpc>, query: &str) -> Value {
     serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json")
 }
 
-/// #1559: GraphQL block ranges stop at the head and follow --rpc.logs-blocks.
+/// GraphQL block ranges stop at the head and follow --rpc.logs-blocks.
 #[test]
 fn graphql_ranges_are_clamped_to_the_head_and_capped() {
     let r = rpc();
@@ -7448,7 +7522,7 @@ fn graphql_serves_geth_query_shapes() {
         assert_eq!(v["data"]["block"], Value::Null, "{q}");
         assert!(v.get("errors").is_none(), "{q}: {v}");
     }
-    // GAP-1287: a number above the head is an error (Hive 12 and 17 want HTTP 400; geth answers null)
+    // a number above the head is an error (Hive 12 and 17 want HTTP 400; geth answers null)
     let v = gql(&r, r#"{block(number:"1337"){number,gasUsed,gasLimit}}"#);
     assert_eq!(
         v["errors"][0]["message"], "Block number 1337 was not found",
@@ -7519,7 +7593,7 @@ fn graphql_serves_geth_query_shapes() {
             .contains("was not found"),
         "{v}"
     );
-    // GAP-1287: a missing number is an error with HTTP 400 too (besu / Hive 12 and 17)
+    // a missing number is an error with HTTP 400 too (besu / Hive 12 and 17)
     let v = gql(&r, r#"{block(number: 88888888){number}}"#);
     assert_eq!(
         v["errors"][0]["message"], "Block number 88888888 was not found",
@@ -7571,7 +7645,7 @@ fn graphql_rejects_queries_deeper_than_geth_max() {
     assert_eq!(v["errors"][0]["rule"], "MaxDepthExceeded");
 }
 
-/// #1596: a batch of 81 C1 calls (405 units) over a 400-unit burst is served, not refused forever.
+/// a batch of 81 C1 calls (405 units) over a 400-unit burst is served, not refused forever.
 #[test]
 fn a_batch_above_the_burst_is_served_from_a_full_bucket() {
     let r = rpc();
@@ -7595,7 +7669,7 @@ fn graphql_charges_rpc_quota() {
     );
     let conn = r.new_conn(8);
     let body = serde_json::to_vec(&json!({"query": "{block{ estimateGas(data:{}) }}"})).unwrap();
-    // a cost above the burst empties a full bucket (#1596), so the second query is refused
+    // a cost above the burst empties a full bucket, so the second query is refused
     let _ = xone_rpc::graphql::serve(&r, &conn, body.clone());
     let reply = xone_rpc::graphql::serve(&r, &conn, body);
     assert!(
@@ -7633,7 +7707,7 @@ fn graphql_path_is_graphql_only() {
     assert!(!xone_rpc::graphql::is_path("/rpc"));
 }
 
-/// #1171: `debug_standardTraceBadBlockToFile` writes a struct-logger trace of a dumped bad block.
+/// `debug_standardTraceBadBlockToFile` writes a struct-logger trace of a dumped bad block.
 #[test]
 fn standard_trace_bad_block_to_file_writes_under_traces_and_refuses_missing_or_cancel() {
     const HASH: B256 = B256::repeat_byte(0xba);
@@ -7773,7 +7847,7 @@ fn standard_trace_bad_block_to_file_writes_under_traces_and_refuses_missing_or_c
     );
 }
 
-/// #1172: optional state and block overrides on Parity `trace_call` (same objects as debug_traceCall).
+/// optional state and block overrides on Parity `trace_call` (same objects as debug_traceCall).
 #[test]
 fn trace_call_applies_state_and_block_overrides_without_storing_them() {
     let who = Address::repeat_byte(0xaa);
@@ -7902,7 +7976,7 @@ fn trace_call_applies_state_and_block_overrides_without_storing_them() {
     assert_eq!(st.commits.load(Ordering::SeqCst), 0);
 }
 
-/// #1173: Parity `vmTrace` from the struct logger, including nested calls, memory, storage, and revert.
+/// Parity `vmTrace` from the struct logger, including nested calls, memory, storage, and revert.
 #[test]
 fn vm_trace_is_populated_when_requested_and_null_when_not() {
     #[allow(
@@ -8075,7 +8149,7 @@ fn vm_trace_is_populated_when_requested_and_null_when_not() {
     assert!(ops[3]["ex"].is_null(), "reverted / out-of-gas step: {got}");
 }
 
-/// #1516: eth_getTransactionBySenderAndNonce. A nonce at or above the sender's head nonce is
+/// eth_getTransactionBySenderAndNonce. A nonce at or above the sender's head nonce is
 /// served from the pool, never by walking the chain; a mined nonce is looked up in the chain.
 #[test]
 fn transaction_by_sender_and_nonce_reads_the_pool_or_the_chain() {
@@ -8160,7 +8234,7 @@ fn transaction_by_sender_and_nonce_reads_the_pool_or_the_chain() {
     assert!(bad["error"].is_object(), "{bad}");
 }
 
-/// #1507: `debug_executionWitness` and `...ByBlockHash` answer the geth shape under Ethereum
+/// `debug_executionWitness` and `...ByBlockHash` answer the geth shape under Ethereum
 /// rules and refuse on an XDC chain (XDC unchanged: the geth shape has no XDPoS inputs).
 #[test]
 fn execution_witness_has_the_geth_shape_on_ethereum_and_adds_xdpos_on_xdc() {
@@ -8257,7 +8331,7 @@ fn execution_witness_has_the_geth_shape_on_ethereum_and_adds_xdpos_on_xdc() {
     assert!(x["burns"]["7"].is_null(), "{e}");
 }
 
-/// #1515: trace_callMany runs the calls as one sequence with per-call trace types, and
+/// trace_callMany runs the calls as one sequence with per-call trace types, and
 /// trace_rawTransaction traces one signed transaction like trace_call.
 #[test]
 fn trace_call_many_and_raw_transaction_follow_the_parity_shape() {
@@ -8300,7 +8374,7 @@ fn trace_call_many_and_raw_transaction_follow_the_parity_shape() {
     assert_eq!(e["error"]["code"], -32602, "{e}");
 }
 
-/// #1516: `eth_fillTransaction` (geth `FillTransaction`) returns `{raw, tx}`: the unsigned binary
+/// `eth_fillTransaction` (geth `FillTransaction`) returns `{raw, tx}`: the unsigned binary
 /// encoding and the transaction object, nothing signed. The expected `raw` values were built with an
 /// independent RLP encoder (`0x02 || rlp([chainId, nonce, tip, feeCap, gas, to, value, data,
 /// accessList, 0, 0, 0])`, and the legacy list `[nonce, gasPrice, gas, to, value, data, 0, 0, 0]`);
@@ -8399,7 +8473,7 @@ fn eth_fill_transaction_completes_an_unsigned_transaction() {
     assert!(err(json!({"to": to, "chainId": "0x1", "gasPrice": gwei}))
         .starts_with("chainId does not match node's"));
     assert!(err(json!({"to": to, "blobs": ["0x00"]})).contains("blobs"));
-    // #2234: `eth_resend` answers as geth with no account manager: geth's nonce check, then no match
+    // `eth_resend` answers as geth with no account manager: geth's nonce check, then no match
     assert_eq!(
         ask(
             &r,
@@ -8409,7 +8483,7 @@ fn eth_fill_transaction_completes_an_unsigned_transaction() {
     );
 }
 
-/// #2085: `debug_getRawBlockAccessList` answers the RLP from Amsterdam; before it, and for an unknown
+/// `debug_getRawBlockAccessList` answers the RLP from Amsterdam; before it, and for an unknown
 /// block, `-32001`; below the retained window `4444`.
 #[test]
 fn debug_raw_block_access_list_follows_the_spec_errors() {
@@ -8440,7 +8514,7 @@ fn debug_raw_block_access_list_follows_the_spec_errors() {
     assert_eq!(none["error"]["code"], -32001, "{none}");
 }
 
-/// #2234: the `eth_` methods of geth, Reth and Erigon that the core module did not serve.
+/// the `eth_` methods of geth, Reth and Erigon that the core module did not serve.
 #[test]
 fn eth_compat_methods_answer_as_their_clients() {
     let r = rpc_api(&["eth", "xdc"], Default::default());
@@ -8546,7 +8620,7 @@ fn eth_compat_methods_answer_as_their_clients() {
     }
 }
 
-/// #2234: geth `transactionReceipts`: the filter, its 200-hash cap and one array per block.
+/// geth `transactionReceipts`: the filter, its 200-hash cap and one array per block.
 #[test]
 fn transaction_receipts_subscription_parses_like_geth() {
     use xone_rpc::subscriptions::{parse_kind, Kind};
@@ -8574,7 +8648,7 @@ fn transaction_receipts_subscription_parses_like_geth() {
     );
 }
 
-/// #2235: the debug methods of geth, Nethermind and Besu that the core module did not serve.
+/// the debug methods of geth, Nethermind and Besu that the core module did not serve.
 #[test]
 fn debug_compat_methods_answer() {
     let r = rpc_api(&["eth", "debug"], Default::default());
@@ -8616,7 +8690,7 @@ fn debug_compat_methods_answer() {
     );
 }
 
-/// #2235: Go profile methods answer a clear refusal (CPU profiles need a `profiling` build), the
+/// Go profile methods answer a clear refusal (CPU profiles need a `profiling` build), the
 /// sampling knobs answer null, and the Nethermind sync stage reads the chain.
 #[test]
 fn debug_profile_methods_and_sync_stage() {
@@ -8646,7 +8720,7 @@ fn debug_profile_methods_and_sync_stage() {
     assert!(s["result"]["currentStage"].is_string(), "{s}");
 }
 
-/// #2237: the ots, erigon and parity reads of Erigon and Nethermind.
+/// the ots, erigon and parity reads of Erigon and Nethermind.
 #[test]
 fn ots_erigon_parity_reads_answer() {
     let r = rpc_api(
@@ -8708,7 +8782,7 @@ fn crate_ts(h: &Value) -> u64 {
     .unwrap()
 }
 
-/// #2238: Besu txpool reads, node identity under `admin`, admin aliases, the opt-in `miner` list.
+/// Besu txpool reads, node identity under `admin`, admin aliases, the opt-in `miner` list.
 #[test]
 fn ops_compat_methods_answer() {
     let r = rpc_api(
@@ -8768,7 +8842,7 @@ fn ops_compat_methods_answer() {
     }
 }
 
-/// #2236: Reth opcode gas: null for an unknown transaction or block, one argument.
+/// Reth opcode gas: null for an unknown transaction or block, one argument.
 #[test]
 fn trace_opcode_gas_unknown_is_null() {
     let r = rpc_api(&["trace"], Default::default());
@@ -8788,7 +8862,7 @@ fn trace_opcode_gas_unknown_is_null() {
     );
 }
 
-/// #2235: discovery table and metrics answer "not served" on a backend without them.
+/// discovery table and metrics answer "not served" on a backend without them.
 #[test]
 fn debug_discovery_and_metrics_need_the_node() {
     let r = rpc_api(&["debug"], Default::default());
@@ -8797,7 +8871,7 @@ fn debug_discovery_and_metrics_need_the_node() {
     assert_eq!(a("debug_metrics")["error"]["code"], -32000);
 }
 
-/// #2239: geth refuses an argument the schema does not list, at the argument.
+/// geth refuses an argument the schema does not list, at the argument.
 #[test]
 fn graphql_refuses_unknown_arguments_as_geth() {
     let r = rpc();
@@ -8817,7 +8891,7 @@ fn graphql_refuses_unknown_arguments_as_geth() {
     assert!(v.get("errors").is_none(), "{v}");
 }
 
-/// #2238: Nethermind `admin_subscribe`/`admin_unsubscribe` over WebSocket, admin namespace only.
+/// Nethermind `admin_subscribe`/`admin_unsubscribe` over WebSocket, admin namespace only.
 #[tokio::test]
 async fn admin_subscribe_uses_the_subscription_manager() {
     use futures_util::{SinkExt, StreamExt};
@@ -8873,7 +8947,7 @@ async fn admin_subscribe_uses_the_subscription_manager() {
     assert_eq!(out[0]["error"]["code"], -32601, "{}", out[0]);
 }
 
-/// #2240: `health_nodeStatus` needs the node's readiness source and the `health` list.
+/// `health_nodeStatus` needs the node's readiness source and the `health` list.
 #[test]
 fn health_node_status_needs_the_node() {
     let r = rpc_api(&["health"], Default::default());
@@ -8884,7 +8958,7 @@ fn health_node_status_needs_the_node() {
     assert_eq!(v["error"]["code"], -32601, "{v}");
 }
 
-/// #2252: XinFin master `getHeaderFromApiBlockNum`: a missing block and `pending` are errors.
+/// XinFin master `getHeaderFromApiBlockNum`: a missing block and `pending` are errors.
 #[test]
 fn missed_rounds_refuses_a_missing_block_and_pending() {
     let r = rpc();
@@ -8903,7 +8977,7 @@ fn missed_rounds_refuses_a_missing_block_and_pending() {
     assert!(ok.get("error").is_none(), "{ok}");
 }
 
-/// #2287: `flashbots` is opt-in; on an XDC network it is absent like the Engine API, V1/V2 answer
+/// `flashbots` is opt-in; on an XDC network it is absent like the Engine API, V1/V2 answer
 /// Reth's `unimplemented`, and a malformed request is refused before any execution.
 #[test]
 fn flashbots_validation_is_opt_in_and_ethereum_only() {
@@ -8942,7 +9016,7 @@ fn flashbots_validation_is_opt_in_and_ethereum_only() {
     assert_eq!(v["error"]["code"], -32603, "{v}");
 }
 
-/// #2286: geth `engine_executeStatelessPayloadV*` is Engine-only and Ethereum-only; a missing
+/// geth `engine_executeStatelessPayloadV*` is Engine-only and Ethereum-only; a missing
 /// witness is a parameter error and a witness that does not decode is INVALID with the reason.
 #[test]
 fn engine_execute_stateless_payload_checks_the_witness() {
@@ -8996,7 +9070,7 @@ fn engine_execute_stateless_payload_checks_the_witness() {
     );
 }
 
-/// #2378: stored traces are served even when parent state is below the retention floor.
+/// stored traces are served even when parent state is below the retention floor.
 #[test]
 fn stored_traces_are_served_when_state_is_gone() {
     let hash = header(100).hash();
@@ -9007,7 +9081,7 @@ fn stored_traces_are_served_when_state_is_gone() {
     assert_eq!(v["result"], Value::Array(traces), "{v}");
 }
 
-/// #2317: RFC 7692 permessage-deflate negotiation, >1 KiB compression threshold, unoffered fallback,
+/// RFC 7692 permessage-deflate negotiation, >1 KiB compression threshold, unoffered fallback,
 /// and bounded decompression against deflate bombs on both standalone WS and shared HTTP+WS listeners.
 #[tokio::test]
 async fn ws_compression_negotiates_thresholds_and_bounds_decompression() {
@@ -9353,7 +9427,7 @@ fn xone_set_and_clear_signer_refuse_http_and_ws_transports() {
     );
 }
 
-/// #1463: Hive `Invalid PayloadAttributes, Missing BeaconRoot` requires applying `forkchoiceState`
+/// Hive `Invalid PayloadAttributes, Missing BeaconRoot` requires applying `forkchoiceState`
 /// and checking Syncing/Invalid before returning `-38003` for invalid attributes.
 #[test]
 fn engine_forkchoice_applies_state_before_invalid_attributes_and_returns_syncing() {
@@ -9437,7 +9511,7 @@ fn engine_forkchoice_applies_state_before_invalid_attributes_and_returns_syncing
     assert_eq!(chain_valid.fcu_applied.lock().unwrap().as_slice(), &[head]);
 }
 
-/// #2552: members of a parallel batch run share the class permits of the message. With every
+/// members of a parallel batch run share the class permits of the message. With every
 /// bounded class limited to 1, four `eth_call`s of one batch never run at once; with room in the
 /// class, the same batch still overlaps up to `batch_parallel`.
 #[test]
@@ -9531,7 +9605,7 @@ fn a_parallel_batch_respects_the_class_concurrency() {
     );
 }
 
-/// #2553: a running handler shows in the live in-flight count of its class, and the count returns
+/// a running handler shows in the live in-flight count of its class, and the count returns
 /// to zero when it ends.
 #[test]
 fn a_running_handler_counts_in_flight_until_it_ends() {
@@ -9596,7 +9670,7 @@ fn a_running_handler_counts_in_flight_until_it_ends() {
     assert_eq!(r.methods.in_flight(), [0; 4]);
 }
 
-/// #2577: `overlay` is opt-in; `overlay_getLogs` returns the logs of the overridden code (none
+/// `overlay` is opt-in; `overlay_getLogs` returns the logs of the overridden code (none
 /// without the override), under the `eth_getLogs` span cap; `overlay_callConstructor` is null for
 /// an address no transaction created.
 #[test]
@@ -9660,8 +9734,8 @@ fn overlay_namespace_is_opt_in_and_re_runs_blocks_with_the_override() {
     assert_eq!(none["result"], Value::Null, "{none}");
 }
 
-/// #2662: a contract made by a factory `CREATE2` is found from the first block with code, and
-/// #2664: a sender nonce is found by a binary search, reading one block instead of walking back.
+/// a contract made by a factory `CREATE2` is found from the first block with code, and
+/// a sender nonce is found by a binary search, reading one block instead of walking back.
 #[test]
 fn ots_creator_and_sender_nonce_binary_search_the_account_history() {
     const RAW: &str = "f8a58085174876e800830186a08080b853604580600e600039806000f350fe7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf31ba02222222222222222222222222222222222222222222222222222222222222222a02222222222222222222222222222222222222222222222222222222222222222";
@@ -9723,7 +9797,7 @@ fn ots_creator_and_sender_nonce_binary_search_the_account_history() {
     );
 }
 
-/// #2641: the Engine API port serves HTTP and WebSocket on one listener with one JWT check, as
+/// the Engine API port serves HTTP and WebSocket on one listener with one JWT check, as
 /// geth and reth do: a WS upgrade without a token is refused, with a token it serves.
 #[tokio::test]
 async fn engine_port_serves_http_and_ws_behind_the_jwt() {
@@ -10009,7 +10083,7 @@ fn engine_new_payload_v1_to_v4_status_and_fork_windows() {
         assert!(names.contains(&m), "{m} missing from {names:?}");
     }
     let ver = ask(&r, req(5, "engine_getClientVersionV1", json!([])));
-    assert_eq!(ver["result"][0]["code"], "XR", "{ver}");
+    assert_eq!(ver["result"][0]["code"], "XO", "{ver}");
     assert_eq!(ver["result"][0]["name"], "xone");
     let commit = ver["result"][0]["commit"].as_str().unwrap();
     assert!(commit.starts_with("0x") && commit.len() == 10, "{ver}");
@@ -10063,7 +10137,7 @@ fn built_payload(timestamp: u64, requests: Vec<Bytes>) -> EngineBuilt {
     }
 }
 
-/// #2628: FCUv4 hands a 16-byte `custodyColumns` to the backend; null is a no-op, a bad length is
+/// FCUv4 hands a 16-byte `custodyColumns` to the backend; null is a no-op, a bad length is
 /// -32602 and never reaches the backend.
 #[test]
 fn forkchoice_v4_passes_custody_columns_to_the_backend() {
@@ -10126,7 +10200,7 @@ fn forkchoice_v4_passes_custody_columns_to_the_backend() {
     );
 }
 
-/// #2654: geth `debug_subscribe("traceChain", start, end)` over WebSocket: the reply, then one
+/// geth `debug_subscribe("traceChain", start, end)` over WebSocket: the reply, then one
 /// `debug_subscription` notification per block in order; debug namespace only.
 #[tokio::test]
 async fn debug_subscribe_trace_chain_streams_each_block() {
@@ -10190,7 +10264,39 @@ async fn debug_subscribe_trace_chain_streams_each_block() {
     assert_eq!(out[0]["error"]["code"], -32601, "{}", out[0]);
 }
 
-/// #2606: `XDPoS_getEvidence` is read-only, takes an optional round, and is empty without evidence.
+/// `debug_subscribe("executionWitnesses")` is `eth_subscribe`'s stream; without `--witness.precompute`
+/// (no hub enabled) both refuse the same way.
+#[tokio::test]
+async fn execution_witnesses_is_refused_without_precompute_on_both_namespaces() {
+    use futures_util::{SinkExt, StreamExt};
+    let r = rpc_api(&["eth", "debug"], Default::default());
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(r, ls));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .expect("upgrade");
+    for (id, m) in [(1, "eth_subscribe"), (2, "debug_subscribe")] {
+        ws.send(tokio_tungstenite::tungstenite::Message::text(
+            req(id, m, json!(["executionWitnesses"])).to_string(),
+        ))
+        .await
+        .expect("send");
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("answered")
+            .expect("msg")
+            .expect("ok");
+        let v: Value = serde_json::from_str(m.to_text().expect("text")).expect("json");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(msg.contains("--witness.precompute"), "{v}");
+    }
+    h.abort();
+}
+
+/// `XDPoS_getEvidence` is read-only, takes an optional round, and is empty without evidence.
 #[test]
 fn xdpos_get_evidence_lists_nothing_by_default_and_checks_its_round() {
     let r = rpc();
@@ -10202,7 +10308,7 @@ fn xdpos_get_evidence_lists_nothing_by_default_and_checks_its_round() {
     assert_eq!(v["error"]["code"], -32602, "{v}");
 }
 
-/// #2663: with the index on, the search pages equal the pages of the block walk.
+/// with the index on, the search pages equal the pages of the block walk.
 #[test]
 fn ots_search_with_the_index_equals_the_scan() {
     use alloy_primitives::{Log, LogData};
@@ -10365,4 +10471,203 @@ fn ots_search_with_the_index_equals_the_scan() {
         assert_eq!(txs[0]["blockNumber"], json!("0x1e"));
         assert_eq!(v["result"]["receipts"].as_array().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn xdc_prefix_flag_rewrites_only_addresses_and_is_off_by_default() {
+    let q = || req(1, "eth_getBlockByNumber", json!(["0x5", true]));
+    let off = ask(&rpc(), q());
+    let limits = Limits {
+        xdc_prefix: true,
+        ..Limits::default()
+    };
+    let on = ask(&rpc_with(limits, 0), q());
+    let (off_s, on_s) = (off.to_string(), on.to_string());
+    assert!(!off_s.contains("\"xdc"), "flag off keeps 0x everywhere");
+    assert!(on["result"]["miner"].as_str().unwrap().starts_with("xdc"));
+    assert!(on["result"]["hash"].as_str().unwrap().starts_with("0x"));
+    // undoing the prefix on every value gives the flag-off response exactly
+    assert_eq!(on_s.replace("\"xdc", "\"0x"), off_s);
+}
+
+const BIG_REWARD: &str = r#""reward":115792089237316195423570985008687907853269984665640564039457584007913129639935,"sign":2"#;
+
+/// `json::bigint` amounts above u64 reach the client as bare JSON numbers on every transport.
+#[tokio::test]
+async fn big_amounts_are_bare_numbers_on_every_transport() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let h = format!("{:#x}", B256::repeat_byte(0x77));
+    let single = req(1, "eth_getRewardByHash", json!([h])).to_string();
+    let batch = json!([
+        req(1, "eth_getRewardByHash", json!([h])),
+        req(2, "net_version", json!([]))
+    ])
+    .to_string();
+    let r = rpc();
+    for body in [&single, &batch] {
+        let raw = String::from_utf8(r.handle_bytes(body.as_bytes()).expect("reply")).unwrap();
+        assert!(raw.contains(BIG_REWARD), "{raw}");
+        assert!(!raw.contains("u0001"), "{raw}");
+    }
+    // HTTP
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let t = tokio::spawn(xone_rpc::transport::serve_http(r.clone(), ls));
+    let (_, b) = raw_http_bytes(addr, "", &batch).await;
+    assert!(String::from_utf8(b).unwrap().contains(BIG_REWARD));
+    t.abort();
+    // WS
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let t = tokio::spawn(xone_rpc::transport::serve_ws(r.clone(), ls));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    ws.send(Message::text(single.clone())).await.expect("send");
+    let m = ws.next().await.expect("msg").expect("ok");
+    assert!(m.to_text().expect("text").contains(BIG_REWARD));
+    t.abort();
+    // IPC
+    let dir = std::env::temp_dir().join(format!("xone-rpc-big-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("x.ipc");
+    let (p, r2) = (path.clone(), r.clone());
+    let t = tokio::spawn(async move { xone_rpc::transport::serve_ipc(r2, &p).await });
+    for _ in 0..50 {
+        if path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("connect");
+    let (rd, mut wr) = s.into_split();
+    wr.write_all(single.as_bytes()).await.expect("write");
+    let line = tokio::io::BufReader::new(rd)
+        .lines()
+        .next_line()
+        .await
+        .expect("read")
+        .expect("line");
+    assert!(line.contains(BIG_REWARD), "{line}");
+    t.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unmark_leaves_other_u0001_strings_alone() {
+    use xone_rpc::json::{bigint, render, unmark};
+    let big = bigint(alloy_primitives::U256::MAX);
+    assert_eq!(
+        render(&json!({"a": big, "n": 5})),
+        br#"{"a":115792089237316195423570985008687907853269984665640564039457584007913129639935,"n":5}"#
+    );
+    let s = json!(["\u{1}abc", "x\u{1}12", "\u{1}"]);
+    let raw = serde_json::to_vec(&s).unwrap();
+    assert_eq!(unmark(raw.clone()), raw);
+}
+
+/// Over the real HTTP listener, `eth_getRewardByHash` amounts and `eth_getCandidates` /
+/// `eth_getCandidateStatus` capacities above u64 are bare decimal JSON numbers (geth-XDC writes
+/// `*big.Int`), and no `"\u0001<digits>"` mark of `json::bigint` reaches the wire.
+#[tokio::test]
+async fn reward_and_candidate_capacity_over_http_carry_no_bigint_mark() {
+    use xone_state::system_contracts::{dyn_array_slot, mapping_slot, validator_0x88 as vc};
+    const CAND: Address = Address::repeat_byte(0xc7);
+    struct CandS;
+    impl StateRead for CandS {
+        fn account(&self, a: Address) -> Option<Account> {
+            S.account(a)
+        }
+        fn storage(&self, a: Address, k: B256) -> U256 {
+            if a != vc::ADDRESS {
+                return U256::ZERO;
+            }
+            let k = U256::from_be_bytes(k.0);
+            let list = U256::from(vc::CANDIDATES);
+            if k == list {
+                U256::from(1)
+            } else if k == dyn_array_slot(list, 0, 1) {
+                U256::from_be_slice(CAND.as_slice())
+            } else if k
+                == mapping_slot(CAND.into_word(), vc::VALIDATORS_STATE).wrapping_add(U256::from(1))
+            {
+                U256::MAX
+            } else {
+                U256::ZERO
+            }
+        }
+    }
+    struct Cands;
+    impl StateApi for Cands {
+        fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
+            f(&CandS);
+            Ok(())
+        }
+        fn code(&self, _: B256) -> Option<Bytes> {
+            None
+        }
+        fn call(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<CallOutput, RpcError> {
+            Err(RpcError::server("not used"))
+        }
+        fn estimate_gas(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<u64, RpcError> {
+            Err(RpcError::server("not used"))
+        }
+        fn trace(
+            &self,
+            _: B256,
+            _: Option<usize>,
+            _: &Tracer,
+            _: &AtomicBool,
+        ) -> Result<Vec<TraceOut>, RpcError> {
+            Ok(vec![])
+        }
+    }
+    let r = Rpc::new(
+        Backend {
+            chain: Arc::new(Chain::new(xone_chainspec::apothem(), 0)),
+            state: Arc::new(Cands),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let h = format!("{:#x}", B256::repeat_byte(0x77));
+    let cand = format!("{CAND:#x}");
+    let batch = json!([
+        req(1, "eth_getRewardByHash", json!([h])),
+        req(2, "eth_getCandidates", json!(["latest"])),
+        req(3, "eth_getCandidateStatus", json!([cand, "latest"])),
+    ])
+    .to_string();
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let t = tokio::spawn(xone_rpc::transport::serve_http(r, ls));
+    let (_, b) = raw_http_bytes(addr, "", &batch).await;
+    t.abort();
+    let body = String::from_utf8(b).unwrap();
+    assert!(
+        !body.contains(r"\u0001"),
+        "a bigint mark on the wire: {body}"
+    );
+    assert!(body.contains(BIG_REWARD), "{body}");
+    let max = U256::MAX.to_string();
+    assert!(
+        body.contains(&format!(r#""capacity":{max},"owner""#)),
+        "eth_getCandidates: {body}"
+    );
+    assert!(
+        body.contains(&format!(r#""capacity":{max},"#)) && body.contains("PROPOSED"),
+        "eth_getCandidateStatus: {body}"
+    );
 }

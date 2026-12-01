@@ -2,14 +2,14 @@
 //! starting state of a sequential replay.
 //!
 //! The state is archive-sourced: it proves that execution and consensus rules carry on correctly
-//! from a state geth produced, not that the state was authenticated (that is XA-09's anchor work).
+//! from a state geth produced, not that the state was authenticated (that is the snapshot anchor work).
 //! It is accepted only if the root rebuilt from it equals the `stateRoot` of the block header.
 //!
 //! Sources, all read only: `debug_accountRange` (accounts, 256 per call, without code), `eth_getCode`
 //! (one call per distinct code hash), `debug_storageRangeAt` on the next block at transaction 0
 //! (the slots of each account with storage, with their preimages), and `eth_getProof` for the
 //! accounts that can hold more than 2^256 (`debug_accountRange` prints such a balance modulo
-//! 2^256, found by #76; the true balance is in the account leaf).
+//! 2^256, found by the special-tx and fee routing work; the true balance is in the account leaf).
 
 use crate::replay::Start;
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
@@ -161,7 +161,7 @@ fn fix_wide(net: Network, rpc: &mut Rpc, d: &mut Dump) -> Result<(), String> {
             wide.extend(
                 g.alloc
                     .iter()
-                    // a balance of 2^255 or more; a value that does not fit in 256 bits is above it (genesis balances are WideBalance since #1308)
+                    // a balance of 2^255 or more; a value that does not fit in 256 bits is above it (genesis balances are WideBalance since the genesis export work)
                     .filter(|(_, a)| {
                         a.balance
                             .to_u256()

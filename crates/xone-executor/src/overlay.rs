@@ -25,7 +25,7 @@ pub enum OverlayError {
     #[error("the hash of block {0} is not available")]
     MissingHash(u64),
     #[error("account {0} is created after it was deleted in the same block: not supported")]
-    #[deprecated(note = "recreation is supported (#443); this variant is never returned")]
+    #[deprecated(note = "recreation is supported; this variant is never returned")]
     Recreated(Address),
     #[error(transparent)]
     Balance(#[from] WideBalanceError),
@@ -135,7 +135,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             self.delete(a);
             return Ok(false);
         }
-        // A wipe plus a later create in the same block is a recreation (#443 / ADR-011):
+        // A wipe plus a later create in the same block is a recreation (ADR-011):
         // `wiped` stays set so unread slots are zero, not the parent's values.
         self.accounts.insert(a, Some(acc));
         Ok(true)
@@ -217,7 +217,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
         }
     }
 
-    /// A `--dev` fixture (#2257, `dev_patch`): the fields given replace the account's (a wide
+    /// A `--dev` fixture (`dev_patch`): the fields given replace the account's (a wide
     /// balance as it is), each slot given is set, a zero one cleared.
     pub(crate) fn patch_account(
         &mut self,
@@ -310,7 +310,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
         Ok(())
     }
 
-    /// Merge a committed per-transaction diff into this overlay (#260).
+    /// Merge a committed per-transaction diff into this overlay.
     pub fn apply_committed(&mut self, diff: StateDiff, codes: BTreeMap<B256, Bytes>) {
         for a in &diff.wiped {
             self.wiped.insert(*a);
@@ -325,7 +325,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
         self.codes.extend(codes);
     }
 
-    /// A snapshot of [`Self::take`] that does not empty the overlay (#547).
+    /// A snapshot of [`Self::take`] that does not empty the overlay.
     pub fn peek_diff(&self) -> StateDiff {
         let wiped: std::collections::BTreeSet<Address> = self
             .wiped
@@ -398,7 +398,7 @@ fn blank() -> Account {
     Account::default()
 }
 
-/// EIP-7610 (#2890): the account's storage root before this block (gone once the block deleted the
+/// EIP-7610: the account's storage root before this block (gone once the block deleted the
 /// account), or a non-zero slot an earlier transaction of this block wrote.
 impl<S: StateRead, E: Env> xone_evm::journal::StorageProbe for Overlay<'_, S, E> {
     fn has_storage(&mut self, a: Address) -> bool {
@@ -574,7 +574,7 @@ mod tests {
         assert!(!diff.storage.contains_key(&(a, B256::from([1u8; 32]))));
     }
 
-    /// The revm side, end to end (#443): transaction 1 SELFDESTRUCTs a contract that has storage in the
+    /// The revm side, end to end: transaction 1 SELFDESTRUCTs a contract that has storage in the
     /// parent state, transaction 2 of the same block creates a contract at that address (CREATE2)
     /// that writes one slot. Both transactions are committed to the overlay as revm hands them over
     /// (`Overlay::commit`); the diff of the block then has the marker, the new slot only, and a
@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(FlatRead::storage(&live, a, slot), U256::from(11u64));
     }
 
-    /// EIP-7928 (#2080): a slot that a transaction wrote and then reverted, here on an account
+    /// EIP-7928: a slot that a transaction wrote and then reverted, here on an account
     /// it created, is not read from the overlay by revm; `commit` must still list it as a read.
     #[test]
     fn commit_records_slots_revm_never_loaded() {

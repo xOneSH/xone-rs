@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Verify a snapshot against the pins and install it into an empty datadir; an interrupted run resumes. --seed fetches closed XSEG history chunks from one or more HTTP seeds first (#195).
+Verify a snapshot against the pins and install it into an empty datadir; an interrupted run resumes. --seed fetches closed XSEG history chunks from one or more HTTP seeds first.
 
 Usage: xone snapshot import [OPTIONS] --datadir <dir>
 
@@ -18,7 +18,7 @@ Options:
           Largest snapshot archive to download, in bytes or with a K, M, G or T suffix (default 2TiB); it applies when the server declares no length (a declared length is the limit otherwise).
 
       --fallback-providers <url>
-          Allowlisted HTTPS checkpoint providers (#1201). Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback.
+          Allowlisted HTTPS checkpoint providers. Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback.
 
       --checkpoint <0xhash>
           Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted.
@@ -39,13 +39,13 @@ Options:
           Required for a URL: SHA-256 of the completed file (sha256:<64 hex>). An interrupted download resumes into the same dest; a wrong checksum is refused.
 
       --pins <file>
-          Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk (#3122).
+          Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk.
 
       --staging <dir>
           Directory for the buffer of the chunks already checked (default: <datadir>/xone/snapshot.part). It may sit on another filesystem; a run with the same --staging resumes from it.
 
       --datadir.staging <dir>
-          Same as --staging (issue #520).
+          Same as --staging.
 
       --max-age-cap <seconds>
 

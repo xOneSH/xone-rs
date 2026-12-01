@@ -3,7 +3,7 @@
     clippy::expect_used,
     reason = "test code: a panic is the failure signal"
 )]
-//! Pins for the V1 turn rules of `v1::turn` (cargo-mutants sweep, #2439).
+//! Pins for the V1 turn rules of `v1::turn` (cargo-mutants sweep).
 
 use alloy_primitives::Address;
 use xone_consensus::{

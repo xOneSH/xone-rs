@@ -161,7 +161,7 @@ pub fn penalties<R: BlockReader + PenaltyHistory>(
 }
 
 /// Checks the `Penalties` of an epoch-switch header against the derived list: strictly, and with an
-/// error, never a pass, when the list cannot be derived (xOneGo#699; geth `verifyHeader.go:423`).
+/// error, never a pass, when the list cannot be derived (geth `verifyHeader.go:423`).
 pub fn verify<R: BlockReader + PenaltyHistory>(
     spec: &ChainSpec,
     reader: &R,

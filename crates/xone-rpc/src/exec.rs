@@ -80,7 +80,7 @@ pub fn call<V: StateRead, E: Env>(
     })
 }
 
-/// [`call`] with every state, code and ancestor read recorded (`proof_call`, #2240). Input errors
+/// [`call`] with every state, code and ancestor read recorded (`proof_call`). Input errors
 /// fail as `eth_call` fails; a revert or halt is in the result.
 pub fn spy_call<V: StateRead, E: Env>(
     spec: &ChainSpec,

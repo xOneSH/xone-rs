@@ -1,4 +1,4 @@
-"""Record the geth-XDC archive's answers to every in-scope RPC method at 50 blocks per network (XB-22).
+"""Record the geth-XDC archive's answers to every in-scope RPC method at 50 blocks per network.
 
 Read-only: ssh $XONE_ARCHIVE_SSH + curl to 127.0.0.1, 4 HTTP requests per second, at most 5 calls per request.
 Never edit a vector by hand: run this again (python3 build.py apothem|net2040 [block,block,...]: the second form records only those blocks and merges them in; Apothem 16,17,76,122,917,1756,1772,1787 are the blocks of the replayed window that carry transactions).

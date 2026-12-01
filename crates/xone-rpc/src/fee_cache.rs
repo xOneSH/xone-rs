@@ -1,4 +1,4 @@
-//! `eth_feeHistory` inputs by block hash (#788): each transaction's effective tip and the gas it
+//! `eth_feeHistory` inputs by block hash: each transaction's effective tip and the gas it
 //! used, so overlapping requests decode no receipt and recover no sender again.
 //!
 //! The key is the block hash: a block's rows never change, and which block is canonical at a height

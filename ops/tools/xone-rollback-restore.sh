@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step B3 of ops/upgrade-rollback.md as one checked command (#676).
+# Step B3 of ops/upgrade-rollback.md as one checked command.
 #   ops/tools/xone-rollback-restore.sh DATADIR BACKUPDIR
 # Run with the node stopped. The current datadir is moved to DATADIR.failed (kept); the backup is staged in
 # DATADIR.restore first, and the CURRENT safety record replaces the backup's one before anything is swapped.
@@ -9,7 +9,7 @@
 set -euo pipefail
 D=${1:?datadir}; B=${2:?backup dir}; CP=${CP:-cp}
 F="$D.failed"; R="$D.restore"
-# the record lives where the node opens it: <datadir>/xone/safety (producer.rs, #820)
+# the record lives where the node opens it: <datadir>/xone/safety (producer.rs)
 S=xone/safety
 die() { echo "xone-rollback-restore: $*" >&2; exit 1; }
 if [ ! -d "$D" ] || [ ! -d "$B" ]; then die "datadir and backup must exist"; fi

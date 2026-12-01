@@ -1,4 +1,4 @@
-# cargo-deny policy (XB-02 / XA-10). Run: cargo deny --locked check
+# cargo-deny policy. Run: cargo deny --locked check
 [graph]
 all-features = false
 
@@ -7,7 +7,7 @@ version = 2
 yanked = "deny"
 # Each ignore names the advisory, the path and the reason; review it at the next dependency bump.
 ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "Timing variability in crypto-bigint 0.5.5, pulled in via k256/p256/elliptic-curve 0.13 (revm-precompile 43 and alloy 1.7 pin that stack; there is no patched 0.5.x). The secret-key path is first-party ECDSA signing (LocalSigner, crates/xone-signer/src/local_keystore.rs); recover/ecrecover use libsecp256k1; XDCx ring verify and P256VERIFY link it on public inputs only. Accepted for v0.2.10 on 2026-11-29. Follow-up: move first-party signing to libsecp256k1 in v0.2.11 (#3205); revisit by 2027-01-31." },
+    { id = "RUSTSEC-2026-0387", reason = "Timing variability in crypto-bigint 0.5.5 (patched in 0.7.6), pulled in via k256/elliptic-curve 0.13. revm-precompile 43.0.3 (latest) depends on k256 ^0.13.4 unconditionally, and alloy-primitives 1.7 / alloy-eip7702 0.6 pin ^0.13, so 0.5.5 cannot leave Cargo.lock yet. No first-party secret-key operation uses it: LocalSigner signs with libsecp256k1 (crates/xone-signer/src/local_keystore.rs), recover/ecrecover use libsecp256k1; the k256 0.13 code left in the node (XDCx ring verify, the QC low-S check, P256VERIFY and the revm/alloy internals) runs on public inputs only. Drop this ignore when revm-precompile and alloy move to k256 0.14; revisit by 2027-01-31." },
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained and has no fixed version; it is in Cargo.lock through serde_with's optional chrono feature but is not compiled for any target (cargo tree -i chrono --target all is empty). Re-check at the next serde_with bump." },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is an unmaintained proc-macro pulled in by alloy-primitives; build-time only, no runtime code. Re-check at the next alloy bump." },
 ]
@@ -29,7 +29,7 @@ allow = [
     "Zlib",
     "CDLA-Permissive-2.0", # webpki-roots (CA list data)
     "ISC", # ring, rustls-webpki, libloading (bindgen of mdbx-sys); permissive, MIT-equivalent
-    "MPL-2.0", # libmdbx 0.6.6 and mdbx-sys 13.11.0 (XA-06); file-level copyleft, unmodified, sources on crates.io
+    "MPL-2.0", # libmdbx 0.6.6 and mdbx-sys 13.11.0; file-level copyleft, unmodified, sources on crates.io
     "CC0-1.0",
     "Unlicense",
 ]

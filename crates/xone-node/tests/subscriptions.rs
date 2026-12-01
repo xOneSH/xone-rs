@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! WebSocket subscriptions (issue #122): a node that imports blocks publishes one `newHeads`
+//! WebSocket subscriptions: a node that imports blocks publishes one `newHeads`
 //! notification per canonical block and the logs of each block to the `logs` subscriptions whose
 //! filter matches, and a reorg sends the logs of the removed blocks with `removed: true` before the
 //! new branch (geth `eth/filters/filter_system.go:453`, `core/blockchain.go:3572-3653`).

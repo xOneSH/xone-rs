@@ -1,4 +1,4 @@
-# Recorded `erigon_*` replies (#2089)
+# Recorded `erigon_*` replies
 
 Recorded on 2026-11-20 from the public Hoodi RPC `https://rpc.hoodi.ethpandaops.io`, which answers the
 `erigon_*` methods from `Nethermind/v2.2.2+be201120-f` (`web3_clientVersion`), a client that serves them

@@ -41,7 +41,7 @@ xone-replay public-compare \
   --report conformance/harness/public-compare-apothem-0-1800.json
 ```
 
-Real result, 05:34:02–05:34:26 IST (Asia/Calcutta) on 16 Nov 2026, tree at `0877b1d` plus this change:
+Real result, 05:34:02–05:34:26 IST (Asia/Calcutta) on 16 Nov 2026, tree of that day plus this change:
 
 - Endpoint: `https://earpc.apothem.network`, `XDC/v3.0.0-testnet-2-8bea8665/linux-amd64/go1.25.14`, chain id `0x33`, head 85,435,492.
 - Own-state replay of 0..=1800: 0 mismatches, 1,800 blocks executed.

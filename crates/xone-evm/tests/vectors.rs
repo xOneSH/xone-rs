@@ -66,7 +66,7 @@ fn load<R: for<'a> Deserialize<'a>>(name: &str) -> File<R> {
     f
 }
 
-/// The four built-in networks and devnet551 with EIP-1559 active at genesis (xOneGo#643).
+/// The four built-in networks and devnet551 with EIP-1559 active at genesis.
 fn specs() -> Vec<(&'static str, ChainSpec)> {
     let mut at_genesis = Network::Devnet551.spec();
     at_genesis.eip1559 = ForkBlock::At(0);

@@ -1,4 +1,4 @@
-//! EIP-8070 sparse blobpool sampler state (#2628): the custody set the consensus client sends in
+//! EIP-8070 sparse blobpool sampler state: the custody set the consensus client sends in
 //! `engine_forkchoiceUpdatedV4`, and the per-announcement choice between provider and sampler.
 //! Spec: EIP-8070 (fetch probability p = 0.15, custody plus `C_extra` random columns otherwise);
 //! geth `eth/fetcher/blob_fetcher.go` `DefaultFetchProbability = 15`.
@@ -291,6 +291,223 @@ pub fn rolls() -> (u8, u64) {
     (b[8] % 100, u64::from_le_bytes(e))
 }
 
+/// EIP-8070 "minimum providers to sample": a sampler waits for this many distinct peers that
+/// announced full availability before it asks for custody cells (geth `availabilityThreshold`).
+pub const AVAILABILITY_THRESHOLD: usize = 2;
+/// How long a sampler waits for [`AVAILABILITY_THRESHOLD`] providers before it falls back to a
+/// full fetch from the providers it saw (geth `blobAvailabilityTimeout`).
+pub const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the providers of a hash are remembered.
+pub const PROVIDERS_TTL: Duration = Duration::from_secs(120);
+/// Hashes whose providers are remembered at most (the oldest go first).
+pub const MAX_TRACKED: usize = 4096;
+/// EIP-7594 reconstruction threshold: a `GetCells` mask with this many columns is a full fetch.
+pub const DATA_COLUMNS: u32 = 64;
+
+/// Whether a `GetCells` mask asks for enough columns to rebuild the blobs (a full fetch).
+pub fn is_full_fetch(mask: &CustodyBitmap) -> bool {
+    mask.iter().map(|b| b.count_ones()).sum::<u32>() >= DATA_COLUMNS
+}
+
+/// A transaction delivered without blobs whose cell fetch waits for availability.
+#[derive(Debug, Clone)]
+struct Waiting {
+    since: Instant,
+    mask: CustodyBitmap,
+}
+
+/// EIP-8070 availability check for eth/72 cell fetches. A full fetch is asked from one peer that
+/// announced every column. A partial (sampler) fetch is asked only once
+/// [`AVAILABILITY_THRESHOLD`] distinct peers announced full availability of the transaction, so
+/// a single announcer never gets a partial `GetCells`. A sampler that does not see enough
+/// providers within [`AVAILABILITY_TIMEOUT`] fetches the whole payload instead.
+#[derive(Debug)]
+pub struct Availability<P> {
+    /// Distinct peers that announced each hash with every column, oldest hash first.
+    providers: HashMap<B256, (Instant, Vec<P>)>,
+    order: VecDeque<B256>,
+    /// Delivered transactions waiting for providers.
+    waiting: HashMap<B256, Waiting>,
+}
+
+impl<P> Default for Availability<P> {
+    fn default() -> Self {
+        Self {
+            providers: HashMap::new(),
+            order: VecDeque::new(),
+            waiting: HashMap::new(),
+        }
+    }
+}
+
+impl<P: Copy + Eq + std::hash::Hash + Ord> Availability<P> {
+    /// Record that `peer` announced `hashes` (type-3 only) with `mask`. Returns the cell fetches
+    /// of waiting transactions that now have enough providers.
+    pub fn announced(
+        &mut self,
+        peer: P,
+        hashes: &[B256],
+        mask: &CustodyBitmap,
+        now: Instant,
+    ) -> Vec<Delta<P>> {
+        if *mask != CUSTODY_BITMAP_ALL {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        for h in hashes {
+            if !self.providers.contains_key(h) {
+                self.order.push_back(*h);
+            }
+            let e = self
+                .providers
+                .entry(*h)
+                .or_insert_with(|| (now, Vec::new()));
+            if !e.1.contains(&peer) {
+                e.1.push(peer);
+            }
+            if let Some(w) = self.waiting.get(h) {
+                let need = if is_full_fetch(&w.mask) {
+                    1
+                } else {
+                    AVAILABILITY_THRESHOLD
+                };
+                if e.1.len() >= need {
+                    ready.push((*h, e.1[0], w.mask));
+                }
+            }
+        }
+        for (h, _, _) in &ready {
+            self.waiting.remove(h);
+        }
+        self.evict(now);
+        group(ready)
+    }
+
+    /// `peer` delivered `hash` without blobs; `mask` is the role's `GetCells` mask
+    /// ([`fetch_mask`]). Returns where to ask the cells now, or `None` when the transaction
+    /// waits for providers.
+    pub fn delivered(
+        &mut self,
+        peer: P,
+        hash: B256,
+        mask: CustodyBitmap,
+        now: Instant,
+    ) -> Option<Delta<P>> {
+        let providers = self.providers.get(&hash).map(|(_, v)| v.as_slice());
+        let full = is_full_fetch(&mask);
+        let need = if full { 1 } else { AVAILABILITY_THRESHOLD };
+        match providers {
+            Some(v) if v.len() >= need => {
+                // ask the delivering peer when it is a provider, else the first provider
+                let from = if v.contains(&peer) { peer } else { v[0] };
+                self.waiting.remove(&hash);
+                Some(Delta {
+                    peer: from,
+                    hashes: vec![hash],
+                    mask,
+                })
+            }
+            _ => {
+                self.waiting
+                    .entry(hash)
+                    .or_insert(Waiting { since: now, mask });
+                None
+            }
+        }
+    }
+
+    /// Waiting transactions past [`AVAILABILITY_TIMEOUT`]: a sampler becomes a full fetch from a
+    /// provider it saw; one with no provider at all is dropped (EIP-8070 sampler eviction).
+    pub fn expire(&mut self, now: Instant) -> Vec<Delta<P>> {
+        let due: Vec<B256> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| now.saturating_duration_since(w.since) >= AVAILABILITY_TIMEOUT)
+            .map(|(h, _)| *h)
+            .collect();
+        let mut ready = Vec::new();
+        for h in due {
+            self.waiting.remove(&h);
+            if let Some(p) = self.providers.get(&h).and_then(|(_, v)| v.first()) {
+                ready.push((h, *p, CUSTODY_BITMAP_ALL));
+            }
+        }
+        self.evict(now);
+        group(ready)
+    }
+
+    /// A peer went: it no longer counts as a provider.
+    pub fn forget_peer(&mut self, peer: &P) {
+        for (_, v) in self.providers.values_mut() {
+            v.retain(|p| p != peer);
+        }
+    }
+
+    /// Forget `hash` (its cells were asked elsewhere, or it left the pool).
+    pub fn remove(&mut self, hash: &B256) {
+        self.waiting.remove(hash);
+        if self.providers.remove(hash).is_some() {
+            self.order.retain(|h| h != hash);
+        }
+    }
+
+    /// Whether `hash` waits for providers.
+    pub fn is_waiting(&self, hash: &B256) -> bool {
+        self.waiting.contains_key(hash)
+    }
+
+    /// The distinct full-availability announcers of `hash`.
+    pub fn provider_count(&self, hash: &B256) -> usize {
+        self.providers.get(hash).map_or(0, |(_, v)| v.len())
+    }
+
+    fn evict(&mut self, now: Instant) {
+        while let Some(h) = self.order.front().copied() {
+            let old = self
+                .providers
+                .get(&h)
+                .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= PROVIDERS_TTL);
+            if !(old || self.order.len() > MAX_TRACKED) {
+                break;
+            }
+            self.order.pop_front();
+            self.providers.remove(&h);
+        }
+        while self.waiting.len() > MAX_TRACKED {
+            let Some(h) = self
+                .waiting
+                .iter()
+                .min_by_key(|(_, w)| w.since)
+                .map(|(h, _)| *h)
+            else {
+                break;
+            };
+            self.waiting.remove(&h);
+        }
+    }
+}
+
+/// Merge single-hash fetches into one per peer and mask.
+pub fn merge_fetches<P: Copy + Ord>(fetches: Vec<Delta<P>>) -> Vec<Delta<P>> {
+    group(
+        fetches
+            .into_iter()
+            .flat_map(|d| d.hashes.into_iter().map(move |h| (h, d.peer, d.mask)))
+            .collect(),
+    )
+}
+
+/// One fetch per peer and mask.
+fn group<P: Copy + Ord>(ready: Vec<(B256, P, CustodyBitmap)>) -> Vec<Delta<P>> {
+    let mut by: BTreeMap<(P, CustodyBitmap), Vec<B256>> = BTreeMap::new();
+    for (h, p, m) in ready {
+        by.entry((p, m)).or_default().push(h);
+    }
+    by.into_iter()
+        .map(|((peer, mask), hashes)| Delta { peer, hashes, mask })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +629,172 @@ mod tests {
         held().record(x, peer, &two, 1, &[cell(0, 0), cell(0, 1)], false);
         assert_eq!(announce_mask(&[x, B256::repeat_byte(0xa8)]), two);
         held().remove(&x);
+    }
+
+    fn sampler_mask() -> CustodyBitmap {
+        fetch_mask(&EIGHT, FETCH_PROBABILITY_PERCENT, 5)
+    }
+
+    /// Hive devp2p `eth/BlobTxAvailabilityFailure`: one peer announces blob txs with every
+    /// column; no partial `GetCells` may go out on that single announcement.
+    #[test]
+    fn a_single_announcer_never_gets_a_partial_fetch() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let hashes: Vec<B256> = (0..10u8).map(B256::repeat_byte).collect();
+        assert!(a.announced(1, &hashes, &CUSTODY_BITMAP_ALL, t0).is_empty());
+        let mut sent = Vec::new();
+        for (i, h) in hashes.iter().enumerate() {
+            let roll = (i as u8 * 11) % 100; // providers and samplers both
+            let mask = fetch_mask(&EIGHT, roll, i as u64);
+            sent.extend(a.delivered(1, *h, mask, t0));
+        }
+        sent.extend(a.expire(t0 + AVAILABILITY_TIMEOUT - Duration::from_millis(1)));
+        sent.extend(a.expire(t0 + AVAILABILITY_TIMEOUT));
+        assert!(!sent.is_empty());
+        for d in &sent {
+            assert_eq!(d.peer, 1);
+            assert!(
+                is_full_fetch(&d.mask),
+                "partial fetch from one announcer: {d:?}"
+            );
+        }
+        let asked: usize = sent.iter().map(|d| d.hashes.len()).sum();
+        assert_eq!(asked, 10, "every tx is fetched in full in the end");
+    }
+
+    #[test]
+    fn a_sampler_waits_for_a_second_provider() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x51);
+        a.announced(1, &[x], &CUSTODY_BITMAP_ALL, t0);
+        assert_eq!(a.delivered(1, x, sampler_mask(), t0), None);
+        assert!(a.is_waiting(&x));
+        // a partial announcer is not a provider
+        assert!(a.announced(2, &[x], &EIGHT, t0).is_empty());
+        assert_eq!(a.provider_count(&x), 1);
+        let ready = a.announced(3, &[x], &CUSTODY_BITMAP_ALL, t0);
+        assert_eq!(
+            ready,
+            vec![Delta {
+                peer: 1,
+                hashes: vec![x],
+                mask: sampler_mask()
+            }]
+        );
+        assert!(!a.is_waiting(&x));
+        // nothing is asked twice
+        assert!(a.expire(t0 + AVAILABILITY_TIMEOUT).is_empty());
+        assert!(a.announced(4, &[x], &CUSTODY_BITMAP_ALL, t0).is_empty());
+    }
+
+    #[test]
+    fn two_providers_let_a_sampler_fetch_at_once_from_the_deliverer() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x52);
+        a.announced(1, &[x], &CUSTODY_BITMAP_ALL, t0);
+        a.announced(2, &[x], &CUSTODY_BITMAP_ALL, t0);
+        let d = a.delivered(2, x, sampler_mask(), t0).unwrap();
+        assert_eq!(d.peer, 2);
+        assert!(!is_full_fetch(&d.mask));
+        // a deliverer that is not a provider: the first provider is asked
+        let y = B256::repeat_byte(0x53);
+        a.announced(1, &[y], &CUSTODY_BITMAP_ALL, t0);
+        a.announced(2, &[y], &CUSTODY_BITMAP_ALL, t0);
+        assert_eq!(a.delivered(9, y, sampler_mask(), t0).unwrap().peer, 1);
+    }
+
+    #[test]
+    fn a_provider_fetches_in_full_from_one_announcer() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x54);
+        a.announced(1, &[x], &CUSTODY_BITMAP_ALL, t0);
+        let d = a.delivered(1, x, fetch_mask(&EIGHT, 0, 0), t0).unwrap();
+        assert_eq!(d.mask, CUSTODY_BITMAP_ALL);
+        // with no full announcer yet it waits, and the first one releases it
+        let y = B256::repeat_byte(0x55);
+        assert_eq!(a.delivered(1, y, CUSTODY_BITMAP_ALL, t0), None);
+        assert_eq!(a.announced(2, &[y], &CUSTODY_BITMAP_ALL, t0).len(), 1);
+    }
+
+    #[test]
+    fn a_sampler_without_any_provider_is_dropped_on_timeout() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x56);
+        a.announced(1, &[x], &EIGHT, t0);
+        assert_eq!(a.delivered(1, x, sampler_mask(), t0), None);
+        assert!(a.expire(t0 + AVAILABILITY_TIMEOUT).is_empty());
+        assert!(!a.is_waiting(&x));
+    }
+
+    #[test]
+    fn a_gone_peer_stops_counting_as_a_provider() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x57);
+        a.announced(1, &[x], &CUSTODY_BITMAP_ALL, t0);
+        a.announced(2, &[x], &CUSTODY_BITMAP_ALL, t0);
+        a.forget_peer(&2);
+        assert_eq!(a.provider_count(&x), 1);
+        assert_eq!(a.delivered(1, x, sampler_mask(), t0), None);
+    }
+
+    #[test]
+    fn providers_are_bounded_and_expire() {
+        let t0 = Instant::now();
+        let mut a: Availability<u8> = Availability::default();
+        let x = B256::repeat_byte(0x58);
+        a.announced(1, &[x], &CUSTODY_BITMAP_ALL, t0);
+        a.expire(t0 + PROVIDERS_TTL);
+        assert_eq!(a.provider_count(&x), 0);
+        for i in 0..(MAX_TRACKED + 10) {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            a.announced(1, &[B256::from(h)], &CUSTODY_BITMAP_ALL, t0);
+        }
+        assert!(a.providers.len() <= MAX_TRACKED);
+        assert_eq!(a.providers.len(), a.order.len());
+    }
+
+    #[test]
+    fn fetches_merge_per_peer_and_mask() {
+        let (x, y, z) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let one = |peer: u8, h, mask| Delta {
+            peer,
+            hashes: vec![h],
+            mask,
+        };
+        let m = merge_fetches(vec![
+            one(1, x, CUSTODY_BITMAP_ALL),
+            one(2, y, CUSTODY_BITMAP_ALL),
+            one(1, z, CUSTODY_BITMAP_ALL),
+            one(1, y, EIGHT),
+        ]);
+        assert_eq!(m.len(), 3);
+        assert!(m.contains(&Delta {
+            peer: 1,
+            hashes: vec![x, z],
+            mask: CUSTODY_BITMAP_ALL
+        }));
+    }
+
+    #[test]
+    fn full_fetch_needs_the_reconstruction_threshold() {
+        assert!(is_full_fetch(&CUSTODY_BITMAP_ALL));
+        let mut half = [0u8; 16];
+        half[..8].fill(0xff);
+        assert!(is_full_fetch(&half));
+        half[0] = 0x7f;
+        assert!(!is_full_fetch(&half));
+        assert!(!is_full_fetch(&sampler_mask()));
     }
 
     #[test]

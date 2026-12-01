@@ -1,8 +1,8 @@
-//! snap/1, xpre/1 and xpre/2 served from the node's retained state window (XB-17, `spec/snap/`).
+//! snap/1, xpre/1 and xpre/2 served from the node's retained state window (`spec/snap/`).
 //!
 //! A request names a state root. The node answers it when the root is the state root of a canonical
 //! block inside its retained window. Ranges, proofs and trie nodes are read from paged table walks
-//! and streamed path proofs (#285): serving a small range does not allocate memory proportional to
+//! and streamed path proofs: serving a small range does not allocate memory proportional to
 //! the whole state, and the chain lock is held only long enough to clone the environment. Any other
 //! root is answered empty, as geth answers a root it does not hold. xpre/1 answers the address or
 //! slot behind a hashed key from the preimage table.
@@ -37,17 +37,17 @@ pub struct SnapServer {
     start: Instant,
     wit: witness::Server,
     les: les::Server,
-    /// #2308 `--p2p.maxupload`: snap answers count against it.
+    /// `--p2p.maxupload`: snap answers count against it.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
 }
 
-/// Entries kept in the strike map before old ones go (#1630).
+/// Entries kept in the strike map before old ones go.
 const MAX_STRIKE_PEERS: usize = 1024;
-/// A strike older than this is forgotten when the map is full (#1630).
+/// A strike older than this is forgotten when the map is full.
 const STRIKE_TTL_MS: u64 = 60_000;
 
 /// Refused requests per peer, with the time of the last one. Bounded: a peer that was refused
-/// and left does not keep its entry for the life of the process (#1630).
+/// and left does not keep its entry for the life of the process.
 #[derive(Default)]
 struct Strikes(std::collections::HashMap<B512, (u32, u64)>);
 
@@ -74,12 +74,12 @@ impl Strikes {
     }
 }
 
-/// SEC-1295: one second of serving time costs this many seconds of the byte rate, so the serving
+/// one second of serving time costs this many seconds of the byte rate, so the serving
 /// task is busy at most about 1 / (1 + WORK_WEIGHT) of the time on answers that send little.
 const WORK_WEIGHT: i128 = 4;
 
 /// Rate tokens one answer costs: its bytes, or [`WORK_WEIGHT`] times the byte rate for the time it
-/// took, whichever is larger (SEC-1295).
+/// took, whichever is larger.
 fn cost(sent: usize, took: std::time::Duration, bytes_per_sec: u64) -> i128 {
     let bytes = i128::try_from(sent).unwrap_or(i128::MAX);
     let work = i128::try_from(took.as_millis())
@@ -90,7 +90,7 @@ fn cost(sent: usize, took: std::time::Duration, bytes_per_sec: u64) -> i128 {
     bytes.max(work)
 }
 
-/// Blocks below the head a node on disk state serves snap/1 for (#2840): a mainnet pivot stays in
+/// Blocks below the head a node on disk state serves snap/1 for: a mainnet pivot stays in
 /// it for about 15 minutes; the window of a request is built once per head from the changesets.
 pub(crate) const DISK_WINDOW: u64 = 448;
 
@@ -133,7 +133,7 @@ impl SnapServer {
     fn block_of(&self, root: B256) -> Option<(u64, B256)> {
         let h = self.core.hist.read();
         let tip = h.tip_number();
-        // a node on disk state serves a block below its head from its changesets (#2840): a client
+        // a node on disk state serves a block below its head from its changesets: a client
         // keeps its pivot while it downloads, minutes and hundreds of blocks, as geth-XDC serves it
         let window = if self.core.disk_state && !self.core.archive {
             self.core.retention.min(DISK_WINDOW)
@@ -176,7 +176,7 @@ impl SnapServer {
     }
 
     /// Ends one admitted request. The rate budget pays for the bytes sent or for the serving time,
-    /// whichever is larger (SEC-1295): an answer that is small but took long to compute (a whole
+    /// whichever is larger: an answer that is small but took long to compute (a whole
     /// state copied and hashed for an empty reply) costs [`WORK_WEIGHT`] times its share of a second
     /// of the byte rate, so a peer cannot keep the one serving task busy for free.
     fn release(&mut self, peer: B512, sent: usize, took: std::time::Duration) {
@@ -205,7 +205,7 @@ impl SnapServer {
         None
     }
 
-    /// `--p2p.maxupload` (#2308).
+    /// `--p2p.maxupload`.
     pub fn with_budget(mut self, b: Option<Arc<super::upload_budget::UploadBudget>>) -> Self {
         self.budget = b;
         self
@@ -228,7 +228,7 @@ impl SnapServer {
                 let msg = Message::decode(code, body).ok()?;
                 let empty = empty_reply(&msg)?;
                 if !super::upload_budget::allows(self.budget.as_deref()) {
-                    // #2308: the budget is spent; the empty answer sends the peer elsewhere
+                    // the budget is spent; the empty answer sends the peer elsewhere
                     return Some(Eth::Sub {
                         sub,
                         code: empty.code(),
@@ -246,7 +246,7 @@ impl SnapServer {
                         body: m.encode().into(),
                     });
                 }
-                // SEC-1314: bytecodes pay the rate budget like every other snap answer
+                // bytecodes pay the rate budget like every other snap answer
                 if let Message::GetByteCodes(r) = &msg {
                     let t0 = Instant::now();
                     let reply = Message::ByteCodes(byte_codes_from(r, |h| self.core.code(*h)));
@@ -333,7 +333,7 @@ impl SnapServer {
                     else {
                         return None;
                     };
-                    // SEC-1314: preimage lookups pay the snap rate budget and the upload budget;
+                    // preimage lookups pay the snap rate budget and the upload budget;
                     // over either the request is dropped
                     if !super::upload_budget::allows(self.budget.as_deref())
                         || self.admit(peer, now).is_err()
@@ -397,7 +397,7 @@ mod work_tests {
     use super::{cost, WORK_WEIGHT};
     use std::time::Duration;
 
-    /// SEC-1295: an empty answer that took a second costs WORK_WEIGHT seconds of the byte rate; a
+    /// an empty answer that took a second costs WORK_WEIGHT seconds of the byte rate; a
     /// fast answer of many bytes costs its bytes; a fast empty answer costs almost nothing.
     #[test]
     fn audit_sec1295_slow_small_answers_pay_for_serving_time() {
@@ -422,7 +422,7 @@ mod strike_tests {
     use super::{Strikes, MAX_STRIKE_PEERS, STRIKE_TTL_MS};
     use alloy_primitives::B512;
 
-    /// #1630: peers refused once and gone do not grow the map without bound; counts still add up.
+    /// peers refused once and gone do not grow the map without bound; counts still add up.
     #[test]
     fn strikes_count_and_stay_bounded() {
         let mut s = Strikes::default();
@@ -472,7 +472,7 @@ mod budget_tests {
         })
     }
 
-    /// SEC-1314: bytecode and preimage answers take from the snap rate budget, and a peer over it
+    /// bytecode and preimage answers take from the snap rate budget, and a peer over it
     /// gets an empty bytecode answer and no preimage answer.
     #[test]
     fn audit_sec1314_bytecodes_and_preimages_pay_the_rate_budget() {

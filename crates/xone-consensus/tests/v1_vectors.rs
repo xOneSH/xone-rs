@@ -357,7 +357,7 @@ fn every_checkpoint_list_equals_the_one_derived_from_the_candidates() {
             ));
         } else {
             let rest = &c.penalties[base.len()..];
-            // Comebacks (XB-10): penalised LimitPenaltyEpoch + 1 epochs ago and a candidate again,
+            // Comebacks: penalised LimitPenaltyEpoch + 1 epochs ago and a candidate again,
             // in the order of that header's list. Not derived here, only bounded.
             let pool: Vec<Address> = c
                 .comeback

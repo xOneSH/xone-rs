@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-List or check the frozen history files (headers, bodies, receipts; #2686). Read-only; works while the node runs.
+List or check the frozen history files (headers, bodies, receipts). Read-only; works while the node runs.
 
 Usage: xone db segments <COMMAND>
 

@@ -22,6 +22,6 @@ proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-# #2117: the signer cache lock model, built only with RUSTFLAGS="--cfg loom".
+# the signer cache lock model, built only with RUSTFLAGS="--cfg loom".
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"

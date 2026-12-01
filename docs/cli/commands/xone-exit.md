@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch (#2304).
+Stop a running node gracefully, optionally waiting for a safe restart window with no upcoming validator turn or epoch switch.
 
 Usage: xone exit [OPTIONS]
 

@@ -112,7 +112,7 @@ pub enum HeaderPoolError {
 }
 
 /// The masternodes a gap block's epoch seats, read from the epoch-switch headers the gap feeds
-/// (geth's header-seeded snapshot, `getSnapshot`, SYNC-11: a switch belongs to gap `g` when
+/// (geth's header-seeded snapshot, `getSnapshot`: a switch belongs to gap `g` when
 /// `number - number % epoch - gap == g`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderPool {

@@ -4,7 +4,7 @@
 start of a dev-chain node to its first `eth_blockNumber` answer, idle RSS 30 s after start, and
 loopback RPC p50/p99 of `eth_blockNumber` and of `eth_call` to the identity precompile `0x…04`.
 It uses the Python standard library only and runs on Linux (it reads `/proc`). Copied from
-XDCIndia/xOne.Sh `public/bench/xbench.py` at `af79894`; this copy is the one to change.
+the xone.sh site repository (`public/bench/xbench.py`); this copy is the one to change.
 
 ```
 python3 bench/xbench/xbench.py local --client xone=./xone --client geth=./geth \
@@ -83,7 +83,7 @@ Nothing in this folder publishes results or opens issues. Serving the series at
    fleet host. It needs `/opt/xoners/bench` from this repo and `/usr/local/bin/xone` from the
    release under test, and the timer enabled.
 2. A publish step after each night that copies `<results>/<date>/` and `index.json` unchanged to
-   XDCIndia/xOne.Sh `public/bench/results/`, as a PR or a commit to a `bench-data` branch. This
+   the xone.sh site repository (`public/bench/results/`), as a PR or a commit to a `bench-data` branch. This
    needs a deploy key or token with write access to that repo only, kept on the bench host, and
    the site's Cloudflare deploy for that path.
 3. For the regression rule to open or update a `perf` issue: a token that may write issues on

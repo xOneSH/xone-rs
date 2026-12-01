@@ -6,7 +6,7 @@
 //! fields are omitted from the end; a `None` that precedes a `Some` is written
 //! as the empty string `0x80`.
 //!
-//! An XDC subnet header (#2376) uses a different tail: `validator`, then RLP
+//! An XDC subnet header uses a different tail: `validator`, then RLP
 //! lists of `validators`, `nextValidators` and `penalties`, and no optional
 //! Ethereum trailing fields. Default `Header::decode` still only distinguishes
 //! the XDC and Ethereum layouts, so mainnet and Apothem decoding is unchanged.
@@ -48,9 +48,9 @@ pub struct Header {
     pub validator: Bytes,
     pub penalties: Bytes,
     /// When true, RLP encode/hash omit the three XDPoS fields so the bytes match
-    /// a public Ethereum header (Hive `chain.rlp`, #1350). Not itself an RLP field.
+    /// a public Ethereum header (Hive `chain.rlp`). Not itself an RLP field.
     pub ethereum_layout: bool,
-    /// When true, encode and hash the official XDC-Subnet tail (#2376): `validator`
+    /// When true, encode and hash the official XDC-Subnet tail: `validator`
     /// (bytes), then RLP address lists for `validators`, `next_validators` and
     /// `penalties`, and no optional trailing fields. Mutually exclusive with
     /// `ethereum_layout`. Default false, so mainnet and Apothem headers are unchanged.
@@ -173,7 +173,7 @@ impl Header {
         )
     }
 
-    /// Decode a header with an explicit layout, including the XDC-Subnet tail (#2376).
+    /// Decode a header with an explicit layout, including the XDC-Subnet tail.
     pub fn decode_as(buf: &mut &[u8], layout: HeaderLayout) -> Result<Self, RlpError> {
         let whole = *buf;
         let h = alloy_rlp::Header::decode(buf)?;
@@ -301,8 +301,7 @@ impl Decodable for Header {
         // Both layouts can re-encode identically when the three XDPoS fields
         // are `Bytes` and happen to look like Ethereum optional ints/hashes
         // (Cancun: baseFee, withdrawalsRoot, blob gas, …). If both match,
-        // a short `extraData` is the Ethereum layout; a vanity+seal is XDC
-        // (#1350).
+        // a short `extraData` is the Ethereum layout; a vanity+seal is XDC.
         let xdc = decode_payload(payload, HeaderLayout::Xdc)
             .ok()
             .filter(|hd| hd.rlp_bytes() == item);
@@ -311,7 +310,7 @@ impl Decodable for Header {
             .filter(|hd| hd.rlp_bytes() == item);
         match (xdc, eth) {
             (Some(_), Some(eth)) if eth.extra_data.len() < 32 + 65 => Ok(eth),
-            // #1463: a Cancun header with a vanity+signer+seal extraData (the Hive engine
+            // a Cancun header with a vanity+signer+seal extraData (the Hive engine
             // genesis) also re-encodes as XDC. Its XDC `validator` would be the 32-byte
             // withdrawals root; a real XDC `validator` is empty or a 65-byte signature.
             (Some(xdc), Some(eth))
@@ -601,7 +600,7 @@ mod tests {
         assert_ne!(back.number, 0);
     }
 
-    /// #1463: the Hive engine-cancun genesis has a 117-byte clique extraData, so both layouts
+    /// the Hive engine-cancun genesis has a 117-byte clique extraData, so both layouts
     /// re-encode its header; it must decode as Ethereum (else the stored parent's base fee is
     /// misread and block 1 is INVALID "invalid base fee: want 0"), and an XDC header with a
     /// 65-byte validator and the same field count stays XDC.
@@ -641,7 +640,7 @@ mod tests {
     #[test]
     fn hive_cancun_header_is_ethereum_layout() {
         // Both layouts re-encode identically for this Cancun header; short extraData
-        // must pick the Ethereum layout so the body can carry withdrawals (#1350).
+        // must pick the Ethereum layout so the body can carry withdrawals.
         const RAW: &[u8] = include_bytes!("fixtures/hive-cancun-header.rlp");
         let back = Header::decode(&mut &RAW[..]).expect("decode hive cancun header");
         assert!(back.ethereum_layout);
@@ -787,7 +786,7 @@ mod tests {
     }
 }
 
-/// An immutable header with its hash and RLP length computed once (issue #480). `Header::hash`
+/// An immutable header with its hash and RLP length computed once. `Header::hash`
 /// and `Encodable::length` encode the whole header again on every call; code that asks for
 /// either more than once (import, peer header batches, RPC) seals the header first. There is no
 /// `&mut` access: changing a header means `into_inner`, edit, `seal` again, so a stale cached

@@ -1,6 +1,6 @@
 # Supply tracer (`--vmtrace supply`)
 
-`--vmtrace supply` writes one JSON line for each block the node executes (#2310). It follows geth's `--vmtrace supply`. The figures are raw balance deltas between the parent state and the block's new account values.
+`--vmtrace supply` writes one JSON line for each block the node executes. It follows geth's `--vmtrace supply`. The figures are raw balance deltas between the parent state and the block's new account values.
 
 ```sh
 xone --vmtrace supply --vmtrace.jsonconfig '{"path":"/d/supply.jsonl","maxSize":268435456}'

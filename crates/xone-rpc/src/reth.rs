@@ -1,4 +1,4 @@
-//! Reth `reth_*` extension methods that are cheap on this storage (#2089):
+//! Reth `reth_*` extension methods that are cheap on this storage:
 //! `reth_getBalanceChangesInBlock`, the post-block balance of every account whose balance changed
 //! in the block (reth `crates/rpc/rpc/src/reth.rs` `try_balance_changes_in_block`; a missing
 //! account has balance 0). Served only when the API list names `reth`. Not served: the chain

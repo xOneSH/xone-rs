@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! EIP-2124 fork ids and EIP-7840/7892 blob parameters of the built-in Ethereum networks (#1521).
+//! EIP-2124 fork ids and EIP-7840/7892 blob parameters of the built-in Ethereum networks.
 //!
 //! The fork-id rows are copied from go-ethereum `core/forkid/forkid_test.go` (`TestCreation`) at
 //! commit `1223cf3a08` (2026-10-23): (head block, head time, fork hash, next fork).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Homebrew formula (issue #1014) is valid Ruby, pins a 64-digit sha256, fetches nothing at install time
+# The Homebrew formula is valid Ruby, pins a 64-digit sha256, fetches nothing at install time
 # but the one pinned file, and names the licence of Cargo.toml. Usage: ci/check-formula.sh [formula.rb]
 set -euo pipefail
 cd "$(dirname "$0")/.."

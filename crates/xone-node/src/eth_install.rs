@@ -1,4 +1,4 @@
-//! An Ethereum-rules datadir anchored at a pivot block from state rows (#1496, #1509): the one
+//! An Ethereum-rules datadir anchored at a pivot block from state rows: the one
 //! install of `--syncmode snap --snap.beacon` (rows from snap/1) and of `xone init-state` (rows
 //! from a JSONL state dump). The rows go through `snapshot::install`, so the store checks
 //! their root against the pivot header before it writes anything.

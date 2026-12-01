@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-actionlog.sh (#726): an append-only, per-instance record of maintenance actions: who ran
+# xone-actionlog.sh: an append-only, per-instance record of maintenance actions: who ran
 # what, when, on which files, and how it ended (failed actions stay visible).
 #
 #   ops/xone-actionlog.sh run INSTANCE [--watch FILE]... -- COMMAND [ARGS...]

@@ -1,4 +1,4 @@
-//! Map xone block and transaction error text to EEST exception names (#2703), as the
+//! Map xone block and transaction error text to EEST exception names, as the
 //! `client_clis/clis/*.py` exception mappers of execution-specs do for other clients.
 
 /// `(text in the xone error, EEST exception name)`; one text may map to several names.
@@ -119,7 +119,7 @@ const MAP: &[(&str, &str)] = &[
         "access list hash",
         "BlockException.INVALID_BLOCK_ACCESS_LIST",
     ),
-    // #2877: the texts below follow the execution-specs geth and reth mappers
+    // the texts below follow the execution-specs geth and reth mappers
     // (`client_clis/clis/{geth,reth}.py`), which read the same revm and geth-XDC errors.
     (
         "block access list exceeds size constraint",
@@ -181,7 +181,7 @@ const MAP: &[(&str, &str)] = &[
     ),
     // A post-Cancun header without its blob fields ends early and fails to decode.
     ("block: overflow", "BlockException.INCORRECT_BLOCK_FORMAT"),
-    // #2668: the header and body rules the ethereum/tests InvalidBlocks name (tests@v17 and the
+    // the header and body rules the ethereum/tests InvalidBlocks name (tests@v17 and the
     // legacy Cancun tree); each text is the xone rule that refuses exactly that field.
     (
         "uncle hash is not the empty-list hash",
@@ -193,13 +193,13 @@ const MAP: &[(&str, &str)] = &[
     ),
     // An uncle whose parent is not one of the 7 ancestors (geth `ErrDanglingUncle`).
     ("dangling uncle", "BlockException.UNCLE_PARENT_INCORRECT"),
-    // #2893: wrong `dao-hard-fork` extra data in the 10 blocks from the DAO fork.
+    // wrong `dao-hard-fork` extra data in the 10 blocks from the DAO fork.
     ("bad DAO", "BlockException.EXTRA_DATA_INVALID_DAO"),
     (
         "difficulty is not zero after the Merge",
         "BlockException.IMPORT_IMPOSSIBLE_DIFFICULTY_OVER_PARIS",
     ),
-    // #2668 `XToParisAtDiffN`: a proof-of-work block once the parent reached the TTD, and a
+    // `XToParisAtDiffN`: a proof-of-work block once the parent reached the TTD, and a
     // proof-of-stake block before it
     (
         "difficulty is not zero after the Merge",
@@ -247,7 +247,7 @@ const MAP: &[(&str, &str)] = &[
         "withdrawals missing in the body",
         "BlockException.RLP_WITHDRAWALS_NOT_READ",
     ),
-    // #2668 transition networks: a London header before London, a legacy one from London on
+    // ethereum/tests transition networks: a London header before London, a legacy one from London on
     (
         "want none before London",
         "BlockException.IMPORT_IMPOSSIBLE_LONDON_WRONG_PARENT",
@@ -312,7 +312,7 @@ const MAP: &[(&str, &str)] = &[
 /// True when the error text maps to at least one name in the `|`-separated `expected` list.
 ///
 /// A name of the older ethereum/tests (retesteth) form, such as `TR_IntrinsicGas` or
-/// `InvalidGasLimit2` (#2668), has no EEST mapper: as in geth's runner
+/// `InvalidGasLimit2`, has no EEST mapper: as in geth's runner
 /// (`tests/block_test_util.go` `insertBlocks`), any rejection of that block is the expected one.
 pub fn matches(error: &str, expected: &str) -> bool {
     if expected.is_empty() || !expected.contains("Exception.") {
@@ -335,7 +335,7 @@ mod tests {
             "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.INTRINSIC_GAS_TOO_LOW"
         ));
         assert!(!matches(e, "BlockException.INVALID_STATE_ROOT"));
-        // #2668: a retesteth name takes any rejection, as geth's runner does
+        // a retesteth name takes any rejection, as geth's runner does
         assert!(matches(
             "block 1: body: transaction root: header 0x1, computed 0x2",
             "TR_IntrinsicGas"

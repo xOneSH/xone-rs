@@ -596,7 +596,7 @@ fn the_commit_walk_follows_hashes_across_a_side_branch() {
     assert_eq!(side, None);
 }
 
-// ---------------------------------------------------------------- mid-epoch masternode addition (xOneGo #675)
+// ---------------------------------------------------------------- mid-epoch masternode addition
 
 #[derive(Deserialize)]
 struct MidOut {
@@ -706,7 +706,7 @@ fn net_spec(net: &str) -> ChainSpec {
     }
 }
 
-/// The penalty vector of `conformance/vectors/penalty/` (XB-10) for the same switch, as a chain reader.
+/// The penalty vector of `conformance/vectors/penalty/` for the same switch, as a chain reader.
 #[derive(Deserialize)]
 struct PenVec {
     number: u64,
@@ -798,7 +798,7 @@ fn check_network(net: &str, min: usize) {
             };
         let pv = pens.iter().find(|p| p.number == r.number);
         let got = match pv {
-            // penalties from the XB-10 engine over the window of the same switch
+            // penalties from the penalty engine over the window of the same switch
             Some(p) => {
                 composed += 1;
                 let (chain, parent) = pen_chain(p);

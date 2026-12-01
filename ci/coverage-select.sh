@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2616: select a coverage-minimal set of real-history blocks for xone-evm, xone-executor and
+# select a coverage-minimal set of real-history blocks for xone-evm, xone-executor and
 # xone-consensus, and report the regions no block runs.
 #
 # Builds crates/xone-node/tests/coverage_blocks.rs with region coverage in those three crates only

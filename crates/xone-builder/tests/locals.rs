@@ -3,7 +3,7 @@
     clippy::expect_used,
     reason = "test code: a panic is the failure signal"
 )]
-//! #2297: local senders and the local transaction tracker.
+//! local senders and the local transaction tracker.
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
@@ -153,7 +153,7 @@ fn a_missing_local_is_offered_again_and_a_spent_nonce_is_dropped() {
     assert_eq!((dropped, k.len()), (2, 0));
 }
 
-/// #2309: a priority sender is kept under remote spam, but the price floor still applies to it.
+/// a priority sender is kept under remote spam, but the price floor still applies to it.
 #[test]
 fn a_priority_sender_is_kept_under_spam_and_still_meets_the_price_floor() {
     let s = rich(40);

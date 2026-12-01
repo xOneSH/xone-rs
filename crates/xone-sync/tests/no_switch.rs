@@ -104,13 +104,13 @@ fn body_and_receipt_verification_is_unconditional_in_the_import_path() {
     let roots = tail
         .find("ex.state_root != block.header.state_root")
         .unwrap();
-    // (#2051) `execute_locked` hands the checked record back as `Executed::Rec`; its callers settle it
+    // `execute_locked` hands the checked record back as `Executed::Rec`; its callers settle it
     let settle = tail.find("Executed::Rec(").unwrap();
     assert!(gas < bal && bal < roots && roots < settle);
     // `settle` is reached from `insert_locked_with` and `commit_prepared` only through the record
     // `execute_locked` returns after those checks, or its known-record path, and from `adopt_hash` (Engine API forkchoice) only for a record already stored, which
     // got there through this verified path.
-    // (#2356) the fifth is `adopt_hash` committing a held payload: `hold` is fed only by the keep-head
+    // the fifth is `adopt_hash` committing a held payload: `hold` is fed only by the keep-head
     // arm of `insert_locked_with`, with the record `execute_locked` returned after the checks.
     assert_eq!(INSERT.matches("self.settle(").count(), 5);
     assert_eq!(INSERT.matches("self.hold(").count(), 1);

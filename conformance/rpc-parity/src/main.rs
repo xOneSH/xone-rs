@@ -57,7 +57,7 @@ const NODE_LOCAL: &[(&str, &str)] = &[
     ),
     (
         "eth_accounts",
-        "the oracle's keystore; xOne holds no user keys and answers [] (GAP-0005 ASD-STE100 rule 3)",
+        "the oracle's keystore; xOne holds no user keys and answers [] (ASD-STE100 rule 3)",
     ),
     (
         "rpc_modules",
@@ -127,7 +127,7 @@ fn classify(
             "eth_pendingTransactions",
         ];
         // eth_protocolVersion is not compared any more: the pinned geth-XDC answers -32601, and
-        // xone serves it as Nethermind, Reth, Erigon and Besu do on net2040 (#2037)
+        // xone serves it as Nethermind, Reth, Erigon and Besu do on net2040
         if !live_comparable.contains(&method) {
             if want["error"]["code"] == -32601 && !method.is_empty() {
                 return ("not-backed", format!("the oracle node answers -32601 for {method} (namespace not enabled on the archive)"), vec![]);
@@ -176,22 +176,22 @@ fn classify(
         && d.iter()
             .all(|x| x == "/result/consensusVersion: extra, geth has none")
     {
-        // XDPoSChain v3 added `EpochConsensusVersion` to `EpochNumInfo` (#2253); the recording
+        // XDPoSChain v3 added `EpochConsensusVersion` to `EpochNumInfo`; the recording
         // predates it. Every other field is still compared.
         (
             "allowlisted",
-            "recorded before XDPoSChain v3 added consensusVersion to EpochNumInfo (#2253)".into(),
+            "recorded before XDPoSChain v3 added consensusVersion to EpochNumInfo".into(),
             d,
         )
     } else if method == "eth_getCandidateStatus" {
         // The archives that recorded these answers read the second argument as a block number (the
         // reported epoch is number / 900). geth xdc.23 and the public Apothem node (v3.0.0) read it as an
-        // epoch and echo it (F-2026-20640, XOR-INT-23; pinned by `audit_f20640_*` in xone-rpc). The
+        // epoch and echo it (F-2026-20640; pinned by `audit_f20640_*` in xone-rpc). The
         // recording is of the old reading and cannot be redone from a public node, which holds no state
         // at the recorded heads.
         (
             "allowlisted",
-            "recorded by a build that read the epoch argument as a block number; xOne reads it as an epoch as geth xdc.23 does (XOR-INT-23)".into(),
+            "recorded by a build that read the epoch argument as a block number; xOne reads it as an epoch as geth xdc.23 does".into(),
             d,
         )
     } else {

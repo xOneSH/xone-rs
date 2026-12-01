@@ -1,4 +1,4 @@
-# Chain-data backup to object storage (#2301)
+# Chain-data backup to object storage
 
 `xone db backup` and `xone db restore` move a chain-data copy through shell commands that you
 choose. The binary links no cloud SDK.

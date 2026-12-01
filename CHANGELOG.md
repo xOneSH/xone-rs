@@ -4,6 +4,107 @@
 
 ## Unreleased
 
+## v0.2.11 - candidate, cut 2026-12-01 (not released)
+
+Release candidate; not released. The heading takes the release date when it ships.
+
+- **`engine_getClientVersionV1` reports the client code `XO`.** The two-letter `code` was `XR`
+  (v0.2.10 and earlier); it is now `XO` for xOneRS. `name`, `version` and `commit` are unchanged.
+  A consensus client or dashboard that matched on `XR` needs the new code.
+
+- **`--ui`: an experimental, read-only node web page (off by default).** It shows head, sync, peers,
+  gas, the tx pool and a tail of the last 2000 log lines, on its own listener (`127.0.0.1:8756` by
+  default), and forwards only a fixed list of read methods to the node's own HTTP RPC (so `--http`
+  must be on). It answers only a loopback `Host` header; with `--ui.allow-remote` also an IP address
+  or a name in `--ui.vhosts`. `/rpc` and `/ui/api/*` refuse a cross-origin `Origin`. The log tail cuts
+  each line at 4 KiB and masks known secret shapes on a best-effort basis; it can still show a
+  secret, so treat it as sensitive. The page has no login. See `docs/ops/monitoring.md`.
+
+- **`eth_getHeaderByNumber` below the history floor says `"class":"Header"`.** The `4444 pruned history
+  unavailable` error used to name `Body`, because the method read the whole block. It now checks header
+  retention only, so a retained header answers even when its body is pruned.
+- **Block import metrics on every import path, and per-block gauges.** `xone_block_import_seconds`
+  and `xone_txs_executed_total` now also count the blocks of a staged (catch-up or follower) run,
+  where they stayed at zero before. New series: `xone_block_gas_used` and
+  `xone_block_import_last_seconds` (the last imported block), the counter
+  `xone_block_import_gas_total`, and `xone_head_block_received_timestamp_seconds` (when the current
+  head first reached the node, by `engine_newPayload` or p2p, whichever came first). See
+  `docs/ops/monitoring.md`, "Block import metrics".
+
+- **`XDPoS_getBlockInfoByEpochNum` answers an epoch before the V2 switch as the pinned geth-XDC does.**
+  For an epoch below the V2 switch epoch the answer is the pinned geth-XDC object: `hash` is
+  `0x0000000000000000000000000000000000000000000000000000000000000000`, `firstBlock` and `round` are
+  `epoch*900`, and `lastBlock` is `epoch*900+899` (plus `consensusVersion: "v1"`). It is not the
+  `-32000 input epoch number < v2 begin epoch number` error that the mainnet public RPC returns. A
+  script that detects a V1 epoch by that error text must check for the zero `hash`, or compare the
+  epoch with the V2 switch epoch (equivalently, `firstBlock` below the V2 switch block), instead.
+  Epochs from the V2 switch on are unchanged.
+
+- **Snap sync: the health check is HTTP `eth_syncing`; clearer hints; JWT secrets checked at start.**
+  During a snap download WS stays closed and `eth_blockNumber` is an error until the state is
+  installed, so a health check uses HTTP `eth_syncing` (see `docs/ops/monitoring.md`, "Health checks
+  during snap sync"). With peers connected but no usable pivot (for example a snap/1 peer whose
+  pivot failed), the repeating `no usable peer for a pivot` line now lists the same three fixes as
+  the no-peer line. A JWT secret file that others can read now stops the start at once instead of
+  when the RPC server opens after the download, and the error names the flag that gave the file
+  (`--rpc.jwtsecret` or `--authrpc.jwtsecret`; an `--authrpc.jwtsecret` on an XDC network was
+  reported as `--rpc.jwtsecret`). The sync-status RPC: `eth_syncing` counters belong to the current
+  download and start with the phase that fills them; a pivot move keeps them and only a fresh
+  download starts them again (all `0x0` while there is no pivot, no healed nodes before the heal
+  phase; `highestBlock` is `0x0` until a pivot is chosen), the startup line lists all six served methods,
+  notifications get no answer, the host, JWT and ACL checks run before the body is read, chunked
+  bodies are read as they arrive (another transfer coding is `501`), a refused body that is not
+  read is drained briefly before the close so the answer is not lost to a reset, a connection over the limit
+  gets `503`, a failing `accept` backs off, and an unknown `--http.api` namespace is warned about
+  once. The Engine API port of a snap sync gets the same `503`, accept backoff, chunked bodies and
+  `501`; there, too, a chunked request without a valid JWT is answered `401` before any of its
+  body is read. On both ports a kept body's buffer holds at most about twice the bytes received,
+  however large a chunk is announced.
+
+- **The HTTP RPC port answers sync status during snap sync.** With `--syncmode snap` and
+  `--http`, the `--http.addr`/`--http.port` listener now binds at start instead of after the state
+  download. Until the state is installed it answers `eth_syncing` (stage, highest block, accounts,
+  slots, codes and heal nodes so far), `eth_chainId`, `net_version`, `net_peerCount`,
+  `net_listening` and `web3_clientVersion`; every other method, `eth_blockNumber` included, returns
+  JSON-RPC error `-32000` saying the state is still downloading, so nothing answers from a partial
+  state (snap sync still never serves from a partially downloaded state). The `--http.vhosts`, `--http.corsdomain`, `--http.rpcprefix`, `--rpc.jwtsecret` and
+  `--rpc.acl` rules apply. WS stays closed, and with `--http.tls.cert` HTTP stays closed until the
+  install. The "no snap/1 server" log line now lists what to do: test the named snap server with
+  `xone p2p check <enode>` (an unreachable one usually means blocked outbound TCP or a resolver that
+  rewrites the seed name), name a reachable one, or start with `--syncmode full` on a new datadir.
+  Snap sync never falls back to full sync by itself. Test plan: `docs/ops/test-plan-v0.2.11.md`.
+
+- **A JWT secret file that others can read or write is refused on Unix.** On Unix,
+  `--rpc.jwtsecret`, `--authrpc.jwtsecret` and `<datadir>/jwt.hex` must be mode 0600 or 0400; a group-
+  or world-readable or writable file stops the start. The error names the path, the mode and
+  `chmod 600`, never the secret. When the node creates a missing authrpc secret, it still writes mode
+  0600. There is no opt-out. A node whose JWT file is not 0600 or 0400 will now refuse to start.
+
+- **`--signer.tls-ca` is the only trust root, and `--signer.allow-http` is refused on public mainnets.**
+  When `--signer.tls-ca` is set, only that file is trusted (the public webpki roots are not loaded).
+  `--signer.allow-http` is refused on XDC mainnet (chain id 50, including the default profile) and
+  Ethereum mainnet (chain id 1). Loopback `http://` still works without the flag. Testnets and `--dev`
+  keep the override. A node that already sets `--signer.allow-http` on mainnet, or `--signer.tls-ca`
+  while the signer certificate chains only to a public CA, will now refuse to start.
+
+- **Release checksums are signed with minisign; the GPG signature step is removed.** `ci/release.sh` signs
+  `SHA256SUMS` as `SHA256SUMS.minisig` with the primary release key (`XONE_MINISIGN_SECRET`, a file in a
+  caller-made temp directory) and verifies it with the pinned primary public key before it finishes. It no
+  longer needs `XONE_RELEASE_KEY` and no longer writes `SHA256SUMS.sig`. `XONE_UNSIGNED=1` works only with
+  `XONE_DRY_RUN=1` and a scratch `XONE_DIST`; any other unsigned run stops with `unsigned non-dry-run refused`.
+  `SHA256SUMS` is final when it is signed: it also lists the raw installer binaries
+  (`xone-rs-vX.Y.Z-linux-amd64`, `-linux-arm64`). `ci/publish.sh` no longer writes into `dist/`: it checks
+  `sha256sum -c` and `minisign -V` with the pinned primary key, refuses anything that does not verify (and a
+  dry-run directory), and uploads `dist/` unchanged with the `.minisig`. The Docker image gets only the
+  version tag and `latest`, never a commit tag; the commit is in `org.opencontainers.image.revision`. The apt
+  `Release` file stays unsigned (packager GPG is deferred) even when `XONE_RELEASE_KEY` is set.
+
+- **The v0.2.10 Docker image now has its registry digest in these notes.** The published v0.2.10 notes said the
+  registry manifest digest was pending; it is `sha256:11749b5f921f525ccea2a27e3bac66322583c08c686baba2e3f8b73fc046aebb`
+  (`docker.io/xonesh/xone:0.2.10`, the v0.2.10 build of 29 Nov 2026). Pull by digest with
+  `docker pull docker.io/xonesh/xone@sha256:11749b5f921f525ccea2a27e3bac66322583c08c686baba2e3f8b73fc046aebb`. This is the
+  registry manifest digest, so it differs from the local image ID printed by `docker images`.
+
 ## v0.2.10 - 2026-11-29
 
 State-table schema 6 (packed trie branches, below): a v0.2.6, v0.2.7 or v0.2.8 datadir (schema 5) opens as is and
@@ -14,66 +115,70 @@ is upgraded; after that a schema-5 build refuses it.
   release whose metadata, image labels and notices all carry these terms; the v0.2.9 binaries were built from a tree
   that still declared GPL-3.0-or-later. This entry lists the changes since v0.2.8.
 
-- **`--syncmode beam` runs full sync, and says so (GAP-1299, #3063).** Beam sync was never wired into the node:
+- **Docker image (linux/amd64 only).** `docker.io/xonesh/xone:0.2.10` (the v0.2.10 build of 29 Nov 2026), registry manifest
+  digest `sha256:11749b5f921f525ccea2a27e3bac66322583c08c686baba2e3f8b73fc046aebb`. The digest is that of the registry
+  manifest, not the local image ID.
+
+- **`--syncmode beam` runs full sync, and says so.** Beam sync was never wired into the node:
   the value ran a full sync while ethstats showed `beam`. The unused `xone_sync::beam` module and `docs/ops/beam.md`
   are removed. `beam` is still accepted, prints `--syncmode beam is not implemented: syncing in full mode`, and is
   stored and reported as `full`. Help and completions no longer offer it. Use `--syncmode snap` for a fast start.
 
-- **Hoodi Amsterdam is scheduled at 1797361944 (Tue, 15 Dec 2026, 19:12:24 UTC) (#3044).** The built-in
+- **Hoodi Amsterdam is scheduled at 1797361944 (Tue, 15 Dec 2026, 19:12:24 UTC).** The built-in
   `--chain hoodi` spec and fork id now activate Amsterdam at that time (EIP-2124 hash `0x3ae0b2e6`, next
   0). There is no Amsterdam blob-schedule entry: BPO2 stays in force, as in Besu #12058 and geth #36247.
 
-- **The client identifies as `xone` (GAP-1289, #3035).** The build stamp, and with it the devp2p Hello client id,
+- **The client identifies as `xone`.** The build stamp, and with it the devp2p Hello client id,
   `web3_clientVersion` and the ethstats `node`/`client`, now starts with `xone/v…` instead of `xOneRS/v…`, so
   client-diversity trackers count the binary, the image and the site under one name. `engine_getClientVersionV1`
   answers `name: "xone"` (`code` stays `XR`). `ci/qualify-artifact.sh` accepts both prefixes until v0.4.0.
-- **`xone bench sync` makes and times witnesses with `--witness.keep` / `--witness.precompute` (#2614).** After the
+- **`xone bench sync` makes and times witnesses with `--witness.keep` / `--witness.precompute`.** After the
   timed import it makes and keeps the witness of the last 64 blocks and prints the time per witness and of the head's
   `debug_executionWitness` executed, from memory and from the datadir. Figures for Apothem and net2040 vectors are in
   `docs/ops/execution-witness.md`; a disk-state datadir stops with a hint to use `--state.disk=false`.
-- **`--witness.keep <n>`: execution witnesses kept in the datadir (#2614).** Each witness made for a new head is also
+- **`--witness.keep <n>`: execution witnesses kept in the datadir.** Each witness made for a new head is also
   written to a new `Witnesses` table of `chain.mdbx` (last `<n>` blocks), so `debug_executionWitness` still answers
   after a restart. The flag makes the witnesses by itself; `--witness.precompute <n>` is unchanged. The table is
   additive (no schema bump; an older datadir gets it empty on first open). New metric `xone_witness_store_hits_total`.
   `xone db stats` shows the table and skips it on a datadir that has none yet. Not measured: head-block latency and
   import overhead.
-- **`xone verify stateless --state proofs`: up to 1,024 fetches per block (#2613).** The limit was 64. On Apothem the
+- **`xone verify stateless --state proofs`: up to 1,024 fetches per block.** The limit was 64. On Apothem the
   block after an epoch switch needs about 130 lazy account fetches and stopped at `missing_witness`; with the new
   limit a 31-block range across the switch (blocks 85,875,285 to 85,875,315, from an xOneRS node) verified `ok`.
-- **`xone verify stateless`: https endpoints and a contract-code cache (#2613).** `xone-rpc-client` now speaks
+- **`xone verify stateless`: https endpoints and a contract-code cache.** `xone-rpc-client` now speaks
   `https://` with rustls (ring, webpki roots; the stack the workspace already uses, no OpenSSL), and
   `--tls-ca file.pem` trusts a private CA. With `--state proofs` and `--data-dir`, fetched contract code is kept in
   `<data-dir>/codes` (`--code-cache-mb`, default 256, 0 = off): content-addressed, checked against its hash on every
   read, size-bounded with least-recently-used eviction; the report counts `code_cache_hits`.
-- **`xone verify stateless --follow` (#2613).** Keeps verifying as the head moves (`--poll` seconds between looks),
+- **`xone verify stateless --follow`.** Keeps verifying as the head moves (`--poll` seconds between looks),
   carrying the seal check, the links and the progress pointer across passes. A block that is not `ok` ends the run
   with exit 1 and the pointer before it. A reorg below the last block checked is found by hash: the run goes back to
   the last block it shares with the endpoint (within 256), prints a `reorg` line, lowers the pointer and verifies the
   blocks again. It does not wait for finality.
-- **`xone verify stateless`: V1 recent-signer and turn rules (#2613).** The seal check of a V1 header now also refuses
+- **`xone verify stateless`: V1 recent-signer and turn rules.** The seal check of a V1 header now also refuses
   the creator of the parent block (with more than one masternode, outside a checkpoint) and a difficulty that does not
   match the turn rule (`len - Hop`), as geth `verifySeal` does, using `xone_consensus::v1::turn`. The M2
   co-signature, time rules and re-election of checkpoints are still not checked.
-- **`xone verify stateless --state proofs` (#2613).** Builds the witness from the endpoint's `eth_getProof` and
+- **`xone verify stateless --state proofs`.** Builds the witness from the endpoint's `eth_getProof` and
   `eth_getCode` instead of `debug_executionWitness`, so geth-XDC endpoints can be checked: a `prestateTracer` trace
   names the accounts and slots, batched `eth_getProof` fetches them at the parent block, and every proof is verified
   against the parent state root (`xone_sync::proofs`). Accesses the trace missed are fetched one at a time and counted
   in the report. New verdict `proof_invalid`. Blocks that need XDPoS inputs, or a trie node that only a deletion
   exposes, are `missing_witness` with the reason. `Client::batch` (JSON-RPC batch) and `xone_executor::stateless::Miss`
   (the missing input, read from the error) are new.
-- **`xone verify stateless`: `--data-dir`, `--block-list`, `--rps` (#2613).** A progress file `progress.json` (temp
+- **`xone verify stateless`: `--data-dir`, `--block-list`, `--rps`.** A progress file `progress.json` (temp
   file and rename) moves only over a contiguous run of `ok` blocks; the next run resumes after it without `--anchor`,
   and checks its hash against the endpoint. `--block-list` verifies listed blocks only and is reported unanchored
   (`"anchored": false`: no link or seal check is possible). `--rps` limits the calls per second of all workers. A
   JSON-RPC `-32005` "limit exceeded" from the endpoint is retried like HTTP 429.
-- **`xone verify stateless` checks the seals of the fetched headers (#2613).** On by default (`--no-seal-check` turns
+- **`xone verify stateless` checks the seals of the fetched headers.** On by default (`--no-seal-check` turns
   it off): V1 seals must come from a masternode of the epoch, V2 headers pass the light client's checks (quorum
   certificate, round, gap, epoch switch, leader signature). The epoch's masternodes are read from its opening header,
   found by walking back from `--anchor`, so the anchor hash stays the only trusted value. New verdicts `seal_invalid`
   (a header that links but was not made by the validators) and `seal_unchecked` (a header before it was refused);
   each report line has a `seal` field. A wrong `--anchor` is now exit 2. `Light::in_memory` and `Light::install_at`
   let a verifier start mid-epoch without a datadir.
-- **`xone verify stateless` (#2613).** Checks a range of blocks from RPC endpoints without a datadir: it fetches each
+- **`xone verify stateless`.** Checks a range of blocks from RPC endpoints without a datadir: it fetches each
   block and its `debug_executionWitness`, executes the block on the witness only, compares the state root, receipts
   root, gas used and bloom with the header, and checks the parent-hash links from a trusted `--anchor`. Parallel
   workers, one JSON line per block (`ok`, `root_mismatch`, `missing_witness`, `fetch_timeout`, `fetch_error`,
@@ -82,22 +187,22 @@ is upgraded; after that a schema-5 build refuses it.
   coinbase, as import does. A witness recorded with the header's `coinbase` field lacked the signer's account and
   fee state, so it could not reproduce an XDC block.
 
-- **Live shadow replay (#2586).** `--shadow-replay <candidate.json>` (with `--shadow-replay.expect <rules.toml>`)
+- **Live shadow replay.** `--shadow-replay <candidate.json>` (with `--shadow-replay.expect <rules.toml>`)
   runs each new block a second time under a candidate fork table on a worker thread and counts the differences:
   `xone_shadow_blocks_total`, `xone_shadow_findings_total{kind}`, `xone_shadow_expected_total`,
   `xone_shadow_gas_only_total`, `xone_shadow_skipped_total`, `xone_shadow_stopped`. Nothing is written; the replay
   stops if the shipped rules do not reproduce a block. See `docs/ops/shadow-replay.md`.
 
-- **Shadow replay expectations (#2586).** `xone db shadow-replay --expect <file.toml>` marks the findings that the
+- **Shadow replay expectations.** `xone db shadow-replay --expect <file.toml>` marks the findings that the
   rules of a fork's expectations file explain, counts them as `expected` and leaves the rest `unexplained`;
   `--fail-on-unexplained` exits 1 on any unexplained finding. Each finding now carries its transaction target and
   rule. See `docs/ops/shadow-replay.md`.
 
-- **Witness cache metrics (#2614).** New series `xone_witness_cache_hits_total`, `xone_witness_cache_misses_total`
+- **Witness cache metrics.** New series `xone_witness_cache_hits_total`, `xone_witness_cache_misses_total`
   and `xone_witness_record_seconds` for `--witness.precompute`; `docs/ops/execution-witness.md` describes the cache
   and what it does not do yet (memory only, no measurement).
 
-- **Address-appearance index (#2663).** New opt-in `--ots.index` (default off) indexes the senders, targets and log
+- **Address-appearance index.** New opt-in `--ots.index` (default off) indexes the senders, targets and log
   emitters of each block so `ots_searchTransactionsBefore/After` read only the blocks that touch an address, paged
   with bounded cursor reads; a background backfill fills it from the blocks the datadir holds. New
   `--ots.index.frames` also traces each block and indexes call-frame `from`/`to` (internal calls), and
@@ -105,7 +210,7 @@ is upgraded; after that a schema-5 build refuses it.
   [--rebuild]` builds or rebuilds the index of a stopped datadir with progress output; a rerun continues where it
   stopped. No measurement on a real chain yet.
 
-- **State-table schema 6: packed trie branches (#2851).** A `TrieNodes` branch whose children are all hashes or
+- **State-table schema 6: packed trie branches.** A `TrieNodes` branch whose children are all hashes or
   empty is stored as its 16-bit child mask and the hashes (about 17 bytes less per branch) and read back as its
   RLP. A v0.2.6/v0.2.7 datadir (schema 5) opens as it is and takes marker 6; from then on a schema-5 build refuses
   it (`OpenError::Schema`), so keep the new binary once it has opened a datadir. A fresh Apothem snap datadir
@@ -113,10 +218,10 @@ is upgraded; after that a schema-5 build refuses it.
   but at the same block its TrieNodes pages and datadir size equal those of a schema-5 build (5.09 M leaf pages,
   32.2 GB): no disk saving is measured yet. State root and `eth_getProof` equal to geth.
 
-- **`xone db trie-stored` (#2851).** Prints how `TrieNodes` is stored: its layout, its rows, the rows stored as
+- **`xone db trie-stored`.** Prints how `TrieNodes` is stored: its layout, its rows, the rows stored as
   packed branches and the bytes of the stored values, read-only, as one JSON line.
 
-- **Engine API: missing consensus client (#2640).** Under Ethereum rules the node now warns when no consensus
+- **Engine API: missing consensus client.** Under Ethereum rules the node now warns when no consensus
   client drives it: 30 s after start with no Engine API call, or 120 s without `engine_forkchoiceUpdated`, repeated
   every 5 min, naming refused JWTs when the secret does not match (as geth and reth). `/readyz` adds the reason
   `no_consensus_client`; new series `xone_engine_auth_failures_total` and `xone_engine_consensus_client_missing`;
@@ -129,40 +234,39 @@ State-table schema 5, as v0.2.7: a v0.2.6 or v0.2.7 datadir opens as is.
 - **Engine API sync.** An empty datadir no longer stalls when new heads arrive during its first backfill: a new head
   that replaced the walk of the previous head left a hole in the cached headers, and the node stopped executing
   (pq-devnet-0: at block 5056) until a restart. The backfill now fetches the missing header and goes on, and logs a
-  warning when a job makes no progress for 60 s (#2987, #2989).
+  warning when a job makes no progress for 60 s.
 - **P2P.** `--bootnodes` takes `enr:` records; `--discovery.v4=false` and any `enr:` bootnode start a discv5-only
-  node (#2975, #2980, #2984). `--identity` goes into the client name on the p2p hello, `web3_clientVersion` and
-  ethstats, as geth's NodeName (#2986).
+  node. `--identity` goes into the client name on the p2p hello, `web3_clientVersion` and
+  ethstats, as geth's NodeName.
 - **Conformance.** A run of `tests-glamsterdam-devnet@v8.1.4` (the pq-devnet-0 EL pin) is recorded; its 2 Amsterdam
-  differences come from the EIP-8037 `tx.gas` cap that the fixtures predate and cannot reach a devnet block (#2985,
-  #2990).
-- **Repository.** `SECURITY.md` with the report channel and response times; weekly dependency-update pull requests
-  (#2963, #2964, #2991).
+  differences come from the EIP-8037 `tx.gas` cap that the fixtures predate and cannot reach a devnet block.
+- **Repository.** `SECURITY.md` with the report channel and response times; weekly dependency-update pull requests.
+  
 
 ## v0.2.7 - 2026-11-26
 
 State-table schema 5, as v0.2.6: a datadir from v0.2.5 or older is refused (fresh snap sync).
 
 - **Snap.** The node waits for a snap/1 server with no time limit instead of exiting after 15 minutes, logs a hint
-  every 120 s, and a failed gap walk back retries a fresh pivot (#2902, #2779).
-- **RPC.** `admin_nodeInfo` returns the signed ENR as geth does (#2898).
-- **Ops.** Hive nightly gate suites (#2900); the operator book builds and publishes without Actions (#2901).
+  every 120 s, and a failed gap walk back retries a fresh pivot.
+- **RPC.** `admin_nodeInfo` returns the signed ENR as geth does.
+- **Ops.** Hive nightly gate suites; the operator book builds and publishes without Actions.
 
 ## v0.2.6 - 2026-11-26
 
-**Datadir break: the state-table schema is now 5 (#2889).** A v0.2.6 binary refuses a datadir written by
+**Datadir break: the state-table schema is now 5.** A v0.2.6 binary refuses a datadir written by
 v0.2.5 or older and exits with a clear error; it does not migrate. Moving a node to v0.2.6 means a fresh
 snap sync into an empty datadir. Keep the old binary to roll back.
 
-- **Snap sync.** Gap pools work without an archive RPC: the pivot's 0x88 state is walked back (#2879). A silent
-  peer is dropped fast for gap pools (#2872). Split large accounts fetched in parallel at the held-slot bound
-  (#2884), bytecodes beside storage ranges (#2885), parallel heal checks (#2886, #2888), key-ordered chunks
-  (#2864), wide-account scans in 16 key ranges (#2874), snap/1 serving between xone-rs nodes (#2861), the
-  follower keeps the snap peer sessions (#2875), disk account rows keep the storage root (#2860, #2852).
-- **State.** Variable-length TrieNodes path keys (#2889): the trie node table of a fresh Apothem datadir went from 27 to 21 GiB.
-- **Correctness.** All 189,210 EEST cases and all 155,257 ethereum/tests cases pass with an empty allowlist
-  (#2880, #2891, #2894): EIP-7610, the DAO fork, pre-Merge difficulty and ommer rules (#2882).
-- **Operations.** A status line while the head does not move (#2876); explicit signer handover wait (#2855).
+- **Snap sync.** Gap pools work without an archive RPC: the pivot's 0x88 state is walked back. A silent
+  peer is dropped fast for gap pools. Split large accounts fetched in parallel at the held-slot bound,
+  bytecodes beside storage ranges, parallel heal checks, key-ordered chunks,
+  wide-account scans in 16 key ranges, snap/1 serving between xone-rs nodes, the
+  follower keeps the snap peer sessions, disk account rows keep the storage root.
+- **State.** Variable-length TrieNodes path keys: the trie node table of a fresh Apothem datadir went from 27 to 21 GiB.
+- **Correctness.** All 189,210 EEST cases and all 155,257 ethereum/tests cases pass with an empty allowlist:
+  EIP-7610, the DAO fork, pre-Merge difficulty and ommer rules.
+- **Operations.** A status line while the head does not move; explicit signer handover wait.
 
 ## v0.2.0 - 2026-11-22
 
@@ -172,14 +276,14 @@ datadir. Back up the binary before a swap.
 
 ### Highlights since v0.1.0
 
-- **Restart.** Bodies and receipts get their own held floor on restart (#2294), which fixes the
+- **Restart.** Bodies and receipts get their own held floor on restart, which fixes the
   "no index row for Receipts" crash loop of a restarted snap node. A disk-state reopen keeps the sign
-  transactions above the checkpoint (#2208). A datadir upgrade backfills the masternode set (#2219).
+  transactions above the checkpoint. A datadir upgrade backfills the masternode set.
 - **Snap sync.** snap/2 access-list catch-up (`--snap.v2`), `--snap.beacon`, a source-peer failure takes a
   fresh pivot, metrics served while the download runs, waves when shards outnumber peers.
 - **Amsterdam / EIP-7928.** Payloads carry the block access list and slot number; BAL-driven state prefetch.
-- **XDPoS.** Subnet snapshots and `NextEpochPenalties` (#2390); the gap of the next block is signed in a
-  timeout at an epoch-switch round (F-2026-19612, #2166); QC signature recovery stops at the first bad batch.
+- **XDPoS.** Subnet snapshots and `NextEpochPenalties`; the gap of the next block is signed in a
+  timeout at an epoch-switch round (F-2026-19612); QC signature recovery stops at the first bad batch.
 - **RPC.** Large parity batch: XDPoSChain v3 epoch, signing-count, token-stats and owner methods, eth
   parity methods, ots, erigon and parity namespaces; GetReceipts served in linear time.
 - **Operations.** `--snapshot.interval`, `--snapshot.background-verify`, `--p2p.maxupload`, Grafana
@@ -187,29 +291,29 @@ datadir. Back up the binary before a swap.
 
 ### Details
 
-- **Block access lists are stored (issue #2080).** The raw EIP-7928 list of an executed Amsterdam block is
+- **Block access lists are stored.** The raw EIP-7928 list of an executed Amsterdam block is
   written with the block into the new `BlockAccessLists` table (key `block || hash`), so
   `engine_getPayloadBodiesBy*V2` and `debug_getRawBlockAccessList` need no re-execution after the 256-block
   memory cache has moved on or after a restart. The list is dropped with its block on an unwind and with
   the state window on a prune. The state-table schema is now 3: a version 2 datadir opens, gets the empty
   table and the new marker, and keeps every row; an older build refuses a version 3 datadir.
 
-- **Required blocks, `--eth.requiredblocks` (issue #218).** A peer that serves another hash than the
+- **Required blocks, `--eth.requiredblocks`.** A peer that serves another hash than the
   required one at a required height is disconnected (reason 0x03, 15 s), and a header chain, a
   block or a snap pivot chain through another hash is refused with a typed error. Apothem carries
   the built-in entry 83,665,617 (the first block after the September 2026 reset); an operator
   entry at the same height replaces it. Counter `xone_peers_required_block_refused_total`.
 
-- **`--state.disk`, part 3 of 3 (issue #145).** With `--syncmode snap` the proven ranges are written straight
+- **`--state.disk`, part 3 of 3.** With `--syncmode snap` the proven ranges are written straight
   into the store's state tables with their cursors (a crash resumes the download), the root is
   streamed from the tables, and the install writes the rest and builds the trie rows: no state in
   memory, no state in the checkpoint.
 
-- **`--state.disk`, part 2 of 3 (issue #145).** The account and storage tries are rows of a new table
+- **`--state.disk`, part 2 of 3.** The account and storage tries are rows of a new table
   `TrieNodes` (by position), loaded on demand and flushed in the block's transaction with a `trieroot`
   marker; a start rebuilds them from the flat tables when the marker is not the head's root.
 
-- **`--state.disk`, part 1 of 3 (issue #145).** The head state is read from the MDBX tables behind
+- **`--state.disk`, part 1 of 3.** The head state is read from the MDBX tables behind
   bounded caches instead of a copy of every row in memory; checkpoints and the snap install write no
   state rows with the flag. Off by default. `docs/ops/disk-state.md`.
 
@@ -233,8 +337,8 @@ First release of xOneRS (the Rust client, called xOne until 2026-11-14) for XDC 
 
 ### Proof on a live network (net2040, 2026-11-12)
 
-Build `xOne/v0.1.0-85a75a23-12112026`. Details: `docs/ops/net2040-sync-modes.md`, section "Resync
-2026-11-12, third run", and issue #47.
+Build `xOne/v0.1.0` (built 12 Nov 2026). Details: `docs/ops/net2040-sync-modes.md`, section "Resync
+2026-11-12, third run", and the gate E producer qualification issue.
 
 - Every node type (snap, fast, minimal, archive, full) synced to the tip and equal to the archive
   node on blocks, receipts, balances, code, storage and masternodes inside its window.
@@ -253,15 +357,15 @@ Three seals per node are a smoke test, not reliability evidence.
 
 ### Known gaps
 
-- #118 signer: the ADR-010 quiet window is 0 on every chain except 50 and 51, so the fence is
+- signer: the ADR-010 quiet window is 0 on every chain except 50 and 51, so the fence is
   inactive on net2040 and private chains.
-- #119 net: a snap-synced node reports total difficulty counted from its pivot in Status, so peers
+- net: a snap-synced node reports total difficulty counted from its pivot in Status, so peers
   rank it last.
-- #120 conformance: EVM oracle gaps (weak difficulty-56.4M vector, BALANCE mask undetectable, missing
+- conformance: EVM oracle gaps (weak difficulty-56.4M vector, BALANCE mask undetectable, missing
   Amsterdam, TRC21-token, BLS-P256 and EIP-7702 vectors).
-- #121 rpc: the typed unsupported-history refusal reports the head as pivot on snap, fast and
+- rpc: the typed unsupported-history refusal reports the head as pivot on snap, fast and
   minimal nodes.
-- #122 rpc: `eth_subscribe` newHeads and logs return an id but deliver no notification.
-- #123 ethstats: a node started with `--minimal` reports syncMode "full".
-- #128 producer: no sibling when the head's round is at or above ours; the taken-off block's
+- rpc: `eth_subscribe` newHeads and logs return an id but deliver no notification.
+- ethstats: a node started with `--minimal` reports syncMode "full".
+- producer: no sibling when the head's round is at or above ours; the taken-off block's
   transactions are not re-injected (Gate D case A1).

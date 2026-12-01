@@ -3,10 +3,9 @@ name = "xone-net-fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
-license = "AGPL-3.0-or-later"
 
-# cargo-fuzz targets for the xone-net decoders (XB-12), the keystore-v3 unlock boundary (#61),
-# and persisted MDBX / segment codecs (#850). Own workspace: not part of `cargo test`. Nightly run: `ci/fuzz-nightly.sh` (#2082).
+# cargo-fuzz targets for the xone-net decoders, the keystore-v3 unlock boundary,
+# and persisted MDBX / segment codecs. Own workspace: not part of `cargo test`. Nightly run: `ci/fuzz-nightly.sh`.
 # Run: cargo +nightly fuzz run mdbx_codec -- -max_total_time=300   (from this directory)
 [package.metadata]
 cargo-fuzz = true

@@ -81,7 +81,7 @@ pub struct Slot {
     pub digest: B256,
 }
 
-/// Block reference of a QC. Same fields as `BlockInfo` of XB-04; swap when that lands.
+/// Block reference of a QC. Same fields as the V2 `BlockInfo`; swap when that lands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockRef {
     pub hash: B256,
@@ -95,7 +95,7 @@ pub struct SafetyRecord {
     pub identity: Address,
     /// Writes of this record. Not a clock.
     pub seq: u64,
-    /// Highest round of a vote. A later vote needs a round above it. A timeout does not raise this (geth G11, #1281).
+    /// Highest round of a vote. A later vote needs a round above it. A timeout does not raise this (geth G11).
     pub highest_voted_round: u64,
     /// Highest signed round and digest, indexed by `Kind` (vote, timeout, propose, V1 seal).
     pub signed: [Slot; 4],
@@ -250,7 +250,7 @@ impl SafetyRecord {
         }
         if round > slot.round || (kind == Kind::Timeout && digest != slot.digest) {
             self.signed[kind.idx()] = Slot { round, digest };
-            // geth G11: a timeout does not raise highestVotedRound (#1281).
+            // geth G11: a timeout does not raise highestVotedRound.
             if kind == Kind::Vote {
                 self.highest_voted_round = self.highest_voted_round.max(round);
             }
@@ -388,7 +388,7 @@ pub fn decide(
         } else if i.kind == Kind::Timeout {
             // geth `sendTimeout` recomputes the gap from the current head and signs again
             // (`timeout.go:225-258`, `OnCountdownTimeout`). A late epoch block in the same
-            // round changes `gapNumber` and therefore the digest (#1294). Votes, proposals
+            // round changes `gapNumber` and therefore the digest. Votes, proposals
             // and V1 seals still refuse a second digest.
             let mut next = rec.clone();
             next.seq += 1;
@@ -422,7 +422,7 @@ pub fn decide(
             }
             // geth signs a timeout only for `currentRound` (timeout.go:101) and votes only for
             // `currentRound` (vote.go:414), which never goes down: no vote below a signed timeout.
-            // The same round stays allowed (G11, #1281). A restart can put the round below it.
+            // The same round stays allowed (G11). A restart can put the round below it.
             let t = rec.signed[Kind::Timeout.idx()].round;
             if i.round < t {
                 return Err(Refusal::TimedOut {
@@ -458,14 +458,14 @@ pub fn decide(
         digest: i.digest,
     };
     // geth G11 (`timeout.go`, `vote.go:406`): a timeout does not change highestVotedRound, so a
-    // late proposal for the same round can still be voted until a TC moves the round (#1281).
+    // late proposal for the same round can still be voted until a TC moves the round.
     if i.kind == Kind::Vote {
         next.highest_voted_round = i.round;
     }
     Ok(next)
 }
 
-/// Peers the node needs for a second of the ADR-010 quiet window to count (#1435).
+/// Peers the node needs for a second of the ADR-010 quiet window to count.
 /// Below this a node may be partitioned and hear only a few liars, so its silence proves nothing.
 pub const FENCE_MIN_PEERS: usize = 3;
 /// A gossip message counts for this long after it arrived (ADR-010 section 8).
@@ -500,7 +500,7 @@ impl Fence {
         }
     }
 
-    /// Planned key handover (ADR-010 section 8, #2853): the first wait is `first` seconds, below the
+    /// Planned key handover (ADR-010 section 8): the first wait is `first` seconds, below the
     /// window. Only the first wait is lowered: [`Self::sighted`] still restarts the full window.
     pub fn set_handover(&mut self, first: u32) {
         self.left = self.left.min(first);
@@ -525,8 +525,8 @@ impl Fence {
     ///
     /// Time counts only with at least [`FENCE_MIN_PEERS`] `peers` and valid gossip:
     /// - up to `heard + FENCE_GOSSIP_FRESH` after a gossip message;
-    /// - across a silence between two valid gossip messages at most `bridge` apart
-    ///   (#1980). The silence is credited only when the second message arrives, so a
+    /// - across a silence between two valid gossip messages at most `bridge` apart.
+    ///   The silence is credited only when the second message arrives, so a
     ///   node that is partitioned after its last message never gets the silent tail.
     ///
     /// A silence longer than `bridge`, or time with too few peers or no gossip, is
@@ -887,11 +887,11 @@ mod tests {
             err(&t, Intent::vote(5, d(1), 4, false)),
             Refusal::TimedOut { round: 5, bound: 5 }
         );
-        // #1294: a second timeout digest of the same round (a new gap) is signed.
+        // a second timeout digest of the same round (a new gap) is signed.
         let t2 = ok(&t, Intent::new(Kind::Timeout, 5, d(3)));
         assert_eq!(t2.signed[Kind::Timeout.idx()].digest, d(3));
         assert_eq!(ok(&t2, Intent::new(Kind::Timeout, 5, d(3))), t2);
-        // geth G11 (#1281): timeout first, then a vote for that round is allowed.
+        // geth G11: timeout first, then a vote for that round is allowed.
         let t = ok(&rec(), Intent::new(Kind::Timeout, 7, d(2)));
         assert_eq!(
             t.highest_voted_round, 0,
@@ -928,7 +928,7 @@ mod tests {
         );
     }
 
-    /// #1281: timeout at round 846000, then a late proposal for that round is voted (geth G11).
+    /// timeout at round 846000, then a late proposal for that round is voted (geth G11).
     /// The double-vote safety rule still refuses a second digest for the same round.
     #[test]
     fn late_proposal_is_voted_after_timeout_of_the_same_round() {
@@ -956,7 +956,7 @@ mod tests {
         ok(&t, Intent::vote(2, d(1), 1, true));
     }
 
-    /// #1294: after a timeout at head 852528, a late epoch block changes the gap and
+    /// after a timeout at head 852528, a late epoch block changes the gap and
     /// the same round is timed out again with the new sig hash (geth sendTimeout).
     #[test]
     fn a_second_timeout_digest_is_signed_when_the_gap_changes() {
@@ -1192,7 +1192,7 @@ mod tests {
         None
     }
 
-    /// net2040 (#1980): fenced seats make 60 s timeout rounds, so valid gossip comes in short bursts
+    /// net2040: fenced seats make 60 s timeout rounds, so valid gossip comes in short bursts
     /// with silences of up to a timeout period. With the bridge at the timeout period the 120 s window
     /// opens at 120 s plus at most one silence; with the 5 s freshness alone it took 4-7 min.
     #[test]
@@ -1259,7 +1259,7 @@ mod tests {
         assert_eq!(f.left(), 120 - 10);
     }
 
-    /// #2439 (safety.rs:555): a silence longer than the bridge still pays the part of the previous
+    /// Mutant sweep (safety.rs:555): a silence longer than the bridge still pays the part of the previous
     /// message's fresh time that the last call had not reached yet, then the new message's own.
     #[test]
     fn a_broken_bridge_pays_the_unpaid_fresh_tail_of_the_previous_message() {

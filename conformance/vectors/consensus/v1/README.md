@@ -28,7 +28,7 @@ Requests are batches, at most one HTTP request every 220 ms (5 per second).
 
 ## Why `m1m2.jsonl` has 301 blocks
 
-The plan was 500 epochs of 4 blocks (2,000 blocks). Each block needs five requests (header and parent in a batch, two masternode lists, the snapshot signers), and the archive allows 5 requests per second, so 2,000 blocks take longer than the time boxed for this slice. The sample was cut to 76 epochs, one per equal stratum of the 63,144 V1 epochs, 4 blocks each (the epoch of the switch block has one): 301 blocks. The test asserts at least 300. A larger sample is `oracle/v1 m1m2 -strata 500 -per 4` and a longer run; the same test reads it unchanged. The number of checkpoints (600) and snapshot windows (29) are as planned; the gate of 1,000 mainnet checkpoints and 10,000 sampled blocks per network of #29 is not met here (see below).
+The plan was 500 epochs of 4 blocks (2,000 blocks). Each block needs five requests (header and parent in a batch, two masternode lists, the snapshot signers), and the archive allows 5 requests per second, so 2,000 blocks take longer than the time boxed for this slice. The sample was cut to 76 epochs, one per equal stratum of the 63,144 V1 epochs, 4 blocks each (the epoch of the switch block has one): 301 blocks. The test asserts at least 300. A larger sample is `oracle/v1 m1m2 -strata 500 -per 4` and a longer run; the same test reads it unchanged. The number of checkpoints (600) and snapshot windows (29) are as planned; the gate of 1,000 mainnet checkpoints and 10,000 sampled blocks per network of the V1 consensus target is not met here (see below).
 
 ## Commands
 
@@ -68,8 +68,8 @@ The penalty list of a checkpoint is not an archive field of its own; it is deriv
 
 - Before TIPSigning (`HookPenalty`): the counts are the signers listed in the 0x89 state after `number - 1` for the counted blocks (`signerBlocks`, `signerWords`).
 - From TIPSigning with TIPRandomize (`HookPenaltyTIPSigning`): the counts are the creators of blocks `number - 899 .. number - 1` (`creators`). No state is read.
-- Between TIPSigning and TIPRandomize the rule returns only comebacks, which are XB-10.
-- `penalties_v1` returns the previous checkpoint's masternodes with no count. The test requires it to be a prefix of the header's `Penalties`. What follows must be a subsequence of `comeback.penalties` restricted to `snapshotGap` (a comeback: penalised five epochs ago and a candidate again); before TIPSigning nothing may follow. The comeback part itself (sign transactions of the last 150 blocks) is not derived: it is XB-10.
+- Between TIPSigning and TIPRandomize the rule returns only comebacks, which are in the penalty-comeback work.
+- `penalties_v1` returns the previous checkpoint's masternodes with no count. The test requires it to be a prefix of the header's `Penalties`. What follows must be a subsequence of `comeback.penalties` restricted to `snapshotGap` (a comeback: penalised five epochs ago and a candidate again); before TIPSigning nothing may follow. The comeback part itself (sign transactions of the last 150 blocks) is not derived: it is in the penalty-comeback work.
 - The list in `extraData` is then `checkpoint_masternodes(candidates, max, removed)` with `removed` = the header's `Penalties` plus the `Penalties` of the four earlier checkpoints, compared with `extra` in order.
 
 ## Results
@@ -89,6 +89,6 @@ The penalty list of a checkpoint is not an archive field of its own; it is deriv
 
 - The other 62,543 Apothem checkpoints, and all mainnet checkpoints and blocks.
 - M2 and M1 for 10,000 sampled blocks per network (301 Apothem blocks here).
-- The comeback and sticky part of the penalties and the sign-transaction scan: XB-10.
+- The comeback and sticky part of the penalties and the sign-transaction scan: the penalty-comeback work.
 - The `Validators` field of a checkpoint (0x90 randomize values).
 - Apothem does not enforce the checkpoint list or the double validation in geth; these vectors test the derivation, not an enforcement on that chain.

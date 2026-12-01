@@ -1,4 +1,4 @@
-//! #1500: the pool's encodings, with the sidecars of blob transactions on disk.
+//! the pool's encodings, with the sidecars of blob transactions on disk.
 //!
 //! Without a directory every encoding is held in memory. With one (Ethereum rules,
 //! `<datadir>/xone/blobpool`), each type-3 network wrapper is written to `<hash>.blob` and only

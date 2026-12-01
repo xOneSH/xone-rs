@@ -1,4 +1,4 @@
-//! `xone snapshot export|import` (issue #38). The work is `xone_node::snapshot`; this reads the
+//! `xone snapshot export|import`. The work is `xone_node::snapshot`; this reads the
 //! flags, the clock and the pins file and prints what happened.
 
 use std::{
@@ -35,7 +35,7 @@ fn network(m: &ArgMatches, datadir: &Path) -> Result<Network, String> {
     }
 }
 
-/// The config that selects the chain: `--genesis` (and `--chainspec`) for a private chain (#686),
+/// The config that selects the chain: `--genesis` (and `--chainspec`) for a private chain,
 /// else the built-in network of `--network` or of the datadir's marker.
 fn chain_cfg(m: &ArgMatches, datadir: &Path) -> Result<xone_node::Config, String> {
     let mut cfg = xone_node::Config {
@@ -178,6 +178,17 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
             Err(e) => fail(e),
         };
     }
+    if name == "manifest" || name == "fetch" {
+        let r = if name == "manifest" {
+            manifest(s)
+        } else {
+            fetch_torrent(s)
+        };
+        return match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        };
+    }
     if name == "publish" {
         return match publish(s) {
             Ok(()) => ExitCode::SUCCESS,
@@ -316,7 +327,7 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                     .map(|i| i.cloned().collect())
                     .unwrap_or_default();
                 // a failed --seed into a fresh datadir must not leave the marker or db files it
-                // created; snapshot the tree before prepare_chain writes anything (#3122)
+                // created; snapshot the tree before prepare_chain writes anything
                 let before = if fresh && !seeds.is_empty() {
                     Some(list_datadir_paths(datadir))
                 } else {
@@ -344,7 +355,7 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                     let chunk_pins = xone_node::history_seed::parse_chunk_pins(&text)
                         .map_err(|e| revert(format!("--pins: {e}")))?;
                     // seeding writes into the datadir before the import: a datadir that already
-                    // holds a chain is refused first (#3122)
+                    // holds a chain is refused first
                     xone_node::snapshot::ensure_empty_datadir(datadir)
                         .map_err(|e| revert(e.to_string()))?;
                     let tree = xone_db::segments::static_root_of(&datadir.join("xone"))
@@ -453,6 +464,75 @@ fn verify(s: &ArgMatches) -> Result<(), String> {
         st.chunks,
         st.bytes,
         t0.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+fn manifest(s: &ArgMatches) -> Result<(), String> {
+    use xone_node::torrent;
+    let urls: Vec<String> = s.get_many::<String>("url").unwrap().cloned().collect();
+    let piece = num(s, "piece-len", torrent::DEFAULT_PIECE)?;
+    let raw = torrent::make(Path::new(arg(s, "in")), piece, &urls)?;
+    std::fs::write(arg(s, "out"), &raw).map_err(|e| format!("{}: {e}", arg(s, "out")))?;
+    let t = torrent::Torrent::parse(&raw)?;
+    println!(
+        "wrote {}: {} bytes in {} pieces, info-hash {}, {} web seed(s)",
+        arg(s, "out"),
+        t.length,
+        t.pieces.len(),
+        t.info_hash_hex(),
+        t.webseeds.len()
+    );
+    Ok(())
+}
+
+/// `--torrent` file or URL, the file downloaded from its web seeds, then `verify_snapshot` on it.
+fn fetch_torrent(s: &ArgMatches) -> Result<(), String> {
+    use xone_node::torrent;
+    let net = arg(s, "network")
+        .parse::<Network>()
+        .map_err(|e| e.to_string())?;
+    let out = Path::new(arg(s, "out"));
+    let staging = s
+        .get_one::<String>("staging")
+        .map_or_else(std::env::temp_dir, Into::into);
+    let raw_arg = arg(s, "torrent");
+    let raw = if xone_node::fetch::is_url(raw_arg) {
+        let f = staging.join("snapshot.torrent");
+        let cap = xone_node::fetch::Kind::Listing.default_max();
+        xone_node::fetch::download_max(raw_arg, &f, None, cap)?;
+        std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?
+    } else {
+        std::fs::read(raw_arg).map_err(|e| format!("{raw_arg}: {e}"))?
+    };
+    let t = torrent::Torrent::parse(&raw)?;
+    let max = super::era::download_max_size(s, xone_node::fetch::Kind::Snapshot)?;
+    let t0 = Instant::now();
+    torrent::download(&t, out, max, &xone_node::fetch::fetch_range)?;
+    eprintln!(
+        "xone: fetched {} bytes, info-hash {}; verifying",
+        t.length,
+        t.info_hash_hex()
+    );
+    let d = verify_snapshot(
+        &net.spec(),
+        out,
+        Path::new(arg(s, "pins")),
+        &staging,
+        now(),
+        num(s, "max-age-cap", 7 * DAY)?,
+    )
+    .map_err(|e| {
+        // the file passed its piece hashes but not the snapshot's own checks
+        let _ = std::fs::remove_file(out);
+        format!("{e}; the fetched file was removed")
+    })?;
+    println!(
+        "fetched and verified block {} {} in {:.1}s into {}; nothing installed",
+        d.anchor.number,
+        short(d.anchor.hash),
+        t0.elapsed().as_secs_f64(),
+        out.display()
     );
     Ok(())
 }

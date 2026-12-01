@@ -1,4 +1,4 @@
-//! Key custody for the producer and the node (issue #40, XB-20).
+//! Key custody for the producer and the node.
 //!
 //! Only the V2 safety unit (`xone-consensus`) and `xone-node` may depend on this crate;
 //! `ci/layering.py` enforces it. Keys live in zeroizing types with no `Debug` or `Display`
@@ -8,7 +8,10 @@
 #[cfg(not(unix))]
 compile_error!("xone-signer checks Unix file modes; it builds on Unix only");
 
+pub mod custody;
 pub mod keystore_dir;
+#[cfg(feature = "ledger")]
+pub mod ledger;
 pub mod local_keystore;
 pub mod nodekey;
 pub mod pq_keystore;

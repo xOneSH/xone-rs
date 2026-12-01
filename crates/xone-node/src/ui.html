@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>xone node</title>
+<style>
+body{font:14px/1.4 system-ui,sans-serif;margin:1.5rem;max-width:960px}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ccc;padding:.2rem .5rem;text-align:left;font-family:monospace}
+.k{color:#555;width:12rem}
+.err{color:#a00}
+pre{background:#111;color:#eee;padding:.5rem;height:16rem;overflow:auto;font-size:12px}
+</style>
+</head>
+<body>
+<h1>xone node</h1>
+<p class="err" id="err"></p>
+<p id="mode"></p>
+<table id="s"></table>
+<h2>Peers</h2>
+<table id="p"></table>
+<h2>Logs</h2>
+<pre id="l"></pre>
+<p>Read-only and experimental. The log view masks known secret shapes on a best-effort basis; it may still show a secret, so do not share it.</p>
+<script>
+const q=n=>parseInt(n,16);
+const $=id=>document.getElementById(id);
+function row(k,v){const tr=document.createElement('tr');
+  const a=document.createElement('td'),b=document.createElement('td');
+  a.className='k';a.textContent=k;b.textContent=v;tr.append(a,b);return tr}
+function show(st){
+  const b=st.blocks||{},t=st.txpool||{},l=b.latest||{};
+  $('s').replaceChildren(
+    row('client',b.client||'n/a'),
+    row('head',b.head?b.head+' ('+q(b.head)+')':'n/a'),
+    row('syncing',JSON.stringify(b.syncing)),
+    row('peer count',Array.isArray(st.peers)?st.peers.length:'n/a'),
+    row('gas price (wei)',b.gasPrice?q(b.gasPrice):'n/a'),
+    row('last block gas',l.gasUsed?q(l.gasUsed)+' / '+q(l.gasLimit):'n/a'),
+    row('tx pool',t.pending?'pending '+q(t.pending)+', queued '+q(t.queued):'n/a'));
+  $('p').replaceChildren(...(st.peers||[]).map(x=>
+    row(x.id?x.id.slice(0,16):'?',(x.name||'')+' '+((x.network||{}).remoteAddress||''))));
+}
+function log(line){const l=$('l'),end=l.scrollTop+l.clientHeight>=l.scrollHeight-4;
+  l.append(line+'\n');while(l.childNodes.length>500)l.firstChild.remove();
+  if(end)l.scrollTop=l.scrollHeight}
+const get=async p=>{const r=await fetch('/ui/api/'+p);if(!r.ok)throw new Error(p+': '+r.status);return r.json()};
+let poll=null;
+async function tick(){
+  try{const[blocks,peers,txpool]=await Promise.all([get('blocks'),get('peers'),get('txpool')]);
+    $('err').textContent='';show({blocks,peers,txpool})}
+  catch(e){$('err').textContent=e.message}
+}
+let seen=0;
+async function logs(){try{const j=await get('logs');
+  j.lines.slice(Math.max(0,j.lines.length-(j.next-seen))).forEach(log);seen=j.next}catch(e){}}
+function fallback(){
+  if(poll)return;$('mode').textContent='polling every 3 s';
+  tick();logs();poll=setInterval(()=>{tick();logs()},3000);
+}
+if(window.EventSource){
+  const es=new EventSource('/ui/api/events');
+  es.addEventListener('status',e=>{$('mode').textContent='live (event stream)';$('err').textContent='';show(JSON.parse(e.data))});
+  es.addEventListener('log',e=>log(JSON.parse(e.data)));
+  es.onerror=()=>{es.close();fallback()};
+}else fallback();
+</script>
+</body></html>

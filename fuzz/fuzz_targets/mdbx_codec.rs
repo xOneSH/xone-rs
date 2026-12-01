@@ -1,4 +1,4 @@
-//! MDBX / segment persisted codecs (#850). Nothing may panic. A value that
+//! MDBX / segment persisted codecs. Nothing may panic. A value that
 //! decodes must encode back to the same bytes when the format is canonical.
 #![no_main]
 use libfuzzer_sys::fuzz_target;

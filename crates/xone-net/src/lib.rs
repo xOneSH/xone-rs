@@ -1,4 +1,4 @@
-//! XDC peer-to-peer layer (XB-12): discv4 with the XDC ping, RLPx over `reth-ecies`, the `eth`
+//! XDC peer-to-peer layer: discv4 with the XDC ping, RLPx over `reth-ecies`, the `eth`
 //! protocol in its XDC versions 100 (bare framing) and 101 (request-id framing) without ForkID,
 //! BFT message gossip, peer scoring and trusted peers. Spec pages: `spec/net/`.
 //!
@@ -9,6 +9,7 @@
 
 pub mod asmap;
 pub mod bft_gossip;
+pub mod disc_meter;
 pub mod discv4;
 pub mod enrtree;
 pub mod eth;

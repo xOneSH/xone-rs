@@ -1,5 +1,5 @@
-//! xpre/2 witness-hash protocol (#1197): request and serve the node hashes of a
-//! block execution witness (issue #467), then fetch the advertised node bodies.
+//! xpre/2 witness-hash protocol: request and serve the node hashes of a
+//! block execution witness, then fetch the advertised node bodies.
 //!
 //! Codes 0 and 1 remain xpre/1 preimages. Codes 2 and 3 are GetBlockWitnessHashes
 //! and BlockWitnessHashes. Unknown blocks are refused. Hashes are sorted. A rate
@@ -17,7 +17,7 @@ pub const BLOCK_WITNESS_HASHES: u64 = 0x03;
 pub const MAX_WITNESS_HASHES: usize = 4096;
 /// Requests of one peer in a 1-second window.
 pub const RATE: usize = 8;
-/// Peers tracked in `hits` before past-window entries are dropped (#1630).
+/// Peers tracked in `hits` before past-window entries are dropped.
 const MAX_HIT_PEERS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
@@ -120,7 +120,7 @@ impl Server {
         req: &GetBlockWitnessHashes,
     ) -> Result<BlockWitnessHashes, Error> {
         let window = now_ms / 1000;
-        // entries of past windows hold nothing; drop them before the map grows (#1630)
+        // entries of past windows hold nothing; drop them before the map grows
         if !self.hits.contains_key(&peer) && self.hits.len() >= MAX_HIT_PEERS {
             self.hits.retain(|_, (w, _)| *w == window);
         }
@@ -172,7 +172,7 @@ mod tests {
         (vec![h], nodes, block)
     }
 
-    /// #1630: requests from 5000 peer keys in different seconds keep `hits` bounded.
+    /// requests from 5000 peer keys in different seconds keep `hits` bounded.
     #[test]
     fn hits_stay_bounded_across_windows() {
         let mut s = Server::new();

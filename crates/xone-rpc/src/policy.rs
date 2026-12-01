@@ -26,7 +26,7 @@ pub enum Refusal {
 /// `rpc/endpoints.go`, `node/rpcstack.go` `enableRPC`/`enableWS` with `rpc.Server.RegisterName`).
 /// `admin`, `debug`, `miner`, `perm` and `personal` are served only when the list names them, so the defaults (`eth`, `net`,
 /// `web3`) never expose them on any bind address. `personal` serves only `personal_listAccounts`
-/// (`[]`: this node holds no RPC accounts, as `eth_accounts`; #2037). There is no wildcard.
+/// (`[]`: this node holds no RPC accounts, as `eth_accounts`). There is no wildcard.
 pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
     let mut reg = Registry::default();
     for ns in namespaces {
@@ -55,7 +55,7 @@ pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
                 crate::db_maint::register_reth(&mut reg);
             }
             "ots" => crate::ots::register(&mut reg),
-            // #2577: history re-run with replaced code, opt-in as in Erigon and Nethermind
+            // history re-run with replaced code, opt-in as in Erigon and Nethermind
             "overlay" => crate::overlay::register(&mut reg),
             "trace" => crate::trace::register(&mut reg),
             "parity" => {
@@ -73,7 +73,7 @@ pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
                 crate::proof_call::register(&mut reg);
             }
             "testing" => crate::testing::register(&mut reg),
-            // relay block validation (#2287): opt-in, as in Reth
+            // relay block validation: opt-in, as in Reth
             "flashbots" => crate::flashbots::register(&mut reg),
             "perm" => crate::perm::register(&mut reg),
             "personal" => reg.add("personal_listAccounts", crate::server::Cost::C0, |_, _| {
@@ -107,7 +107,7 @@ pub fn register_modules(reg: &mut Registry, namespaces: &[String]) {
     reg.add("rpc_modules", crate::server::Cost::C0, move |_, _| {
         Ok(modules.clone())
     });
-    // #280: OpenRPC document of the methods this listener serves (schemas may be untyped).
+    // OpenRPC document of the methods this listener serves (schemas may be untyped).
     let discover = discover_document(reg);
     reg.add("rpc.discover", crate::server::Cost::C0, move |_, _| {
         Ok(discover.clone())
@@ -157,7 +157,7 @@ fn discover_document(reg: &Registry) -> serde_json::Value {
         "info": {
             "title": "xOneRS JSON-RPC",
             "version": "1",
-            "description": "OpenRPC document of the methods this listener serves (rpc.discover, #280).",
+            "description": "OpenRPC document of the methods this listener serves (rpc.discover).",
         },
         "methods": methods,
     })
@@ -177,29 +177,29 @@ pub struct Policy {
     pub cors: Vec<String>,
     /// The 32-byte HS256 secret. `Some`: every request needs `Authorization: Bearer <jwt>`.
     pub jwt: Option<[u8; 32]>,
-    /// `--http.rpcprefix` / `--ws.rpcprefix` (#498): the URL path prefix JSON-RPC is served
+    /// `--http.rpcprefix` / `--ws.rpcprefix`: the URL path prefix JSON-RPC is served
     /// under; another path is answered 404. `None` serves every path.
     pub prefix: Option<String>,
     /// `--rpc.acl`: JWT `sub` to allowed method patterns (`eth_*`, `eth_blockNumber`, `*`).
     /// Empty: any authenticated principal may call every registered method, unless the token
     /// itself carries a `methods` claim.
     pub acl: BTreeMap<String, Vec<String>>,
-    /// The Engine API listener (authrpc, #2640): every refused request is counted in
+    /// The Engine API listener (authrpc): every refused request is counted in
     /// [`engine_auth_refused`], so the node can tell "no consensus client" from "a consensus
     /// client with the wrong JWT secret".
     pub engine: bool,
 }
 
-/// Requests the Engine API listener refused at authentication (#2640), since start.
+/// Requests the Engine API listener refused at authentication, since start.
 static ENGINE_AUTH_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `xone_engine_auth_failures_total`: requests the authrpc listener refused for a missing, stale
-/// or wrongly signed JWT (#2640).
+/// or wrongly signed JWT.
 pub fn engine_auth_refused() -> u64 {
     ENGINE_AUTH_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// An authenticated RPC caller (#541): JWT `sub` and optional method patterns from a `methods` claim.
+/// An authenticated RPC caller: JWT `sub` and optional method patterns from a `methods` claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub sub: Option<String>,
@@ -643,7 +643,7 @@ mod tests {
         )
     }
 
-    /// #2640: only the Engine API listener counts its refusals.
+    /// only the Engine API listener counts its refusals.
     #[test]
     fn engine_listener_counts_refused_tokens() {
         let k = [7u8; 32];
@@ -765,7 +765,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(who.sub.as_deref(), Some("reader"));
-        // a known principal with a stale `iat` is refused (the #1099 rule: within 60 s of the clock)
+        // a known principal with a stale `iat` is refused (the per-principal ACL rule: within 60 s of the clock)
         let stale = jwt(
             &k,
             hs,

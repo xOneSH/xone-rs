@@ -18,13 +18,13 @@
 #                   invisible on the stats board; the script says so.
 #   P2P_PORT 30303, HTTP_PORT 8545, AUTH_PORT 8551, SYNCMODE full, MAXPEERS 50
 #   WS_PORT, METRICS_PORT  unset: xone's defaults; ops/xone-ports.sh env <instance> prints all
-#                   five ports of a collision-free plan for several instances on one host (#642)
+#                   five ports of a collision-free plan for several instances on one host
 #   GENESIS, CHAINID  custom chains only
 #   XONE_BIN        default xone
 #   EXTRA_ARGS      extra flags, split on whitespace, never glob-expanded (e.g. "--mine --password /path/pw");
 #                   a quote in it is refused: pass a value with spaces as an argument instead
 #
-# Arguments (#675) go to xone unchanged, after EXTRA_ARGS, with their exact boundaries:
+# Arguments go to xone unchanged, after EXTRA_ARGS, with their exact boundaries:
 #   NETWORK=apothem ops/run-xone.sh --config "/etc/my node.toml"
 # Without NETWORK, arguments run xone directly with no preset and no datadir set-up, so
 # `docker run <image> --version` works.

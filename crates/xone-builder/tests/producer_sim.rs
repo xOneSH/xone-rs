@@ -5,7 +5,7 @@
     clippy::disallowed_methods,
     reason = "test code: a panic is the failure signal"
 )]
-//! Three validators through the XB-15 step machine, deterministically (no clock, no sockets, one queue): in
+//! Three validators through the V2 BFT step machine, deterministically (no clock, no sockets, one queue): in
 //! every round only the scheduled leader proposes, the proposal is built and sealed by the producer through
 //! the leader's safety unit, the three vote through their units, the QC forms, and the proposals commit by the
 //! 3-chain rule. The mined round of a leader is the unit's record: a second proposal of a round is refused.

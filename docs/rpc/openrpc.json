@@ -1,6 +1,6 @@
 {
 "openrpc": "1.2.6",
-"info": {"description":"Generated from the method registries by crates/xone-rpc/tests/rpc_doc.rs; parameter and result schemas are not declared yet (#280).","title":"xOneRS JSON-RPC","version":"1"},
+"info": {"description":"Generated from the method registries by crates/xone-rpc/tests/rpc_doc.rs; parameter and result schemas are not declared yet.","title":"xOneRS JSON-RPC","version":"1"},
 "x-xone-errors": [{"code":-32700,"message":"parse error"},{"code":-32600,"message":"invalid request"},{"code":-32601,"message":"method not found, or its namespace is not enabled on this listener"},{"code":-32602,"message":"invalid params"},{"code":-32603,"message":"internal error"},{"code":-32005,"message":"limit exceeded"},{"code":-32000,"message":"server error, including the typed unsupported-history error"}],
 "methods": [
 {"name":"eth_accounts","params":[],"result":{"name":"result","schema":{}},"summary":"eth namespace, class C0","x-xone-class":"C0","x-xone-namespace":"eth","x-xone-params":"unchecked"},
@@ -269,6 +269,7 @@
 {"name":"debug_getRawReceipts","params":[],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C1","x-xone-class":"C1","x-xone-namespace":"debug","x-xone-params":"unchecked"},
 {"name":"debug_getRawTransaction","params":[],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C1","x-xone-class":"C1","x-xone-namespace":"debug","x-xone-params":"unchecked"},
 {"name":"debug_getRawTransactions","params":[{"name":"arg0","required":true,"schema":{}}],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C1","x-xone-class":"C1","x-xone-namespace":"debug"},
+{"name":"debug_getStatelessInput","params":[{"name":"arg0","required":true,"schema":{}}],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C3","x-xone-class":"C3","x-xone-namespace":"debug"},
 {"name":"debug_getSyncStage","params":[],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C0","x-xone-class":"C0","x-xone-namespace":"debug"},
 {"name":"debug_getTrieFlushInterval","params":[],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C0","x-xone-class":"C0","x-xone-namespace":"debug"},
 {"name":"debug_goTrace","params":[{"name":"arg0","required":true,"schema":{}},{"name":"arg1","required":true,"schema":{}}],"result":{"name":"result","schema":{}},"summary":"debug namespace, class C0","x-xone-class":"C0","x-xone-namespace":"debug"},

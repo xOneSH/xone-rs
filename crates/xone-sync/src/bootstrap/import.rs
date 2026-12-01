@@ -699,7 +699,7 @@ fn assemble(
         }
     }
 
-    // ---- state: the sink holds rows in memory or writes them to tables (#518)
+    // ---- state: the sink holds rows in memory or writes them to tables
     let out = sink.finish()?;
     if out.code_hashes != codes.keys().copied().collect() {
         return Err(content(

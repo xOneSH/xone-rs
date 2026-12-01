@@ -1,4 +1,4 @@
-//! Nothing from the PQ lab may enter a shipping build (issue #18). The shipping binary is
+//! Nothing from the PQ lab may enter a shipping build. The shipping binary is
 //! `bin/xone`; its dependency tree must contain neither the lab crate nor any PQ library,
 //! and no workspace member may depend on the lab.
 

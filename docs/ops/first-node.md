@@ -8,7 +8,7 @@ Build and network of every path: **xone built from this repository (`rust-toolch
 x86_64 or aarch64) or the verified release of [ops/install.md](../../ops/install.md); network Apothem (chain 51) or
 net2040 (chain 2040).** Mainnet (chain 50) is not qualified: do not follow it with this guide. No path here
 holds a key. Commands in the blocks are checked against `docs/cli/flags.md` and the CLI source by
-`ci/check-onboarding.py`; a rehearsal of every block on a clean VM is not done yet (issue #46).
+`ci/check-onboarding.py`; a rehearsal of every block on a clean VM is not done yet.
 
 ## 1. Choose a role
 
@@ -46,7 +46,7 @@ On Windows, run the Linux binary inside WSL2 with the datadir on the Linux files
 ```
 
 With no `--bootnodes` the node uses the built-in list of the network (`ops/bootnodes/<net>.txt`, embedded at
-build time). Each list starts with the `seed.xdc.dev` nodes of that network (#2961), so a fresh node finds its first
+build time). Each list starts with the `seed.xdc.dev` nodes of that network, so a fresh node finds its first
 peer in seconds; the upstream geth-XDC bootnodes follow as the fallback. To pin a list yourself:
 `--bootnodes "$(grep ^enode ops/bootnodes/apothem.txt | paste -sd,)"`.
 

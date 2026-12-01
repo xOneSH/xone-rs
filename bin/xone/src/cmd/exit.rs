@@ -1,4 +1,4 @@
-//! `xone exit --wait-for-restart-window [--min-idle <s>]` (#2304 / GAP-0449):
+//! `xone exit --wait-for-restart-window [--min-idle <s>]`:
 //! wait until the producer schedule has no own turn or epoch switch within `--min-idle` seconds,
 //! then signal the running node with SIGTERM (or print the window with `--dry-run`).
 

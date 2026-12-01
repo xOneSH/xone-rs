@@ -1,5 +1,5 @@
 //! Structured transactions to BlockSigners, Randomize and other contracts, with fuzzed calldata, from
-//! seated signers and from strangers, at zero and at normal price (XOR-AUD-12). Checks the admission
+//! seated signers and from strangers, at zero and at normal price. Checks the admission
 //! rules and the pool bounds after every batch and after a reset:
 //! - a stranger's zero-price transaction is never admitted (the tip check holds for every calldata),
 //! - the executable and queued counts stay within the configured caps,

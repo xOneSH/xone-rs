@@ -1,4 +1,4 @@
-//! Official precompile input/output and gas for BLS12 G1ADD and P256VERIFY (#120).
+//! Official precompile input/output and gas for BLS12 G1ADD and P256VERIFY.
 //!
 //! Gas figures are the EIP/revm constants, not measured from a receipt: G1ADD is 375
 //! (EIP-2537 `G1_ADD_BASE_GAS_FEE`); P256VERIFY at Osaka is 6900

@@ -1,4 +1,4 @@
-//! Relay block validation (#2287): Reth's `flashbots_validateBuilderSubmissionV1`..`V6`, and
+//! Relay block validation: Reth's `flashbots_validateBuilderSubmissionV1`..`V6`, and
 //! Nethermind's `V3`. A relay calls it with a builder's signed bid submission; the answer is
 //! `null` when the block is valid and pays the proposer, else Reth's error. Nothing is stored.
 //!
@@ -6,7 +6,8 @@
 //! `BuilderBlockValidationRequestV*`. Checks run in Reth's order (`crates/rpc/rpc/src/validation.rs`):
 //! the bid against the payload, the blobs bundle, the block hash, then the read-only run
 //! ([`crate::api::StateApi::validate_block`]: parent, window, gas limit, header, execution, roots)
-//! and last the proposer payment. There is no disallow list (Reth's `--builder.disallow`).
+//! and last the proposer payment. `--builder.disallow` is Reth's disallow list: a JSON array of
+//! addresses; a block whose fee recipient, sender or recipient is listed is refused.
 
 use crate::api::{BlockCheckArgs, BlockChecked};
 use crate::engine::{decode_bloom, decode_bytes, encode_withdrawal, tx_root, withdrawals_root};
@@ -14,6 +15,7 @@ use crate::server::{Cost, Ctx, Registry};
 use crate::types::{parse_hash, Params, RpcError};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use xone_primitives::Header;
 
 type R = Result<Value, RpcError>;
@@ -25,6 +27,32 @@ const GAS_LIMIT_BOUND_DIVISOR: u64 = 1024;
 const MIN_GAS_LIMIT: u64 = 5000;
 /// A Fulu (`BlobsBundleV2`) blob carries one proof per cell.
 const CELLS: usize = xone_evm::kzg::CELLS_PER_EXT_BLOB;
+
+/// Reth `--builder.disallow` file: a JSON array of address strings.
+pub fn parse_disallow(text: &str) -> Result<HashSet<Address>, String> {
+    let list: Vec<Address> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    Ok(list.into_iter().collect())
+}
+
+pub fn load_disallow(path: &std::path::Path) -> Result<HashSet<Address>, String> {
+    parse_disallow(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
+}
+
+/// Reth `ValidationApiError::Blacklist` (`crates/rpc/rpc/src/validation.rs`): refuse a listed
+/// beneficiary, proposer fee recipient, sender or `to`, in that order, and after execution any
+/// account in the post-state changes. Reth also scans accounts read; our executor does not expose
+/// those.
+fn check_disallow<'a>(
+    list: &HashSet<Address>,
+    addrs: impl IntoIterator<Item = &'a Address>,
+) -> Result<(), RpcError> {
+    match addrs.into_iter().find(|a| list.contains(*a)) {
+        Some(a) => Err(RpcError::invalid_params(format!(
+            "block accesses blacklisted address: {a}"
+        ))),
+        None => Ok(()),
+    }
+}
 
 pub fn register(r: &mut Registry) {
     for v in [1u8, 2] {
@@ -50,7 +78,7 @@ pub fn register(r: &mut Registry) {
     r.add("flashbots_validateBuilderSubmissionV6", Cost::C0, |_, _| {
         Err(RpcError::internal(
             "flashbots_validateBuilderSubmissionV6 is not served: the Gloas builder deposit and exit \
-             requests of ExecutionRequestsV5 have no final encoding yet (#2287)",
+             requests of ExecutionRequestsV5 have no final encoding yet",
         ))
     });
 }
@@ -444,6 +472,17 @@ fn validate(c: &Ctx, p: &Params, version: u8) -> R {
     if version < 5 {
         against(computed)?;
     }
+    let list = &c.limits.builder_disallow;
+    if !list.is_empty() {
+        check_disallow(
+            list,
+            [&h.coinbase, &bid.fee_recipient].into_iter().chain(
+                decoded
+                    .iter()
+                    .flat_map(|t| std::iter::once(&t.from).chain(&t.to)),
+            ),
+        )?;
+    }
     let run = c.be.state.validate_block(
         h,
         &payload.body,
@@ -454,6 +493,7 @@ fn validate(c: &Ctx, p: &Params, version: u8) -> R {
         },
         c.cancel,
     )?;
+    check_disallow(list, &run.changed)?;
     ensure_payment(
         &bid,
         &run,
@@ -501,6 +541,23 @@ mod tests {
         assert!(encode_requests(bad.as_object().unwrap()).is_err());
     }
 
+    #[test]
+    fn disallow_list_refuses_listed_addresses_and_passes_others() {
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let list = parse_disallow(&format!("[\"{a}\"]")).unwrap();
+        assert_eq!(list.len(), 1);
+        let err = check_disallow(&list, [&b, &a]).unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("block accesses blacklisted address: {a}")
+        );
+        assert!(check_disallow(&list, [&b]).is_ok());
+        assert!(check_disallow(&list, &[b, a]).is_err());
+        assert!(check_disallow(&HashSet::new(), [&a]).is_ok());
+        assert!(parse_disallow("not json").is_err());
+        assert!(parse_disallow("[\"0x12\"]").is_err());
+    }
+
     fn bid(value: u64) -> Bid {
         Bid {
             parent_hash: B256::ZERO,
@@ -540,6 +597,7 @@ mod tests {
             recipient_before: U256::from(before),
             recipient_after: U256::from(after),
             statuses: vec![ok],
+            changed: vec![],
         };
         let base = U256::from(10);
         assert!(ensure_payment(&b, &run(5, 105, true), &[], None, base).is_ok());

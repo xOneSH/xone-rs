@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/xone-install.sh (issues #617, #655): a throwaway gpg key and tiny ELF "releases".
+# Failing fixtures for ops/xone-install.sh: a throwaway gpg key and tiny ELF "releases".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 I=$PWD/ops/xone-install.sh

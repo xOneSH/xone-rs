@@ -1,4 +1,4 @@
-# Coverage-minimal real-history block set (#2616)
+# Coverage-minimal real-history block set
 
 `ci/coverage-select.sh` builds `crates/xone-node/tests/coverage_blocks.rs` with LLVM region coverage
 in `xone-evm`, `xone-executor` and `xone-consensus` only (`ci/coverage-rustc.sh`). It imports the

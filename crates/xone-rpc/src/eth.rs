@@ -1,6 +1,6 @@
 //! The `eth` namespace subset the fleet uses (geth `internal/ethapi/api.go`, `eth/filters/api.go`).
-//! `eth_getProof` is served in class C2 (GAP-0006 / #157).
-//! `eth_getMultiProof` is served in class C2 (GAP-0353 / #789).
+//! `eth_getProof` is served in class C2.
+//! `eth_getMultiProof` is served in class C2.
 
 use crate::{
     api::{BlockView, CallRequest},
@@ -42,13 +42,13 @@ pub fn register(r: &mut Registry) {
     r.add("eth_mining", Cost::C0, |c, _| {
         Ok(json!(c.be.chain.mining_as().is_some()))
     });
-    // #2037: geth `ProtocolVersion` (`hexutil.Uint` of the best eth version this node offers)
+    // geth `ProtocolVersion` (`hexutil.Uint` of the best eth version this node offers)
     r.add("eth_protocolVersion", Cost::C0, |c, _| {
         Ok(q(c.be.net.node_info().eth_version))
     });
-    // #2037: geth `Hashrate`; no proof-of-work runs on an XDPoS or proof-of-stake chain
+    // geth `Hashrate`; no proof-of-work runs on an XDPoS or proof-of-stake chain
     r.add("eth_hashrate", Cost::C0, |_, _| Ok(json!("0x0")));
-    // #2037: geth ethash `GetWork` without a remote sealer answers "not supported" (-32000)
+    // geth ethash `GetWork` without a remote sealer answers "not supported" (-32000)
     r.add("eth_getWork", Cost::C0, |_, _| {
         Err(RpcError::server("not supported"))
     });
@@ -58,7 +58,7 @@ pub fn register(r: &mut Registry) {
             .map(addr)
             .ok_or_else(|| RpcError::server("etherbase must be explicitly specified"))
     });
-    // #494: geth `GasPrice` (`internal/ethapi/api.go:78-87`): the sampled tip plus the head's base
+    // geth `GasPrice` (`internal/ethapi/api.go:78-87`): the sampled tip plus the head's base
     // fee, never below what the pool admits for the next block (the fallback of an empty history)
     r.add("eth_gasPrice", Cost::C2, |c, _| {
         let (_, head) = c.be.chain.head();
@@ -73,7 +73,7 @@ pub fn register(r: &mut Registry) {
     });
     r.add("eth_feeHistory", Cost::C2, fee_history);
     r.add("eth_gasPriceHistogram", Cost::C2, gas_price_histogram);
-    // #156: geth `MaxPriorityFeePerGas` is `SuggestGasTipCap`, and `eth_gasPrice` is that tip plus
+    // geth `MaxPriorityFeePerGas` is `SuggestGasTipCap`, and `eth_gasPrice` is that tip plus
     // the head's base fee (`internal/ethapi/api.go:78-97`): the gas price less the head's base fee
     r.add("eth_maxPriorityFeePerGas", Cost::C2, |c, _| {
         Ok(qu(tip_cap(c)?))
@@ -152,7 +152,7 @@ pub fn register(r: &mut Registry) {
     r.add("eth_estimateGas", Cost::C2, estimate);
     crate::simulate::register(r);
     r.add("eth_createAccessList", Cost::C2, create_access_list);
-    // geth `FillTransaction` (#1516): the defaults of an unsigned transaction, nothing signed
+    // geth `FillTransaction`: the defaults of an unsigned transaction, nothing signed
     r.add(
         "eth_fillTransaction",
         Cost::C2,
@@ -166,7 +166,7 @@ pub fn register(r: &mut Registry) {
         Cost::C3,
         get_raw_block_access_list,
     );
-    // Reth names of the same two reads (#2234)
+    // Reth names of the same two reads
     r.add(
         "eth_getBlockAccessListByBlockHash",
         Cost::C3,
@@ -190,7 +190,7 @@ pub fn register(r: &mut Registry) {
 }
 
 /// The first block of `class` that this node holds: 0 when it holds all, else the floor the typed
-/// refusal of the same read names (#121); a store error means nothing is served.
+/// refusal of the same read names; a store error means nothing is served.
 fn oldest_held(c: &Ctx, class: Class, head: u64) -> u64 {
     match c.be.chain.history(class, 0) {
         Ok(()) => 0,
@@ -223,7 +223,7 @@ fn no_header() -> RpcError {
     RpcError::server("header not found")
 }
 
-/// #797: the canonical chain or store generation moved mid-request; the client retries.
+/// the canonical chain or store generation moved mid-request; the client retries.
 fn chain_changed() -> RpcError {
     RpcError::server("canonical chain changed during the query; retry")
 }
@@ -231,7 +231,7 @@ fn chain_changed() -> RpcError {
 /// EIP-7910 `eth_config`. XDC block-gated chains have no timestamp fork to report
 /// (three nulls, as the archive). Ethereum-rules / Hive fills `current` from the
 /// genesis schedule and the head timestamp, and `next` / `last` from the scheduled
-/// time forks after it (#1506).
+/// time forks after it.
 fn eth_config(c: &Ctx, _p: &Params) -> R {
     let spec = c.be.chain.spec();
     if !spec.ethereum_rules {
@@ -383,6 +383,13 @@ pub(crate) fn header_by_number(c: &Ctx, p: &Params) -> R {
     if p.opt(0).and_then(Value::as_str) == Some("pending") {
         return Ok(Value::Null);
     }
+    // header retention, not body retention: below the floor the 4444 error says `Header`
+    let r = selector(p, true)?;
+    if matches!(r, BlockRef::Number(_)) {
+        if let Some(hd) = header_of(c, r)? {
+            return Ok(Value::Object(header_json(&hd, hd.hash())));
+        }
+    }
     Ok(block_pinned(c, p, true)?.map_or(Value::Null, |b| {
         Value::Object(header_json(&b.header, b.hash))
     }))
@@ -460,7 +467,7 @@ pub fn header_of(c: &Ctx, r: BlockRef) -> Result<Option<xone_primitives::Header>
 }
 
 /// The header a state read runs at; unknown is "header not found", below the window is the typed error.
-/// Where a state read or call runs (#1174).
+/// Where a state read or call runs.
 pub(crate) enum StateAt {
     Block(u64, B256),
     Pending,
@@ -488,7 +495,7 @@ pub(crate) fn state_at(c: &Ctx, p: &Params, i: usize) -> Result<StateAt, RpcErro
 
 /// The storage root of `a` after `block`: the account trie's, as `eth_getProof` gives it. The flat
 /// account row of a node on disk state keeps the root of the account's last account change, not
-/// of its last slot change (GAP-1233, #2852). A backend that serves no proofs answers `row`.
+/// of its last slot change. A backend that serves no proofs answers `row`.
 pub(crate) fn storage_root(c: &Ctx, block: B256, a: Address, row: B256) -> B256 {
     c.be.state
         .get_proof(block, a, &[])
@@ -576,7 +583,7 @@ fn selector(p: &Params, by_number: bool) -> Result<BlockRef, RpcError> {
     })
 }
 
-/// #1229: a pinned tag (`latest` and the like) must not return `null` if an earlier
+/// a pinned tag (`latest` and the like) must not return `null` if an earlier
 /// canonical block is already readable.
 fn block_pinned(c: &Ctx, p: &Params, by_number: bool) -> Result<Option<BlockView>, RpcError> {
     let r = selector(p, by_number)?;
@@ -586,8 +593,8 @@ fn block_pinned(c: &Ctx, p: &Params, by_number: bool) -> Result<Option<BlockView
     if let Some(b) = block_of(c, r)? {
         return Ok(Some(b));
     }
-    // the #1229 head fallback is for the head only: an unreadable finalized or safe block is
-    // null, never the head (#1597)
+    // the head fallback is for the head only: an unreadable finalized or safe block is
+    // null, never the head
     if !by_number || !p.is_head_tag(0) {
         return Ok(None);
     }
@@ -642,8 +649,8 @@ pub(crate) fn loc(spec: &xone_chainspec::ChainSpec, b: &BlockView, index: usize)
 
 pub(crate) fn block_receipts(c: &Ctx, p: &Params) -> R {
     // EIP-1898 (geth `BlockNumberOrHash`): `{blockHash|blockNumber, requireCanonical}` names the
-    // block exactly; an unknown hash is null, a non-canonical one with `requireCanonical` an error
-    // (#2727). Only a tag or the omitted argument takes the pinned-head path below.
+    // block exactly; an unknown hash is null, a non-canonical one with `requireCanonical` an error.
+    // Only a tag or the omitted argument takes the pinned-head path below.
     if matches!(p.opt(0), Some(Value::Object(_))) {
         let Some(b) = block_of(c, p.block_ref(0)?)? else {
             return Ok(Value::Null);
@@ -774,7 +781,7 @@ fn tx_by_hash(c: &Ctx, p: &Params) -> R {
     tx_object(c, p.hash(0)?)
 }
 
-/// `eth_getTransactionBySenderAndNonce(addr, nonce)` (reth `eth` namespace, #1516): the
+/// `eth_getTransactionBySenderAndNonce(addr, nonce)` (reth `eth` namespace): the
 /// transaction object from `addr` with `nonce`, mined or in the pool, or null. A nonce below the
 /// sender's nonce at the head is looked up in the canonical chain (newest first), any other in
 /// the pool, so a nonce that was never used does not walk the chain.
@@ -853,7 +860,7 @@ pub(crate) fn receipt_of(c: &Ctx, hash: B256) -> R {
 
 fn balance(c: &Ctx, p: &Params) -> R {
     let a = p.address(0)?;
-    // #271: a stored wide balance is reported in full as a hex quantity, never narrowed or refused.
+    // a stored wide balance is reported in full as a hex quantity, never narrowed or refused.
     let bal = query_at(c, p, 1, |s| s.account(a))?.map(|x| x.balance);
     Ok(bal.as_ref().map_or_else(|| q(0), crate::json::wide_q))
 }
@@ -919,7 +926,7 @@ pub(crate) fn get_proof(c: &Ctx, p: &Params) -> R {
     let keys = p.opt(1).and_then(Value::as_array).ok_or_else(|| {
         RpcError::invalid_params("invalid argument 1: expected array of storage keys")
     })?;
-    // the same slot budget as eth_getMultiProof, before any trie work (#1600)
+    // the same slot budget as eth_getMultiProof, before any trie work
     if keys.len() > xone_state::trie::MAX_MULTI_PROOF_SLOTS {
         return Err(RpcError::invalid_params(format!(
             "too many storage keys: {} (at most {})",
@@ -934,7 +941,7 @@ pub(crate) fn get_proof(c: &Ctx, p: &Params) -> R {
         let s = v
             .as_str()
             .ok_or_else(|| RpcError::invalid_params(format!("invalid storage key at {i}")))?;
-        // #1968, Ethereum rules: geth `decodeHash` refuses more than 32 bytes, leading zeros included
+        // Ethereum rules: geth `decodeHash` refuses more than 32 bytes, leading zeros included
         let digits = s.trim_start_matches("0x").trim_start_matches("0X").len();
         if ethereum && digits > 64 {
             return Err(RpcError::invalid_params(format!(
@@ -943,7 +950,7 @@ pub(crate) fn get_proof(c: &Ctx, p: &Params) -> R {
         }
         slots.push(proof_slot_key(s)?);
         // geth `decodeHash` pads an odd digit count by one nibble, so 63 digits are 32 bytes and
-        // echoed as 32 bytes (#1968, Ethereum rules). XDC keeps the 66-character test.
+        // echoed as 32 bytes (Ethereum rules). XDC keeps the 66-character test.
         full_width.push(if ethereum {
             digits.div_ceil(2) == 32
         } else {
@@ -957,7 +964,7 @@ pub(crate) fn get_proof(c: &Ctx, p: &Params) -> R {
     };
     let proof = c.be.state.get_proof(h, a, &slots)?;
     // A missing account has zero code hash and storage root, as geth reports them on every chain
-    // (`StateDB.GetCodeHash`/`GetStorageRoot` of a nil object; #1968 on Ethereum). geth-XDC xdc.28
+    // (`StateDB.GetCodeHash`/`GetStorageRoot` of a nil object; the same on Ethereum). geth-XDC xdc.28
     // answers the same on Apothem; XDPoSChain does not serve eth_getProof.
     let missing = proof.account.is_none();
     let acct = proof.account.unwrap_or(xone_state::Account::default());
@@ -1102,7 +1109,7 @@ fn call_with_overrides(c: &Ctx, p: &Params) -> Result<CallRequest, RpcError> {
     Ok(req)
 }
 
-/// #1969, Ethereum rules only: geth refuses call fields that the fork of the target block does
+/// Ethereum rules only: geth refuses call fields that the fork of the target block does
 /// not allow, and an empty `blobVersionedHashes` (a blob call without blobs), before running it.
 fn fork_gate(c: &Ctx, p: &Params, i: usize, req: &CallRequest) -> Result<(), RpcError> {
     let spec = c.be.chain.spec();
@@ -1209,7 +1216,7 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
         check_protected(&t, c.limits.allow_unprotected_txs)?;
     }
     if forward_only(c) {
-        // #2333: every admission check, then the server forwards it; nothing is kept here
+        // every admission check, then the server forwards it; nothing is kept here
         return c
             .be
             .pool
@@ -1220,12 +1227,12 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
     c.be.pool.add_raw(&raw).map(h256).map_err(RpcError::server)
 }
 
-/// #2333 `--rpc.txforward.local=false` with `--rpc.txforward` set.
+/// `--rpc.txforward.local=false` with `--rpc.txforward` set.
 fn forward_only(c: &Ctx) -> bool {
     c.limits.txforward.0.is_some() && !c.limits.txforward_local
 }
 
-/// EIP-7966 `eth_sendRawTransactionSync` (geth `SendRawTransactionSync`, #173): submit as
+/// EIP-7966 `eth_sendRawTransactionSync` (geth `SendRawTransactionSync`): submit as
 /// `eth_sendRawTransaction`, then wait for the receipt. The wait is `timeoutMs` (the second
 /// argument) or `tx_sync_default_timeout`, at most `tx_sync_max_timeout`; when it passes, error 4
 /// with the transaction hash as data says the transaction is in the pool but not yet in a block.
@@ -1376,7 +1383,7 @@ fn resolve_block_hash(c: &Ctx, p: &Params) -> Result<Option<alloy_primitives::B2
 }
 
 /// `eth_getBlockAccessList`: JSON access list of a block, or null if pre-fork or unknown.
-/// The list is recomputed and checked against the header hash; a mismatch is refused (#790).
+/// The list is recomputed and checked against the header hash; a mismatch is refused.
 fn get_block_access_list(c: &Ctx, p: &Params) -> R {
     let Some(h) = resolve_block_hash(c, p)? else {
         return Ok(Value::Null);
@@ -1408,13 +1415,13 @@ fn range_limit(limit: u64) -> RpcError {
 }
 
 /// The blocks an `eth_getLogs` filter `o` names, with the range checks and limits of
-/// `eth_getLogs`, and the chain view they were pinned in (also `overlay_getLogs`, #2577).
+/// `eth_getLogs`, and the chain view they were pinned in (also `overlay_getLogs`).
 pub(crate) fn log_blocks(
     c: &Ctx,
     o: &serde_json::Map<String, Value>,
     filter: &LogFilter,
 ) -> Result<(crate::api::ChainView, LogBlocks), RpcError> {
-    // Range queries pin the canonical index and store generation as one view (#797), so a
+    // Range queries pin the canonical index and store generation as one view, so a
     // reorg or prune between consecutive number reads cannot mix branches. A `blockHash`
     // query names its block and has no range to pin.
     let tip = c.be.chain.chain_view(None);
@@ -1425,12 +1432,12 @@ pub(crate) fn log_blocks(
                 c.be.chain
                     .header(bh)
                     .ok_or_else(|| RpcError::server("unknown block"))?;
-            // The same retention refusal as a range query (XB-14), never an empty list.
+            // The same retention refusal as a range query, never an empty list.
             c.be.chain
                 .history_logs_filtered(header.number, header.number, &filter.addresses)?;
             vec![(None, bh)]
         } else {
-            // #1174: do not silently substitute the head for a pending log range.
+            // do not silently substitute the head for a pending log range.
             for k in ["fromBlock", "toBlock"] {
                 if o.get(k).and_then(Value::as_str) == Some("pending") {
                     return Err(RpcError::invalid_params("pending logs are not supported"));
@@ -1450,7 +1457,7 @@ pub(crate) fn log_blocks(
             );
             // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
             // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
-            // Under `ethereum_rules` the head check comes first (Hive rpc-compat, #1384).
+            // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
             if !c.be.chain.spec().ethereum_rules
                 && c.limits.logs_blocks != 0
                 && to.saturating_sub(from) > c.limits.logs_blocks
@@ -1490,7 +1497,7 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
     let filter = LogFilter::parse(o).map_err(|e| crate::types::arg_err(0, e))?;
     let (tip, blocks) = log_blocks(c, o, &filter)?;
-    // #333: when the log index covers a block, only candidate blocks are loaded.
+    // when the log index covers a block, only candidate blocks are loaded.
     // Uncovered retained blocks still take the bloom/receipt path. Missing coverage
     // is never treated as "no matches".
     let skip = {
@@ -1514,7 +1521,7 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
             None
         }
     };
-    // #496: write each matching log as JSON into `buf` and never build a `Vec<Value>`.
+    // write each matching log as JSON into `buf` and never build a `Vec<Value>`.
     // A cancel, prune, reorg, or overflow mid-scan returns an error; the buffer is dropped
     // and no partial array is served (late-error contract).
     let mut buf = vec![b'['];
@@ -1529,6 +1536,46 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
             if n >= *cf && n <= *ct && !cands.contains(&n) {
                 continue;
             }
+        }
+        if let Some(m) = at.filter(|m| c.be.chain.history(Class::Receipt, *m).is_err()) {
+            // Below the receipt floor: `history_logs_filtered` let this query through, so only
+            // kept addresses are named and the stash holds their receipts.
+            let (Some(rows), Some(h)) = (c.be.chain.selective_receipts(bh), c.be.chain.header(bh))
+            else {
+                return Err(incomplete(m, "receipts"));
+            };
+            for r in &rows {
+                let rc = xone_consensus::verify::Receipt::decode(&r.receipt)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                let l = Loc {
+                    block: bh,
+                    number: m,
+                    time: h.timestamp,
+                    index: r.tx_index,
+                    base_fee: h.base_fee,
+                    blob_base_fee: crate::json::loc_blob_fee(
+                        c.be.chain.spec(),
+                        h.timestamp,
+                        h.excess_blob_gas,
+                    ),
+                };
+                for (j, lg) in (0u64..).zip(&rc.logs) {
+                    if filter.matches(lg.address, lg.data.topics()) {
+                        if !first {
+                            buf.push(b',');
+                        }
+                        first = false;
+                        let v = log_json(lg, &l, r.tx_hash, r.tx_index, r.log_offset + j, false);
+                        serde_json::to_writer(&mut buf, &v)
+                            .map_err(|e| RpcError::internal(e.to_string()))?;
+                        n += 1;
+                    }
+                }
+            }
+            if c.limits.logs_results != 0 && n > c.limits.logs_results {
+                return Err(logs_overflow(c.limits.logs_results, &spans, k));
+            }
+            continue;
         }
         let Some(b) = c.be.chain.block(bh) else {
             return Err(match at {
@@ -1589,7 +1636,7 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
     Ok(Value::Array(Vec::new()))
 }
 
-/// `eth_getLogsWithProof` (#1195): the same filter and limits as `eth_getLogs`, plus a receipt
+/// `eth_getLogsWithProof`: the same filter and limits as `eth_getLogs`, plus a receipt
 /// inclusion proof for each receipt that contributed a log. A missing or mismatched proof is an
 /// error; a partial list is never served.
 pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
@@ -1621,7 +1668,7 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
             );
             // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
             // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
-            // Under `ethereum_rules` the head check comes first (Hive rpc-compat, #1384).
+            // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
             if !c.be.chain.spec().ethereum_rules
                 && c.limits.logs_blocks != 0
                 && to.saturating_sub(from) > c.limits.logs_blocks
@@ -1764,7 +1811,7 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
 
 /// The error for a log query whose result passed `limit` while scanning block index `k` of `spans`
 /// (the canonical block numbers, `None` for a query by block hash). The request still fails; `data`
-/// says what the client can do (#848). When blocks before `k` are all numbered, they were scanned
+/// says what the client can do. When blocks before `k` are all numbered, they were scanned
 /// completely and stayed within the limit, so `retryFrom..=retryTo` is a safe nonempty subrange; the
 /// rest starts at `nextFrom`. When `k` is the first block (or the query names one block hash) the
 /// block alone is over the limit: `unsplittable` is true and no range is offered.
@@ -1808,7 +1855,7 @@ fn incomplete(n: u64, what: &str) -> RpcError {
     ))
 }
 
-/// Default / caps for `eth_gasPriceHistogram` (#1213).
+/// Default / caps for `eth_gasPriceHistogram`.
 const HISTOGRAM_DEFAULT_BLOCKS: u64 = 20;
 const HISTOGRAM_MAX_BLOCKS: u64 = 1024;
 const HISTOGRAM_DEFAULT_BUCKETS: usize = 10;
@@ -1996,7 +2043,7 @@ fn reward_row(block_gas_used: u64, mut txs: Vec<(U256, u64)>, pct: &[f64]) -> Ve
 }
 
 /// geth `eth_feeHistory` (`internal/ethapi/api.go:107-142`, `eth/gasprice/feehistory.go:239-361`).
-/// The effective tip and gas used of each transaction of block `b` (#788): from the cache by
+/// The effective tip and gas used of each transaction of block `b`: from the cache by
 /// block hash, else from its receipts and transactions, then cached. A block whose receipts are
 /// pruned or missing is an error, not a guess.
 fn fee_rows(
@@ -2106,7 +2153,7 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
     }
     let spec = c.be.chain.spec();
     let (mut fees, mut ratio, mut rewards) = (vec![], vec![], vec![]);
-    // Ethereum rules (#1503): EIP-1559 next fee and the EIP-4844/7840 blob columns.
+    // Ethereum rules: EIP-1559 next fee and the EIP-4844/7840 blob columns.
     let (mut blob_fees, mut blob_ratio) = (vec![], vec![]);
     let mut next_fee = q(0);
     let mut blob_fees_next = q(0);
@@ -2366,7 +2413,7 @@ pub(crate) fn tip_cap(c: &Ctx) -> Result<U256, RpcError> {
 /// before any price was sampled.
 const START_TIP: u64 = 1_000_000;
 
-/// geth `Oracle.lastHead`/`lastPrice`: one sampling per head (#494). A new head, a reorg
+/// geth `Oracle.lastHead`/`lastPrice`: one sampling per head. A new head, a reorg
 /// included, samples again from that head, so a block it displaced is never read; the price of
 /// the previous head stands in for empty blocks, as geth's `lastPrice`.
 fn cached_tip(
@@ -2633,7 +2680,7 @@ mod tip_tests {
     const D: GasOracle = GasOracle::DEFAULT;
     const TWO: U256 = U256::from_limbs([2, 0, 0, 0]);
 
-    /// #2296: each `--gpo.*` knob changes the suggestion; the defaults keep geth's answer.
+    /// each `--gpo.*` knob changes the suggestion; the defaults keep geth's answer.
     #[test]
     fn oracle_settings_change_the_suggestion() {
         // block n carries one tip of n gwei
@@ -2791,7 +2838,7 @@ mod fork_gate_tests {
     use super::*;
     use xone_chainspec::ForkBlock;
 
-    /// #1969: the geth refusals for fork-inactive fields and an empty blob hash list.
+    /// the geth refusals for fork-inactive fields and an empty blob hash list.
     #[test]
     fn fork_inactive_call_fields_are_refused() {
         let mut spec = xone_chainspec::Network::Net2040.spec();
@@ -2825,7 +2872,7 @@ mod fork_gate_tests {
     }
 }
 
-/// Nethermind `debug_config` (#2281): every configured fork in activation order (genesis, the
+/// Nethermind `debug_config`: every configured fork in activation order (genesis, the
 /// block forks, the time forks), each in the `eth_config` entry shape with `activationBlock` for a
 /// block fork and `active: true` on the one in force at the head. A chain without EIP-7910 material
 /// (the XDC networks) has no list.

@@ -10,6 +10,7 @@
 //! The pool owns no state reader and no clock. Every call that reads the chain takes `state`, the state of
 //! the head the pool was last [`Pool::reset`] to, and every call that stamps a time takes `now` in seconds.
 
+pub mod censor;
 pub mod diagnose;
 pub mod evict;
 pub mod frame;
@@ -138,7 +139,7 @@ impl PoolTx {
     }
 
     /// [`Self::decode`] with a known sender: signature values are still checked, recovery is skipped.
-    /// Used only for impersonated admission (#737).
+    /// Used only for impersonated admission.
     pub fn decode_from(raw: &[u8], chain_id: u64, from: Address) -> Result<Arc<Self>, Error> {
         let cons = xone_executor::tx::consensus_encoding(raw).map_err(|e| match e {
             TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
@@ -431,13 +432,13 @@ pub struct Pool {
     /// Ethereum rules: the EIP-1559 base fee of the next block, from the head header
     /// ([`Pool::set_head_info`]). XDC chains price with the fixed tier instead.
     pub(crate) next_base_fee: Option<u128>,
-    /// Recent replacements, for [`Pool::diagnose`] (#812).
+    /// Recent replacements, for [`Pool::diagnose`].
     pub(crate) replaced: diagnose::Replaced,
-    /// Bounded lifecycle stream (#810).
+    /// Bounded lifecycle stream.
     lifecycle: lifecycle::Bus,
-    /// #2297: local senders, exempt from the price floor and from price eviction.
+    /// local senders, exempt from the price floor and from price eviction.
     pub(crate) locals: BTreeSet<Address>,
-    /// #2309: priority senders, exempt from price eviction and first in a block.
+    /// priority senders, exempt from price eviction and first in a block.
     pub(crate) priority: BTreeSet<Address>,
     /// Locals and priority senders: never picked for price eviction.
     pub(crate) protected: BTreeSet<Address>,
@@ -487,7 +488,7 @@ impl Pool {
     /// Who may send special transactions (`SetIsSigner`, `legacypool.go:317`).
     pub fn set_authority(&mut self, a: Authority) {
         self.authority = a;
-        // a change of candidates is a transition the incremental reset does not track (#815)
+        // a change of candidates is a transition the incremental reset does not track
         self.full_next = true;
     }
 
@@ -505,17 +506,17 @@ impl Pool {
         self.set_min_tip(state, tip, true);
     }
 
-    /// The minimum tip a transaction needs for admission (`miner_getMinPriorityFee`, #2238).
+    /// The minimum tip a transaction needs for admission (`miner_getMinPriorityFee`).
     pub fn min_tip(&self) -> u128 {
         self.min_tip
     }
 
-    /// How many transactions the pool holds at most: pending plus queued slots (#2238).
+    /// How many transactions the pool holds at most: pending plus queued slots.
     pub fn capacity(&self) -> u64 {
         self.cfg.global_slots.saturating_add(self.cfg.global_queue)
     }
 
-    /// Updates the minimum tip for future admission (#1217). Already held transactions stay
+    /// Updates the minimum tip for future admission. Already held transactions stay
     /// unless `revalidate` is set, in which case those below the new tip are dropped as in
     /// [`Self::set_gas_tip`].
     pub fn set_min_tip<S: StateRead>(&mut self, state: &S, tip: u128, revalidate: bool) {
@@ -544,7 +545,7 @@ impl Pool {
         self.all.get(hash).is_some()
     }
 
-    /// #2489: drops those of `hashes` that the pool holds and that go to 0x91 to 0x94. The empty route
+    /// drops those of `hashes` that the pool holds and that go to 0x91 to 0x94. The empty route
     /// leaves the sender nonce as it was, so the state never passes such a transaction and a block
     /// that held it would otherwise hold it again. Call it with the hashes of the head block.
     pub fn drop_included_xdcx<S: StateRead>(&mut self, state: &S, hashes: &[B256]) -> usize {
@@ -563,7 +564,7 @@ impl Pool {
         hit.len()
     }
 
-    /// Development control (#744): removes one transaction by hash, as the pool removes a
+    /// Development control: removes one transaction by hash, as the pool removes a
     /// replaced one (later pending transactions of the sender go back to the queue). Returns
     /// whether it was in the pool.
     pub fn drop_tx<S: StateRead>(&mut self, state: &S, hash: B256) -> bool {
@@ -574,7 +575,7 @@ impl Pool {
         true
     }
 
-    /// Development control (#744): removes every transaction; returns how many there were.
+    /// Development control: removes every transaction; returns how many there were.
     pub fn drop_all<S: StateRead>(&mut self, state: &S) -> usize {
         let all: Vec<B256> = self.all.values().map(|t| t.hash).collect();
         for h in &all {
@@ -590,7 +591,7 @@ impl Pool {
     }
 
     /// Removes the transactions of `generation` that are still in the pool, through the normal
-    /// removal path (indexes, raw bytes and nonce tracking follow it, #866). A transaction that
+    /// removal path (indexes, raw bytes and nonce tracking follow it). A transaction that
     /// arrived after the snapshot is not in `generation` and stays. Special transactions (the
     /// validator sign transactions) stay too unless `include_special`; they are counted as
     /// `retained`. Removing locally does not recall what was already sent to other nodes.
@@ -684,12 +685,12 @@ impl Pool {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Lifecycle events since the last call (#810). Hashes and reasons only.
+    /// Lifecycle events since the last call. Hashes and reasons only.
     pub fn take_lifecycle(&mut self) -> Vec<lifecycle::Event> {
         self.lifecycle.take()
     }
 
-    /// #1182: last retained lifecycle status of `hash`.
+    /// last retained lifecycle status of `hash`.
     pub fn lifecycle_of(&self, hash: alloy_primitives::B256) -> Option<lifecycle::Record> {
         self.lifecycle.lookup(hash).cloned()
     }
@@ -698,7 +699,7 @@ impl Pool {
         self.lifecycle.emit(ev);
     }
 
-    /// A transaction refused for a reason that later state cannot change (#810).
+    /// A transaction refused for a reason that later state cannot change.
     pub fn emit_invalid(&mut self, hash: B256) {
         self.emit(lifecycle::Event::Invalid(hash));
     }
@@ -759,7 +760,7 @@ impl Pool {
 
     /// [`Self::set_head_info`] for the head the pool was built on, applied at once: a pool on a
     /// chain that does not move yet (a node started on an imported chain, as Hive runs it) gates
-    /// the time forks at that head before any reset (#1500). Only for a new pool: a reset compares
+    /// the time forks at that head before any reset. Only for a new pool: a reset compares
     /// the old head's time forks with the new head's.
     pub fn start_at(&mut self, time: u64, next_base_fee: Option<u128>) -> Result<(), Error> {
         self.set_head_info(time, next_base_fee);
@@ -821,7 +822,7 @@ mod head_info_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// #1500/#1504: under Ethereum rules the pending base fee is the head's EIP-1559 value; an
+    /// under Ethereum rules the pending base fee is the head's EIP-1559 value; an
     /// XDC pool keeps the fixed tier price and ignores the value it is given.
     #[test]
     fn pending_base_fee_follows_the_chain_rules() {

@@ -1,4 +1,4 @@
-//! #2663: `xone db ots-index build` indexes a stopped dev datadir offline, with and without call
+//! `xone db ots-index build` indexes a stopped dev datadir offline, with and without call
 //! frames, shows progress, and a rerun with the other mode starts over.
 mod fixture;
 

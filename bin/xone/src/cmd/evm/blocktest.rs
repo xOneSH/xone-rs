@@ -1,4 +1,4 @@
-//! `xone evm blocktest <file>` (GAP-0057): BlockchainTests / EEST `blockchain_test`
+//! `xone evm blocktest <file>`: BlockchainTests / EEST `blockchain_test`
 //! fixtures on the t8n executor path.
 //!
 //! Each test supplies `pre`, `genesisBlockHeader`, `blocks` (each with `rlp`, or skipped when
@@ -8,7 +8,7 @@
 //! Output is geth-style `[{"name","pass","fork"}]`, one line; exit 1 if a case fails.
 //!
 //! Istanbul and later need `--state.eth`, as `statetest` does. Header RLP is decoded as
-//! XDC or Ethereum layout (`Header::decode`, #1354). Official Ethereum `lastblockhash`
+//! XDC or Ethereum layout (`Header::decode`). Official Ethereum `lastblockhash`
 //! values are compared to `Header::hash()` of that layout. Fixtures that still do not
 //! decode are skipped with their reason, never counted as a pass.
 
@@ -44,7 +44,7 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
     let path = arg(m, "file", "");
     let chain_id: u64 = num(&Value::String(arg(m, "state.chainid", "1").into()))
         .ok_or_else(|| Fail(ERR_CONFIG, "--state.chainid: not a number".into()))?;
-    // #2088: run each Amsterdam block on the BAL-scheduled path, with the fixture's list
+    // run each Amsterdam block on the BAL-scheduled path, with the fixture's list
     xone_executor::set_parallel_execution(m.get_flag("exec.parallel"));
     let mut files = vec![];
     collect(std::path::Path::new(path), &mut files)
@@ -134,14 +134,14 @@ fn check_with(
             .or_else(|| t.get("fork"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        // #2668: proof-of-work seals are not checked, so a case that relies on them is not run
+        // proof-of-work seals are not checked, so a case that relies on them is not run
         if t.get("sealEngine").and_then(Value::as_str) == Some("Ethash") {
             *skips
                 .entry("sealEngine Ethash: proof-of-work seals are not checked".into())
                 .or_default() += 1;
             continue;
         }
-        // #2668: the Constantinople network of ethereum/tests has EIP-1283 SSTORE metering, which
+        // the Constantinople network of ethereum/tests has EIP-1283 SSTORE metering, which
         // Petersburg removed before either reached mainnet (both at 7,280,000); revm has no
         // EIP-1283 spec, so running it as Petersburg would fail on gas, not on a client bug
         if eth && fork == "Constantinople" {
@@ -153,7 +153,7 @@ fn check_with(
                 .or_default() += 1;
             continue;
         }
-        // #2630, #2667: BPO and fork-transition networks, with the fixture's blob schedule
+        // BPO and fork-transition networks, with the fixture's blob schedule
         let found = match network_spec(fork, t.get("config"), chain_id, eth)? {
             Some(r) => Some(r),
             None => merge_at_difficulty(fork, t, chain_id, eth)?,
@@ -219,7 +219,7 @@ fn run_one(t: &Value, spec: &xone_chainspec::ChainSpec, eth: bool) -> Result<(),
             ),
         ));
     }
-    // #2668: the blocks form a tree, as `InsertChain` keeps side chains (geth
+    // the blocks form a tree, as `InsertChain` keeps side chains (geth
     // `tests/block_test_util.go` `insertBlocks`); the head follows geth's fork choice and
     // `lastblockhash` is compared with it. Each block runs on its parent's post-state.
     let mut tree: std::collections::HashMap<B256, Node> = std::collections::HashMap::new();
@@ -261,10 +261,10 @@ fn run_one(t: &Value, spec: &xone_chainspec::ChainSpec, eth: bool) -> Result<(),
             true,
         );
         if let Some(want) = expected_invalid(b, eth) {
-            // #2703: the block must fail for a reason that maps to an expected exception
+            // the block must fail for a reason that maps to an expected exception
             match applied {
                 Err(Fail(_, why)) if exceptions::matches(&why, want) => continue,
-                // #2668: ethereum/tests fills a block with an invalid transaction under the
+                // ethereum/tests fills a block with an invalid transaction under the
                 // header of the block without it (its transaction root, gas used and state root
                 // leave the transaction out), so the body rules refuse it first. The transactions
                 // then run without the body rules, and the transaction itself must be refused for
@@ -407,7 +407,7 @@ fn dump_alloc(alloc: &BTreeMap<Address, PreAccount>) -> Value {
 /// The exception a block is expected to fail with, when it is to fail: geth's rule
 /// (`tests/block_test_util.go` `insertBlocks`) is that a block without `blockHeader` is invalid.
 /// Its name is `expectException`, or one of the per-fork `expectException<Fork>` /
-/// `expectExceptionALL` of the older ethereum/tests files (#2668), or none (any rejection).
+/// `expectExceptionALL` of the older ethereum/tests files, or none (any rejection).
 /// Outside `--state.eth` (this client's own XDC vectors, which carry only `rlp`) a block is to
 /// fail only when it names an exception.
 fn expected_invalid(b: &Value, eth: bool) -> Option<&str> {
@@ -487,7 +487,7 @@ fn decode_and_apply(
 ) -> Result<Applied, Fail> {
     let raw = hex_bytes(b.get("rlp")).map_err(|e| Fail(ERR_RLP, format!("block rlp: {e}")))?;
     let (header, txs, body) = decode_block(&raw, spec.ethereum_rules)?;
-    // Ethereum rules: the post-Merge header rules, as newPayload runs them (#1493).
+    // Ethereum rules: the post-Merge header rules, as newPayload runs them.
     if spec.ethereum_rules && header.parent_hash == parent.hash() {
         // a merge at a block (`XToParisAtDiffN`): a zero difficulty before it is not taken as
         // the Merge, as is_post_merge would for a chain that merged by difficulty
@@ -518,7 +518,7 @@ fn decode_and_apply(
     }
     let ommers = body.uncles.iter().map(Header::hash).collect();
     let env = env_of(&header, hashes.clone());
-    // #2088: under --exec.parallel the fixture's list is offered, as newPayload offers it
+    // under --exec.parallel the fixture's list is offered, as newPayload offers it
     let list = header
         .block_access_list_hash
         .filter(|_| xone_executor::parallel_execution())
@@ -536,7 +536,7 @@ fn decode_and_apply(
         list,
         body.uncles.clone(),
     )?;
-    // geth `ValidateState` and EELS `state_transition` check the gas used first (#2668)
+    // geth `ValidateState` and EELS `state_transition` check the gas used first
     if out.gas_used != header.gas_used {
         return Err(Fail(
             ERR_JSON,
@@ -978,7 +978,7 @@ mod tests {
         assert!(ok, "{rows:?}");
     }
 
-    /// #2668: side chains are kept and the head follows the total difficulty (geth
+    /// side chains are kept and the head follows the total difficulty (geth
     /// `ForkChoice.ReorgNeeded`): a heavier sibling takes the head, an equal one higher up does
     /// not, and a branch that grows past it takes it back.
     #[test]
@@ -1051,7 +1051,7 @@ mod tests {
         }
     }
 
-    /// #1965: EEST `test_recreate` (Ethereum header RLP, so `--state.eth`). The recreated account
+    /// EEST `test_recreate` (Ethereum header RLP, so `--state.eth`). The recreated account
     /// starts with no storage, so the post state and the block that runs on it match.
     #[test]
     fn a_recreated_contract_carries_no_old_storage() {

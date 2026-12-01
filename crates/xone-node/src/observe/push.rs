@@ -1,4 +1,4 @@
-//! Metrics push to a Prometheus Pushgateway and to InfluxDB (issue #186).
+//! Metrics push to a Prometheus Pushgateway and to InfluxDB.
 //!
 //! A pusher thread renders the same [`Snapshot`] as `/metrics` and sends it with one HTTP `PUT`
 //! to `<url>/metrics/job/<job>` every interval. One request at a time, 5 s socket timeouts; a
@@ -185,7 +185,7 @@ impl Service for Pusher {
     }
 }
 
-/// InfluxDB write target: v1 `POST /write?db=<database>` (basic auth), or v2 (#2315)
+/// InfluxDB write target: v1 `POST /write?db=<database>` (basic auth), or v2
 /// `POST /api/v2/write?org=<org>&bucket=<bucket>` with `Authorization: Token`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfluxTarget {
@@ -197,7 +197,7 @@ pub struct InfluxTarget {
     pub v2: Option<(String, String)>,
 }
 
-/// #2315: the InfluxDB v2 settings; the token is read from `token_file`.
+/// the InfluxDB v2 settings; the token is read from `token_file`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfluxV2 {
     pub organization: String,
@@ -501,7 +501,7 @@ mod tests {
         assert!(e.contains("credentials"), "{e}");
     }
 
-    /// #2315: a v2 write goes to /api/v2/write with org, bucket and a token header; v1 is unchanged.
+    /// a v2 write goes to /api/v2/write with org, bucket and a token header; v1 is unchanged.
     #[test]
     fn influx_v2_requests_use_the_token_org_and_bucket() {
         let mut t = influx_target("http://127.0.0.1:8086", "xone", Some("u"), "").unwrap();

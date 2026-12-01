@@ -1,4 +1,4 @@
-//! `xone evm t9n <file|dir>` (#2632, geth `evm transaction` / `t9n`): runs EEST `transaction_tests`
+//! `xone evm t9n <file|dir>` (geth `evm transaction` / `t9n`): runs EEST `transaction_tests`
 //! fixtures. For each fixture and fork the bytes are decoded, the sender recovered, the hash and
 //! the intrinsic gas computed and the fork's validity rules applied; the result must match the
 //! fixture's `hash`, `sender` and `intrinsicGas`, or the fixture's `exception` must be raised.
@@ -35,7 +35,7 @@ pub enum Verdict {
     Invalid(String),
 }
 
-/// The ladder index of `fork`, or of the ladder fork a network builds on (#2977: Bogota is
+/// The ladder index of `fork`, or of the ladder fork a network builds on (Bogota is
 /// Amsterdam plus the `bogota` time fork).
 fn at(fork: &str) -> Option<usize> {
     let base = super::network_base(fork).map_or(fork, |(b, _)| b);
@@ -257,7 +257,7 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
 mod tests {
     use super::*;
 
-    /// GAP-1312: a type 0x06 frame transaction (from `tests-bogota-devnet@v2.0.0`
+    /// a type 0x06 frame transaction (from `tests-bogota-devnet@v2.0.0`
     /// `eip8141_frame_transactions/frame_transactions/approve_inside_staticcall`) is valid under
     /// Bogota with its own sender field, and not a known type before it.
     #[test]

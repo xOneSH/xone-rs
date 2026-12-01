@@ -1,4 +1,4 @@
-//! #2302: `xone download-era` against a local mirror: two files verified, a wrong checksum refused,
+//! `xone download-era` against a local mirror: two files verified, a wrong checksum refused,
 //! an interrupted download resumed.
 
 use std::{

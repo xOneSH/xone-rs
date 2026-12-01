@@ -1,4 +1,4 @@
-//! Export a selected historical state as a reusable XDC genesis document (#1203).
+//! Export a selected historical state as a reusable XDC genesis document.
 
 use std::collections::BTreeMap;
 use std::path::Path;

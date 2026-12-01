@@ -1,4 +1,4 @@
-# Browser wallet and Remix against a local xOneRS dev node (#727)
+# Browser wallet and Remix against a local xOneRS dev node
 
 This guide connects a browser wallet (MetaMask or any EIP-3085 wallet) and Remix to a local
 `xone --dev` chain. Everything stays on loopback; only the one Remix origin is allowed.

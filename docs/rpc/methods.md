@@ -2,7 +2,7 @@
 
 Generated from the method registries (`crates/xone-rpc/src/policy.rs`) by `crates/xone-rpc/tests/rpc_doc.rs`; do not edit by hand (`UPDATE_DOCS=1 cargo test -p xone-rpc --test rpc_doc` rewrites it). Scope and parity notes: `spec/rpc/scope-adr-008.md`.
 
-A listener serves only the namespaces of its `--http.api`, `--ws.api` (or IPC) list. `eth_subscribe` and `eth_unsubscribe` (`newHeads`, `logs`, `newPendingTransactions`, `syncing`, `transactionReceipts`, `newPersistedHeads`, `newFinalizedHeads`, `txLifecycle`, `xdposEvents`) are served on WebSocket and IPC only. With the `admin` namespace, so are `admin_peerEvents` and Nethermind's `admin_subscribe(name, args?)` / `admin_unsubscribe(id)` (the same kinds, plus `peerEvents`; `args` may be a JSON string, as Nethermind sends it). With the `debug` namespace, geth's `debug_subscribe("traceChain", start, end, config?)` / `debug_unsubscribe(id)` stream one `debug_subscription` notification `{block, traces}` per block, each admitted as a one-block `debug_traceChain`.
+A listener serves only the namespaces of its `--http.api`, `--ws.api` (or IPC) list. `eth_subscribe` and `eth_unsubscribe` (`newHeads`, `logs`, `newPendingTransactions`, `syncing`, `transactionReceipts`, `newPersistedHeads`, `newFinalizedHeads`, `txLifecycle`, `xdposEvents`, `executionWitnesses`) are served on WebSocket and IPC only. With the `admin` namespace, so are `admin_peerEvents` and Nethermind's `admin_subscribe(name, args?)` / `admin_unsubscribe(id)` (the same kinds, plus `peerEvents`; `args` may be a JSON string, as Nethermind sends it). With the `debug` namespace, geth's `debug_subscribe("traceChain", start, end, config?)` / `debug_unsubscribe(id)` (and `debug_subscribe("executionWitnesses")`, the same stream as `eth_subscribe`) stream one `debug_subscription` notification `{block, traces}` per block, each admitted as a one-block `debug_traceChain`.
 
 Class is the ADR-007 cost class: the token-bucket units the call takes and its deadline.
 
@@ -337,6 +337,7 @@ Errors every method can return:
 | `debug_getRawReceipts` | C1 (5 units, 10 s) |
 | `debug_getRawTransaction` | C1 (5 units, 10 s) |
 | `debug_getRawTransactions` | C1 (5 units, 10 s) |
+| `debug_getStatelessInput` | C3 (100 units, 30 s) |
 | `debug_getSyncStage` | C0 (1 units, 2 s) |
 | `debug_getTrieFlushInterval` | C0 (1 units, 2 s) |
 | `debug_goTrace` | C0 (1 units, 2 s) |

@@ -1,7 +1,7 @@
 //! `StatusPacket62`: the status of eth/100 and eth/101 (geth-XDC `protocol.go:196-202`,
 //! `handshake.go:149-236`). Five fields, no ForkID. Validation checks the network id, the
 //! protocol version and the genesis hash, in that order. TD only ranks peers. A ForkID is never
-//! required and never rejected (regression for xOneGo #684): a sixth element is skipped unread.
+//! required and never rejected (an xOneGo regression): a sixth element is skipped unread.
 
 use alloy_primitives::{B256, U256};
 use alloy_rlp::{Decodable, RlpEncodable};
@@ -74,10 +74,10 @@ pub enum StatusError {
     /// EIP-2124 filter (Ethereum profile only); the text is geth's `errForkIDRejected`.
     #[error("fork ID rejected: {0}")]
     ForkId(#[from] xone_chainspec::ForkIdError),
-    /// eth/69+: the announced history range is empty (#1626).
+    /// eth/69+: the announced history range is empty.
     #[error("invalid block range: earliest {earliest} > latest {latest}")]
     BlockRange { earliest: u64, latest: u64 },
-    /// eth/69+: the latest block hash is zero (#1626).
+    /// eth/69+: the latest block hash is zero.
     #[error("zero latest block hash")]
     LatestHash,
 }
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(s.validate(&local(), 101), Ok(u64::MAX));
     }
 
-    /// xOneGo #684: a peer whose status carries a ForkID, of any value, is not rejected.
+    /// a peer whose status carries a ForkID, of any value, is not rejected.
     #[test]
     fn fork_id_is_never_required_nor_rejected() {
         assert_eq!(

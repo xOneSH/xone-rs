@@ -1,4 +1,4 @@
-//! #2311 `--debug.rpc-consensus-url`: follow the Ethereum head of a trusted RPC endpoint without a
+//! `--debug.rpc-consensus-url`: follow the Ethereum head of a trusted RPC endpoint without a
 //! consensus client, as Reth `--debug.rpc-consensus-url`. For tests and debugging only.
 //!
 //! Each step reads the upstream `latest`, `safe` and `finalized` blocks, finds where the local chain

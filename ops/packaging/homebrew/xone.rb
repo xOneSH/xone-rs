@@ -1,11 +1,11 @@
-# Linuxbrew formula for the qualified xone follower binary (#714, #1014).
+# Linuxbrew formula for the qualified xone follower binary.
 # Install: brew install --formula ./ops/packaging/homebrew/xone.rb
 #
 # It installs the published v0.2.9 binary from dl.xone.sh, not a source build: a build from the
 # GitHub source tarball has no git metadata, so its version stamp would say `unknown`
 # (CONTRIBUTING.md forbids that), and a source build needs a fetched Rust toolchain. The binary
 # below is checked against the sha256 published in that directory's SHA256SUMS. Linux x86_64 only:
-# macOS binaries are not qualified (#309).
+# macOS binaries are not qualified.
 # To move to a new tag: change url, version and sha256 together, from that release's SHA256SUMS.
 class Xone < Formula
   desc "xOneRS, a Rust XDC Network execution client (follower)"

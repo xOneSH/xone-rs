@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/xone-signer-setup.sh (issue #685): a stub xone that records its calls.
+# Failing fixtures for ops/xone-signer-setup.sh: a stub xone that records its calls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 S=$PWD/ops/xone-signer-setup.sh

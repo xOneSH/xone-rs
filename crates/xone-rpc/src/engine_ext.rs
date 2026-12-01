@@ -1,4 +1,4 @@
-//! Engine API additions of geth, Nethermind, Besu and Reth (#2283).
+//! Engine API additions of geth, Nethermind, Besu and Reth.
 //!
 //! - `engine_newPayloadWithWitnessV1`..`V6` (geth, Nethermind): `engine_newPayloadV*`, and on a
 //!   VALID payload the stateless witness of the block in geth's `witness` field: the RLP of
@@ -15,7 +15,7 @@
 //! - `engine_forkchoiceUpdatedWithWitnessV1`..`V4` (geth): `engine_forkchoiceUpdatedV*`; a payload
 //!   built for it carries its witness in the `getPayloadV2`+ envelope's `witness` field (V1 answers
 //!   the bare payload, as geth).
-//! - `engine_executeStatelessPayloadV1`..`V5` (geth, #2286): the payload runs on the witness alone
+//! - `engine_executeStatelessPayloadV1`..`V5` (geth): the payload runs on the witness alone
 //!   ([`xone_executor::stateless`]); the answer is geth's `StatelessPayloadStatusV1`.
 //! - `engine_signalSuperchainV1` (Nethermind, OP Stack): refused, this is not an OP Stack node.
 
@@ -173,7 +173,7 @@ fn new_payload_with_witness(c: &Ctx, p: &Params, version: u8) -> R {
         return Ok(out);
     }
     // A VALID payload is not canonical until a forkchoice update names it, so the witness comes
-    // from the payload itself run on its parent state, not from a stored block (#2286).
+    // from the payload itself run on its parent state, not from a stored block.
     let payload = crate::engine::parse_payload(p, version)?;
     let built = crate::api::EngineBuilt {
         header: payload.header,

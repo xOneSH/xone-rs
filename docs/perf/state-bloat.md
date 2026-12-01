@@ -1,4 +1,4 @@
-# Synthetic state bloat and cold reads (`xone db bloat`, `xone bench cold-sload`, #2589)
+# Synthetic state bloat and cold reads (`xone db bloat`, `xone bench cold-sload`)
 
 Two commands measure how block execution slows as the state grows, the way Tempo's
 `crates/state-bloat` gate does.

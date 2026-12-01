@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmark a change against its merge base on a pinned range of real blocks (#2588).
+# Benchmark a change against its merge base on a pinned range of real blocks.
 # Usage: ci/bench-replay.sh <base-xone> <head-xone> [rounds]
 # Downloads (once, checked against the mirror checksums) the Ethereum mainnet era1 files that hold
 # blocks 0..$TO, then runs `xone bench sync` over them in ABBA order: blocks below $FROM are imported

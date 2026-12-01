@@ -1,4 +1,4 @@
-# Disposable xone process for integration tests (#715)
+# Disposable xone process for integration tests
 
 `bin/xone/tests/fixture/mod.rs` starts the real `xone --dev` binary for a test:
 

@@ -1,4 +1,4 @@
-# ethereum/tests gate (#2668)
+# ethereum/tests gate
 
 The hand-written blockchain tests that predate EEST: bad headers, uncle rules, side chains and
 fork choice, DAO and Homestead switches, invalid RLP. geth (`tests/init_test.go`), Nethermind
@@ -30,23 +30,23 @@ How the runner reads these files, as geth's `tests/block_test_util.go` does:
   `FrontierToHomesteadAt5`) are skipped with `unsupported fork`.
 - The files geth lists as "Broken tests" (`tests/block_test.go`: `RevertInCreateInInit*`,
   `InitCollisionParis`, `dynamicAccountOverwriteEmpty_Paris`, `create2collisionStorageParis`) are
-  run, not skipped: with EIP-7610 (#2890) all 75 of their cases pass.
+  run, not skipped: with EIP-7610 all 75 of their cases pass.
 - An invalid-transaction block that ethereum/tests fills under the header of the block without that
   transaction fails the body rules first (transaction root). The runner then runs its transactions
   without the body rules, and the transaction must be refused for the named reason.
 
-Evidence for the `Constantinople` skip (#2668): of the 10,577 `Constantinople` entries in
+Evidence for the `Constantinople` skip: of the 10,577 `Constantinople` entries in
 `LegacyTests/Constantinople/GeneralStateTests`, 6,538 expect a different state from the
 `ConstantinopleFix` (Petersburg) entry with the same indexes, and 4,031 expect the same. Petersburg
 is Constantinople without EIP-1283 (EIP-1716). Both halves were run as Petersburg: the 6,538 all
-fail, and 4,025 of the 4,031 pass. The 5 that failed are EIP-7610 cases, fixed by #2890; the sixth
+fail, and 4,025 of the 4,031 pass. The 5 that failed are EIP-7610 cases, fixed by the EIP-7610 creation-collision fix; the sixth
 (`randomStatetest101`, BLOCKHASH 0) failed to load before the state-test block hashes were added. So every
 Constantinople-only difference is the EIP-1283 SSTORE metering.
 
 Allowlist (`baseline.json`): the EIP-7610 cases (`InitCollision`, `create2collisionStorage`,
 `dynamicAccountOverwriteEmpty`, and the Constantinople state tests `RevertInCreateInInit` and
 `RevertInCreateInInitCreate2`) fail
-because revm's create-collision check does not look at storage (#2890).
+because revm's create-collision check does not look at storage.
 
 State tests carry no block hashes. As in geth (`vmTestBlockHash`), BLOCKHASH of block `n` is
 keccak256 of the decimal string of `n`, for the 256 blocks before `currentNumber`.

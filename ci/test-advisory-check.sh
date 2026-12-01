@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixtures: known-affected, forged signature, expired metadata, empty dir (#535).
+# Fixtures: known-affected, forged signature, expired metadata, empty dir.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 fix="$here/ci/fixtures/advisories"

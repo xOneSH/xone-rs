@@ -1,4 +1,4 @@
-# Native macOS arm64 follower binaries (#309)
+# Native macOS arm64 follower binaries
 
 `ci/release-macos.sh` builds `aarch64-apple-darwin` when run on a macOS arm64 host. This repository does not add a GitHub Actions workflow for that build.
 

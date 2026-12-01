@@ -1,9 +1,9 @@
 //! Erigon `erigon_*` extension methods that explorers and indexers call and that are a thin view
-//! of data this node holds (#2089): `erigon_getHeaderByNumber`, `erigon_getHeaderByHash`,
+//! of data this node holds: `erigon_getHeaderByNumber`, `erigon_getHeaderByHash`,
 //! `erigon_getLogsByHash`, `erigon_forks` and `erigon_blockNumber`. Shapes follow the Erigon
 //! documentation (<https://docs.erigon.tech/interacting-with-erigon/erigon>) and reth's alias of
 //! `erigon_getHeaderByNumber` (`crates/rpc/rpc-api/src/otterscan.rs`).
-//! Served only when the API list names `erigon`. Also (#2237, Erigon `rpc/jsonrpc`):
+//! Served only when the API list names `erigon`. Also (Erigon `rpc/jsonrpc`):
 //! `erigon_getBlockByTimestamp` (the highest block at or before the time, as Erigon's search),
 //! `erigon_getLogs` (as `eth_getLogs`), `erigon_getLatestLogs` (newest first, by log or block
 //! count), `erigon_getBlockReceiptsByBlockHash`, `erigon_getBalanceChangesInBlock` and

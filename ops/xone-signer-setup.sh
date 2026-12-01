@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signer setup helper: from an encrypted keystore file to a validated signer configuration (issue #685).
+# Signer setup helper: from an encrypted keystore file to a validated signer configuration.
 #   ops/xone-signer-setup.sh --keystore FILE --address 0xADDR --password FILE --datadir DIR [--network apothem] [--apply]
 # Steps, each with the xone binary ($XONE, default xone) and none of them prints a key:
 #   1. verify-backup: the file unlocks with the password and holds exactly --address (a wrong address stops here);

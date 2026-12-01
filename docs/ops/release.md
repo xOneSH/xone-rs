@@ -1,4 +1,4 @@
-# Release (XB-26, issue #46)
+# Release
 
 GitHub Actions is on a billing hold, so every step runs locally with `ci/release.sh`; the commands and
 their output are recorded in `docs/ops/release-rehearsal.md`. A CI job later runs the same script.
@@ -7,7 +7,7 @@ their output are recorded in `docs/ops/release-rehearsal.md`. A CI job later run
 
 1. `main` is green, the gate the release claims is recorded, the workspace version and `CHANGELOG.md` are bumped by PR, merged.
 2. The owner tags `vX.Y.Z` on the merge commit. The tag must equal `v<[workspace.package] version>`.
-3. On a clean checkout of the tag: `XONE_RELEASE_KEY=<key id> ci/release.sh` (or `make release`). Output in `dist/`:
+3. On a clean checkout of the tag: `XONE_MINISIGN_SECRET=<caller temp dir>/<primary secret key> ci/release.sh` (or `make release`). Output in `dist/`:
 
 | File | What |
 |---|---|
@@ -15,7 +15,8 @@ their output are recorded in `docs/ops/release-rehearsal.md`. A CI job later run
 | `xone-<v>.cdx.json` | SBOM, CycloneDX 1.5 (`cargo cyclonedx` 0.5.10) |
 | `xone-<v>.provenance.json` | in-toto Statement v1, SLSA provenance v1 shape: builder id, commit, tag, toolchain, start and finish time, `SOURCE_DATE_EPOCH`, RUSTFLAGS, hashes of `Cargo.lock`, `rust-toolchain.toml` and `ci/release.sh`, subject digests, warnings |
 | `SHA256SUMS` | over every file above |
-| `SHA256SUMS.sig` | detached gpg signature of `SHA256SUMS` |
+| `xone-rs-v<v>-linux-<amd64,arm64>` | raw static binary for the installer, the same file as in the tarball |
+| `SHA256SUMS.minisig` | minisign signature of `SHA256SUMS` by the primary release key, verified by the script with the pinned primary public key |
 
 Binaries are static (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): no libc on the host is
 needed, so they start on Ubuntu 20.04 and later and Debian 11 and later. The script builds with
@@ -23,19 +24,19 @@ needed, so they start on Ubuntu 20.04 and later and Debian 11 and later. The scr
 `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`, `cargo install cargo-zigbuild --locked`,
 and `pip install ziglang` with a `zig` wrapper on `PATH` (`exec python3 -m ziglang "$@"`). The script also refuses a
 binary that is not static, has any `GLIBC` symbol (`objdump -T`), or is larger than the size budget
-(`XONE_SIZE_BUDGET`, default 52570056 bytes: the measured default-features glibc release of v0.2.7 at 8ca52129, 47790960 bytes, plus 10 percent (#2899). Before #2899 it was 41101392, the 34251160-byte release after #1412 moved `profiling` off the default feature set, plus 20 percent. Between v0.2.0 and v0.2.7 the `.text` section grew from 28.9 MiB to 34.4 MiB (`cargo bloat --crates`), mostly in xone_executor (+1.2 MiB), xone_node (+1.2 MiB), revm (+1.1 MiB over handler, interpreter and context) and std (+0.8 MiB); `run_block` is built 14 times and the revm handler 26 times (generic copies), which is the next place to cut; `ci/check-release-tree.sh` builds `cargo build --locked --release -p xone` and checks the same number). The default release binary includes jemalloc (#1480: the system allocator kept freed memory, 5-7 GB RSS in a full sync) but not pprof; operators who want pprof build with `--features profiling`. Record the
+(`XONE_SIZE_BUDGET`, default 52570056 bytes: the measured default-features glibc release of v0.2.7, 47790960 bytes, plus 10 percent. Before that it was 41101392, the 34251160-byte release after `profiling` moved off the default feature set, plus 20 percent. Between v0.2.0 and v0.2.7 the `.text` section grew from 28.9 MiB to 34.4 MiB (`cargo bloat --crates`), mostly in xone_executor (+1.2 MiB), xone_node (+1.2 MiB), revm (+1.1 MiB over handler, interpreter and context) and std (+0.8 MiB); `run_block` is built 14 times and the revm handler 26 times (generic copies), which is the next place to cut; `ci/check-release-tree.sh` builds `cargo build --locked --release -p xone` and checks the same number). The default release binary includes jemalloc (the system allocator kept freed memory, 5-7 GB RSS in a full sync) but not pprof; operators who want pprof build with `--features profiling`. Record the
 stripped sizes (printed as `release: sizes ...` and stored under `xone:binarySizes` in the provenance file) in the release notes.
 Manual check of a tarball: `ldd xone` says "not a dynamic executable"; `objdump -T xone | grep GLIBC` prints nothing;
 `docker run --rm -v $PWD:/x ubuntu:22.04 /x/xone --version`.
 
-Not done yet (issue #193): a `FROM scratch` image per arch, `mimalloc` for the musl allocator, the `transfers` bench
+Not done yet: a `FROM scratch` image per arch, `mimalloc` for the musl allocator, the `transfers` bench
 comparison with the glibc build (10 percent limit), and the distro matrix with a 1,000-block import.
 
 `make docker` wraps the checked tarball in an image (`Dockerfile`, base pinned by digest, uid 10001).
 
-Published image (#1514): when the owner publishes a GitHub release of a `vX.Y.Z` tag with the tarballs and `SHA256SUMS` attached, `.github/workflows/docker.yml` pushes `ghcr.io/xdcindia/xoners:X.Y.Z` (and `latest` for a non-pre-release) as one linux/amd64 + linux/arm64 index, using only `GITHUB_TOKEN`. It can also be started by hand (workflow_dispatch with the tag). The index digest is in the run summary.
+Published image: when the owner publishes a GitHub release of a `vX.Y.Z` tag with the whole signed `dist/` attached (every file in `SHA256SUMS`, `SHA256SUMS` and `SHA256SUMS.minisig`), `.github/workflows/docker.yml` pushes `ghcr.io/xdcindia/xoners:X.Y.Z` (and `latest` for a non-pre-release) as one linux/amd64 + linux/arm64 index, using only `GITHUB_TOKEN`. It can also be started by hand (workflow_dispatch with the tag). The index digest is in the run summary.
 
-Multi-arch image (#1514): `make docker-multiarch IMAGE=<registry>/xone PUSH=1` builds one OCI image
+Multi-arch image: `make docker-multiarch IMAGE=<registry>/xone PUSH=1` builds one OCI image
 index for `linux/amd64` and `linux/arm64` with `docker buildx` and pushes it. Each platform copies the
 release tarball of its own architecture (`TARGETARCH` amd64 to `x86_64`, arm64 to `aarch64`) and checks
 it against `SHA256SUMS`. Before the first run: `docker buildx create --use` (a builder that can build
@@ -46,35 +47,39 @@ ubuntu:24.04` lists both platforms under that digest). Copy `containerimage.dige
 `PUSH=1` the index stays in the buildx cache only. The registry and the CI job that runs this are
 not chosen yet.
 
-## Publish without Actions (#3031)
+## Publish without Actions
 
 GitHub Actions is on a billing hold, so the first public download channel and the
 Docker Hub image are published from a clean checkout of a tag, after `ci/release.sh`
 has written `dist/`:
 
 ```
-XONE_UNSIGNED=1 ci/publish.sh vX.Y.Z
+XONE_MINISIGN_PUBKEY=<primary public key> ci/publish.sh vX.Y.Z
 ```
 
-`XONE_UNSIGNED=1` is required until the release signing key exists (#2680): the script
-writes `SHA256SUMS`, prints a warning, and does not upload `SHA256SUMS.sig`.
-
-`ci/publish.sh vX.Y.Z` reads `dist/` (or `XONE_DIST`), extracts the raw installer
-binaries `xone-rs-vX.Y.Z-linux-amd64` and `xone-rs-vX.Y.Z-linux-arm64` from the musl
-tarballs (and `xone-rs-vX.Y.Z-darwin-arm64` when `ci/release-macos.sh` has produced
-that tarball), rewrites `SHA256SUMS` to include them, and writes `latest.json` with
-the version, each file and its sha256. It then uploads the set to
+`ci/release.sh` writes the final `SHA256SUMS` (tarballs, packages, the raw installer binaries
+`xone-rs-vX.Y.Z-linux-amd64` and `-linux-arm64`, SBOM and provenance) and signs it; `ci/publish.sh`
+writes nothing into `dist/` (or `XONE_DIST`). It first checks `sha256sum -c SHA256SUMS` (every name a
+plain file name) and `minisign -V` of `SHA256SUMS.minisig` with the pinned primary public key
+(`keys/xone-release.minisign.pub`, or `XONE_MINISIGN_PUBKEY` until that file is published), and stops
+if either fails, if the signature or the key is missing, or if the directory is a `ci/release.sh` dry
+run (`DRY-RUN-NOT-FOR-RELEASE`). There is no unsigned publish. Then it uploads every file listed in
+`SHA256SUMS`, `SHA256SUMS` and `SHA256SUMS.minisig` unchanged, and last a `latest.json` (version, each
+file and its sha256, made from `SHA256SUMS` in a temp directory) to
 
 `https://dl.xone.sh/xone/vX.Y.Z/`
 
 (`r2://$R2_BUCKET/xone/vX.Y.Z/`) and builds `docker.io/xonesh/xone:X.Y.Z` (and
 `:latest` for a non-pre-release) as one `linux/amd64,linux/arm64` index, checking
-both platforms with `docker buildx imagetools inspect`. `--dry-run` does the local
-prep and prints the plan; it does not need credentials and does not touch the
-network. `--skip-docker` and `--skip-r2` skip one half. `make publish VERSION=vX.Y.Z`
-is the same command; `DRY_RUN=1` passes `--dry-run`. `python3 -m pytest ci/tests/test_publish.py`
-(or `python3 -I -m unittest ci.tests.test_publish` from a module path, or
-`python3 -I ci/tests/test_publish.py`) covers the dry run on a fake `dist/`.
+both platforms with `docker buildx imagetools inspect`. No commit-SHA tag is pushed: the commit is in
+the `org.opencontainers.image.revision` label (the manual publish of the v0.2.10 build of 29 Nov 2026
+also pushed a commit tag; this script does not repeat that). A darwin tarball is published only if
+it is listed in the signed `SHA256SUMS`. `--dry-run` verifies and prints the plan; it does not need
+credentials and does not touch the network. `--skip-docker` and `--skip-r2` skip one half.
+`make publish VERSION=vX.Y.Z` is the same command; `DRY_RUN=1` passes `--dry-run`.
+`python3 -I ci/tests/test_publish.py` covers the verify-and-refuse paths on a fake `dist/` (a bad
+signature uses minisign's published signature of another file in `ci/fixtures/minisign`; the upload
+plan uses a stub `minisign`; no key is made).
 
 Credentials are read from the environment, never from this repository:
 
@@ -87,8 +92,7 @@ Credentials are read from the environment, never from this repository:
 | `DOCKERHUB_USERNAME` | Docker Hub user that can push `xonesh/xone` |
 | `DOCKERHUB_TOKEN` | Docker Hub access token (`docker login`) |
 | `CLOUDFLARE_API_TOKEN` | optional; only if you switch the upload to `wrangler r2 object put` |
-| `XONE_UNSIGNED=1` | publish `SHA256SUMS` without a signature, until #2680 |
-| `XONE_RELEASE_KEY` | if a signature already exists, re-sign the rewritten `SHA256SUMS` |
+| `XONE_MINISIGN_PUBKEY` | the pinned primary minisign public key, until `keys/xone-release.minisign.pub` is published (a public value, not a credential) |
 
 `ci/publish.sh --probe-r2` uploads one object under `xone/_dryrun-<id>/ping.txt` and
 deletes only that object, to check the R2 keys without publishing a release.
@@ -102,14 +106,19 @@ sha256sum -c --ignore-missing SHA256SUMS
 docker buildx imagetools inspect docker.io/xonesh/xone:X.Y.Z | grep -E 'linux/(amd64|arm64)'
 ```
 
-The xone.sh installer follow-up (a later change in XDCIndia/xOne.Sh) points
+The xone.sh installer follow-up (a later change in the xone.sh site repository) points
 `_redirects` `/bin/*` at `https://dl.xone.sh/xone/:splat` and adds a `linux-arm64`
 case to `install.sh`.
 
 When Actions billing is restored, `.github/workflows/docker.yml` also logs in to
 Docker Hub with `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` and copies the GHCR index
 to `docker.io/xonesh/xone`, and runs `ci/publish.sh --skip-docker` with the `R2_*`
-secrets so the raw binaries and `latest.json` land on the same release.
+secrets so the raw binaries and `latest.json` land on the same release. For that, the GitHub release
+carries the whole signed `dist/`: every file listed in `SHA256SUMS`, `SHA256SUMS` and
+`SHA256SUMS.minisig`. The R2 step downloads exactly that set into its own directory, unchanged, and
+`ci/publish.sh` verifies it with the pinned key (the `XONE_MINISIGN_PUBKEY` repository variable until
+`keys/xone-release.minisign.pub` is published) before it uploads anything; a missing file, a missing
+signature or a missing key stops the step.
 
 The script refuses:
  a dirty tree; HEAD not at a tag; a tag that is not `v<workspace version>`; a stamp with
@@ -124,34 +133,45 @@ Operators verify as in `ops/install.md` steps 2 to 5. The binary also carries it
 
 | Need | Choice | Why |
 |---|---|---|
-| Signature | `gpg --detach-sign` | present on every Ubuntu host (`gpg` 2.4); `minisign` is not installed here and has no offline install path; gpg also needs no new dependency |
+| Signature | `minisign` 0.12 over `SHA256SUMS` | one small static tool, one public key line to pin; packager GPG signatures (`SHA256SUMS.sig`, a distro `.asc`) are deferred until a distro asks |
 | Dependency list in the binary | `cargo auditable` 0.7.7, installed `--locked` | plain `cargo build` fallback with a warning in the provenance file if the install fails |
 | SBOM | `cargo cyclonedx` 0.5.10, installed `--locked` | fallback is `cargo tree --locked` text, recorded as a gap in the provenance file |
 | Timestamps and ordering | `SOURCE_DATE_EPOCH` = commit time; `tar --sort=name --mtime`, `gzip -n` | reproducible tarball |
 
-## Reproducibility check (XOR-AUD-09, 2026-11-20)
+## Reproducibility check (2026-11-20)
 
 `ci/repro-check.sh [commit]` clones the commit twice, one clone two directories deeper than the other, builds `xone` in each with the flags of `ci/release.sh` (`--remap-path-prefix` for checkout, `CARGO_HOME` and sysroot, `-Wl,--build-id=none`, `SOURCE_DATE_EPOCH` from the commit, `cargo auditable build --release --locked`) and compares the sha256. It needs `cargo-auditable` and about 3 GB of disk, and takes 10 to 15 minutes.
 
 Run on one box: both builds gave the same hash, `59245a02cb2fe...` for the tested commit (the earlier trial on another commit also matched, `429612c828e5...`). What this does not cover, and stays open in `docs/assurance/README.md`: a second machine, a clean container, and the musl `cargo zigbuild` release (zig is not on the box that ran this), so `xone:reproducible` in the provenance file still says that two builders have not compared hashes.
 
-`cargo audit bin` on the auditable build (491 crates recorded) with the policy of `audit.toml`: no finding. The only vulnerability it names is RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5 through `k256` 0.13), accepted in `audit.toml` and `deny.toml` with its reason (#70). The binary list is wider than `cargo tree -p xone --target all` (491 against 402 crates, normal and build edges), and it names `chrono` and `derivative`, which the policy file says are not compiled. The extra crates were not traced; the claim in `audit.toml` rests on `cargo tree`.
+`cargo audit bin` on the auditable build (491 crates recorded) with the policy of `audit.toml`: no finding. The only vulnerability it names is RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5 through `k256` 0.13), accepted in `audit.toml` and `deny.toml` with its reason. The binary list is wider than `cargo tree -p xone --target all` (491 against 402 crates, normal and build edges), and it names `chrono` and `derivative`, which the policy file says are not compiled. The extra crates were not traced; the claim in `audit.toml` rests on `cargo tree`.
 
-Workflow actions are pinned by commit hash with minimal permissions, and `ci/check-workflows.sh` fails a movable tag (XOR-INT-45).
+Workflow actions are pinned by commit hash with minimal permissions, and `ci/check-workflows.sh` fails a movable tag.
 
 ## Release key: owner decision (open)
 
-No release key exists. The tests use a throwaway key made in a temp keyring and never keep it. The owner
-decides: where the key lives (hardware token or offline host is recommended; not on a CI runner without a
-protected, separate signing job), who may use it, rotation and revocation, and the key id to publish in
-the crypto inventory (`docs/pq/inventory.md`, #17). This is a classical signature; the post-quantum path
-is in track Q. Until then the owner, not this repository, supplies `XONE_RELEASE_KEY`. Mainnet signing
-approval is out of scope (non-goal of #46). The key never goes to CI logs: sign in a separate step that
-receives only `SHA256SUMS`.
+The owner makes and holds the release keys; nothing in this repository or its tests makes, reads or
+stores one (the tests stop before signing and use an empty placeholder file). There are two minisign
+keys: the primary signs every release alone; the backup is pinned for rotation only and never signs.
+`ci/release.sh` signs only when:
+
+- `XONE_MINISIGN_SECRET` points at the primary secret key in a temp directory the caller made (mode
+  0700, file mode 0600 or 0400, owned by the caller, outside the checkout and outside `XONE_DIST`);
+  the caller wipes it afterwards. The script never copies, prints or traces it, and takes no
+  passphrase argument (minisign asks on the terminal).
+- the primary public key is pinned: `keys/xone-release.minisign.pub` once it is published, otherwise
+  `XONE_MINISIGN_PUBKEY`. After signing, the script runs `minisign -V` with that key and fails if it
+  does not verify. There is no backup-key verify step; the script only refuses a primary key equal to
+  the pinned backup (`keys/xone-release.minisign.backup.pub` or `XONE_MINISIGN_BACKUP_PUBKEY`).
+
+`XONE_UNSIGNED=1` is accepted only with `XONE_DRY_RUN=1` and a scratch `XONE_DIST` outside `dist/`; a
+non-dry run that would leave `SHA256SUMS` unsigned stops with `unsigned non-dry-run refused`. A dry run
+writes the marker `DRY-RUN-NOT-FOR-RELEASE`. This is a classical signature; the post-quantum path is in
+track Q. Image signatures (by digest, never by tag) stay a publish step outside `ci/release.sh`.
 
 Signing note (2026-11-20): still no key, so no release has a signature to verify. The decisions the owner must take before the first release are the four above (custody, users, rotation and revocation, published key id). Until then `SHA256SUMS` proves only that the files match each other, not who built them.
 
-## Follower soak before a producer (issue #599)
+## Follower soak before a producer
 
 A producer runs a tag only after a follower has run it. Steps:
 
@@ -166,9 +186,9 @@ A producer runs a tag only after a follower has run it. Steps:
 `RUSTFLAGS="--remap-path-prefix=<checkout>=/build --remap-path-prefix=<CARGO_HOME>=/cargo --remap-path-prefix=<sysroot>=/rustc -C link-arg=-Wl,--build-id=none"`,
 `--locked`, `SOURCE_DATE_EPOCH`. Result and method: `docs/ops/release-rehearsal.md` section 2. That record
 shows two builds with the same hash on one host (two checkouts, `a` and `b`) and says the two-builder case
-is "not tested" (#46 gate "two builders reproduce the hash").
+is "not tested" (the release gate "two builders reproduce the hash").
 
-Two builders, musl release target (#2441, 2026-11-24): commit `98f0bae4`, `cargo zigbuild --release --locked -p xone --target x86_64-unknown-linux-musl`, rustc 1.94.0, zig 0.17.1 (`ziglang` from PyPI), the flags above:
+Two builders, musl release target (2026-11-24): a `main` commit of 22 Nov 2026, `cargo zigbuild --release --locked -p xone --target x86_64-unknown-linux-musl`, rustc 1.94.0, zig 0.17.1 (`ziglang` from PyPI), the flags above:
 
 | builder | host | checkout path, CARGO_HOME | sha256 of `xone` |
 |---|---|---|---|
@@ -185,7 +205,7 @@ the 15-minute timed install by a second person; the public installer (`one.sh`)
 decision; the release key; image signing; SBOM and provenance signing beyond the
 `SHA256SUMS` signature. Image push to Docker Hub and the R2 upload are in the section above.
 
-## Release channels (#687)
+## Release channels
 
 `ops/release-channels.json` (version 1) lists each release with its channel (`stable` or
 `preview`), datadir format, artifact per platform and qualification link. Update it with every
@@ -195,4 +215,4 @@ result is labelled `PREVIEW (not qualified)`. A platform without an artifact is 
 download. `--plan FILE` records the exact version and keeps it on later runs. `check` validates
 the file (no stable entry without a qualification link).
 
-See also `docs/ops/release-builds.md` for the optional `maxperf` profile, `target-cpu=x86-64-v3`, and PGO (refs #2370). Those artefacts are not what `ci/release.sh` ships.
+See also `docs/ops/release-builds.md` for the optional `maxperf` profile, `target-cpu=x86-64-v3`, and PGO. Those artefacts are not what `ci/release.sh` ships.

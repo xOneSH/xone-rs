@@ -354,7 +354,7 @@ fn the_sign_transaction_is_signed_through_the_unit_and_decodes_to_the_node_addre
         .is_some());
 }
 
-/// #749: `fifo` orders account heads by arrival instead of tip; each sender's nonces stay in order
+/// `fifo` orders account heads by arrival instead of tip; each sender's nonces stay in order
 /// and a transaction below the base fee is still left out.
 #[test]
 fn fifo_orders_by_arrival_and_keeps_nonce_order() {
@@ -400,7 +400,7 @@ fn fifo_orders_by_arrival_and_keeps_nonce_order() {
     );
 }
 
-/// #2309: a priority sender goes after the special transactions and before a higher-paying one;
+/// a priority sender goes after the special transactions and before a higher-paying one;
 /// its nonce order and the base fee check stay.
 #[test]
 fn priority_senders_go_first_after_the_special_transactions() {

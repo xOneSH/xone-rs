@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Delete bodies, receipts and (via receipts) logs below the configured retention of a stopped datadir (#177). Floors cannot rise into the consensus lookback. The node must not be running.
+Delete bodies, receipts and (via receipts) logs below the configured retention of a stopped datadir. Floors cannot rise into the consensus lookback. The node must not be running.
 
 Usage: xone db prune [OPTIONS]
 

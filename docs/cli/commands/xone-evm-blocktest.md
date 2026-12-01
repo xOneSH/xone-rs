@@ -16,10 +16,10 @@ Options:
           [default: 1]
 
       --state.eth
-          Use Ethereum fork rules so official EEST fixtures can run (#10).
+          Use Ethereum fork rules so official EEST fixtures can run.
 
       --exec.parallel
-          Run each block that has a blockAccessList on the BAL-scheduled parallel path (#2088); a mismatch falls back to serial.
+          Run each block that has a blockAccessList on the BAL-scheduled parallel path; a mismatch falls back to serial.
 
   -h, --help
           Print help

@@ -165,14 +165,14 @@ impl Sim {
             return Ok(());
         }
         for e in &self.emitted {
-            // #1294: a timeout is signed again when its gap changes (geth sendTimeout).
+            // a timeout is signed again when its gap changes (geth sendTimeout).
             if e.0 == i.kind && e.1 == i.round && i.kind != Kind::Timeout {
                 return Err(format!(
                     "equivocation: {:?} round {} two digests",
                     i.kind, i.round
                 ));
             }
-            // geth G11 (#1281): a late proposal of the timed-out round may be voted; never an older round.
+            // geth G11: a late proposal of the timed-out round may be voted; never an older round.
             if i.kind == Kind::Vote && e.0 == Kind::Timeout && e.1 > i.round {
                 return Err(format!(
                     "vote round {} after timeout round {}",

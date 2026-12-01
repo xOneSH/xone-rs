@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Profile-guided release build with recorded compiler and profile provenance (#537).
+# Profile-guided release build with recorded compiler and profile provenance.
 # Does not invent a speedup. After the build, run t8n / fixture parity against a
 # non-PGO binary of the same commit; a mismatch is a failure.
 set -euo pipefail

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-crate lines-of-code and dependency report with ceilings (issue #201).
+"""Per-crate lines-of-code and dependency report with ceilings.
 
   ci/loc.py                      table of lines and normal-dependency count per crate
   ci/loc.py --base REF           add before/after/delta columns against REF

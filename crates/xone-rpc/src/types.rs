@@ -59,9 +59,9 @@ impl RpcError {
     }
 }
 
-/// The typed unsupported-history error (XB-14) as a geth-like error object, the typed facts in
+/// The typed unsupported-history error as a geth-like error object, the typed facts in
 /// `data`. Header, body and receipt reads below the cutoff are geth's `PrunedHistoryError`
-/// (`4444 pruned history unavailable`, #2655); state below the window stays `-32000`.
+/// (`4444 pruned history unavailable`); state below the window stays `-32000`.
 impl From<Missing> for RpcError {
     fn from(m: Missing) -> Self {
         let Missing::UnsupportedHistory {
@@ -71,7 +71,7 @@ impl From<Missing> for RpcError {
             pivot,
         } = &m
         else {
-            // #460: a failed store read is a server error, never a default value
+            // a failed store read is a server error, never a default value
             return Self {
                 code: -32000,
                 message: m.to_string(),
@@ -101,7 +101,7 @@ pub enum BlockRef {
     /// EIP-1898 `{"blockHash": h, "requireCanonical": true}`: the block must be the canonical
     /// block at its height (geth `HeaderByNumberOrHash`, error `hash is not currently canonical`).
     CanonicalHash(B256),
-    /// The unsealed next block: head plus executable pool transactions (#1174). Not a stored hash.
+    /// The unsealed next block: head plus executable pool transactions. Not a stored hash.
     Pending,
 }
 
@@ -116,9 +116,9 @@ pub fn not_canonical() -> RpcError {
 /// finalized hash after `forkchoiceUpdated`, or else the latest QC-committed V2 block
 /// (`HookCommitBlock` sets it, `eth/backend.go:433-436`), an error before either is set;
 /// `safe` is the Engine-API safe hash after `forkchoiceUpdated`, else the same block as
-/// `finalized`, and an error when neither is known (#2731: geth-XDC answers a block on mainnet;
+/// `finalized`, and an error when neither is known (geth-XDC answers a block on mainnet;
 /// its value is the finalized block of the last restart, which no client can match); `earliest` is the
-/// first block whose body and receipts are kept (#2723, geth `HistoryPruningCutoff`), 0 with full history.
+/// first block whose body and receipts are kept (geth `HistoryPruningCutoff`), 0 with full history.
 pub fn resolve_tag(
     s: &str,
     head: u64,
@@ -245,18 +245,18 @@ pub fn parse_bytes(s: &str) -> Result<Vec<u8>, RpcError> {
 pub struct Params<'a> {
     pub v: &'a [Value],
     pub head: u64,
-    /// Hash of `head`, captured in the same `ChainApi::head` call (#1229).
+    /// Hash of `head`, captured in the same `ChainApi::head` call.
     pub head_hash: B256,
     /// The latest QC-committed or Engine-API finalized block (the `finalized` tag), read with `head`.
     pub finalized: Option<u64>,
     /// The Engine-API safe block (the `safe` tag), read with `head`. `None` until forkchoice sets it.
     pub safe: Option<u64>,
-    /// The first block whose body and receipts are kept (the `earliest` tag, #2723).
+    /// The first block whose body and receipts are kept (the `earliest` tag).
     pub earliest: Earliest<'a>,
 }
 
 /// The `earliest` block of one request, read from the chain only when a method asks for it
-/// (#3026: deriving the retention window on every call cost more than the call itself).
+/// (deriving the retention window on every call cost more than the call itself).
 #[derive(Clone, Copy)]
 pub enum Earliest<'a> {
     Known(u64),
@@ -351,7 +351,7 @@ impl Params<'_> {
             Some(_) => Err(RpcError::invalid_params("invalid block number")),
         }
     }
-    /// `latest` / `pending` / omitted pin the head hash captured with `head` (#1229).
+    /// `latest` / `pending` / omitted pin the head hash captured with `head`.
     pub fn pinned_number(&self, i: usize) -> Result<BlockRef, RpcError> {
         match self.at(i).and_then(Value::as_str) {
             None | Some("latest") => Ok(BlockRef::Hash(self.head_hash)),
@@ -359,8 +359,8 @@ impl Params<'_> {
             _ => Ok(BlockRef::Number(self.number_or_latest(i)?)),
         }
     }
-    /// True when `i` selected a tag that must name an existing block (#1229).
-    /// `latest` or an omitted argument: the head, never `finalized` or `safe` (#1597).
+    /// True when `i` selected a tag that must name an existing block.
+    /// `latest` or an omitted argument: the head, never `finalized` or `safe`.
     pub fn is_head_tag(&self, i: usize) -> bool {
         matches!(self.at(i).and_then(Value::as_str), None | Some("latest"))
     }
@@ -456,7 +456,7 @@ mod tests {
             102
         );
         assert!(resolve_tag("finalized", 105, None, None, 0).is_err());
-        // #2731: no Engine-API safe hash: the XDPoS committed block, as geth-XDC answers a block
+        // no Engine-API safe hash: the XDPoS committed block, as geth-XDC answers a block
         assert_eq!(resolve_tag("safe", 105, Some(102), None, 0).unwrap(), 102);
         assert!(resolve_tag("safe", 105, None, None, 0).is_err());
         assert_eq!(

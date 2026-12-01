@@ -69,7 +69,7 @@ pub enum Skip {
 
 /// geth `yourturnAligned` (`engine_v2/mining.go:24-71`). `list` is the list of the round (the new list
 /// at an epoch switch, else the parent's); the mined round comes from the safety unit, so a restart
-/// does not forget it (xOneGo #624).
+/// does not forget it.
 pub fn v2_turn<S: Sealer>(unit: &S, round: u64, epoch: u64, list: &[Address]) -> Result<(), Skip> {
     let highest = unit.signed_up_to(Kind::Propose);
     if round <= highest {
@@ -86,7 +86,7 @@ pub fn v2_turn<S: Sealer>(unit: &S, round: u64, epoch: u64, list: &[Address]) ->
     }
 }
 
-/// Role of the configured validator in a future round (#1190).
+/// Role of the configured validator in a future round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DutyRole {
     Propose,
@@ -169,7 +169,7 @@ pub fn eligibility_reasons(
     (true, reasons)
 }
 
-/// Safe restart window report for `xone_restartWindow` (#2304).
+/// Safe restart window report for `xone_restartWindow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartWindow {
     pub validator: bool,
@@ -186,7 +186,7 @@ pub struct RestartWindow {
 /// Large idle duration returned for non-validators/followers (safe in JSON and shell arithmetic).
 pub const FOLLOWER_IDLE_SECONDS: u64 = 31_536_000;
 
-/// Compute the upcoming own-turn gap and epoch-switch gap from the active schedule (#2304).
+/// Compute the upcoming own-turn gap and epoch-switch gap from the active schedule.
 #[allow(
     clippy::too_many_arguments,
     reason = "pure schedule window computation over signer, head state, masternode list and epoch parameters"

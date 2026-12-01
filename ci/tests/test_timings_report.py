@@ -1,4 +1,4 @@
-"""#709: bench/report/report.py groups only comparable runs and reports true percentiles."""
+"""bench/report/report.py groups only comparable runs and reports true percentiles."""
 import importlib.util
 import json
 import pathlib

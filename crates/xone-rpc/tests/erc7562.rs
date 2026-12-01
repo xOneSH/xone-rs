@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::as_conversions)] // test: a panic is the failure report
-//! #1517: `debug_traceCall` with `erc7562Tracer` returns what geth returns.
+//! `debug_traceCall` with `erc7562Tracer` returns what geth returns.
 //!
 //! The three vectors in `tests/erc7562/` are geth's own
 //! (`eth/tracers/internal/tracetest/testdata/erc7562_tracer/`, go-ethereum `erc7562_tracer_test.go`):

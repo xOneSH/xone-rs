@@ -1,4 +1,4 @@
-//! Why a transaction is where it is in the pool (#812): a read-only diagnosis from the pool and
+//! Why a transaction is where it is in the pool: a read-only diagnosis from the pool and
 //! the head state, by the same rules the queue promotes and drops by (`Queue::promote_executables`,
 //! `List::filter`).
 
@@ -92,7 +92,7 @@ impl Replaced {
 }
 
 impl Pool {
-    /// Why `hash` is where it is (#812). Read-only apart from the nonce cache of the head.
+    /// Why `hash` is where it is. Read-only apart from the nonce cache of the head.
     pub fn diagnose<S: StateRead>(&mut self, state: &S, hash: &B256) -> Diagnosis {
         match self.status(hash) {
             super::Status::Pending => return Diagnosis::Pending,

@@ -1,7 +1,7 @@
 //! Offline import: a geth block file feeds the staged pipeline through [`FileSource`]. The file is
 //! the `exportChain` format of geth (`cmd/utils/cmd.go:479-499`, `core/types/block.go:278-283`):
 //! the RLP of each block back to back, `[header, [transactions], [uncles]]`, plus a fourth
-//! withdrawals list when present (post-Shanghai, including XDC bodies, #1431), ascending, no
+//! withdrawals list when present (post-Shanghai, including XDC bodies), ascending, no
 //! framing. Block 0 is skipped (`cmd/utils/cmd.go:245-249`) and blocks the chain already holds
 //! are skipped (`missingBlocks`, `:377-393`). The batch is the staged window, not geth's 2,500.
 //! A `.gz` archive is decompressed to a seekable spool first ([`crate::archive`], geth `:213-222`).
@@ -76,8 +76,8 @@ pub fn decode_block_layout(raw: &[u8], subnet: bool) -> Result<(Header, Body), F
     let withdrawals = if rest.is_empty() {
         None
     } else {
-        // Post-Shanghai: a fourth list of withdrawals (#1350). XDC bodies after Shanghai
-        // carry this too, often empty; refusing it dropped the list on export/import (#1431).
+        // Post-Shanghai: a fourth list of withdrawals. XDC bodies after Shanghai
+        // carry this too, often empty; refusing it dropped the list on export/import.
         let list = alloy_rlp::Header::decode(&mut rest)?;
         if !list.list {
             return Err(alloy_rlp::Error::UnexpectedString.into());

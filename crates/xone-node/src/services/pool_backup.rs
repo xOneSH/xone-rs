@@ -1,4 +1,4 @@
-//! Pool backup across restarts (#1518), Ethereum rules only: the pool's transactions are written
+//! Pool backup across restarts, Ethereum rules only: the pool's transactions are written
 //! to `txpool-backup.bin` in the chain directory (`Core::dir`) on a timer and at shutdown, and added back (revalidated like
 //! any RPC submission) at start. reth keeps a similar backup file
 //! (`crates/transaction-pool/src/maintain.rs`).
@@ -54,7 +54,7 @@ pub fn save(file: &Path, txs: &[(Bytes, u128)], cap: usize, now: u64) -> io::Res
     Ok(n)
 }
 
-/// Append one record to `file` (#2297, the local journal), writing the header with `now` first
+/// Append one record to `file` (the local journal), writing the header with `now` first
 /// when the file is new or empty.
 pub fn append(file: &Path, raw: &[u8], now: u64) -> io::Result<()> {
     let len = u32::try_from(raw.len())

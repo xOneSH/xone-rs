@@ -1,4 +1,4 @@
-//! #715: the disposable process fixture itself.
+//! the disposable process fixture itself.
 mod fixture;
 
 use fixture::DevNode;

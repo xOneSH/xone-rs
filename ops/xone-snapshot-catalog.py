@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xone-snapshot-catalog.py (#650): choose a snapshot from a trusted catalog and fetch it pinned.
+"""xone-snapshot-catalog.py: choose a snapshot from a trusted catalog and fetch it pinned.
 
   ops/xone-snapshot-catalog.py list  --catalog FILE|URL [--catalog-sha256 HEX] --network apothem
   ops/xone-snapshot-catalog.py fetch --catalog FILE|URL [--catalog-sha256 HEX] --network apothem \\

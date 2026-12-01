@@ -1,4 +1,4 @@
-# Stereum service definition for a qualified xone follower (#741).
+# Stereum service definition for a qualified xone follower.
 # Import this file into Stereum (or copy its fields into a custom service).
 # Upstream publication to stereum-dev/ethereum-node is a separate contribution.
 #

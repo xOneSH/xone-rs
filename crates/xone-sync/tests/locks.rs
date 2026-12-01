@@ -4,7 +4,7 @@
     clippy::as_conversions,
     clippy::disallowed_methods
 )]
-//! Consensus reads never run under the import lock (xOneGo PR 697: one lock across verification and
+//! Consensus reads never run under the import lock (an xOneGo lesson: one lock across verification and
 //! execution deadlocked at the first cold epoch switch). A cold verification of block B reads the
 //! chain, then waits for something that only a concurrent insert of another block can give. If the
 //! verification ran under the import lock, that insert could never start and B would wait for ever.

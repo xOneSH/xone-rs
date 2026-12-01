@@ -27,4 +27,4 @@ Three blocks of three consecutive rounds are needed: a timeout between them brea
 
 ## Not covered
 
-- Lock QC, highest QC, round advance and forensics (`processQC` beyond the commit) are the voting engine (XB-15).
+- Lock QC, highest QC, round advance and forensics (`processQC` beyond the commit) are the voting engine.

@@ -5,7 +5,7 @@
 - Release: `ethereum/execution-spec-tests` tag `v5.4.0`, asset `fixtures_stable.tar.gz` (257,344,946 bytes), sha256 `92cf1b47ad12fb27163261fc3c1cea5df72439cab507983d06b56c94f8741909`. Fetched read only with `gh release download`, unpacked in its own directory.
 - Command: `xone evm statetest <dir>/fixtures/state_tests` (debug build of this branch, 2 min 20 s). The runner uses the exact signed `txbytes` of each EEST post entry, runs it on the t8n executor path and compares the state root and the logs hash.
 - Files: 2,681. Cases run: **1,645**. Passed: **1,639**. Failed: **6**.
-- Cases the build cannot run (counted, never passed): Berlin 1,249, Istanbul 608, London 1,504, Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869 (unsupported fork: this build runs Frontier to ConstantinopleFix, #230); 8 that expect a transaction exception.
+- Cases the build cannot run (counted, never passed): Berlin 1,249, Istanbul 608, London 1,504, Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869 (unsupported fork: this build runs Frontier to ConstantinopleFix); 8 that expect a transaction exception.
 - Failures, all `tests/frontier/precompiles/test_precompile_absence.py`, for Byzantium and for ConstantinopleFix, each of `empty_calldata`, `31_bytes`, `32_bytes`. **Documented XDC skips, confirmed against the pin** (`XDCIndia/go-ethereum` `6fc8e8c2`):
   - The test calls every address from 0x09 to 0xff (249 calls in the pre-state code of the fixture) and requires that none runs a precompile.
   - On an XDC chain before `TIPXDCXMinerDisable`, geth-XDC picks `PrecompiledContractsXDCByzantiumXDCx` for Byzantium and every later fork below Istanbul (`core/vm/contracts.go:277-280`): the Byzantium set plus four XDCx precompiles at 0x1e, 0x28, 0x29 and 0x2a (addresses `core/vm/contracts_xdc.go:133-136`, the set `:173-177`, built `:202`).
@@ -21,21 +21,21 @@ Correction to the run above: the runner of that run signed every transaction its
 - Committed copy of the two Byzantium cases: `conformance/vectors/statetest/typed-tx-before-fork.json`, test `typed_transactions_before_their_fork_are_rejected_with_the_state_untouched`.
 - Skipped, counted: unsupported forks Berlin 1,249, Istanbul 608, London 1,504, Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869 (no expect-exception skips remain).
 
-## 2026-11-26 IST, ethereum/tests `c67e485f`, merge by total difficulty (#2668)
+## 2026-11-26 IST, ethereum/tests `c67e485f`, merge by total difficulty
 
 - `python3 conformance/ethtests/run.py <xone> --jobs 6`, local release build. 10 suites, **155,260 cases run, 155,260 passed, 0 failed**; allowlist empty.
 - TransitionTests: 21 of 21. The 3 `ArrowGlacierToParisAtDiffC0000` cases now run: the runner finds the block where the parent's total difficulty reaches the TTD (every branch of these fixtures crosses at the same height) and puts the merge there; a zero-difficulty block before it is refused (`IMPORT_IMPOSSIBLE_PARIS_WRONG_POS`).
 - Skipped, never a pass: the `Constantinople` network (EIP-1283) 21,666; `sealEngine` `Ethash` 105.
 
-## 2026-11-26 IST, ethereum/tests `c67e485f`, first full run (#2668, #2890, #2893)
+## 2026-11-26 IST, ethereum/tests `c67e485f`, first full run
 
 - `python3 conformance/ethtests/run.py <xone> --jobs 12`, xone `ad933a41` (release build), shared build machine, nice 15 / ionice idle. The runner and the suites are in `conformance/ethtests/README.md`.
 - 10 suites, **155,257 cases run, 155,257 passed, 0 failed**. The allowlist is empty and `allow_max` is 0. No fixture is skipped as broken: geth's "Broken tests" files (75 cases) all pass with EIP-7610.
-- TransitionTests: 18 of 18, with the `XToYAtN` networks and `HomesteadToDaoAt5` (the DAO fork, #2893).
+- TransitionTests: 18 of 18, with the `XToYAtN` networks and `HomesteadToDaoAt5` (the DAO fork).
 - Skipped, never a pass: the `Constantinople` network (EIP-1283, never on mainnet) 21,666; `sealEngine` `Ethash` 105; `ArrowGlacierToParisAtDiffC0000` 3 (a merge by total difficulty; the runner switches forks by block number only).
-- Before the fixes, same pin: 14,014 failed with the first runner, 1,889 after the runner fixes, 39 (all EIP-7610, #2890) at PR #2891.
+- Before the fixes, same pin: 14,014 failed with the first runner, 1,889 after the runner fixes, 39 (all EIP-7610) when ethereum/tests first ran locally.
 
-## 2026-11-26 IST, same `tests@v21.0.3` pin, after the #2877 fixes
+## 2026-11-26 IST, same `tests@v21.0.3` pin, after the fixes for the 79 failing cases
 
 - `python3 conformance/eest/ci.py <xone> --jobs 8`, xone `87ea11b4` (release build), shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,198 passed, 0 failed. The allowlist is empty and `allow_max` is 0.
 - Intermediate run, xone `3796d070` (header rules plus the first mapper entries): 26 failed, all text-mapping gaps fixed by the next two commits.
@@ -46,10 +46,10 @@ Correction to the run above: the runner of that run signed every transaction its
   - 1 Amsterdam `test_block_gas_limit_below_minimum[minimum_minus_one]`: passes after this change; the commit that fixed it was not isolated.
   - 48 correct rejections with an unmapped error text (BAL size and hash, system contract without code, intrinsic gas above the cap, typed transactions before their fork, Cancun-transition blob fields).
 
-## 2026-11-25 IST, execution-specs `tests@v21.0.3`, full EEST gate (#2630, #2667)
+## 2026-11-25 IST, execution-specs `tests@v21.0.3`, full EEST gate
 
 - Release `tests@v21.0.3`, `fixtures.tar.gz` 944,748,649 bytes, sha256 `46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24` (checked against `PIN`).
-- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone `992abca4`, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted under #2877. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
+- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone `992abca4`, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
 - Before the blocktest harness read the fixture `blobSchedule` and the BPO/transition networks (same pin, xone `9999f11d`): 187,893 cases, 4,995 failed (4,952 of them Amsterdam blob cases), 13 directories ran no case.
 
 ## 2026-11-15, execution-specs `tests@v21.0.2` `fixtures.tar.gz`, `fixtures/state_tests`
@@ -73,8 +73,8 @@ Correction to the run above: the runner of that run signed every transaction its
 - Failures, all `tests/frontier/precompiles/test_precompile_absence.py`, for Byzantium and for ConstantinopleFix, each of `empty_calldata`, `31_bytes`, `32_bytes`. Same six documented XDC skips as the v5.4.0 run above (XDCx precompiles at 0x1e, 0x28, 0x29 and 0x2a are active on XDC rules before `TIPXDCXMinerDisable`; the Ethereum fixture assumes they are not). Observed state roots: empty_calldata `0xb70ef3f57cb08a17afec232823dd09f9bab66f7b701454cc31afbd21e2fa2347`, 31_bytes `0x0a3cb6635c86cf381891b4bcefc96241eaac55a2d27488654093cbc8a6733255`, 32_bytes `0x140193874a4e0c1290630de086da3f8273fba3cafab76db9844e69cbf99e51cc` (same at both forks).
 - Skips, counted, never passed:
   - 6 x `fixture failed to load or run: state: the hash of block 0 is not available`. These are `blockhash_zero_in_window_control.json` (program `PUSH1 0 / BLOCKHASH / SSTORE`, `currentNumber` = 1) in each of the six supported directories. The fixture omits `env.blockHashes`; the executor does not invent a parent hash.
-  - Unsupported forks (this build still runs Frontier to ConstantinopleFix only; Istanbul and later need an Ethereum-rules mode or `--state.xdc`, #230): Amsterdam 16,908; Berlin 3,593; Cancun 11,578; Istanbul 2,652; London 3,872; Osaka 14,665; Paris 3,887; Prague 13,919; Shanghai 4,086.
-- Not extracted, not run: `blockchain_tests` (~6.4 GB), `blockchain_tests_engine`, `blockchain_tests_engine_x`, `blockchain_tests_sync`, and the 184 MB `fixtures/.meta/index.json`. Engine and blob fixtures stay in `SKIPS.json`. `transaction_tests` run with `xone evm t9n` in the EEST gate (`conformance/eest/ci.py`, #2632).
+  - Unsupported forks (this build still runs Frontier to ConstantinopleFix only; Istanbul and later need an Ethereum-rules mode or `--state.xdc`): Amsterdam 16,908; Berlin 3,593; Cancun 11,578; Istanbul 2,652; London 3,872; Osaka 14,665; Paris 3,887; Prague 13,919; Shanghai 4,086.
+- Not extracted, not run: `blockchain_tests` (~6.4 GB), `blockchain_tests_engine`, `blockchain_tests_engine_x`, `blockchain_tests_sync`, and the 184 MB `fixtures/.meta/index.json`. Engine and blob fixtures stay in `SKIPS.json`. `transaction_tests` run with `xone evm t9n` in the EEST gate (`conformance/eest/ci.py`).
 
 ## 2026-11-15, same `tests@v21.0.2` pin, `xone evm statetest --state.eth` and a `blocktest` extract
 
@@ -119,8 +119,8 @@ Correction to the run above: the runner of that run signed every transaction its
 ## 2026-11-15, same `tests@v21.0.2` pin, after Ethereum-layout header decode and `statetest` without block-level system ops
 
 - Same release, sha256 `e2fa7ea2ea516459f9ab92284b2927892f318f4e1f78ca802cb05a6c3b479ed9`. Debug build of this branch. Times are wall-clock of each directory on this machine, Asia/Calcutta, not one continuous run of the whole tree. Counts are from the runner summaries; none are invented.
-- Type-4 (EIP-7702) RLP is already decoded on main (#1355). This change does not redo that.
-- `statetest` is one transaction on the fixture pre-state. `execute_unsealed` no longer runs block-level system operations on that path (`Env::block_ops` is false): EIP-4788, EIP-2935 history-contract install and parent-hash write, Ethereum block rewards, and Prague/Amsterdam queue calls. Official Prague / Osaka / Amsterdam fixtures have no history-contract prestate and no `blockHashes`; those writes were why every case of those forks failed the state root after #1347. `blocktest` and node import still run the system operations.
+- Type-4 (EIP-7702) RLP is already decoded on main. This change does not redo that.
+- `statetest` is one transaction on the fixture pre-state. `execute_unsealed` no longer runs block-level system operations on that path (`Env::block_ops` is false): EIP-4788, EIP-2935 history-contract install and parent-hash write, Ethereum block rewards, and Prague/Amsterdam queue calls. Official Prague / Osaka / Amsterdam fixtures have no history-contract prestate and no `blockHashes`; those writes were why every case of those forks failed the state root after `--state.eth` was added. `blocktest` and node import still run the system operations.
 - Command: `xone evm statetest --state.eth conformance/eest/fixtures/state_tests/<for_*>`.
 
   | Directory | Files | Run | Passed | Failed | Elapsed |
@@ -133,8 +133,8 @@ Correction to the run above: the runner of that run signed every transaction its
 - Prague failures (66): 65 `eip4844_blobs` point-evaluation / gas cases and 1 `test_blob_txs`. This build still has no real KZG point-evaluation precompile and still rejects type-3 blob transactions.
 - Osaka failures (70): the same 66 blob/KZG cases plus 4 `eip7594_peerdas` `test_max_blob_per_tx`.
 - Amsterdam failures (95): the same 66 blob/KZG cases, 4 PeerDAS, 12 `eip7843_slotnum`, 7 `eip8037` state-creation / 2-D gas, 4 `eip2780` value-moving transactions, 1 `eip7825` tx gas cap, 1 ported `stTransactionTest` init opcode.
-- Cancun, re-run after the system-ops gate (the #1347 table was 10,898 passed / 670 failed): 11,349 passed, 219 failed. The 219 are 180 KZG point-evaluation / gas, 22 `stPreCompiledContracts` EIP-2929 Cancun precompile tests, 5 STATICCALL, 4 EIP-2929 CALL, 4 touched-account emptiness, 1 blob tx, 1 EXTCODEHASH, 1 frontier precompile, 1 ported `stSpecialTest`. One skip, never passed: `state: the hash of block 0 is not available`.
-- `blockchain_tests` extracts from the same tarball (`for_frontier` 55 files, `for_istanbul` 161, `for_constantinoplefix` 154), command `xone evm blocktest --state.eth conformance/eest/fixtures/blockchain_tests/<for_*>`. Cases now run (they were all skipped as Ethereum header RLP / `lastblockhash` before #1354/#1355):
+- Cancun, re-run after the system-ops gate (the first `--state.eth` table was 10,898 passed / 670 failed): 11,349 passed, 219 failed. The 219 are 180 KZG point-evaluation / gas, 22 `stPreCompiledContracts` EIP-2929 Cancun precompile tests, 5 STATICCALL, 4 EIP-2929 CALL, 4 touched-account emptiness, 1 blob tx, 1 EXTCODEHASH, 1 frontier precompile, 1 ported `stSpecialTest`. One skip, never passed: `state: the hash of block 0 is not available`.
+- `blockchain_tests` extracts from the same tarball (`for_frontier` 55 files, `for_istanbul` 161, `for_constantinoplefix` 154), command `xone evm blocktest --state.eth conformance/eest/fixtures/blockchain_tests/<for_*>`. Cases now run (they were all skipped as Ethereum header RLP / `lastblockhash` before the Ethereum header and chain.rlp import work):
 
   | Directory | Files | Run | Passed | Failed | Elapsed |
   |---|---:|---:|---:|---:|---:|
@@ -160,7 +160,7 @@ Correction to the run above: the runner of that run signed every transaction its
 - Prague was 13,853 / 66; now 13,918 / 1. The remaining failure is the same `too_many_blobs` case at Prague.
 - Osaka was 14,595 / 70; now 14,660 / 5. The five failures are `too_many_blobs` plus four `eip7594_peerdas` `test_invalid_max_blobs_per_tx` (blob counts 7–10).
 - Amsterdam was 16,813 / 95; now 16,882 / 26. The 26 are not KZG point-evaluation: `eip7843_slotnum`, `eip8037` state-creation / 2-D gas, and the leftover blob-count / PeerDAS cases (same class as Osaka). Point-evaluation cases in this extract passed.
-- #10 and #120 stay open: the remaining fixtures (blob-count limits, PeerDAS, Amsterdam opcodes, older gaps) are not all wired.
+- The sequential-replay and EVM-oracle-gap work stays open: the remaining fixtures (blob-count limits, PeerDAS, Amsterdam opcodes, older gaps) are not all wired.
 
 ## 2026-11-16 00:21 IST, same `tests@v21.0.2` pin, after per-fork blob caps, the EIP-7825 tx gas cap, and EIP-7843 SLOTNUM
 
@@ -180,7 +180,7 @@ Correction to the run above: the runner of that run signed every transaction its
 - Amsterdam was 16,882 / 26; now 16,900 / 8. SLOTNUM, PeerDAS / per-tx blob caps, and all Osaka-class 7825 cases that do not interact with EIP-8037 now pass. The 8 remaining failures are:
   - 7 `eip8037_state_creation_gas_cost_increase`: `test_tx_total_gas_limit_cap` `above_cap` for tx types 0–4, `test_calldata_floor_exceeding_tx_gas_limit_cap` `exceeds_cap`, and `test_intrinsic_execution_gas_exceeds_cap` `exceeds_cap`.
   - 1 `eip7825_transaction_gas_limit_cap` `test_tx_gas_limit_cap_authorized_tx[fork_Amsterdam-state_test-exceed_tx_gas_limit_True-correct_intrinsic_cost_in_transaction_gas_limit_True]`, observed state root `0x33c6adf30588548b408de88c9f2c38c164557cdf8fddf3a3551ad27a59b32ca9`. The fixture expects `TransactionException.INTRINSIC_GAS_TOO_LOW` because EIP-8037 makes the intrinsic gas of this 1,398-authorization transaction exceed the 16,777,216 cap (gasLimit `0x01002000`). The Osaka counterpart of the same case expects `GAS_LIMIT_EXCEEDS_MAXIMUM` and passes. This is an EIP-8037 exception-order leftover, not a missing 7825 cap.
-- #10 and #120 stay open: EIP-8037 (and that one 7825/8037 interaction) is not wired.
+- The sequential-replay and EVM-oracle-gap work stays open: EIP-8037 (and that one 7825/8037 interaction) is not wired.
 
 ## 2026-11-16 00:33 IST, same `tests@v21.0.2` pin, after EIP-8037 transaction caps under Ethereum rules
 
@@ -197,21 +197,21 @@ Correction to the run above: the runner of that run signed every transaction its
 - Amsterdam was 16,900 passed / 8 failed; now 16,908 / 0. The eight leftovers were EIP-8037 transaction validation: `tx.gas` above `TX_MAX_TOTAL_GAS_LIMIT` (2^32-1), execution intrinsic or the EIP-7623 calldata floor above the EIP-7825 cap, and the 7825 authorized-tx case that expects `INTRINSIC_GAS_TOO_LOW` when that execution intrinsic exceeds the cap. Those checks are under Ethereum rules only; XDC is unchanged.
 - Cancun, Prague and Osaka stay 0 failed, same as the previous run. One Cancun skip, never passed: `state: the hash of block 0 is not available`. That fixture is `blockhash_zero_in_window_control.json` (program `PUSH1 0 / BLOCKHASH / SSTORE`, `currentNumber` = 1). It omits `env.blockHashes`; the executor does not invent a parent hash. This is a fixture gap, not a failed case.
 
-## 2026-11-27 14:00 IST, `tests-glamsterdam-devnet@v8.1.4` (the EL pin of ethPandaOps pq-devnet-0), not the gate pin (#2981)
+## 2026-11-27 14:00 IST, `tests-glamsterdam-devnet@v8.1.4` (the EL pin of ethPandaOps pq-devnet-0), not the gate pin
 
 - Release: `ethereum/execution-specs` tag `tests-glamsterdam-devnet@v8.1.4` (published 2026-09-03), asset `fixtures_glamsterdam-devnet.tar.gz` (946,283,655 bytes), sha256 `aed315489163dc67c4e5607d7bbb8902e8329afe939be58193b125f2e81a85d4`. Unpacked outside the repo; the gate pin stays `tests@v21.0.3`.
-- Command: `conformance/eest/ci.py <xone> --jobs 8` with the fixtures directory pointed at this release (release build of #2984, sha256 prefix `4c1d7d9ab80cc55c`). The baseline comparison does not apply (this release is older and smaller than v21.0.3); the counts below are the result.
+- Command: `conformance/eest/ci.py <xone> --jobs 8` with the fixtures directory pointed at this release (release build of 28 Nov 2026, sha256 prefix `4c1d7d9ab80cc55c`). The baseline comparison does not apply (this release is older and smaller than v21.0.3); the counts below are the result.
 - state_tests: every fork 0 failed except Amsterdam 15,916 / 15,918. blockchain_tests: every fork and transition directory 0 failed except Amsterdam 24,899 / 24,901. transaction_tests: 0 failed in every fork.
 - The 2 Amsterdam failures, in both formats (state root differs, no exception expected):
   - `tests/ported_static/stPreCompiledContracts2/test_ecrecover_short_buff.py::test_ecrecover_short_buff[fork_Amsterdam-*]`
   - `tests/ported_static/stCallCreateCallCodeTest/test_callcode_lose_gas_oog.py::test_callcode_lose_gas_oog[fork_Amsterdam-*--g2]`
-  - Both pass in `tests@v21.0.3`. Triage (#2981): not a client bug. Both cases send a transaction with `gasLimit` above 2^32 - 1 (`0xff112233445566` and `0x7fffffffffffffff`). EIP-8037 now caps `tx.gas` at `TX_MAX_TOTAL_GAS_LIMIT` = 2^32 - 1, and xOneRS refuses the transaction (`transaction gas limit ... is greater than the cap (4294967295)`). The devnet-8 fixtures predate that cap and expect the transaction to run; v21.0.3 follows the current EIP. No pq-devnet-0 block can reach the difference: a transaction gas limit cannot exceed the block gas limit (60,000,000 on pq-devnet-0, 200,000,000 at its genesis), which is far below 2^32 - 1. No code change.
-- Live check on pq-devnet-0 (chain 709130291): a follower with the PQ-fork Lighthouse imports the public chain over the Engine API; see #2974.
+  - Both pass in `tests@v21.0.3`. Triage: not a client bug. Both cases send a transaction with `gasLimit` above 2^32 - 1 (`0xff112233445566` and `0x7fffffffffffffff`). EIP-8037 now caps `tx.gas` at `TX_MAX_TOTAL_GAS_LIMIT` = 2^32 - 1, and xOneRS refuses the transaction (`transaction gas limit ... is greater than the cap (4294967295)`). The devnet-8 fixtures predate that cap and expect the transaction to run; v21.0.3 follows the current EIP. No pq-devnet-0 block can reach the difference: a transaction gas limit cannot exceed the block gas limit (60,000,000 on pq-devnet-0, 200,000,000 at its genesis), which is far below 2^32 - 1. No code change.
+- Live check on pq-devnet-0 (chain 709130291): a follower with the PQ-fork Lighthouse imports the public chain over the Engine API.
 
-## 2026-11-28 IST, `tests-bogota-devnet@v2.0.0` (GAP-1312, #2977)
+## 2026-11-28 IST, `tests-bogota-devnet@v2.0.0`
 
 - Release: `ethereum/execution-specs` tag `tests-bogota-devnet@v2.0.0`, asset `fixtures_bogota-devnet.tar.gz` (1,541,726,145 bytes), sha256 `ce07656975fdd80bd2308453ab0910487ec452e380f2562b54aec2cff988c441` (GitHub asset digest). Only the `for_bogota` directories were extracted.
 - `xone evm statetest --state.eth <dir>/state_tests/for_bogota/<fork>` (debug build of this branch): **23,975 cases run, 23,975 passed, 0 failed**. Bogota directory (the 7 Bogota EIPs) 1,289; Amsterdam 2,699; ported_static 7,285; Prague 3,280; Osaka 2,345; Frontier 2,074; Cancun 1,715; Byzantium 1,145; Istanbul 926; Berlin 622; Constantinople 228; Spurious Dragon 165; MPT 98; Shanghai 80; Homestead 18; London 6. Before this change every case was skipped as `unsupported fork Bogota`.
-- `xone evm blocktest --state.eth <dir>/blockchain_tests/for_bogota` (`main` `48f4318e`): **33,503 run, 33,503 passed**; the Bogota directory 1,391 of them.
-- `xone evm t9n <dir>/transaction_tests/for_bogota`: 188 cases skipped (`fork Bogota not in this build`); open in GAP-1312. Later the same day (#3096 row 2): **188 run, 188 passed, 0 failed**; pinned `tests@v21.0.3` `transaction_tests` 750/750 before and after.
+- `xone evm blocktest --state.eth <dir>/blockchain_tests/for_bogota` (main of 28 Nov 2026): **33,503 run, 33,503 passed**; the Bogota directory 1,391 of them.
+- `xone evm t9n <dir>/transaction_tests/for_bogota`: 188 cases skipped (`fork Bogota not in this build`). Later the same day (Bogota transaction fixtures): **188 run, 188 passed, 0 failed**; pinned `tests@v21.0.3` `transaction_tests` 750/750 before and after.
 - Committed copy of one frame-transaction case: `conformance/vectors/statetest/bogota-frame-target.json`, test `statetest_runs_the_bogota_network`.

@@ -1,4 +1,4 @@
-//! Sharded change-height indexes (#818): the prior value lives in the per-block changeset,
+//! Sharded change-height indexes: the prior value lives in the per-block changeset,
 //! and `AccountHistIdx` / `StorageHistIdx` store only the heights at which a key changed.
 //!
 //! A shard's key is `prefix || last_height` (u64 BE). Its value is a packed list of strictly
@@ -409,8 +409,8 @@ fn copy_shards(
             return Err(MdbxError::corrupted());
         };
         // The index keeps only heights; the prior value is read from the changeset of that height.
-        // A pre-#1272 archive has the value only in this legacy row, so move it before the rows are
-        // cleared (#2047). An existing changeset row is the same value and stays.
+        // An archive from before the sharded history index has the value only in this legacy row, so move it before the rows are
+        // cleared. An existing changeset row is the same value and stays.
         if let Some(sets) = sets {
             let ck = [&be(h)[..], p].concat();
             if tx.get(sets, &ck)?.is_none() {
@@ -500,8 +500,8 @@ mod tests {
         u8::try_from(h % 251).unwrap()
     }
 
-    /// A pre-#1272 archive keeps each prior value only in `AccountHistory` / `StorageHistory`
-    /// (`prefix || height`). After the migration an old height still reads its value (#2047).
+    /// An archive from before the sharded history index keeps each prior value only in `AccountHistory` / `StorageHistory`
+    /// (`prefix || height`). After the migration an old height still reads its value.
     #[test]
     fn migrating_a_legacy_archive_keeps_the_old_values_readable() {
         let (dir, env) = env_at("legacy");

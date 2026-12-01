@@ -63,7 +63,7 @@ pub struct XdcChain {
     /// `Message.BalanceTokenFee`, `core/state_transition.go:314-319`), `None` for any other
     /// transaction. The executor sets it per transaction ([`fees::trc21_gas_price`] is the price).
     pub token_fee: Option<U256>,
-    /// Set by the parallel executor (#2358): the fee credit is not applied but left in
+    /// Set by the parallel executor: the fee credit is not applied but left in
     /// [`Self::fee_out`], so speculative transactions do not all write the block author.
     pub defer_fee: bool,
     /// The credit [`Self::defer_fee`] held back: who receives what.
@@ -132,7 +132,7 @@ fn prevrandao<IT: InterpreterTypes, H: Host + ?Sized>(
     Ok(())
 }
 
-/// Mutant (#120): leak the affordability view (`U256::MAX`) into BALANCE / SELFBALANCE
+/// Mutant: leak the affordability view (`U256::MAX`) into BALANCE / SELFBALANCE
 /// instead of the 256-bit mask that geth `GetBalance` returns.
 fn balance_unmasked<IT: InterpreterTypes, H: Host + ?Sized>(
     cx: InstructionContext<'_, H, IT>,

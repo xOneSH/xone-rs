@@ -1,8 +1,8 @@
 //! Geth-compatible JavaScript tracers on Boa (`debug_traceTransaction`, `debug_traceCall`,
 //! raw-block `debug_traceBlock`, `debug_traceSequence`, and a JS sub-tracer inside `muxTracer`).
 //!
-//! Behind the `js-tracer` feature so default and validator builds do not link `boa_engine`
-//! (refs #170). The bundled `opcountTracer` and the test-only 4byte tracer are written here from
+//! Behind the `js-tracer` feature so default and validator builds do not link `boa_engine`.
+//! The bundled `opcountTracer` and the test-only 4byte tracer are written here from
 //! the documented output formats (no third-party JS is included). JS `db` reads go to the live
 //! journal for the duration of each hook, via a scoped TLS slot (no account/slot snapshot).
 

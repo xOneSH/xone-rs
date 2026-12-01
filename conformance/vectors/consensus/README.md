@@ -27,7 +27,7 @@ One JSON object per line. The Rust shape is `conformance/negative-gen/src/vector
 - `notes`: anything the exporter could not do as asked.
 - `mutation` (negative vectors only): `rule`, `stage` (`header` or `body`), `recipe` (what was changed), `expect` (the variant name of the typed error), `source` (the `id` it started from), and `activate` (forks switched on from block 0 for that vector, see below).
 
-The masternode and penalty lists at an epoch switch are the archive's answer for the switch block, which for a switch block is the list of its own header. The corpus tests the comparison of the header with the list, not the derivation of the list from the 0x88 contract state (XB-11) or the penalties from the sign-transaction history (XB-10).
+The masternode and penalty lists at an epoch switch are the archive's answer for the switch block, which for a switch block is the list of its own header. The corpus tests the comparison of the header with the list, not the derivation of the list from the 0x88 contract state or the penalties from the sign-transaction history.
 
 ## Archive and export
 

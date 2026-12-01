@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-runtime-check.sh (#632): is Docker (with Compose v2) ready for the xone container
+# xone-runtime-check.sh: is Docker (with Compose v2) ready for the xone container
 # deployment? Diagnoses first; installs only on request.
 #
 #   ops/xone-runtime-check.sh             # report; exit 0 ready, 1 not ready

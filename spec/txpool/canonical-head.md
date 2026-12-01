@@ -1,4 +1,4 @@
-# Txpool: canonical-head transition (issue #63)
+# Txpool: canonical-head transition
 
 geth-XDC at `6fc8e8c2088b7f18264f5663036669d04fa7becf`: `core/txpool/legacypool/legacypool.go`
 `reset` `:1736-1816` (discarded minus included, `depth > 64` skip at `:1747`) and `:1868-1872`
@@ -37,14 +37,14 @@ geth-XDC at `6fc8e8c2088b7f18264f5663036669d04fa7becf`: `core/txpool/legacypool/
   `Core` and `PoolShared`: only discarded minus included comes back, once; a duplicate delivery
   takes nothing back) and `merged_switches_follow_the_last_branch_and_stay_bounded` (flip-flop
   merge, fork storm past 64).
-- `crates/xone-builder/tests/reorg.rs` (PR #111): eligibility on the new head (nonce, balance,
+- `crates/xone-builder/tests/reorg.rs`: eligibility on the new head (nonce, balance,
   repeat call).
 
 ## Not covered
 
 - Comparison with pinned geth on a controlled local fork (pending -> included on A -> A replaced
   by B -> reinclusion). It needs two producers on a private devnet with a forced fork. This is
-  the open row of #63.
+  the open row of the canonical-head reconciliation.
 - `adopt` builds the delta from blocks it already holds. A real branch from a peer is not
   forged in a test: the seals of the Apothem vectors cannot be re-signed. The test feeds a
   delta of the same shape through `note_branch`.

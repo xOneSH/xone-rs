@@ -1,3 +1,3 @@
 # net2040 bootnodes, one enode URL per line. Set BOOTNODES in /etc/xone/net2040.env to replace them.
-# seed.xdc.dev (#2961): a discovery-only bootnode (discv4, no TCP listener), the default seed of every XDC network; it lists first.
+# seed.xdc.dev: a discovery-only bootnode (discv4, no TCP listener), the default seed of every XDC network; it lists first.
 enode://6c56fa746776e2cd1696d7376276d1901035d9f7673a837bf6ec1936a10f7a9a1462bbf24c0d1c122562d1cd821a153a2333862abd8e29a71ee0c4971a163213@seed.xdc.dev:30301

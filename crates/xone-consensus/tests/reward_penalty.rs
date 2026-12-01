@@ -712,7 +712,7 @@ fn v1_penalties_and_comeback() {
     assert!(pv1::penalties(&s, &c, &inp).unwrap().is_empty());
 }
 
-// ---- immutability (xOneGo#700) ----
+// ---- immutability ----
 
 #[test]
 fn the_window_is_shared_read_only_across_threads() {
@@ -858,7 +858,7 @@ fn holders_are_read_from_the_validator_contract_slots() {
     assert_eq!(h, expect);
 }
 
-/// #2439: before `TIPSigning`, with `receipts` a failed sign transaction is not counted; without
+/// before `TIPSigning`, with `receipts` a failed sign transaction is not counted; without
 /// `receipts` (or from `TIPSigning`) it is. Also the plain accessors of the window and holders.
 #[test]
 fn flat_counts_drop_failed_sign_txs_only_under_the_receipt_rule() {

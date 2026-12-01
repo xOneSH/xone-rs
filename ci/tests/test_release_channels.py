@@ -1,4 +1,4 @@
-"""#687: release channels: stable never resolves to a preview, plans keep their version, platforms checked first."""
+"""Release channels: stable never resolves to a preview, plans keep their version, platforms checked first."""
 import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 

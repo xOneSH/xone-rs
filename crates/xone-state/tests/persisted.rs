@@ -232,7 +232,7 @@ proptest! {
     }
 }
 
-/// #1309: a leftover legacy row at a position that is rewritten or dropped is deleted,
+/// a leftover legacy row at a position that is rewritten or dropped is deleted,
 /// a restart from the packed rows keeps the same root, and a packed+legacy pair never remains.
 #[test]
 fn packed_flush_drops_legacy_rows_and_survives_restart() {
@@ -246,7 +246,7 @@ fn packed_flush_drops_legacy_rows_and_survives_restart() {
     rows.apply(&t.collect());
     t.finish();
 
-    // plant a legacy row at a packed position (the migration leftover #1255 left behind)
+    // plant a legacy row at a packed position (the leftover of the packed-key migration)
     let planted = {
         let mut m = rows.0.lock().unwrap();
         let packed = m
@@ -337,7 +337,7 @@ fn a_row_that_does_not_match_its_hash_is_refused() {
     assert!(t.failed());
 }
 
-/// #862: a trie over warmed rows gives the same root and the same flush as one over the plain
+/// a trie over warmed rows gives the same root and the same flush as one over the plain
 /// rows, through inserts, a delete and storage; and a damaged row is refused with or without the layer.
 #[test]
 fn warmed_rows_change_nothing_and_hide_no_error() {
@@ -400,7 +400,7 @@ fn warmed_rows_change_nothing_and_hide_no_error() {
     assert!(t.failed());
 }
 
-/// #1627: a second warm adds to the first; a read after `clear` goes to the inner store; after a
+/// a second warm adds to the first; a read after `clear` goes to the inner store; after a
 /// committed flush (`finish`) a read returns the new row, not the warmed one.
 #[test]
 fn warming_accumulates_and_a_flush_clears_it() {

@@ -6,8 +6,8 @@
     reason = "test code: a panic is the failure signal"
 )]
 //! The BFT step machine on a small chain with real secp256k1 signatures: effect order, certificate
-//! formation, timeouts and SyncInfo, SyncInfo that must change nothing (EX-1), seeding after a sync
-//! (xOneGo #718), the mine period (#721), the sibling vote, and a flood of variants (XDC-07).
+//! formation, timeouts and SyncInfo, SyncInfo that must change nothing (EX-1), seeding after a sync,
+//! the mine period, the sibling vote, and a flood of variants (XDC-07).
 
 mod bft_common;
 
@@ -209,7 +209,7 @@ fn a_proposal_is_voted_with_persist_then_sign_then_send_and_only_once() {
     assert!(sends(&step(&mut f, &n, Event::Proposal(b1))).is_empty());
 }
 
-/// #1281 / geth G11: after a timeout in the current round, a late proposal for that
+/// geth G11: after a timeout in the current round, a late proposal for that
 /// round is still voted; a second digest in the same round is not.
 #[test]
 fn a_late_proposal_is_voted_after_a_timeout_of_the_same_round() {
@@ -739,7 +739,7 @@ fn a_syncinfo_that_does_not_verify_changes_no_state_and_scores_the_peer() {
     .is_empty());
 }
 
-// ---------------------------------------------------------------- seeding (xOneGo #718)
+// ---------------------------------------------------------------- seeding
 
 #[test]
 fn a_validator_that_crosses_the_switch_through_sync_votes_and_times_out() {
@@ -913,7 +913,7 @@ fn a_qc_formed_from_votes_is_stored_and_a_restart_that_gets_it_back_is_not_left_
     );
 }
 
-// ---------------------------------------------------------------- the mine period (xOneGo #721)
+// ---------------------------------------------------------------- the mine period
 
 #[test]
 fn the_mine_period_of_the_config_drives_the_round_effect() {
@@ -988,7 +988,7 @@ fn a_same_height_sibling_after_a_timeout_is_voted_when_its_round_starts() {
     );
 }
 
-/// net2040 852529 (#1280, the vote half): the head H (round 2) has no QC, the rounds 2 and 3 time out, and a
+/// net2040 852529 (the vote half): the head H (round 2) has no QC, the rounds 2 and 3 time out, and a
 /// sibling H' of H (same parent, the QC block) comes for round 4. geth votes (`ProposedBlockHandler`,
 /// `utils.go:758-790`; `verifyVotingRule`, `vote.go:404-446`: round == current round, QC round above the lock or
 /// the block extends it), whatever the head is. The machine does; the node feeds it the sibling (`Core::take_siblings`).
@@ -1022,7 +1022,7 @@ fn a_sibling_of_the_uncertified_head_on_the_qc_block_is_voted_in_its_round() {
     );
 }
 
-/// #1345: four validators, a late first block of an epoch that collects only two votes
+/// four validators, a late first block of an epoch that collects only two votes
 /// (no QC), then a sibling on the highest-QC parent is certified.
 #[test]
 fn a_late_epoch_block_gets_no_qc_then_a_sibling_on_the_highest_qc_is_certified() {

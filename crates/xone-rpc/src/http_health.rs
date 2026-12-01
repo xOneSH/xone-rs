@@ -1,4 +1,4 @@
-//! Health endpoints of other clients on the HTTP JSON-RPC port (#2265), so a load balancer probe
+//! Health endpoints of other clients on the HTTP JSON-RPC port, so a load balancer probe
 //! written for one of them works unchanged: geth's empty `GET`, Besu `/liveness` and
 //! `/readiness`, Nethermind `/health`, Erigon `/health` with its checks. Read-only; they run
 //! after the same Host, JWT and CORS checks as JSON-RPC.

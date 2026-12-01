@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fixed transaction set of ci/extractor-compat.sh (#2584). Usage: <rpc-url>
+"""The fixed transaction set of ci/extractor-compat.sh. Usage: <rpc-url>
 
 Sends from the dev chain's funded test key, one block apart: a value transfer, an ERC-20 style
 contract (create, then a call that writes storage and logs Transfer), a create that

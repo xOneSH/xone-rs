@@ -1,4 +1,4 @@
-//! Versioned record of derived jump-destination analysis (#863). Raw bytecode stays authoritative:
+//! Versioned record of derived jump-destination analysis. Raw bytecode stays authoritative:
 //! a derived record is accepted only when every check below passes, and any failure means
 //! "recompute from the code".
 //!

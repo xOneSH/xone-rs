@@ -1,13 +1,14 @@
-# #1514: publish the multi-arch (amd64, arm64) image of a release to GHCR.
+# Publish the multi-arch (amd64, arm64) image of a release to GHCR.
 #
 # The image wraps the signed release artifacts; it compiles nothing. ci/release.sh needs the
-# owner's GPG key, which never enters CI, so this runs after the owner has published a GitHub
-# release of a vX.Y.Z tag with the tarballs and SHA256SUMS attached (docs/ops/release.md).
-# It downloads those assets, the Dockerfile refuses any tarball that does not match SHA256SUMS,
+# owner's minisign key, which never enters CI, so this runs after the owner has published a GitHub
+# release of a vX.Y.Z tag with the whole signed dist/ attached (docs/ops/release.md).
+# The image step downloads the linux tarballs and SHA256SUMS, the Dockerfile refuses any tarball that does not match SHA256SUMS,
 # and buildx pushes one OCI index for linux/amd64 and linux/arm64 to GHCR with GITHUB_TOKEN.
 # When DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are set, the same index is tagged on
-# docker.io/xonesh/xone. When the R2_* secrets are set, ci/publish.sh --skip-docker
-# uploads raw binaries, SHA256SUMS and latest.json to the dl.xone.sh bucket (#3031).
+# docker.io/xonesh/xone. When the R2_* secrets are set, the R2 step downloads the full signed
+# release (every file in SHA256SUMS plus SHA256SUMS.minisig) and ci/publish.sh --skip-docker
+# verifies it with the pinned key, then uploads it unchanged with latest.json to dl.xone.sh.
 # Nothing runs on pull requests or branch pushes.
 name: docker
 
@@ -58,7 +59,7 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern "xone-${VERSION}-linux-*-musl.tar.gz" --pattern SHA256SUMS
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
-            --pattern "xone-${VERSION}-darwin-arm64.tar.gz" --pattern SHA256SUMS.sig || true
+            --pattern "xone-${VERSION}-darwin-arm64.tar.gz" || true
           ls -l dist
           for arch in x86_64 aarch64; do
             test -f "dist/xone-${VERSION}-linux-${arch}-musl.tar.gz" || { echo "release $TAG has no $arch tarball" >&2; exit 1; }
@@ -121,17 +122,41 @@ jobs:
           out=$(docker buildx imagetools inspect "$DEST:$VERSION")
           echo "$out"
           grep -q "linux/amd64" <<<"$out" && grep -q "linux/arm64" <<<"$out"
-      - name: Upload raw binaries and SHA256SUMS to R2
+      - name: Upload the signed release to R2
         env:
           TAG: ${{ env.TAG }}
+          GH_TOKEN: ${{ github.token }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          XONE_UNSIGNED: "1"
+          # the pinned primary public key (a public value), until keys/xone-release.minisign.pub is in the tree
+          XONE_MINISIGN_PUBKEY: ${{ vars.XONE_MINISIGN_PUBKEY }}
         run: |
           if [ -z "$R2_SECRET_ACCESS_KEY" ]; then
             echo "R2_SECRET_ACCESS_KEY is not set; skipping R2 upload"
             exit 0
           fi
-          ci/publish.sh "$TAG" --skip-docker
+          # ci/publish.sh uploads only a full signed dist: every file SHA256SUMS lists, plus
+          # SHA256SUMS.minisig, and it verifies both (sha256sum --strict -c, minisign -V with the
+          # pinned key) before it uploads anything. dist/ above holds only the image tarballs, so
+          # fetch exactly that set from the release into its own directory, unchanged, and let
+          # ci/publish.sh do the verifying.
+          r2dist="$RUNNER_TEMP/r2-dist"
+          mkdir "$r2dist"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$r2dist" \
+            --pattern SHA256SUMS --pattern SHA256SUMS.minisig
+          test -f "$r2dist/SHA256SUMS" || { echo "release $TAG has no SHA256SUMS" >&2; exit 1; }
+          mapfile -t names < <(awk 'NF {print $2}' "$r2dist/SHA256SUMS")
+          [ "${#names[@]}" -gt 0 ] || { echo "SHA256SUMS of $TAG lists no files" >&2; exit 1; }
+          pats=()
+          for f in "${names[@]}"; do
+            # a plain file name is also a literal gh --pattern (no glob characters)
+            [[ "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "SHA256SUMS lists '$f', not a plain file name" >&2; exit 1; }
+            pats+=(--pattern "$f")
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$r2dist" "${pats[@]}"
+          for f in "${names[@]}"; do
+            test -f "$r2dist/$f" || { echo "release $TAG has no $f (listed in SHA256SUMS)" >&2; exit 1; }
+          done
+          XONE_DIST="$r2dist" ci/publish.sh "$TAG" --skip-docker

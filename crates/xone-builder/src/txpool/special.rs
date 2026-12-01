@@ -118,7 +118,7 @@ impl Pool {
 
     /// `promoteSpecialTx`, `legacypool.go:793-837`: put the transaction in pending at its nonce, past the
     /// fill limits and the price checks. A special transaction already at that nonce blocks it unless that
-    /// one is an expired sign transaction (XDC deviation `#932`).
+    /// one is an expired sign transaction (an XDC deviation).
     fn promote_special_tx<S: StateRead>(
         &mut self,
         state: &S,
@@ -156,7 +156,7 @@ impl Pool {
 }
 
 /// Whether the consensus encoding `raw` is addressed to a special contract (0x89 block signers or
-/// 0x90 randomize), read from the RLP without recovering the sender (#813): a node that limits
+/// 0x90 randomize), read from the RLP without recovering the sender: a node that limits
 /// remote transaction ingress still takes the validators' sign transactions. A malformed `raw` is
 /// `false`.
 pub fn raw_is_special(raw: &[u8]) -> bool {

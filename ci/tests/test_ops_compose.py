@@ -36,7 +36,7 @@ class FollowerCompose(unittest.TestCase):
 
 
 class EthereumCompose(unittest.TestCase):
-    """ops/compose/ethereum.yml (#1513): xone under --chain, Lighthouse, one shared JWT secret."""
+    """ops/compose/ethereum.yml: xone under --chain, Lighthouse, one shared JWT secret."""
 
     text = (OPS / "ethereum.yml").read_text()
 
@@ -55,6 +55,8 @@ class EthereumCompose(unittest.TestCase):
         self.assertEqual(self.text.count("- jwt:/jwt:ro"), 2)
         self.assertIn("--authrpc.jwtsecret=/jwt/jwt.hex", self.text)
         self.assertIn("--execution-jwt=/jwt/jwt.hex", self.text)
+        self.assertIn("chmod 0400 /jwt/jwt.hex", self.text)
+        self.assertNotIn("chmod 0440", self.text)
         self.assertIn("--execution-endpoint=http://xone:8551", self.text)
 
     def test_xone_runs_under_chain_without_an_xdc_preset(self):

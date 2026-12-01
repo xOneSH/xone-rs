@@ -1,4 +1,4 @@
-# zizmor rule config (GAP-1257, #2965). Every ignore names the workflow, the line, the rule and the reason.
+# zizmor rule config. Every ignore names the workflow, the line, the rule and the reason.
 rules:
   artipacked:
     ignore:

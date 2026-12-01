@@ -1,4 +1,4 @@
-# Compare execution clients on one host (#1498)
+# Compare execution clients on one host
 
 `ops/bench/el-compare.sh` measures xone, reth and nethermind on the same host, the same network and the same block range, then writes one table. It only reads: JSON-RPC calls, `/proc/<pid>/status` and `du`. The harness is done. What's left is the run on the assigned hardware.
 

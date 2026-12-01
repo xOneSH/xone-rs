@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/check-build-deps.sh (issue #631): a PATH without tools, and a foreign OS id.
+# Failing fixtures for ops/check-build-deps.sh: a PATH without tools, and a foreign OS id.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail() { echo "FAIL: $*" >&2; exit 1; }

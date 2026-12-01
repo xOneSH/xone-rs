@@ -3,7 +3,7 @@
 //! batch before it executes it, `core/blockchain.go:2526`). The chain service gives every body that
 //! arrives to [`Senders::warm`] while the blocks before it execute; the import takes an ordered
 //! stream of fully decoded transactions ([`Senders::stream`]) so execution of transaction *i*
-//! can start as soon as its sender is known (refs #2366). [`Senders::of`] still returns only the
+//! can start as soon as its sender is known. [`Senders::of`] still returns only the
 //! addresses, for tests and callers that do not stream.
 //!
 //! A held result is what `tx::decode` recovers from the same bytes, so it is never wrong, only
@@ -103,7 +103,7 @@ impl Senders {
     /// Starts the recovery of `raws` (consensus encodings) and returns at once.
     pub fn warm(&self, raws: Vec<Bytes>) {
         let s = &self.shared;
-        // #2451: reserve the slots atomically, so concurrent callers cannot pass the bound together
+        // reserve the slots atomically, so concurrent callers cannot pass the bound together
         let n = raws.len();
         if n == 0
             || s.queued
@@ -153,7 +153,7 @@ impl Senders {
             let (s, tx) = (self.shared.clone(), tx.clone());
             self.run(Box::new(move || {
                 for (i, h, raw) in items {
-                    // #2355: the guard of `held()` must be gone before the recovery; held across
+                    // the guard of `held()` must be gone before the recovery; held across
                     // it (a temporary lives to the end of its statement) it ran the workers one
                     // at a time, and a full block's senders took as long as on one thread
                     let early = s.held().remove(&h);
@@ -170,7 +170,7 @@ impl Senders {
     }
 
     /// Recovers and decodes `raws` on the workers, one transaction at a time, in block order.
-    /// Execution can pull transaction *i* as soon as it is ready (#2366). A held sender skips
+    /// Execution can pull transaction *i* as soon as it is ready. A held sender skips
     /// the secp recovery; the rest of the decode still runs once. `homestead` is the rule of
     /// the block, the same flag `run_block` uses.
     pub fn stream(&self, raws: &[Bytes], homestead: bool) -> TxStream {
@@ -371,7 +371,7 @@ mod tests {
         }
     }
 
-    /// #2451: a warm batch that would pass `MAX_QUEUED` is dropped and reserves nothing.
+    /// a warm batch that would pass `MAX_QUEUED` is dropped and reserves nothing.
     #[test]
     fn a_warm_past_the_bound_is_dropped() {
         let s = Senders::with_threads(2040, 0);

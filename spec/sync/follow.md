@@ -35,6 +35,6 @@ All.
 ## Not covered
 
 - The 24 h public follow on net2040 and Apothem (head lag p99 at most 2): owner-approved, read-only hosts.
-- 50 blocks pushed live in one run: the loopback geth mines 12 to 21 blocks per run while a peer is connected. The live test runs the real executor with `TIPTRC21Fee` unscheduled in the devnet spec (the executor has no TRC21 path, XB-08); the blocks hold no transactions and every root is still compared with the header.
+- 50 blocks pushed live in one run: the loopback geth mines 12 to 21 blocks per run while a peer is connected. The live test runs the real executor with `TIPTRC21Fee` unscheduled in the devnet spec (the executor has no TRC21 path); the blocks hold no transactions and every root is still compared with the header.
 - A peer's head is the head of its Status (`Event::Connected::head`, added to `xone-net` for this driver), then what it announces: eth/100 and eth/101 carry no live head, as geth notes (`eth/sync_xdc.go:4219-4232`).
-- BFT message budgets under delayed import (supplement 3) belong to XB-15; this driver only keeps pushed blocks distinct and pull-recoverable.
+- BFT message budgets under delayed import (supplement 3) belong to the V2 BFT step machine; this driver only keeps pushed blocks distinct and pull-recoverable.

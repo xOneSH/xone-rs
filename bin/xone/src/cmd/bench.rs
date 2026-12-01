@@ -1,7 +1,7 @@
-//! `xone bench build` (#2590) times block building on the datadir's head; see
+//! `xone bench build` times block building on the datadir's head; see
 //! [`xone_node::build_bench`].
 //!
-//! `xone bench sync <file|era1 dir>` (#2055): replay a block file (or era1 files) into a scratch datadir the way the
+//! `xone bench sync <file|era1 dir>`: replay a block file (or era1 files) into a scratch datadir the way the
 //! follower imports (group commit, import runs of 192 blocks) and print blocks/s, Mgas/s, bytes
 //! written per block and the per-stage splits of `xone_sync::timing`. Blocks below `--from` are
 //! imported untimed (to reach the range); every sync change is measured on the same range.
@@ -77,7 +77,7 @@ pub fn bench(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     }
 }
 
-/// `xone bench build` (#2590): block-building time on the datadir's head, nothing committed.
+/// `xone bench build`: block-building time on the datadir's head, nothing committed.
 fn build(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
     use xone_node::build_bench::{run, Opts};
     let num = |k: &str| -> Result<usize, String> {
@@ -120,7 +120,7 @@ fn open(cfg: &xone_node::Config) -> Result<xone_node::services::core::Core, Stri
     .map_err(|e| e.to_string())
 }
 
-/// `xone bench big-block` (#2582): merged payloads of real blocks, nothing committed.
+/// `xone bench big-block`: merged payloads of real blocks, nothing committed.
 fn big_block(
     m: &ArgMatches,
     cfg: &xone_node::Config,
@@ -219,7 +219,7 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
     Ok(out)
 }
 
-/// #2614: after the timed import (so the figures above do not include it), make and keep the witness of
+/// after the timed import (so the figures above do not include it), make and keep the witness of
 /// each of the last [`WITNESS_BLOCKS`] blocks the way the node does for a new head
 /// (`--witness.precompute`, `--witness.keep`), then time `debug_executionWitness` for the head three
 /// ways: executing it (a node without the flags), from the memory cache, and from the datadir through

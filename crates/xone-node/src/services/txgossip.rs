@@ -1,4 +1,4 @@
-//! Outbound transaction gossip (#1181): run [`propagate::broadcast`] on connected peers, send the
+//! Outbound transaction gossip: run [`propagate::broadcast`] on connected peers, send the
 //! resulting packets, and record them on [`PropStats`].
 
 use std::{
@@ -23,7 +23,7 @@ use crate::config::TxIngress;
 /// ponytail: clear-on-full, a FIFO if a peer's score ever needs the oldest entries.
 const MAX_TRACKED: usize = 1 << 16;
 
-/// #2651: the operator's outbound policy (`--txpool.gossip`, `.mode`, `--txpool.nolocalgossip`).
+/// the operator's outbound policy (`--txpool.gossip`, `.mode`, `--txpool.nolocalgossip`).
 #[derive(Debug, Clone, Default)]
 pub struct GossipCfg {
     pub to: TxIngress,
@@ -65,9 +65,9 @@ pub struct TxGossip {
     ids: Mutex<HashMap<NumId, PeerId>>,
     states: Mutex<HashMap<NumId, PeerState>>,
     cfg: GossipCfg,
-    /// #2651: hashes kept out of gossip (`--txpool.nolocalgossip`).
+    /// hashes kept out of gossip (`--txpool.nolocalgossip`).
     private: Mutex<HashSet<B256>>,
-    /// #2650: the first peer to send each pooled hash, for the inclusion score of the dropper.
+    /// the first peer to send each pooled hash, for the inclusion score of the dropper.
     first: Mutex<HashMap<B256, PeerId>>,
 }
 
@@ -114,7 +114,7 @@ impl TxGossip {
                 .contains(h)
     }
 
-    /// #2650: a canonical block included `hashes`: credit the peers that sent them first.
+    /// a canonical block included `hashes`: credit the peers that sent them first.
     pub fn included(&self, hashes: &[B256]) {
         let mut credit: BTreeMap<PeerId, u32> = BTreeMap::new();
         {
@@ -168,7 +168,7 @@ impl TxGossip {
         if txs.is_empty() || self.cfg.to == TxIngress::None {
             return;
         }
-        // #2651: local transactions stay private; a sender of `--txpool.locals` marks its hash
+        // local transactions stay private; a sender of `--txpool.locals` marks its hash
         let kept: Vec<Arc<PoolTx>>;
         let txs = if self.cfg.no_local {
             self.keep_private(
@@ -248,7 +248,7 @@ impl TxGossip {
                     kinds,
                     sizes,
                 } => {
-                    // #1500: an eth/68..71 peer gets the hashes of what is not pushed to it (blob
+                    // an eth/68..71 peer gets the hashes of what is not pushed to it (blob
                     // and large transactions always) and fetches them. XDC eth/100 and eth/101 have
                     // no `NewPooledTransactionHashes` (0x08 is a legacy order message), and eth/72
                     // needs a cell custody mask: those announcements are recorded, not sent.
@@ -278,7 +278,7 @@ impl TxGossip {
 }
 
 /// The `NewPooledTransactionHashes` for an announce effect to a peer at `version`, or `None` when
-/// the peer's protocol has no such message (#1500, #1463).
+/// the peer's protocol has no such message.
 pub fn announcement(
     version: Option<u64>,
     hashes: &[B256],
@@ -293,7 +293,7 @@ pub fn announcement(
         types: alloy_primitives::Bytes::copy_from_slice(kinds),
         sizes: sizes.iter().map(|s| u64::from(*s)).collect(),
         hashes: hashes.to_vec(),
-        // #2628: the columns held, not only the custody set
+        // the columns held, not only the custody set
         mask: (v == 72).then(|| super::custody::announce_mask(hashes)),
     }))
 }
@@ -377,7 +377,7 @@ mod tests {
         assert!(dispatch(&mut ps, &[t], &[7; 16], 99, &stats, 12, Fanout::Sqrt).is_empty());
     }
 
-    /// #1500: announcements go to eth/68..71 peers only; XDC eth/100 and eth/101, eth/72 (no
+    /// announcements go to eth/68..71 peers only; XDC eth/100 and eth/101, eth/72 (no
     /// custody mask here) and an unknown peer get none.
     #[test]
     fn announcements_go_to_eth68_to_71_only() {
@@ -402,7 +402,7 @@ mod tests {
         assert!(announcement(Some(68), &[], &[], &[]).is_none());
     }
 
-    /// #1500: a blob transaction is only announced, never pushed, on every Ethereum peer.
+    /// a blob transaction is only announced, never pushed, on every Ethereum peer.
     #[test]
     fn a_blob_transaction_is_announced_not_pushed() {
         let mut t = (*tx(1)).clone();
@@ -431,7 +431,7 @@ mod tests {
         );
     }
 
-    /// #2651: `max:2` sends the transaction whole to two peers and announces it to the rest.
+    /// `max:2` sends the transaction whole to two peers and announces it to the rest.
     #[test]
     fn max_fanout_sends_whole_to_that_many_peers() {
         let mut ps: Vec<PeerState> = (1..=5).map(|i| PeerState::new(i, Wire::Announce)).collect();
@@ -469,7 +469,7 @@ mod tests {
         TxGossip::with_cfg(peers, PeerId::repeat_byte(9), cfg)
     }
 
-    /// #2651: with `nolocalgossip` a local sender's transaction is marked private (so never
+    /// with `nolocalgossip` a local sender's transaction is marked private (so never
     /// announced and never served); another sender's is not. Off, nothing is private.
     #[test]
     fn a_local_transaction_stays_private() {

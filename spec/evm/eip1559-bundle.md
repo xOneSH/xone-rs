@@ -11,4 +11,4 @@
 
 **Networks.** All. The row is `effective.eip1559` (apothem 71,550,000).
 
-**Rust.** `XdcRules::eip1559_bundle`, `SpecId::SHANGHAI` (then `CANCUN`, `PRAGUE` from their own rows). The vector test `rule_flags_equal_geth_at_every_fork_row` compares the flag with geth's `IsEIP1559`, `IsEIP2929` and `IsEIP3860` at every fork row, on the four built-in networks and on devnet551 with `Eip1559Block = 0` (EIP-1559 active at genesis, xOneGo#643), which the oracle builds as a copy of that config.
+**Rust.** `XdcRules::eip1559_bundle`, `SpecId::SHANGHAI` (then `CANCUN`, `PRAGUE` from their own rows). The vector test `rule_flags_equal_geth_at_every_fork_row` compares the flag with geth's `IsEIP1559`, `IsEIP2929` and `IsEIP3860` at every fork row, on the four built-in networks and on devnet551 with `Eip1559Block = 0` (EIP-1559 active at genesis), which the oracle builds as a copy of that config.

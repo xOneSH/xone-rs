@@ -1,4 +1,4 @@
-//! Operator reads and knobs other clients serve under their own names (#2238).
+//! Operator reads and knobs other clients serve under their own names.
 //!
 //! - `txpool_besuTransactions`, `txpool_besuStatistics`, `txpool_besuPendingTransactions` (Besu
 //!   `TxPoolBesu*`): this pool does not record where a transaction came from or when, so
@@ -271,7 +271,7 @@ pub fn register_miner(r: &mut Registry) {
         ))
     };
     r.add("miner_setExtra", Cost::C0, no_extra);
-    // Besu's name for it (#2281)
+    // Besu's name for it
     r.add("miner_setExtraData", Cost::C0, no_extra);
     r.add("miner_getExtraData", Cost::C0, no_extra);
     // XDC-geth `miner_setEtherbase`: the XDPoS coinbase is the address of the signing key.

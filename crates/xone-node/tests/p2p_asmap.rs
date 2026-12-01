@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #2336 `--p2p.asmap` through the packaged entry point (`services::build`): a valid map loads, and a
+//! `--p2p.asmap` through the packaged entry point (`services::build`): a valid map loads, and a
 //! file that is missing, empty or not an asmap stops the start with an error that names the flag.
 
 mod common;

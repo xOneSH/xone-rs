@@ -246,7 +246,7 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for LastStep {
     }
 }
 
-/// Halts every frame at its next step once `cancel` is set (#456, geth `evm.Cancel` on context end).
+/// Halts every frame at its next step once `cancel` is set (geth `evm.Cancel` on context end).
 /// One relaxed load per step; the halted result is discarded by the caller.
 struct CancelStep<'c>(&'c AtomicBool);
 
@@ -291,7 +291,7 @@ pub(crate) fn halt_text_at(h: &HaltReason, step: Option<(u8, usize)>) -> String 
 
 /// geth `core/vm/contracts.go` text of a direct call to the blake2F precompile (0x09) that it
 /// refuses: `errBlake2FInvalidInputLength`, `errBlake2FInvalidFinalFlag`. revm reports any
-/// precompile failure as one halt, so the text is read from the input (#2732).
+/// precompile failure as one halt, so the text is read from the input.
 fn blake2f_text(m: &CallMsg) -> Option<&'static str> {
     if m.to != Some(Address::with_last_byte(9)) {
         return None;
@@ -528,7 +528,7 @@ pub fn create_access_list<V: StateRead, E: Env>(
     let number = m.overrides.block.number.unwrap_or(header.number);
     let mut r = rules_at(spec, number, header.timestamp, header.difficulty)
         .map_err(|e| CallError::Invalid(e.to_string()))?;
-    // #2147 (XOR-INT-09 / F-2026-20591): a block-number override cannot re-enable disabled XDCx
+    // Audit finding F-2026-20591: a block-number override cannot re-enable disabled XDCx
     // precompiles (0x1e, 0x28) once the anchor block has turned them off.
     r.xdcx_precompiles &= given_r.xdcx_precompiles;
     let mut excl = xone_evm::precompiles::row(spec, &r, number).warm();
@@ -599,7 +599,7 @@ pub fn call<V: StateRead, E: Env>(
 }
 
 /// [`call`] that stops the running EVM when `cancel` is set: the RPC deadline or a dropped
-/// request ends the execution itself, not only the wait for it (#456).
+/// request ends the execution itself, not only the wait for it.
 pub fn call_cancellable<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,
@@ -661,7 +661,7 @@ pub fn call_with_state<V: StateRead, E: Env>(
     Ok((res, diff, codes))
 }
 
-/// [`call`] with a live hook (JavaScript tracers, #170): the call result and the hook's `result`.
+/// [`call`] with a live hook (JavaScript tracers): the call result and the hook's `result`.
 #[allow(clippy::too_many_arguments)]
 pub fn call_traced_live<V: StateRead, E: Env>(
     spec: &ChainSpec,
@@ -718,7 +718,7 @@ pub fn call_traced_live<V: StateRead, E: Env>(
 }
 
 /// Like [`call_traced_live`], but also returns the state diff so a sequence can apply it and
-/// run the next item (refs #170). The base view is not written.
+/// run the next item. The base view is not written.
 #[allow(
     clippy::too_many_arguments,
     reason = "live tracing needs independent view, environment, hook, budget, deadline and cancellation inputs"
@@ -837,7 +837,7 @@ pub fn call_traced<V: StateRead, E: Env>(
 }
 
 /// Like [`call_traced`], but also returns the state diff so a caller can apply it to a throw-away
-/// overlay and run the next message (#1112). The base view is not written.
+/// overlay and run the next message. The base view is not written.
 pub fn call_traced_with_state<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,
@@ -966,7 +966,7 @@ where
     };
     let mut r = rules_at(spec, header.number, header.timestamp, header.difficulty)
         .map_err(|e| CallError::Invalid(e.to_string()))?;
-    // #2147 (XOR-INT-09 / F-2026-20591): never re-enable XDCx privacy precompiles below
+    // Audit finding F-2026-20591: never re-enable XDCx privacy precompiles below
     // TIPXDCXMinerDisable when the anchor block already has them disabled.
     r.xdcx_precompiles &= given_r.xdcx_precompiles;
     let owner = if r.fee_to_owner {
@@ -1145,7 +1145,7 @@ pub enum EstimateError {
 /// geth `gasestimator.Estimate`: the lowest gas limit, within 1.5 %, at which `m` succeeds on
 /// `view`. `m.gas` below 21000 means "not given" (the header's gas limit is the ceiling);
 /// `gas_cap` 0 means no cap. `cancel` is read between runs.
-/// Most reads one estimate keeps (#847). Past it, reads go straight to the view: the cache is a
+/// Most reads one estimate keeps. Past it, reads go straight to the view: the cache is a
 /// request-local speed-up with a memory ceiling, never a limit on what an estimate may read.
 const READ_CACHE_MAX: usize = 65_536;
 
@@ -1381,7 +1381,7 @@ fn estimate_over<V: StateRead, E: Env>(
 mod tests {
     use super::*;
 
-    /// #2732: a direct call to blake2F (0x09) that the precompile refuses says why, as geth does.
+    /// a direct call to blake2F (0x09) that the precompile refuses says why, as geth does.
     #[test]
     fn blake2f_failures_have_geths_text() {
         let to = Some(Address::with_last_byte(9));
@@ -1637,7 +1637,7 @@ mod tests {
         assert!(pre.len() > n, "includeEmpty must add the empty accounts");
     }
 
-    /// #2719: on Ethereum rules a code override at a precompile address runs the code, and
+    /// on Ethereum rules a code override at a precompile address runs the code, and
     /// `movePrecompileToAddress` moves the precompile (here sha256 of empty input).
     #[test]
     fn precompile_overrides_apply_to_a_single_call() {
@@ -1681,7 +1681,7 @@ mod tests {
         assert_eq!(out.len(), 32, "sha256 of empty input at the new address");
     }
 
-    /// #2720: the `prevRandao` block override is the value of PREVRANDAO.
+    /// the `prevRandao` block override is the value of PREVRANDAO.
     #[test]
     fn prev_randao_override_is_applied() {
         let (spec, mut m, h) = setup();
@@ -1909,7 +1909,7 @@ mod tests {
         assert!(r.logs[0].memory.is_none());
     }
 
-    /// XOR-INT-43: a loop run under the struct logger records a bounded number of steps and says so.
+    /// a loop run under the struct logger records a bounded number of steps and says so.
     #[test]
     fn the_struct_logger_stops_recording_at_the_step_limit() {
         let (spec, mut m, h) = setup();
@@ -1931,7 +1931,7 @@ mod tests {
         assert!(r.logs[..max].iter().all(|l| l.error.is_none()));
     }
 
-    /// #796: the opcode summary equals a reduction of the struct log, nested and failed calls
+    /// the opcode summary equals a reduction of the struct log, nested and failed calls
     /// included, and stays one entry per opcode however many steps run.
     #[test]
     fn the_console_tracer_decodes_without_changing_the_run() {
@@ -2031,7 +2031,7 @@ mod tests {
         );
     }
 
-    /// #2653: the preimage tracer maps the hash of each KECCAK256 input to the input.
+    /// the preimage tracer maps the hash of each KECCAK256 input to the input.
     #[test]
     fn keccak_tracer_records_the_preimage() {
         let (spec, mut m, h) = setup();
@@ -2063,7 +2063,7 @@ mod tests {
         assert_eq!(m.account(Address::ZERO), None);
     }
 
-    /// #456: an endless loop stops when the cancel flag is set while it runs, not at its gas end.
+    /// an endless loop stops when the cancel flag is set while it runs, not at its gas end.
     #[test]
     fn a_cancelled_call_stops_the_running_evm() {
         let (spec, mut m, mut h) = setup();

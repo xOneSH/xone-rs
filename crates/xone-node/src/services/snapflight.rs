@@ -1,4 +1,4 @@
-//! Who gets which snap request (GAP-1207, GAP-1213): the queue, the one request each peer has in
+//! Who gets which snap request: the queue, the one request each peer has in
 //! flight, the deadline of each, and what a timeout, a lost peer or an empty answer does to the
 //! request. Like geth's snap syncer, every idle peer is given a request at once and is given the next
 //! one as soon as it answers; a peer is sized and timed by what it has shown ([`Rates`]).
@@ -22,7 +22,7 @@ use xone_snap::{client::PeerError, codec::Message as Snap, rate::Rates};
 pub const BENCH: Duration = Duration::from_secs(20);
 /// Times one request is handed to another peer before its failure is returned.
 const MAX_TRIES: u32 = 6;
-/// Timeouts of one xOne request on one peer after which that peer is not given it again (#2870): an
+/// Timeouts of one xOne request on one peer after which that peer is not given it again: an
 /// xpre peer that is silent for a request twice is not asked a third time, so a lone silent xpre peer
 /// fails the request in two timeouts, not [`MAX_TRIES`], and the gap pool can use its RPC. The state
 /// download (not xOne) keeps [`MAX_TRIES`].
@@ -147,7 +147,7 @@ impl Sched {
     }
 
     /// Finishes every queued request that nobody took.
-    /// Finish request `id` with `why` without sending it (#2743: a root known to be gone).
+    /// Finish request `id` with `why` without sending it (a root known to be gone).
     pub fn refuse(&mut self, id: u64, why: PeerError) {
         self.done.push_back((id, Err(why)));
     }
@@ -228,7 +228,7 @@ impl Sched {
                 }
                 continue;
             }
-            // #2870: an xpre peer that was silent for this xOne request twice is not asked a third time
+            // an xpre peer that was silent for this xOne request twice is not asked a third time
             let able: Vec<&Cand> = able.into_iter().filter(|c| !job.spent(&c.id)).collect();
             if able.is_empty() {
                 if let Some(j) = self.queue.remove(i) {
@@ -553,7 +553,7 @@ mod tests {
         assert!(s.is_idle());
     }
 
-    /// #2870: the only peer that can serve an xOne request is silent. The request fails after two
+    /// the only peer that can serve an xOne request is silent. The request fails after two
     /// timeouts on it (30 s), not six (90 s), so the gap pool can go to its RPC.
     #[test]
     fn a_lone_silent_peer_fails_the_request_after_two_timeouts() {

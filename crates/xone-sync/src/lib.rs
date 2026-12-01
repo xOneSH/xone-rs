@@ -1,4 +1,4 @@
-//! Sync: the chain manager (XB-13) and bootstrap (XA-09).
+//! Sync: the chain manager and bootstrap.
 //!
 //! [`chain`] is block import, side branches, XDC fork choice, reorg, set-head and restart
 //! recovery (specification: `spec/chain/`). Everything there is deterministic and runs over traits:
@@ -7,7 +7,7 @@
 //! [`chain::HeaderCheck`]. There is no I/O, no clock and no global state; `now` is an argument.
 //! [`testkit`] holds the in-memory store with the ADR-005 kill points and the test executor.
 //!
-//! [`stages`] is the staged pipeline (XB-14: headers, bodies, senders, execution, finish, one durable
+//! [`stages`] is the staged pipeline (headers, bodies, senders, execution, finish, one durable
 //! checkpoint each, specification `spec/sync/stages.md`), [`follow`] the live follow at the tip over a
 //! [`follow::PeerSource`] (`spec/sync/follow.md`), [`import`] and [`export`] the geth block file
 //! (`spec/sync/import-export.md`), and [`xdc`] the real [`executor::BlockExecutor`] over

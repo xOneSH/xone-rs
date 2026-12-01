@@ -1,4 +1,4 @@
-//! `xone tasks [TOPIC]` (#708): help grouped by what a new operator wants to do, with working
+//! `xone tasks [TOPIC]`: help grouped by what a new operator wants to do, with working
 //! examples and the guide for the details. The generated flag reference (`xone --help`,
 //! docs/cli/flags.md) stays the authority for each flag; every example here is parsed against the
 //! current CLI by a test, and each topic fits an 80x24 terminal.

@@ -6,7 +6,7 @@ use crate::{
     server::{Cost, Ctx, Registry},
     types::{Params, RpcError, R},
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use serde_json::{json, Map, Value};
 use xone_primitives::Header;
 
@@ -88,12 +88,83 @@ pub fn register(r: &mut Registry) {
     r.add("XDPoS_networkInformation", Cost::C0, network_information);
     crate::xdc_v3::register_xdpos(r);
     r.add("XDPoS_getRewardByAccount", Cost::C1, |c, p| {
-        let (b, e) = (p.number_or_latest(1)?, p.number_or_latest(2)?);
-        c.be.consensus.reward_by_account(p.address(0)?, b, e)
+        let (who, b, e) = (
+            p.address(0)?,
+            p.number_or_latest(1)?,
+            p.number_or_latest(2)?,
+        );
+        reward_by_account(c, who, b, e)
     });
 }
 
-/// `XDPoS_getDuties` (#1190): upcoming propose/vote windows for a validator, derived from the
+/// geth `API.GetRewardByAccount` (`consensus/XDPoS/api.go:488`, range scan `:566`): the account's reward
+/// in each stored epoch record from `begin` to `end`, and their totals. Go structs without tags, so the
+/// keys are the field names; amounts are JSON numbers.
+fn reward_by_account(c: &Ctx, who: Address, begin: u64, end: u64) -> R {
+    for (n, what) in [(begin, "begin"), (end, "end")] {
+        if c.be.chain.hash_by_number(n).is_none() {
+            return Err(RpcError::server(format!("illegal {what} block number {n}")));
+        }
+    }
+    if begin > end {
+        return Err(RpcError::server(format!(
+            "illegal block numbers: begin({begin}) > end({end})"
+        )));
+    }
+    if end - begin > 1_500_000 {
+        return Err(RpcError::server(
+            "block range over limit of 1,500,000 blocks",
+        ));
+    }
+    let wei = |v: &Value| v.as_str().and_then(|s| s.parse::<U256>().ok());
+    let me = format!("{who:#x}");
+    let (mut total, mut delegated) = (
+        U256::ZERO,
+        std::collections::BTreeMap::<String, U256>::new(),
+    );
+    let mut epochs = Vec::new();
+    for (number, rec) in c.be.consensus.reward_rows(begin, end)? {
+        // geth reads `signers`, then `signersProtector`, then `signersObserver`: the first that names the account
+        let tier = [
+            ("signers", "rewards", "MasterNode"),
+            ("signersProtector", "rewardsProtector", "ProtectorNode"),
+            ("signersObserver", "rewardsObserver", "ObserverNode"),
+        ]
+        .into_iter()
+        .find(|(sk, _, _)| rec[sk].get(&me).is_some());
+        let (mut status, mut reward, mut by_holder) = ("", Value::Null, Map::new());
+        if let Some((sk, rk, name)) = tier {
+            status = name;
+            if let Some(r) = wei(&rec[sk][&me]["reward"]) {
+                total += r;
+                reward = crate::json::bigint(r);
+            }
+            for (h, v) in rec[rk][&me].as_object().into_iter().flatten() {
+                if let Some(v) = wei(v) {
+                    *delegated.entry(h.clone()).or_default() += v;
+                    by_holder.insert(h.clone(), crate::json::bigint(v));
+                }
+            }
+        }
+        epochs.push(json!({
+            "EpochBlockNum": number, "Address": addr(who), "AccountStatus": status,
+            "AccountReward": reward, "DelegatedReward": by_holder,
+        }));
+    }
+    let delegated: Map<String, Value> = delegated
+        .into_iter()
+        .map(|(k, v)| (k, crate::json::bigint(v)))
+        .collect();
+    Ok(json!({
+        "EpochRewards": epochs,
+        "Total": {
+            "Address": addr(who), "StartBlockNum": begin, "EndBlockNum": end,
+            "TotalAccountReward": crate::json::bigint(total), "TotalDelegatedReward": delegated,
+        },
+    }))
+}
+
+/// `XDPoS_getDuties`: upcoming propose/vote windows for a validator, derived from the
 /// active masternode list and the current canonical root. Nothing is signed.
 fn duties(c: &Ctx, p: &Params) -> R {
     const MAX: usize = 128;
@@ -211,9 +282,9 @@ fn eligibility(
     (true, reasons)
 }
 
-/// `XDPoS_getLiveness` (#1191): best-effort last-seen votes, timeouts, and headers per validator.
+/// `XDPoS_getLiveness`: best-effort last-seen votes, timeouts, and headers per validator.
 /// This is not canonical proof and never names a peer.
-/// `XDPoS_getEvidence(fromRound?)` (#2606): the kept equivocation evidence, oldest round first.
+/// `XDPoS_getEvidence(fromRound?)`: the kept equivocation evidence, oldest round first.
 /// Each item holds both signed items as RLP and the signer each recovers to.
 fn evidence(c: &Ctx, p: &Params) -> R {
     let from = match p.opt(0) {
@@ -499,16 +570,27 @@ fn epoch_info(c: &Ctx, p: &Params) -> R {
         .and_then(Value::as_u64)
         .ok_or_else(|| RpcError::invalid_params("invalid argument 0: expected uint64"))?;
     let spec = c.be.chain.spec();
-    if let Some(v2) = spec.xdpos.v2.as_ref().filter(|v| epoch >= v.switch_epoch) {
-        let _ = v2;
+    if spec
+        .xdpos
+        .v2
+        .as_ref()
+        .is_some_and(|v| epoch >= v.switch_epoch)
+    {
         return crate::xdc_v3::v2_epoch_info(c, epoch);
     }
-    // V1: the epoch switch block is `epoch * Epoch`.
+    // Pinned geth `GetBlockInfoByEpochNum` (`api_extended.go:273-280`): a V1 epoch is answered by
+    // block number, zero hash, `round = firstBlock = epoch * Epoch`. Go `uint64` arithmetic wraps.
+    // Older XDPoSChain builds refuse it with `input epoch number < v2 begin epoch number`; the
+    // oracle is the pin, and the archive vectors record the object.
     let e = spec.xdpos.epoch;
-    let first = epoch.saturating_mul(e);
-    Ok(
-        json!({"hash": h256(B256::ZERO), "round": first, "firstBlock": first, "lastBlock": first + e - 1, "consensusVersion": "v1"}),
-    )
+    let first = epoch.wrapping_mul(e);
+    Ok(json!({
+        "hash": h256(B256::ZERO),
+        "round": first,
+        "firstBlock": first,
+        "lastBlock": first.wrapping_add(e).wrapping_sub(1),
+        "consensusVersion": "v1",
+    }))
 }
 
 fn epochs_between(c: &Ctx, p: &Params) -> R {

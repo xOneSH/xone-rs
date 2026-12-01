@@ -1,4 +1,4 @@
-# Kurtosis ethereum-package (#2635, #2636)
+# Kurtosis ethereum-package
 
 `xone_launcher.star` is the execution-client launcher for
 [ethpandaops/ethereum-package](https://github.com/ethpandaops/ethereum-package), in the shape of
@@ -18,4 +18,4 @@ dispatch it in `src/el/el_launcher.star` like `ethrex`, then
 kurtosis run <package checkout> --args-file ops/integrations/kurtosis/xone.yaml
 ```
 
-The upstream pull request and a public image are tracked in #2936.
+The upstream pull request and a public image are tracked in the public distribution tracker.

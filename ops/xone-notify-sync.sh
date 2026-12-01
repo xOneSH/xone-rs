@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-notify-sync.sh (#695): tell an operator once when a long first sync is ready, failed or
+# xone-notify-sync.sh: tell an operator once when a long first sync is ready, failed or
 # was cancelled. Opt-in: nothing is sent unless --webhook-file names a file holding the URL.
 #
 #   ops/xone-notify-sync.sh --webhook-file /etc/xone/notify.url [--network apothem] \

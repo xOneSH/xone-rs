@@ -1,6 +1,6 @@
 # Keys: operator guide
 
-Crate: `xone-signer` (issue #40). Specs: `spec/keys/keystore-v3.md`, `spec/keys/node-key.md`. Status: the key readers, the `xone account` commands and the producer's signer exist; the sections below are the current commands. Block production on a public network needs the owner's approval; mainnet (chain 50) is refused.
+Crate: `xone-signer`. Specs: `spec/keys/keystore-v3.md`, `spec/keys/node-key.md`. Status: the key readers, the `xone account` commands and the producer's signer exist; the sections below are the current commands. Block production on a public network needs the owner's approval; mainnet (chain 50) is refused.
 
 ## From an encrypted account to a validated signer
 
@@ -54,7 +54,9 @@ Use the keystore that `geth account new` (or the XDC tooling) wrote. xOneRS read
 
 ## Remote signer
 
-`--signer.remote` and `--signer.address` send signing requests to an HTTP service instead of a local keystore. The envelope, retry policy, and operator flags are in [remote-signer.md](remote-signer.md). HSM support is still a later item. A seat move between hosts is still the manual sequence: stop the old signer, confirm it is gone, then start the new one (ADR-010 section 8).
+`--signer.remote` and `--signer.address` send signing requests to an HTTP service instead of a local keystore. The envelope, retry policy, and operator flags are in [remote-signer.md](remote-signer.md). A PKCS#11 HSM is reached through the reference service in [remote-signer.md](remote-signer.md#run-the-reference-custody-service); cloud KMS is still a later item. A seat move between hosts is still the manual sequence: stop the old signer, confirm it is gone, then start the new one (ADR-010 section 8).
+
+> **Warning:** xone-custody is a reference/test implementation, not supported for production keys: it does not authenticate callers, so any local process can request signatures.
 
 ## Keystore accounts: `xone account`
 
@@ -75,7 +77,7 @@ xone account update 0xADDR --datadir D --password old.txt --new-password new.txt
 * Output shows addresses and paths only, never a key or a password.
 * The node's `--keystore` flag still names one keystore **file** for block production. Pass it one of these files.
 
-## Which key is which: `xone account roles` (#664)
+## Which key is which: `xone account roles`
 
 `xone account roles --datadir D [--etherbase ADDR] [--password FILE]` reports, without unlocking
 anything: the p2p node identity (`<datadir>/nodekey` and its node id, the peer id in enode URLs,
@@ -85,7 +87,7 @@ accounts, and whether the password file exists with mode 600. A configured file 
 named and the command exits 1. No key or password bytes are printed; keystore files are not
 decrypted.
 
-## Encrypted keystore backups (#691)
+## Encrypted keystore backups
 
 `xone account export --datadir D --out /backup/keys-2026-11 [--address A]...` copies the selected
 keystore files, still encrypted, into a new directory (mode 700, files 600) with `MANIFEST.json`
@@ -94,7 +96,7 @@ not an encrypted V3 keystore, writes nothing until every file has passed, and on
 keystore. Passwords and the signer safety record are never included. `xone account
 verify-export DIR` reports each file as ok, CHANGED or MISSING (exit 1 when any is not ok).
 
-## Validator readiness report (#626)
+## Validator readiness report
 
 `ops/xone-validator-readiness.py --network apothem --rpc http://127.0.0.1:8545 --datadir D
 --etherbase 0xADDR [--password FILE] [--json]` reports chain identity (genesis hash), sync, key
@@ -105,7 +107,7 @@ It never unlocks a key, sends a transaction or starts mining; enabling signing s
 explicit action.
 
 
-## Delete a key after a verified backup (#1192)
+## Delete a key after a verified backup
 
 `xone account delete --datadir D --address 0xADDR --backup /backup/keys` checks that the node is
 stopped (the datadir and signer safety locks are free), that `--backup` is a verified
@@ -114,7 +116,7 @@ digest. It then prints the file it would remove and leaves the signer safety rec
 Nothing is deleted until you pass `--apply`. A running node, a missing or changed backup, or an
 inexact address is refused and the keystore is left unchanged.
 
-## Check a key backup (#625)
+## Check a key backup
 
 `xone account verify-backup FILE --password pw.txt [--address 0xADDR]` decrypts the keystore
 file in memory and prints its address. It fails on a wrong password, when the file's `address`
@@ -122,7 +124,7 @@ field disagrees with the key, or when `--address` is a different key. It writes 
 safety record or transaction, so it is safe on any host; the backup copy may have any mode, the
 password file must be mode 0600.
 
-## Import an existing keystore file (#624)
+## Import an existing keystore file
 
 `xone account import-keystore FILE --datadir D --password pw.txt` copies an encrypted V3 keystore
 file into `D/keystore` byte for byte after it unlocks with the password and its address field
@@ -130,7 +132,7 @@ matches the key; no raw private key is needed. The copy gets mode 0600 and is wr
 hidden temporary file and a rename. A wrong password, a malformed file or an address already in
 the keystore leaves the keystore unchanged.
 
-## Typing a password instead of a file (#622)
+## Typing a password instead of a file
 
 Without `--password`, `xone account new|import|update|import-keystore|verify-backup` asks at the
 terminal with echo off; a new password (`new`, `import`, the new one of `update`) is asked twice
@@ -138,7 +140,7 @@ and two different entries write nothing. Ctrl-C or Ctrl-D cancels and writes not
 mode is restored. When the input is not a terminal (a script, a pipe) the command refuses and
 asks for `--password FILE` (mode 0600). Typed passwords stay in buffers cleared after use.
 
-## Runtime key manager (#1189)
+## Runtime key manager
 
 The `admin_*ValidatorKey` methods are served only where the admin namespace is enabled
 (authenticated IPC or a loopback-authenticated listener). They list, import, disable, enable,
@@ -152,14 +154,14 @@ To move signing history to another host without copying `safety.rec`, use
 `xone account safety-export` and `safety-import`. The workflow, refusals, and
 unsupported cases are in [slashing-protection.md](slashing-protection.md).
 
-## Runtime validator identity switch (#2300)
+## Runtime validator identity switch
 
 A follower or standby node can attach or switch a validator signing key at runtime over local IPC
 without restarting:
 
 ```sh
 xone signer set-identity /path/to/keystore.json --password /path/to/pw.txt [--datadir D | --ipcpath P] [--json]
-xone signer set-identity https://signer.internal:8443 [--address 0xADDR] [--datadir D | --ipcpath P] [--json]
+xone signer set-identity https://signer.example.com:8443 [--address 0xADDR] [--datadir D | --ipcpath P] [--json]
 xone signer clear-identity [--datadir D | --ipcpath P] [--json]
 ```
 

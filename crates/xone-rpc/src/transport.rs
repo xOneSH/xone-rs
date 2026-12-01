@@ -45,7 +45,7 @@ use tokio_tungstenite::tungstenite::{
     Error as WsError, Message,
 };
 
-/// Incoming RPC stream: plain TCP or a completed TLS handshake (#542).
+/// Incoming RPC stream: plain TCP or a completed TLS handshake.
 enum WsIo {
     Plain(tokio::net::TcpStream),
     Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
@@ -286,7 +286,7 @@ async fn http_handle(
     conn: Arc<Conn>,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    // #172: `/graphql` is a separate handler on the HTTP mux; it is not under `--http.rpcprefix`.
+    // `/graphql` is a separate handler on the HTTP mux; it is not under `--http.rpcprefix`.
     let graphql = st.rpc.graphql && crate::graphql::is_path(req.uri().path());
     if !graphql && !st.rpc.policy.check_path(req.uri().path()) {
         return Ok(http_reply(
@@ -490,7 +490,7 @@ async fn graphql_dispatch(
             None,
         ));
     }
-    // off the async worker, under the C3 deadline, like a JSON-RPC call (#1559)
+    // off the async worker, under the C3 deadline, like a JSON-RPC call
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let deadline = st.rpc.limits.deadline[crate::server::Cost::C3.index()];
     let task = tokio::task::spawn_blocking({
@@ -571,7 +571,7 @@ fn empty_body(req: &Request<hyper::body::Incoming>) -> bool {
             .is_none_or(|v| v.trim() == "0")
 }
 
-/// The client health endpoints (#2265, `http_health`): Besu `/liveness` and `/readiness`,
+/// The client health endpoints (`http_health`): Besu `/liveness` and `/readiness`,
 /// Nethermind `/health`, Erigon `/health` with `X-ERIGON-HEALTHCHECK` headers or a JSON body.
 async fn health_dispatch(
     st: Arc<HttpState>,
@@ -728,7 +728,7 @@ async fn http_dispatch(
     Ok(r)
 }
 
-/// What an accept loop does after `accept` fails (#457).
+/// What an accept loop does after `accept` fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcceptFailure {
     /// The failure belonged to one incoming connection (reset or aborted before it was taken):
@@ -820,7 +820,7 @@ pub async fn serve_http(rpc: Arc<Rpc>, listener: TcpListener) {
     serve_http_tls(rpc, listener, None).await
 }
 
-/// Same as [`serve_http`], with optional TLS (#542). A handshake failure is dropped; the listener
+/// Same as [`serve_http`], with optional TLS. A handshake failure is dropped; the listener
 /// stays up. The acceptor is built at start, so an invalid cert never reaches this function.
 pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsAcceptor>) {
     let conns = Arc::new(Semaphore::new(rpc.limits.http_connections));
@@ -859,7 +859,7 @@ pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<Tl
             let svc = service_fn(move |req| http_handle(st.clone(), conn.clone(), req));
             let run = async {
                 if let Some(acc) = tls {
-                    // the handshake shares the request-head deadline (#1603)
+                    // the handshake shares the request-head deadline
                     let stream = tokio::time::timeout(header_timeout, acc.accept(stream))
                         .await
                         .ok()?
@@ -934,7 +934,7 @@ impl Session {
     }
 
     /// One `eth_subscribe` or `eth_unsubscribe` request through the same admission as other
-    /// methods (#267): the JSON-RPC envelope, the transport's namespaces, the token buckets, and the
+    /// methods: the JSON-RPC envelope, the transport's namespaces, the token buckets, and the
     /// subscription bounds. The reply (`None` for a notification) and the subscription to activate
     /// once the reply is queued.
     fn subscription(&self, msg: &Value) -> (Option<Value>, Option<String>) {
@@ -960,7 +960,7 @@ impl Session {
                 None,
             );
         }
-        // Nethermind `admin_subscribe(name, args?)` / `admin_unsubscribe(id)` (#2238): the
+        // Nethermind `admin_subscribe(name, args?)` / `admin_unsubscribe(id)`: the
         // subscription manager of `eth_subscribe` behind the admin namespace; `peerEvents` is the
         // stream of `admin_peerEvents`
         let need = if method.starts_with("admin_") {
@@ -973,7 +973,7 @@ impl Session {
         if !self.rpc.reg.has_namespace(need) {
             return (reply(Err(RpcError::method_not_found(method))), None);
         }
-        // the per-principal ACL and JWT `methods` claim, as `call_inner` applies them (#1556)
+        // the per-principal ACL and JWT `methods` claim, as `call_inner` applies them
         if !self.rpc.policy.allow_method(method) {
             return (
                 reply(Err(RpcError::new(
@@ -1065,17 +1065,29 @@ impl Session {
                         format!("too many subscriptions on this connection (max {n})")
                     }
                     SubRefused::Total(n) => format!("too many subscriptions (max {n})"),
+                    SubRefused::WitnessOff => {
+                        return (
+                            reply(Err(RpcError::server(
+                                "executionWitnesses needs --witness.precompute",
+                            ))),
+                            None,
+                        )
+                    }
                 };
                 (reply(Err(RpcError::limit(json!(why)))), None)
             }
         }
     }
 
-    /// `debug_subscribe("traceChain", start, end, config?)` (geth `API.TraceChain`, #2654): the
+    /// `debug_subscribe("traceChain", start, end, config?)` (geth `API.TraceChain`): the
     /// range is resolved once against the head; `end` may not be before `start`.
     fn trace_chain_kind(&self, params: &[Value]) -> Result<crate::subscriptions::Kind, RpcError> {
         match params.first().and_then(Value::as_str) {
             Some("traceChain") => {}
+            // same kind and refusal as `eth_subscribe`
+            Some("executionWitnesses") => {
+                return Ok(crate::subscriptions::Kind::ExecutionWitnesses)
+            }
             Some(other) => {
                 return Err(RpcError::new(
                     -32601,
@@ -1119,7 +1131,7 @@ impl Session {
         })
     }
 
-    /// One feed per new `traceChain` subscription of `ids` (#2654): block by block, each through
+    /// One feed per new `traceChain` subscription of `ids`: block by block, each through
     /// the full admission of a `debug_traceChain` request for that one block (namespace, ACL, cost
     /// class, deadline), pushed as a `debug_subscription` notification `{block, traces}` in order.
     /// It stops on unsubscribe, a closed connection (the `JoinSet` drops it) or the first error,
@@ -1232,7 +1244,7 @@ impl Session {
             if let Some(b) = r.body {
                 let _ = out.send(String::from_utf8_lossy(&b).into_owned()).await;
             }
-            // #461: the permit is held until the answer is queued, so a slow writer stops the
+            // the permit is held until the answer is queued, so a slow writer stops the
             // reader after `in_flight` answers instead of letting finished tasks pile up behind
             // the full output queue
             drop(permit);
@@ -1268,7 +1280,7 @@ pub async fn serve_ws(rpc: Arc<Rpc>, listener: TcpListener) {
     serve_ws_tls(rpc, listener, None).await
 }
 
-/// Same as [`serve_ws`], with optional TLS (#542). A handshake failure is dropped.
+/// Same as [`serve_ws`], with optional TLS. A handshake failure is dropped.
 pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsAcceptor>) {
     let conns = Arc::new(Semaphore::new(rpc.limits.ws_connections));
     let mut backoff = AcceptBackoff::default();
@@ -1294,7 +1306,7 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
         tokio::spawn(async move {
             // TLS first, then the WebSocket upgrade, so a failed handshake never reaches tungstenite.
             let stream = match tls {
-                // the handshake and the upgrade each get the request-head deadline (#1603)
+                // the handshake and the upgrade each get the request-head deadline
                 Some(acc) => match tokio::time::timeout(handshake, acc.accept(stream)).await {
                     Ok(Ok(s)) => WsIo::Tls(Box::new(s)),
                     _ => return,
@@ -1353,7 +1365,7 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
                     }
                 }
             };
-            // #16: a message or frame is bounded like an HTTP body (tungstenite's own default is 64 MiB).
+            // a message or frame is bounded like an HTTP body (tungstenite's own default is 64 MiB).
             let cfg = WebSocketConfig::default()
                 .max_message_size(Some(rpc.limits.body_bytes))
                 .max_frame_size(Some(rpc.limits.body_bytes));
@@ -1387,7 +1399,7 @@ async fn wait_ws_stop(ctl: &Option<SharedCtl>) {
     notified.await;
 }
 
-/// Runs one upgraded WebSocket session until it closes (#500 shares this with the HTTP path).
+/// Runs one upgraded WebSocket session until it closes (the shared HTTP and WebSocket port uses this for the HTTP path too).
 async fn drive_ws<S>(
     rpc: Arc<Rpc>,
     ws: tokio_tungstenite::WebSocketStream<S>,
@@ -1398,10 +1410,10 @@ async fn drive_ws<S>(
 {
     let (mut sink, mut stream) = ws.split();
     let (mut s, mut rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who);
-    // #291: an oversized message is answered with close code 1009 by the writer, the one
+    // an oversized message is answered with close code 1009 by the writer, the one
     // owner of the sink
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
-    // #502: the writer pings the client every `ws_ping_interval`; the reader counts
+    // the writer pings the client every `ws_ping_interval`; the reader counts
     // the Pongs, and a Ping whose Pong does not come in time ends the connection. Only a
     // Pong frame counts: other client traffic does not answer a Ping.
     let pongs = Arc::new(AtomicU64::new(0));
@@ -1461,7 +1473,7 @@ async fn drive_ws<S>(
         }
     });
     let mut close_tx = Some(close_tx);
-    // #462: a writer that stops (the sink failed) ends the session: the reader stops
+    // a writer that stops (the sink failed) ends the session: the reader stops
     // instead of serving requests whose answers can never be delivered
     let mut writer_done = false;
     loop {
@@ -1504,7 +1516,7 @@ async fn drive_ws<S>(
     writer.abort();
 }
 
-/// Per-protocol enable flags for a shared HTTP+WebSocket listener (#1143).
+/// Per-protocol enable flags for a shared HTTP+WebSocket listener.
 ///
 /// `admin_stopHTTP` / `admin_stopWS` flip one flag so the other protocol keeps serving.
 /// Open WebSocket sessions close when WS is stopped. The accept loop stays up until both
@@ -1563,14 +1575,14 @@ impl Default for SharedCtl {
 }
 
 /// Serves HTTP and WebSocket RPC on one listener, each with its own policy and connection
-/// budget (issue #500). A WebSocket upgrade is denied when the WS budget is exhausted; HTTP
+/// budget. A WebSocket upgrade is denied when the WS budget is exhausted; HTTP
 /// requests still go through, and the reverse.
 pub async fn serve_http_and_ws(http: Arc<Rpc>, ws: Arc<Rpc>, listener: TcpListener) {
     serve_http_and_ws_tls(http, ws, listener, None, SharedCtl::new()).await
 }
 
-/// Same as [`serve_http_and_ws`], with optional TLS on the shared listener (#542).
-/// `ctl` is the per-protocol stop/start switch used by `admin_stopHTTP` / `admin_stopWS` (#1143).
+/// Same as [`serve_http_and_ws`], with optional TLS on the shared listener.
+/// `ctl` is the per-protocol stop/start switch used by `admin_stopHTTP` / `admin_stopWS`.
 pub async fn serve_http_and_ws_tls(
     http: Arc<Rpc>,
     ws: Arc<Rpc>,
@@ -1619,7 +1631,7 @@ pub async fn serve_http_and_ws_tls(
         let tls = tls.clone();
         tasks.spawn(async move {
             let assigned = Arc::new(std::sync::Mutex::new(Assigned::None));
-            // one Conn (token bucket) per TCP connection, as on the dedicated listener (#1602)
+            // one Conn (token bucket) per TCP connection, as on the dedicated listener
             let http_conn: Arc<std::sync::Mutex<Option<Arc<crate::server::Conn>>>> = Arc::default();
             let svc = service_fn({
                 let st = st.clone();
@@ -1734,7 +1746,7 @@ async fn shared_handle(
 }
 
 /// The value made by the first request on a connection, shared by the later ones, so a
-/// kept-alive connection keeps one token bucket (#1602).
+/// kept-alive connection keeps one token bucket.
 fn once_per_connection<T>(
     slot: &std::sync::Mutex<Option<Arc<T>>>,
     make: impl FnOnce() -> T,
@@ -1750,7 +1762,7 @@ mod shared_conn_tests {
     use super::once_per_connection;
     use std::sync::{Arc, Mutex};
 
-    /// #1602: the second request on a shared-port connection reuses the first one's Conn.
+    /// the second request on a shared-port connection reuses the first one's Conn.
     #[test]
     fn later_requests_reuse_the_first_conn() {
         let slot = Mutex::new(None);
@@ -2159,7 +2171,7 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
             let mut framer = Framer::default();
             let mut chunk = vec![0u8; 8192];
             'conn: loop {
-                // #462: a writer that stopped on a failed write ends the session too
+                // a writer that stopped on a failed write ends the session too
                 let r = tokio::select! {
                     r = rd.read(&mut chunk) => r,
                     _ = &mut writer => break,
@@ -2168,7 +2180,7 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
                     Ok(0) | Err(_) => break,
                     Ok(n) => framer.push(&chunk[..n]),
                 }
-                // #481: each byte is scanned once; a message is parsed once, when complete
+                // each byte is scanned once; a message is parsed once, when complete
                 loop {
                     match framer.next_frame() {
                         Ok(Some(frame)) => match serde_json::from_slice::<Value>(&frame) {
@@ -2190,7 +2202,7 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
     }
 }
 
-/// Splits an IPC byte stream into top-level JSON values (#481) without parsing: it tracks the
+/// Splits an IPC byte stream into top-level JSON values without parsing: it tracks the
 /// nesting depth and string/escape state from where the last scan stopped, so a message that
 /// arrives in many reads is scanned once and parsed once. A top-level value must be an object or
 /// an array (a JSON-RPC request or batch); anything else is malformed.

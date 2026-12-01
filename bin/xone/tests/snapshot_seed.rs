@@ -1,4 +1,4 @@
-//! CLI path for `snapshot import --seed` (#3122 follow-up): a populated datadir is refused
+//! CLI path for `snapshot import --seed` (a follow-up to binding seeded history chunks to the pins): a populated datadir is refused
 //! before any chunk is written, and a failed seed into a fresh datadir leaves no marker or db
 //! files it created.
 

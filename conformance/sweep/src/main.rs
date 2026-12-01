@@ -5,7 +5,7 @@
 //! xone-sweep named                    fetch the named regression transactions (needs ssh $XONE_ARCHIVE_SSH)
 //! xone-sweep run [filter] [mutant]    replay everything in cache/ offline; exit 1 on a divergence
 //!                                     (`run special` replays vectors/special/cases/: sign, randomize and XDCx txs)
-//! xone-sweep special <sign|cases|...>  export the XB-08 vectors to conformance/vectors/special/
+//! xone-sweep special <sign|cases|...>  export the special-transaction vectors to conformance/vectors/special/
 //! xone-sweep export                   copy the named cases to conformance/vectors/evm/regression/
 //! ```
 

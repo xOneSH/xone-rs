@@ -1,6 +1,6 @@
 name: hive
 
-# Nightly Ethereum-rules Hive gate (#1508, #2669, #2631): smoke, rpc-compat, graphql, engine, sync, devp2p, EEST
+# Nightly Ethereum-rules Hive gate: smoke, rpc-compat, graphql, engine, sync, devp2p, EEST
 # consume-engine (Osaka and Amsterdam), consume-rlp, -sync, -enginex, -reorg, -wirex and execute-blobs
 # against the xoners client at a pinned Hive commit. Fails when a suite passes fewer cases than
 # conformance/hive/expected-failures.json records or fails a case it does not list.

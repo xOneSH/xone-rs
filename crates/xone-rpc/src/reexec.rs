@@ -1,4 +1,4 @@
-//! Plan a bounded historical-state reconstruction for traces (#1176).
+//! Plan a bounded historical-state reconstruction for traces.
 //!
 //! When the parent state of a traced block is not retained, walk back the canonical
 //! parent chain at most `reexec` steps to the nearest retained ancestor, then replay

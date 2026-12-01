@@ -1,6 +1,6 @@
 # xpre/2: block witness node hashes
 
-Issue #1197. A peer can ask for the node hashes of a block execution witness (issue #467) and then fetch the advertised node bodies.
+A peer can ask for the node hashes of a block execution witness and then fetch the advertised node bodies.
 
 xpre/2 extends xpre/1. Codes 0 and 1 stay `GetPreimages` / `Preimages`. Codes 2 and 3 are:
 
@@ -17,4 +17,4 @@ BlockWitnessHashes(requestId, blockHash, hashes[])
 
 The node offers both `xpre/2` and `xpre/1`. A peer that only knows xpre/1 still shares preimages. Witness hashes require a negotiated xpre/2 session.
 
-This protocol does not change XDC consensus rules. Serving a witness requires the node to hold a #467 witness for that block.
+This protocol does not change XDC consensus rules. Serving a witness requires the node to hold an execution witness for that block.

@@ -1,4 +1,4 @@
-//! `mev_simBundle` (opt-in `mev` namespace, #2240): reth's MEV-share bundle simulation.
+//! `mev_simBundle` (opt-in `mev` namespace): reth's MEV-share bundle simulation.
 //!
 //! The bundle's transactions run in order on the state after the parent block (default
 //! `latest`), in the environment of the next block, and nothing is written. Like reth

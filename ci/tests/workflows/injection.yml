@@ -1,4 +1,4 @@
-# Failing fixture of ci/check-workflows.sh (GAP-1257, #2965): an issue title expanded into a shell.
+# Failing fixture of ci/check-workflows.sh: an issue title expanded into a shell.
 name: injection fixture
 on:
   issues:

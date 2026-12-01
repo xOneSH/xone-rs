@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compiler wrapper for #2383: when this process compiles a secp256k1-sys C file
+# Compiler wrapper for the x86_64-assembly libsecp256k1 build: when this process compiles a secp256k1-sys C file
 # on x86_64 with a GNU/Clang compiler, define USE_ASM_X86_64 so libsecp256k1
 # uses the x86_64 assembly in scalar_4x64_impl.h.
 #

@@ -1,4 +1,4 @@
-//! Operator surfaces (XB-21): ethstats, SkyNet heartbeat, Prometheus metrics and logs.
+//! Operator surfaces: ethstats, SkyNet heartbeat, Prometheus metrics and logs.
 //!
 //! Everything reads the node through the two traits below and owns its own thread, so a slow
 //! or dead telemetry server never blocks import or consensus (the traits are plain reads,

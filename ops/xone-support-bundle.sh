@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-support-bundle.sh (#713): one redacted archive for a failed onboarding, built offline.
+# xone-support-bundle.sh: one redacted archive for a failed onboarding, built offline.
 #
 #   ops/xone-support-bundle.sh [<instance>] [--datadir DIR] [--out FILE] [--max-bytes N]
 #

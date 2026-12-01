@@ -1,6 +1,6 @@
-# Hybrid vote and QC byte format, and the lab QC verifier (#1958)
+# Hybrid vote and QC byte format, and the lab QC verifier
 
-Groundwork only. No new algorithm is active on any network: the shipping rule `never_active` refuses every PQ id, so a hybrid vote counts for nothing in this build (lab test `hybrid_qc_rules`). The verifier below lives in the non-shipping lab (`labs/pq/src/qc.rs`) behind the #1956 `PqVerifier` interface. Rules come from [proposals/validators-qc-tc.md](proposals/validators-qc-tc.md); activation is [apothem-activation.md](apothem-activation.md) section 4.
+Groundwork only. No new algorithm is active on any network: the shipping rule `never_active` refuses every PQ id, so a hybrid vote counts for nothing in this build (lab test `hybrid_qc_rules`). The verifier below lives in the non-shipping lab (`labs/pq/src/qc.rs`) behind the PQ verifier interface issue `PqVerifier` interface. Rules come from [proposals/validators-qc-tc.md](proposals/validators-qc-tc.md); activation is [apothem-activation.md](apothem-activation.md) section 4.
 
 ## 1. Signed bytes (explicit domains)
 
@@ -28,7 +28,7 @@ A hybrid vote signature is a `HybridSignature` ([hybrid.md](hybrid.md)): version
 
 ## 4. Lab measurement
 
-`pq-lab --qc N` (release build). Each run generates N masternodes with secp256k1 and ML-DSA-65 keys, signs one digest, and times one whole verdict (all N votes, both parts) over 20 rounds. Single shared VM, 8 vCPU Intel Xeon, 2026-11-18 about 00:33 UTC+4, `main` @ 6d963f08 plus this change, `fips204 =0.5.0`, `k256 0.13.4`. Raw: `labs/pq/results/2026-11-18/qc-run1.jsonl`. **One run on a busy host: not a target.**
+`pq-lab --qc N` (release build). Each run generates N masternodes with secp256k1 and ML-DSA-65 keys, signs one digest, and times one whole verdict (all N votes, both parts) over 20 rounds. Single shared VM, 8 vCPU Intel Xeon, 2026-11-18 about 00:33 UTC+4, `main` of 2026-11-18 plus this change, `fips204 =0.5.0`, `k256 0.13.4`. Raw: `labs/pq/results/2026-11-18/qc-run1.jsonl`. **One run on a busy host: not a target.**
 
 | Masternodes (votes) | QC bytes (arithmetic, pinned) | verdict p50 | verdict min–max |
 | ---: | ---: | ---: | ---: |
@@ -39,7 +39,7 @@ A hybrid vote signature is a `HybridSignature` ([hybrid.md](hybrid.md)): version
 
 That is about 175 µs per hybrid vote (ECDSA plus ML-DSA-65 verify), single thread. Over a 2 s round the CPU fits; the bytes are the cost (a 108-vote QC is 365.6 kB per header, [bandwidth-model.md](bandwidth-model.md)). Parallel verification and the sidecar QC option stay open questions in the proposal.
 
-## 5. Left for activation (#1961)
+## 5. Left for activation
 
 - The byte cap value (G), the per-validator cut-over to `pq-only`, and the header-format question for old nodes.
 - Vectors V-B1..V-B7 in two clients (Q-4), a production ML-DSA implementation in [implementations.md](implementations.md), and an audit (Q-3).

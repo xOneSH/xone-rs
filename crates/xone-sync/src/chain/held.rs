@@ -1,4 +1,4 @@
-//! #2356: executed Engine API payloads held in memory until a forkchoice needs them.
+//! executed Engine API payloads held in memory until a forkchoice needs them.
 //!
 //! `engine_newPayload` answers VALID once the block has executed and its state root matches. Its
 //! record (block, receipts, state diff) stays here instead of going into a side-block write
@@ -73,7 +73,7 @@ impl Held {
         Some(r)
     }
 
-    /// Drops the records numbered `below` or lower (#2712); returns how many.
+    /// Drops the records numbered `below` or lower; returns how many.
     pub(crate) fn prune(&mut self, below: u64) -> usize {
         let before = self.recs.len();
         self.recs.retain(|_, r| r.block.number() > below);
@@ -103,24 +103,24 @@ impl<S, E, H> Chain<S, E, H> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the number of executed payloads held in memory (#2356); at least 1.
+    /// Sets the number of executed payloads held in memory; at least 1.
     pub fn set_engine_hold_cap(&self, cap: usize) {
         self.held().cap = cap.max(1);
     }
 
-    /// The executed payloads held in memory, not yet on disk (#2356).
+    /// The executed payloads held in memory, not yet on disk.
     pub fn held_payloads(&self) -> usize {
         self.held().len()
     }
 
-    /// Whether `hash` is an executed payload held only in memory (#2356).
+    /// Whether `hash` is an executed payload held only in memory.
     pub fn is_held(&self, hash: B256) -> bool {
         self.held().contains(&hash)
     }
 }
 
 impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
-    /// The record of `hash`: a held payload first, then the store (#2356).
+    /// The record of `hash`: a held payload first, then the store.
     pub fn record_any(&self, hash: B256) -> Option<Record> {
         if let Some(r) = self.held().get(&hash) {
             return Some(r.clone());
@@ -183,7 +183,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         self.persist_held()
     }
 
-    /// #2712: drops every non-canonical block numbered `below` or lower, held or stored; returns
+    /// drops every non-canonical block numbered `below` or lower, held or stored; returns
     /// how many. Takes the import lock.
     pub fn prune_side(&self, below: u64) -> Result<usize, StoreError> {
         let _import = self.lock_import();
@@ -203,13 +203,13 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     }
 
     /// Makes every committed block durable: the commit in flight lands, then the store syncs its
-    /// deferred group (#2356).
+    /// deferred group.
     pub fn make_durable(&self) -> Result<(), StoreError> {
         self.flush_pipeline()?;
         self.wr().make_steady()
     }
 
-    /// The forkchoice half of the durable-head contract (#2356): before a forkchoice reports block
+    /// The forkchoice half of the durable-head contract: before a forkchoice reports block
     /// `top` (its safe or finalized block) the commit in flight lands and, when `top` is at or
     /// above the first block a crash may lose, the store syncs. Returns whether it synced.
     pub fn ensure_durable_through(&self, top: Option<u64>) -> Result<bool, StoreError> {

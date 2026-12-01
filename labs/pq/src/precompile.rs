@@ -1,4 +1,4 @@
-//! Lab-only PQ signature-verify precompiles (issue #2979). Nothing here ships: `tests/no_ship.rs`
+//! Lab-only PQ signature-verify precompiles. Nothing here ships: `tests/no_ship.rs`
 //! keeps this crate and its libraries out of `bin/xone`. Two drafts are modelled exactly as written:
 //!
 //! - EIP-8355 `VERIFY_MLDSA44/65/87` (0x12-0x14): input `pk ++ sig ++ msg`, empty FIPS 204 context,

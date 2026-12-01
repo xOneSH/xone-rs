@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the RUNNING node with the installed release (#689, #657 plan).
+"""Compare the RUNNING node with the installed release.
 
   xone-release-check.py version UNIT INSTALLED_BIN EXPECTED_VERSION [--rpc URL]
       running exe hash vs installed binary hash vs web3_clientVersion. Output per check: ok, STALE or incomplete.

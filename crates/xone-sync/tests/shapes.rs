@@ -4,7 +4,7 @@
     clippy::as_conversions,
     clippy::disallowed_methods
 )]
-//! The sibling shapes of issue #33 on real blocks: net2040 619,712/619,713 and Apothem
+//! The sibling shapes of the chain-import work on real blocks: net2040 619,712/619,713 and Apothem
 //! 85,209,326/85,209,327 and 85,214,323/85,214,324. The archive serves the canonical blocks only
 //! (`tools/fetch_shapes.py`); the stale sibling S of the canonical block X is X with another
 //! timestamp, and T is an empty child of S. Each shape runs every `shape/*` scenario of the geth

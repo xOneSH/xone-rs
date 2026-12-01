@@ -1,4 +1,4 @@
-"""Layering check (plan #1 Layout, R3). Reads `cargo metadata --no-deps` on stdin.
+"""Layering check (the rebuild plan Layout, R3). Reads `cargo metadata --no-deps` on stdin.
 
 Usage: cargo metadata --format-version 1 --no-deps | python3 -I ci/layering.py
 Exit 1 and print each violation. Standard library only.
@@ -27,7 +27,7 @@ RANK = {
     "xone-node": 8,
     "xone": 9,  # bin/xone
 }
-# Crates that only a named set of crates may depend on (ADR-010 section 10, issue #40): the V2
+# Crates that only a named set of crates may depend on (ADR-010 section 10): the V2
 # safety unit lives in xone-consensus, and xone-node holds the node key. Checked for every
 # dependency kind, so a dev-dependency from another crate fails too. A re-export that hands the
 # signer to a third crate needs its own dependency edge, which this rule rejects.
@@ -39,7 +39,7 @@ TEST_ONLY_DIRS = ("sim", "spikes", "labs", "conformance", "tests")
 # An edge listed here is allowed only as a normal dependency and is printed on every run.
 EXCEPTIONS = {
     ("xone-consensus", "xone-db"): "V2 safety unit uses xone_db::{Durability, Cause}; "
-    "plan #1 Layout puts db after consensus. Remove by moving those two types "
+    "the rebuild plan Layout puts db after consensus. Remove by moving those two types "
     "(and SafetyStore) to xone-primitives or xone-consensus, then delete this line.",
 }
 

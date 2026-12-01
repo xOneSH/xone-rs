@@ -6,7 +6,7 @@
 //! * [`cert`]: QC and TC signatures, threshold, the blank bootstrap TC;
 //! * [`epoch_switch`]: switch detection by round, and the `Validators`/`Penalties` a switch carries;
 //! * [`gap_snapshot`]: `SnapshotV2` from the 0x88 state at the gap block, the standby pool;
-//! * [`subnet_snapshot`]: official XDC-Subnet gap snapshots and NextEpochPenalties (#2386);
+//! * [`subnet_snapshot`]: official XDC-Subnet gap snapshots and NextEpochPenalties;
 //! * [`masternodes`]: the per-round masternode list and the leader;
 //! * [`commit`]: the 3-chain commit rule;
 //! * [`bft`], [`pool`], [`timer`], [`syncinfo`], [`forensics`]: the vote path, the timeout path and the

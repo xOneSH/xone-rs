@@ -1,4 +1,4 @@
-//! #2589 `xone db bloat` and `xone bench cold-sload`: a large synthetic state on `--state.disk`,
+//! `xone db bloat` and `xone bench cold-sload`: a large synthetic state on `--state.disk`,
 //! and blocks whose gas goes to cold `SLOAD`s of it (Tempo `crates/state-bloat` and its
 //! state-read gate).
 //!

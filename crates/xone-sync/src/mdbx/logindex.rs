@@ -1,4 +1,4 @@
-//! Persistent address/topic-to-block log index (#333).
+//! Persistent address/topic-to-block log index.
 //!
 //! One table, two key kinds:
 //! - `0 || address(20) || block u64 BE`
@@ -98,7 +98,7 @@ pub fn keys_of(n: u64, receipts: &[Bytes], out: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// The keys of blocks `from..=to` in key order (what a deferred build collects, #2054), and coverage.
+/// The keys of blocks `from..=to` in key order (what a deferred build collects), and coverage.
 pub fn put_sorted(tx: &Wr, mut keys: Vec<Vec<u8>>, from: u64, to: u64) -> R<()> {
     keys.sort_unstable();
     keys.dedup();

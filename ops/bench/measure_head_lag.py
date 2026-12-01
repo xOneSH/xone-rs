@@ -1,4 +1,4 @@
-"""Measure announce/receive time versus the local canonical head flip (#1015, #1224).
+"""Measure announce/receive time versus the local canonical head flip.
 
 Called by measure-head-lag.sh. Does not restate the earlier 0.28–0.58 s figure as a new result.
 
@@ -49,7 +49,7 @@ def sample(rpc, peer, n, clock=time.time, sleep=time.sleep, wait_peer=8.0, windo
     while got < n and clock() < deadline:
         now = clock()
         # Poll the peer first so a leading height is already on record
-        # when the local flip is evaluated (#1224).
+        # when the local flip is evaluated.
         if peer:
             try:
                 pnum, _, pt = head(peer, clock=clock)

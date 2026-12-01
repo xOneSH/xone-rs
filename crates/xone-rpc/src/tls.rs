@@ -1,4 +1,4 @@
-//! Native TLS for HTTP and WebSocket RPC (#542). Certificates are loaded from PEM files
+//! Native TLS for HTTP and WebSocket RPC. Certificates are loaded from PEM files
 //! at start; an invalid cert or key refuses the listener and never logs secret material.
 
 use std::{fs, path::Path, sync::Arc};
@@ -84,7 +84,7 @@ fn too_open(mode: u32) -> bool {
 
 /// The key is read through one handle: a file that is not regular or is over 1 MiB is refused,
 /// and a mode wider than 0600 is logged (a warning, not a refusal: a key shared with a TLS group
-/// is common on hosts that issue certificates). XOR-INT-42.
+/// is common on hosts that issue certificates).
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
@@ -148,7 +148,7 @@ mod tests {
         (cert, key)
     }
 
-    /// XOR-INT-42: a key wider than 0600 is flagged but still loads; a directory or an
+    /// a key wider than 0600 is flagged but still loads; a directory or an
     /// oversized file is refused.
     #[test]
     fn a_wide_key_mode_is_flagged_and_a_non_file_or_oversized_key_is_refused() {

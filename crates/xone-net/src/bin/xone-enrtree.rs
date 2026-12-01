@@ -1,5 +1,5 @@
 //! Build and sign an EIP-1459 DNS tree from a list of `enr:` records.
-//! Publishing the TXT records the tool prints is the remaining operator step (#1159).
+//! Publishing the TXT records the tool prints is the remaining operator step.
 
 #![allow(
     clippy::unwrap_used,

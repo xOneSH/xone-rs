@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hive entrypoint for the xOneRS client (PR #1334 adapter, completed for real Hive).
+# Hive entrypoint for the xOneRS client (the first adapter, completed for real Hive).
 # Hive injects /genesis.json, optional /chain.rlp and /blocks/*.rlp, and HIVE_* env.
 
 set -e
@@ -12,7 +12,7 @@ if [ ! -x "$XONE" ]; then
     echo "xone binary not found at $XONE" >&2
     exit 1
 fi
-# discv4/discv5 do not inject a genesis (#1348). Use the image default so
+# discv4/discv5 do not inject a genesis. Use the image default so
 # discovery can bind. When Hive injects /genesis.json, that file wins.
 if [ ! -f /genesis.json ]; then
     if [ ! -f /default-genesis.json ]; then
@@ -77,7 +77,11 @@ fi
 set -e
 
 # Hive Engine JWT (hivesim.ENGINEAPI_JWT_SECRET): 32 ASCII bytes of "secret".
-echo "0x7365637265747365637265747365637265747365637265747365637265747365" > /jwtsecret
+# Owner-only from creation: the node refuses a JWT secret file
+# that others can read or write. The chmod also covers a file left by an earlier start.
+# Older releases accept any mode, so this works for them too.
+(umask 077 && echo "0x7365637265747365637265747365637265747365637265747365637265747365" > /jwtsecret)
+chmod 600 /jwtsecret
 
 FLAGS=(
     "${COMMON[@]}"

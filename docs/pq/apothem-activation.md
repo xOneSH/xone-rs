@@ -1,12 +1,12 @@
-# Apothem PQ activation specification (#1961)
+# Apothem PQ activation specification
 
 The activation design, not the activation. This document sets no fork block. `crates/xone-chainspec` on `main` has no PQ row with a height for mainnet (50) or Apothem (51), and the `apothem_activation_sets_no_fork_block` test in `crates/xone-primitives/src/pq_tx.rs` pins the build rule `never_active`. Another client can implement against this document. Every number that needs governance is marked **(G)** and is not chosen here.
 
 Inputs:
 - [proposals/governance-activation.md](proposals/governance-activation.md): Gate Q, mechanics, stop conditions.
 - [proposals/validators-qc-tc.md](proposals/validators-qc-tc.md): the QC format and its size.
-- [pq-tx-type.md](pq-tx-type.md): the transaction type and migration (#1959).
-- [proposals/transport-identity.md](proposals/transport-identity.md): the hybrid handshake (#1957).
+- [pq-tx-type.md](pq-tx-type.md): the transaction type and migration.
+- [proposals/transport-identity.md](proposals/transport-identity.md): the hybrid handshake.
 - [hybrid.md](hybrid.md): hybrid signature bytes.
 - [algorithm-ids.md](algorithm-ids.md): ids.
 - NIST IR 8547 Sec. 3.2 (classical and PQ fielded together, then PQ-only) and Sec. 4.1 (legacy use: verifying already-protected data stays allowed).
@@ -23,7 +23,7 @@ Apothem activation can be scheduled only when **all** of Q-1 to Q-8 have their e
 | Q-4 | Vector files (QC accept/reject V-B1..V-B7, tx decode/verify, migration) that pass in **at least two independent clients**. |
 | Q-5 | A multi-client private devnet run, then net2040 and the devnets 5551/551, each with a run record: blocks, restarts, key rotation, mixed versions. |
 | Q-6 | At least one wallet and one remote signer that produce hybrid transaction signatures and PQ masternode votes. |
-| Q-7 | Cost-lab results on hardware that meets `docs/perf.md`, including ML-KEM (#1962). |
+| Q-7 | Cost-lab results on hardware that meets `docs/perf.md`, including ML-KEM. |
 | Q-8 | A recorded governance decision for Apothem by the XDC governing body (named by the owner). |
 
 If any gate lacks evidence, the Apothem row stays `Unscheduled` (`99,999,999,999`, `spec/chainspec/unscheduled-sentinel.md`).
@@ -64,7 +64,7 @@ From the first block at or after `H`:
 
 ## 6. Transport on Apothem
 
-- The hybrid ML-KEM-768 + secp256k1 handshake is a capability that both sides advertise. Before `H` it is off by default on every network (in the build of #1957 the flag exists and is disabled).
+- The hybrid ML-KEM-768 + secp256k1 handshake is a capability that both sides advertise. Before `H` it is off by default on every network (in the build of the PQ hybrid handshake issue the flag exists and is disabled).
 - From the release that carries `H`, Apothem nodes advertise it by default. They still accept classical peers, so that history sync from not-yet-upgraded or archive peers keeps working. Refusing classical peers is a later policy release, never a consensus rule.
 - Mainnet transport default is not changed by this plan.
 

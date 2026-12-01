@@ -1,4 +1,4 @@
-//! era1 history archives (#1509): read, verify and write the e2store `.era1` files that
+//! era1 history archives: read, verify and write the e2store `.era1` files that
 //! Ethereum clients exchange for pre-merge history (eth-clients/e2store-format-specs, geth
 //! `internal/era`, reth `crates/era`). Pure functions over byte slices: no file or network I/O.
 //!
@@ -358,7 +358,7 @@ pub fn name_prefix(name: &str) -> Option<[u8; 4]> {
 /// from `ethereum/portal-accumulators` `epoch_index.txt` (sha256 `c4ab3b09…de0c`): the epoch records
 /// of the pre-merge historical hashes accumulator (EIP-7643), the same SSZ root as an era1 file's.
 /// Every prefix matches the file names of two public era1 mirrors. The last, partial file 1896 is
-/// the accumulator's current epoch: it is checked by its name only (#1509).
+/// the accumulator's current epoch: it is checked by its name only.
 const MAINNET_ROOTS: &str = include_str!("era1_mainnet.txt");
 
 /// Number of full epochs in [`mainnet_accumulators`].

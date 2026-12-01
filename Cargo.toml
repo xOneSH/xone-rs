@@ -5,7 +5,7 @@ members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", 
 default-members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "conformance/sync", "tests/fault"]
 
 [workspace.package]
-version = "0.2.10"
+version = "0.2.11"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
@@ -32,6 +32,7 @@ ctr = "0.9"
 getrandom = "0.3"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 scrypt = { version = "0.10", default-features = false }
+sha1 = "0.10"
 sha2 = "0.10"
 tracing = "0.1"
 zeroize = "1"
@@ -52,7 +53,7 @@ xone-snap = { path = "crates/xone-snap" }
 # The one crate in the tree that may hold unsafe code for MDBX (docs/assurance/unsafe-ffi-audit). Pinned exactly.
 libmdbx = "=0.6.6"
 
-# R3 rule 1 and 2 (plan #1). Crates opt in with `[lints] workspace = true`; the lint
+# R3 rule 1 and 2 (the rebuild plan). Crates opt in with `[lints] workspace = true`; the lint
 # set is per crate, see docs/assurance/README.md. disallowed-* lists live in each
 # opted-in crate's clippy.toml (ci/check-fixtures.sh keeps the copies identical).
 [workspace.lints.rust]
@@ -113,7 +114,7 @@ opt-level = 2
 [profile.dev.package.xone-builder]
 opt-level = 2
 
-# Release binary (GAP-0038, #193): smaller, stripped. Unwind stays: the node relies on bounded shutdown.
+# Release binary: smaller, stripped. Unwind stays: the node relies on bounded shutdown.
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -121,7 +122,7 @@ strip = "symbols"
 panic = "unwind"
 debug = false
 
-# Optional faster binary (refs #2370): fat LTO, one codegen unit. Links more slowly than
+# Optional faster binary: fat LTO, one codegen unit. Links more slowly than
 # `release` (thin LTO). The default `release` profile stays portable and is what
 # `ci/release.sh` ships. Build with `ci/build-maxperf.sh`. Do not use this profile for
 # the published musl tarballs unless the owner measures them on the same fixtures.

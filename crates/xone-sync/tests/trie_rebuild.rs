@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! GAP-1209: the trie rows built on several threads are the rows of the serial rebuild, byte for
+//! the trie rows built on several threads are the rows of the serial rebuild, byte for
 //! byte, and the root is the state root.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -64,7 +64,7 @@ fn parallel_rows_equal_the_serial_rows_and_the_root_is_the_state_root() {
     for workers in [1, 3, 8] {
         if workers == 8 {
             use alloy_rlp::Decodable;
-            // GAP-1220: stored storage roots that are not those of the slots: the account trie is
+            // stored storage roots that are not those of the slots: the account trie is
             // built again from the computed ones, to the same rows
             let tx = env.write().unwrap();
             for (k, v) in tx.range_limit(T::HashedAccounts, &[], None, 50).unwrap() {

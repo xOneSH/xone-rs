@@ -1,6 +1,6 @@
 name: coverage
 
-# Coverage-minimal real-history block set (#2616): ci/coverage-select.sh imports the committed
+# Coverage-minimal real-history block set: ci/coverage-select.sh imports the committed
 # replay vectors with region coverage in xone-evm, xone-executor and xone-consensus, picks the
 # blocks that together run every region the range runs, and fails when the pick or the regions run
 # differ from conformance/coverage/blocks.json (then rerun the script and commit its output).

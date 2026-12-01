@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-logs.sh (#658): one command for the logs of an xone instance, systemd or container.
+# xone-logs.sh: one command for the logs of an xone instance, systemd or container.
 #
 #   ops/xone-logs.sh apothem --since 1h                 # systemd unit xone@apothem
 #   ops/xone-logs.sh --container xone-apothem --since "2026-11-15 10:00" --until 30m

@@ -1,4 +1,4 @@
-//! More Anvil and Hardhat names for the `--dev` controls (#2269). Only the dev registry has them.
+//! More Anvil and Hardhat names for the `--dev` controls. Only the dev registry has them.
 //!
 //! - `anvil_dumpState` / `anvil_loadState`: Anvil's `SerializableState` (`accounts` with nonce,
 //!   balance, code and storage), gzip and hex-encoded. The load becomes fixtures, so it is in the

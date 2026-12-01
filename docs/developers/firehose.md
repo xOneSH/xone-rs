@@ -1,4 +1,4 @@
-# Firehose (`--vmtrace firehose`, #2665)
+# Firehose (`--vmtrace firehose`)
 
 `xone --vmtrace firehose` prints the StreamingFast Firehose 3.0 console protocol on stdout, so a `firehose-ethereum` reader can run xone as its node:
 

@@ -46,23 +46,96 @@ pub fn register(r: &mut Registry) {
         Cost::C2,
         tx_receipt_proof,
     );
-    // geth-XDC `GetRewardByHash` reads the reward files of `--store-reward`; this node writes none,
-    // so every hash has no stored reward, which the oracle answers with an empty object too.
-    r.add("eth_getRewardByHash", Cost::C1, |_, p| {
-        p.hash(0)?;
-        Ok(json!({}))
+    // geth-XDC `GetRewardByHash` reads the reward files of `--store-reward`; with the flag off (or no
+    // record for the hash) the answer is the empty object, as the oracle's.
+    r.add("eth_getRewardByHash", Cost::C1, |c, p| {
+        let rec = c.be.consensus.reward_by_hash(p.hash(0)?);
+        Ok(rec.map_or_else(|| json!({}), numbers))
     });
     r.add("eth_getStakerROI", Cost::C1, staker_roi_rpc);
-    r.add("eth_getStakerROIMasternode", Cost::C1, |_, p| {
-        // geth-XDC `GetStakerROIMasternode`: the zero address is refused, then every address gets the
-        // same error (the backend has no voter reward data).
-        if p.address(0)? == Address::ZERO {
-            return Err(RpcError::server("invalid masternode address"));
-        }
-        Err(RpcError::server(
-            "GetStakerROIMasternode: voter reward data not available in this client",
-        ))
-    });
+    r.add(
+        "eth_getStakerROIMasternode",
+        Cost::C1,
+        staker_roi_masternode,
+    );
+}
+
+/// geth `GetStakerROIMasternode` (`internal/ethapi/api.go:2556`, `GetVotersRewards`
+/// `eth/api_backend.go:526`, `GetVotersCap` `:607`, `GetEpochDuration` `:631`): the voters' share of the last
+/// completed epoch's reward of the masternode, per year, over the voters' stake at the current checkpoint.
+/// The voter amounts are the `rewards[masternode]` of the stored record of the previous checkpoint. A node
+/// with no such record (no `--store-reward` then) cannot calculate it and keeps the former error.
+fn staker_roi_masternode(c: &Ctx, p: &Params) -> R {
+    let mn = p.address(0)?;
+    if mn == Address::ZERO {
+        return Err(RpcError::server("invalid masternode address"));
+    }
+    let no_data = || {
+        RpcError::server("GetStakerROIMasternode: voter reward data not available in this client")
+    };
+    let spec = c.be.chain.spec();
+    let epoch_len = spec.xdpos.epoch.max(1);
+    let (cur, epoch, failed) = head_checkpoint(c);
+    let v2 = spec
+        .xdpos
+        .v2
+        .as_ref()
+        .is_some_and(|v| epoch >= v.switch_epoch);
+    let prev = if v2 {
+        c.be.consensus
+            .epoch_info(epoch.saturating_sub(1))
+            .map(|i| i.first_block)
+            .ok()
+    } else {
+        cur.checked_sub(epoch_len)
+    };
+    // geth returns 0 when there is no previous checkpoint
+    let Some(prev) = prev.filter(|p| !failed && *p > 0) else {
+        return Ok(json!(0));
+    };
+    let hash = |n: u64| c.be.chain.hash_by_number(n).ok_or_else(no_data);
+    let rec =
+        c.be.consensus
+            .reward_by_hash(hash(prev)?)
+            .ok_or_else(no_data)?;
+    // the masternode did not sign in that epoch: geth has no voter rewards and answers 0
+    let Some(voters) = rec["rewards"]
+        .get(format!("{mn:#x}"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(json!(0));
+    };
+    let wei = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<U256>().ok())
+            .unwrap_or(U256::ZERO)
+    };
+    let reward: U256 = voters.values().map(wei).sum();
+    let addrs: Vec<Address> = voters.keys().filter_map(|k| k.parse().ok()).collect();
+    c.be.chain.history(Class::State, cur)?;
+    let cap: U256 = c.be.state.query(hash(cur)?, |st| {
+        let st = Dyn(st);
+        addrs.iter().map(|v| vc::voter_cap(&st, mn, *v)).sum()
+    })?;
+    // `GetEpochDuration`: the block times of the checkpoints of the head's epoch and the one before, `Uint64` of the (negative) gap
+    let head = c.be.chain.head().0;
+    let last = head - head % epoch_len;
+    let time = |n: u64| -> Result<u64, RpcError> {
+        Ok(c.be.chain.header(hash(n)?).ok_or_else(no_data)?.timestamp)
+    };
+    let duration = time(last.saturating_sub(epoch_len))?.abs_diff(time(last)?);
+    let per_year = 365 * 86_400 / duration.max(1);
+    let year: U256 = (reward >> 1) * U256::from(per_year);
+    if year.is_zero() {
+        return Err(RpcError::server("division by zero"));
+    }
+    // geth: `100.0 / float64(totalCap / year)`, with `Uint64` taking the low 64 bits
+    let q = (cap / year).as_limbs()[0];
+    let roi = 100.0 / q.to_string().parse::<f64>().unwrap_or(f64::INFINITY);
+    if !roi.is_finite() {
+        return Err(RpcError::server("json: unsupported value: +Inf"));
+    }
+    Ok(json!(roi))
 }
 
 /// `GetTransactionAndReceiptProof` (`api_xdc.go:469`): Merkle proofs of a canonical transaction and
@@ -411,6 +484,26 @@ fn checkpoint_from_epoch(c: &Ctx, p: &Params) -> R {
     Ok(json!([q(checkpoint), q(epoch)]))
 }
 
+/// The `(checkpoint, epoch, head_failed)` of the head: geth `GetCurrentEpochSwitchBlock`.
+fn head_checkpoint(c: &Ctx) -> (u64, u64, bool) {
+    let spec = c.be.chain.spec();
+    let epoch_len = spec.xdpos.epoch.max(1);
+    let (n, hash) = c.be.chain.head();
+    let Some(v) = spec.xdpos.v2.as_ref().filter(|v| n > v.switch_block) else {
+        let e = n / epoch_len;
+        return (e * epoch_len, e, false);
+    };
+    // the epoch is `SwitchEpoch + round / Epoch`
+    let epoch = match c.be.consensus.round(hash) {
+        Ok(round) => v.switch_epoch + round / epoch_len,
+        Err(_) => return (0, u64::MAX - 1, true),
+    };
+    match c.be.consensus.epoch_info(epoch) {
+        Ok(i) => (i.first_block, epoch, false),
+        Err(_) => (0, u64::MAX - 1, true),
+    }
+}
+
 /// geth `GetCheckpointFromEpoch` for the argument `i` of a call: `(checkpoint, epoch, head_failed)`. It is the
 /// epoch reading that `GetCandidateStatus` and `GetCandidates` use too (`api_xdc.go:144`, `:235`), F-2026-20640:
 /// the argument is an epoch, not a block number. `head_failed` is geth's `(0, latest)` for a tag whose head
@@ -426,26 +519,13 @@ fn checkpoint_of_epoch(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64, bool)
         }
     };
     let latest = !matches!(given, Some(s) if s.starts_with("0x") || s == "earliest");
+    if latest {
+        return Ok(head_checkpoint(c));
+    }
     let spec = c.be.chain.spec();
     let epoch_len = spec.xdpos.epoch.max(1);
     let v2 = spec.xdpos.v2.as_ref();
     let out = |checkpoint: u64, epoch: u64| Ok((checkpoint, epoch, false));
-    if latest {
-        let (n, hash) = c.be.chain.head();
-        let Some(v) = v2.filter(|v| n > v.switch_block) else {
-            let e = n / epoch_len;
-            return out(e * epoch_len, e);
-        };
-        // geth `GetCurrentEpochSwitchBlock`: the epoch is `SwitchEpoch + round / Epoch`
-        let epoch = match c.be.consensus.round(hash) {
-            Ok(round) => v.switch_epoch + round / epoch_len,
-            Err(_) => return Ok((0, u64::MAX - 1, true)),
-        };
-        return match c.be.consensus.epoch_info(epoch) {
-            Ok(i) => out(i.first_block, epoch),
-            Err(_) => Ok((0, u64::MAX - 1, true)),
-        };
-    }
     let epoch = match given {
         Some("earliest") => 0,
         Some(s) => u64::from_str_radix(&s[2..], 16).map_err(|_| {
@@ -508,5 +588,16 @@ mod signers_tests {
         for v2 in [false, true] {
             assert_eq!(block_signers(&spec, &h, v2), vec![miner], "v2 = {v2}");
         }
+    }
+}
+
+/// A stored reward record has its amounts as decimal strings; geth writes `*big.Int` as numbers.
+fn numbers(v: Value) -> Value {
+    match v {
+        Value::String(s) => s
+            .parse::<U256>()
+            .map_or(Value::String(s), crate::json::bigint),
+        Value::Object(m) => Value::Object(m.into_iter().map(|(k, v)| (k, numbers(v))).collect()),
+        v => v,
     }
 }

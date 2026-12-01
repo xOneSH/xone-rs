@@ -1,4 +1,4 @@
-# Shadow replay (`xone db shadow-replay`, #2586)
+# Shadow replay (`xone db shadow-replay`)
 
 Run stored canonical blocks under a candidate chain spec, before its forks activate, and see what
 the candidate rules would change on real traffic (Tempo `--shadow-replay`).

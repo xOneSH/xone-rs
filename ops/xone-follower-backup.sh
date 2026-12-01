@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xone-follower-backup.sh (#693): offline follower backup, and a restore rehearsal into a new
+# xone-follower-backup.sh: offline follower backup, and a restore rehearsal into a new
 # directory before an upgrade.
 #
 #   ops/xone-follower-backup.sh backup   DATADIR OUTDIR    # node stopped; writes OUTDIR/chain.tar + MANIFEST

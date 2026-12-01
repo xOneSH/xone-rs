@@ -172,7 +172,7 @@ fn a_closed_fence_signs_nothing() {
     u.sign(Intent::new(Kind::Propose, 5, d(1))).unwrap();
 }
 
-/// #118, ADR-010 section 8 with two hosts on one key: B starts beside a live A with its own record and the net2040
+/// ADR-010 section 8 with two hosts on one key: B starts beside a live A with its own record and the net2040
 /// window (`ChainSpec::quiet_window`, 2 * 60 s). B signs nothing inside the window; each unexplained sighting of A's
 /// signatures raises B's record, is written, and restarts the window; after A goes quiet B opens `W` ticks after the
 /// last sighting and cannot sign another digest for a round A signed.
@@ -214,7 +214,7 @@ fn a_second_signer_on_the_key_is_refused_inside_the_quiet_window() {
     b.fence_mut().tick();
     assert_eq!(b.signed_up_to(Kind::Timeout), 1);
     assert_eq!(b.signed_up_to(Kind::Propose), 2);
-    // #1294: a second timeout digest of the same round is signed (a new gap),
+    // a second timeout digest of the same round is signed (a new gap),
     // the same as geth `sendTimeout`. A proposal still refuses a second digest.
     b.sign(Intent::new(Kind::Timeout, 1, d(9))).unwrap();
     assert!(matches!(
@@ -230,7 +230,7 @@ fn a_second_signer_on_the_key_is_refused_inside_the_quiet_window() {
     ));
 }
 
-/// #2853: a planned handover opens the fence at once, but a signature of our key seen from another peer still
+/// a planned handover opens the fence at once, but a signature of our key seen from another peer still
 /// refuses signing, raises the record, and restarts the FULL window (not the lowered first wait).
 #[test]
 fn a_conflicting_signature_during_a_handover_still_blocks_signing() {
@@ -319,7 +319,7 @@ fn a_v1_height_and_a_v2_round_do_not_bound_each_other() {
     assert!(u.cosign_v1(2701, d(4)).is_err());
 }
 
-/// #669, #745: a unit moves only onto a store with no record (a `--dev` chain that took its own
+/// a unit moves only onto a store with no record (a `--dev` chain that took its own
 /// blocks back); a store with a record is refused and the unit keeps its own.
 #[test]
 fn a_unit_restarts_only_on_an_empty_store() {

@@ -186,7 +186,7 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
 
     /// Moves the unit onto `store`, which must hold no record, with a zero record for the same
     /// key: what a new datadir starts with. Only a `--dev` chain that takes back its own blocks
-    /// uses it (#669): its in-memory key exists in no other place. A store that holds a
+    /// uses it: its in-memory key exists in no other place. A store that holds a
     /// record is refused, so no existing record is ever lowered; the key never leaves the unit.
     pub fn restart_on(&mut self, mut store: St) -> Result<(), UnitError> {
         if store.load()?.is_some() {

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# One-command static analysis pass (XOR-AUD-03, #2116). Prints a per-lint count of
+# One-command static analysis pass. Prints a per-lint count of
 # `clippy::pedantic` on the whole workspace, then runs cargo-audit, cargo-deny and the
 # unsafe inventory. Needs cargo-audit and cargo-deny on PATH. Exit 1 on an advisory or a deny.
 #
 #   ci/static-analysis.sh [--codeql] [path/to/xone-binary]    (the binary adds `cargo audit bin`;
-#   --codeql also runs ci/codeql.sh, GAP-1258 #2969)
+#   --codeql also runs ci/codeql.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 codeql=0

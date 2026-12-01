@@ -10,11 +10,11 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Pure-Rust JS engine for geth-compatible debug_trace* custom tracers (#170).
+# Pure-Rust JS engine for geth-compatible debug_trace* custom tracers.
 # Off by default so validator / default builds have no boa_engine in `cargo tree`.
 js-tracer = ["dep:boa_engine", "dep:scoped-tls-hkt"]
 
-# JSON-RPC 2.0 server (XB-22): core, handlers over traits, HTTP/WS/IPC transports, subscriptions.
+# JSON-RPC 2.0 server: core, handlers over traits, HTTP/WS/IPC transports, subscriptions.
 # The node wires the traits (chain, state, pool, peers, consensus) and the ADR-007 quotas' clock.
 [dependencies]
 alloy-primitives.workspace = true
@@ -22,7 +22,7 @@ alloy-rlp.workspace = true
 alloy-trie.workspace = true
 # `--rpc.jwtsecret` (HS256 JWT, geth `node/jwt_handler.go`); all three are already in the lock.
 base64 = "0.22"
-# gzip HTTP responses (#278); already in the lock, pure Rust backend
+# gzip HTTP responses; already in the lock, pure Rust backend
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
 getrandom.workspace = true

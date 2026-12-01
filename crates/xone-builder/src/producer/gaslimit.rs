@@ -51,7 +51,7 @@ pub fn gas_limit(spec: &ChainSpec, parent: u64, number: u64, ceil: u64) -> u64 {
     gas_limit_with_floor(spec, parent, number, ceil, None)
 }
 
-/// Like [`gas_limit`], with an optional floor target (`--miner.gasfloor`, #1186). The floor is the
+/// Like [`gas_limit`], with an optional floor target (`--miner.gasfloor`). The floor is the
 /// desired limit from the `DynamicGasLimitBlock` row; it is refused above the ceiling at the config
 /// layer. Below the row the child's limit is still the ceiling. On a chain without the row neither
 /// value is read: the plateau rule applies.
@@ -118,7 +118,7 @@ mod tests {
         );
     }
 
-    /// #1186: a floor is the target from the row, never used below it or on a chain without the row,
+    /// a floor is the target from the row, never used below it or on a chain without the row,
     /// and is capped by the ceiling.
     #[test]
     fn a_floor_is_the_target_from_the_row_and_unread_without_it() {

@@ -1,4 +1,4 @@
-//! Reconstruct missing parent state for traces by replaying from a retained ancestor (#1176).
+//! Reconstruct missing parent state for traces by replaying from a retained ancestor.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

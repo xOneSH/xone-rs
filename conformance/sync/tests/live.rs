@@ -81,7 +81,7 @@ fn follows_a_mined_chain_for_50_blocks_with_head_lag_at_most_2() {
         g.state_root,
         "the devnet alloc is the node's state"
     );
-    // The executor has no TRC21 fee path yet (XB-08) and refuses a chain where `TIPTRC21Fee` is active.
+    // The executor has no TRC21 fee path yet and refuses a chain where `TIPTRC21Fee` is active.
     // The blocks mined here hold no transactions, so the rule cannot act on them, and the state root
     // and receipts checks of `Chain::insert` would show a difference if it did.
     let mut spec = devnet();

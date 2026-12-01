@@ -3,5 +3,5 @@ providers:
   - name: xone
     type: file
     options:
-      # Grafana reads this directory recursively: the overview and the pack/ directory (#2084)
+      # Grafana reads this directory recursively: the overview and the pack/ directory
       path: /var/lib/grafana/dashboards

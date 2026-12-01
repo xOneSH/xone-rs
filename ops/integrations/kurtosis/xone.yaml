@@ -1,5 +1,5 @@
-# ethereum-package args for xone with each consensus client (#2635, #2636). Run with a public xone
-# image (see #2936): kurtosis run github.com/ethpandaops/ethereum-package --args-file xone.yaml
+# ethereum-package args for xone with each consensus client. Run with a public xone
+# image: kurtosis run github.com/ethpandaops/ethereum-package --args-file xone.yaml
 participants:
   - el_type: xone
     el_image: xone:latest

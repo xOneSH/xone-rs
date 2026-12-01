@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
-//! #246: hashing subtrees and storage tries on several threads gives the root of the sequential
+//! hashing subtrees and storage tries on several threads gives the root of the sequential
 //! hash, on a fresh trie, after later changes, and for a diff that touches many accounts.
 
 use std::collections::BTreeMap;

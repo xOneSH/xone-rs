@@ -1,4 +1,4 @@
-//! devp2p tooling (issue #178, first slice): node keys, enode URLs and a discovery-only bootnode.
+//! devp2p tooling (first slice): node keys, enode URLs and a discovery-only bootnode.
 //!
 //! `xone p2p key generate` writes a node key in the format of `<datadir>/nodekey` (64 hex digits,
 //! no newline, as geth `crypto.SaveECDSA`); `xone p2p key enode` prints the enode URL of a key;
