@@ -124,7 +124,8 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     if head.gas_limit < t.gas {
         return Err(Error::GasLimit);
     }
-    if tx.fee_cap() < tx.tip_cap() {
+    // at full width: `fee_cap()` / `tip_cap()` saturate above 2^128
+    if tx.tx.tip_above_fee_cap() {
         return Err(Error::TipAboveFeeCap);
     }
     // EIP-8250: a keyed frame transaction may use the maximum sequence when every key is unused.
@@ -211,7 +212,8 @@ pub fn denylist(spec: &xone_chainspec::ChainSpec, head: u64, tx: &PoolTx) -> Res
 /// `validateTx` (`legacypool.go:640-698`) without the TRC21 part: the blacklist ([`denylist`]) first, then
 /// nonce and balance against the head state with what the pool already holds for the sender, the tier
 /// floor, and the limit on an account that has code. The balance is the low 256 bits, as
-/// `StateDB.GetBalance` returns it.
+/// `StateDB.GetBalance` returns it. An apply-token call ([`super::ApplyProber`]) is then probed
+/// and, as in geth, the delegation checks do not run for it.
 pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Result<(), Error> {
     denylist(&pool.spec, pool.head.number, tx)?;
     let from = tx.from();
@@ -282,6 +284,12 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
         && tx.fee_cap() < min_gas_price(&pool.spec, pool.head.number)
     {
         return Err(Error::UnderMinGasPrice);
+    }
+    // `validateTx`: an apply-token call returns the probes' verdict, before `validateAuth`
+    if let Some(prober) = pool.apply_prober.as_deref() {
+        if xone_executor::apply_token::is_apply_tx(&pool.spec, &tx.tx) {
+            return prober.probe(state, &tx.tx).map_err(Error::ApplyToken);
+        }
     }
     check_delegation_limit(pool, state, acct.as_ref().map(|a| a.code_hash), from, tx)?;
     check_authorities(pool, tx)

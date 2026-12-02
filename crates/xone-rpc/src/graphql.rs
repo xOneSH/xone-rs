@@ -619,10 +619,30 @@ impl Run<'_> {
             "sendRawTransaction" => {
                 let data = arg(f, self.vars, "data")
                     .ok_or_else(|| GqlErr::new("data is required", f.line, f.column))?;
+                // Keep GraphQL's byte-parse errors (line/column); admission is the JSON-RPC path.
+                // Re-encode as 0x-hex: GraphQL Bytes may omit the prefix, but JSON-RPC bytes do not.
                 let raw = parse_bytes(&data, f.line, f.column)?;
-                match self.c.be.pool.add_raw(&raw) {
-                    Ok(h) => Ok(json::h256(h)),
-                    Err(e) => Err(GqlErr::new(e, f.line, f.column)),
+                let vals = [Value::String(format!(
+                    "0x{}",
+                    alloy_primitives::hex::encode(raw)
+                ))];
+                let params = crate::types::Params {
+                    v: &vals,
+                    head: 0,
+                    head_hash: B256::ZERO,
+                    finalized: None,
+                    safe: None,
+                    earliest: crate::types::Earliest::Known(0),
+                };
+                let local = crate::eth::send_raw(self.c, &params);
+                let fwd = Value::Array(vals.to_vec());
+                match self.c.limits.txforward.after_local(
+                    "eth_sendRawTransaction",
+                    Some(&fwd),
+                    local,
+                ) {
+                    Ok(h) => Ok(h),
+                    Err(e) => Err(GqlErr::new(e.message, f.line, f.column)),
                 }
             }
             _ => Err(self.unknown("Mutation", f)),
@@ -1073,16 +1093,16 @@ impl Run<'_> {
                 None => Ok(Value::Null),
             },
             "value" => Ok(json::qu(tx.as_ref().map(|t| t.value).unwrap_or(U256::ZERO))),
-            "gasPrice" => Ok(json::q(tx.as_ref().map(|t| u64::try_from(t.gas_price).unwrap_or(u64::MAX)).unwrap_or(0))),
+            "gasPrice" => Ok(json::qu(tx.as_ref().map(|t| t.gas_price).unwrap_or(U256::ZERO))),
             "maxFeePerGas" => Ok(tx
                 .as_ref()
                 .filter(|t| t.ty >= 2)
-                .map(|t| json::q(u64::try_from(t.gas_price).unwrap_or(u64::MAX)))
+                .map(|t| json::qu(t.gas_price))
                 .unwrap_or(Value::Null)),
             "maxPriorityFeePerGas" => Ok(tx
                 .as_ref()
                 .and_then(|t| t.priority_fee)
-                .map(|p| json::q(u64::try_from(p).unwrap_or(u64::MAX)))
+                .map(json::qu)
                 .unwrap_or(Value::Null)),
             "maxFeePerBlobGas" => Ok(tx
                 .as_ref()
@@ -1748,31 +1768,20 @@ pub fn serve_cancel(
     let sel = p.document().ok();
     let cost = sel.as_deref().map(cost_of).unwrap_or(Cost::C1);
     let units = cost.units();
-    // the clock of the JSON-RPC path: both share these buckets
-    let now = rpc.now_ms();
-    let taken = {
-        let t = conn
-            .bucket
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(now, units);
-        t.and_then(|()| {
-            rpc.global_bucket
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(now, units)
-        })
-    };
-    if let Err(secs) = taken {
-        return Reply {
+    let ticket = match rpc.charge_ticket(conn, units) {
+        Ok(t) => t,
+        Err(secs) => {
+            return Reply {
             body: serde_json::to_vec(&json!({
                 "errors":[{"message": format!("request rejected: quota exceeded, retry after {secs}s")}]
             }))
             .ok(),
             retry_after: Some(secs),
-        };
-    }
+            };
+        }
+    };
     if cost >= Cost::C2 && rpc.shed.load(Ordering::Relaxed) {
+        rpc.uncharge(conn, &ticket, units);
         return Reply {
             body: serde_json::to_vec(&json!({"errors":[{"message":"node busy"}]})).ok(),
             retry_after: Some(1),
@@ -1796,7 +1805,12 @@ pub fn serve_cancel(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    if !rpc.policy.allows("graphql", who.as_ref()) {
+    let sends_raw = sel
+        .as_deref()
+        .is_some_and(|fields| fields.iter().any(|f| f.name == "sendRawTransaction"));
+    let allowed = rpc.policy.allows("graphql", who.as_ref())
+        && (!sends_raw || rpc.policy.allows("eth_sendRawTransaction", who.as_ref()));
+    if !allowed {
         return Reply {
             body: serde_json::to_vec(&json!({"errors":[{"message":"method not allowed"}]})).ok(),
             retry_after: None,
@@ -1846,23 +1860,21 @@ mod graphql_hive_tests {
 
 /// geth `Transaction.EffectiveGasPrice`: the gas price without a base fee (and for a transaction
 /// with no tip cap), else `min(fee cap, base fee + tip)`.
-fn effective_price(fee_cap: u128, tip: Option<u128>, base: Option<U256>) -> U256 {
-    let cap = U256::from(fee_cap);
+fn effective_price(cap: U256, tip: Option<U256>, base: Option<U256>) -> U256 {
     match (base, tip) {
-        (Some(base), Some(tip)) => cap.min(base.saturating_add(U256::from(tip))),
+        (Some(base), Some(tip)) => cap.min(base.saturating_add(tip)),
         _ => cap,
     }
 }
 
 /// geth `Transaction.EffectiveTip`: the gas price without a base fee, else
 /// `min(tip cap, fee cap - base fee)`; none when the fee cap is below the base fee.
-fn effective_tip(fee_cap: u128, tip: Option<u128>, base: Option<U256>) -> Option<U256> {
-    let cap = U256::from(fee_cap);
+fn effective_tip(cap: U256, tip: Option<U256>, base: Option<U256>) -> Option<U256> {
     let Some(base) = base else {
         return Some(cap);
     };
     let room = cap.checked_sub(base)?;
-    Some(tip.map_or(room, |t| U256::from(t).min(room)))
+    Some(tip.map_or(room, |t| t.min(room)))
 }
 
 #[cfg(test)]
@@ -1872,14 +1884,41 @@ mod fee_tests {
     #[test]
     fn effective_price_and_tip_follow_geth() {
         let b = Some(U256::from(10u64));
-        assert_eq!(effective_price(25, None, None), U256::from(25u64));
-        assert_eq!(effective_price(25, None, b), U256::from(25u64));
-        assert_eq!(effective_price(25, Some(3), b), U256::from(13u64));
-        assert_eq!(effective_price(12, Some(3), b), U256::from(12u64));
-        assert_eq!(effective_tip(25, None, None), Some(U256::from(25u64)));
-        assert_eq!(effective_tip(25, None, b), Some(U256::from(15u64)));
-        assert_eq!(effective_tip(25, Some(3), b), Some(U256::from(3u64)));
-        assert_eq!(effective_tip(12, Some(3), b), Some(U256::from(2u64)));
-        assert_eq!(effective_tip(9, Some(3), b), None);
+        assert_eq!(
+            effective_price(U256::from(25u64), None, None),
+            U256::from(25u64)
+        );
+        assert_eq!(
+            effective_price(U256::from(25u64), None, b),
+            U256::from(25u64)
+        );
+        assert_eq!(
+            effective_price(U256::from(25u64), Some(U256::from(3u64)), b),
+            U256::from(13u64)
+        );
+        assert_eq!(
+            effective_price(U256::from(12u64), Some(U256::from(3u64)), b),
+            U256::from(12u64)
+        );
+        assert_eq!(
+            effective_tip(U256::from(25u64), None, None),
+            Some(U256::from(25u64))
+        );
+        assert_eq!(
+            effective_tip(U256::from(25u64), None, b),
+            Some(U256::from(15u64))
+        );
+        assert_eq!(
+            effective_tip(U256::from(25u64), Some(U256::from(3u64)), b),
+            Some(U256::from(3u64))
+        );
+        assert_eq!(
+            effective_tip(U256::from(12u64), Some(U256::from(3u64)), b),
+            Some(U256::from(2u64))
+        );
+        assert_eq!(
+            effective_tip(U256::from(9u64), Some(U256::from(3u64)), b),
+            None
+        );
     }
 }

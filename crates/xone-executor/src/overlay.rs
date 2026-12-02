@@ -67,6 +67,20 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
         }
     }
 
+    /// A disposable copy of this overlay's writes, reading through the same parent view.
+    /// Writes on the copy never reach this overlay (geth `statedb.Copy()` for a probe).
+    pub(crate) fn throwaway(&self) -> Self {
+        Self {
+            base: self.base,
+            env: self.env,
+            accounts: self.accounts.clone(),
+            storage: self.storage.clone(),
+            wiped: self.wiped.clone(),
+            codes: self.codes.clone(),
+            rec: RefCell::new(None),
+        }
+    }
+
     /// Starts recording the reads of a transaction.
     pub fn record(&mut self) {
         *self.rec.get_mut() = Some(Reads::default());

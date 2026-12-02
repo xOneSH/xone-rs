@@ -93,7 +93,7 @@ fn synthetic_sign(from: Address, block: u64) -> Arc<PoolTx> {
             ty: 0,
             chain_id: None,
             nonce: 0,
-            gas_price: 0,
+            gas_price: U256::from(0),
             priority_fee: None,
             gas: 200_000,
             to: Some(xone_evm::route::BLOCK_SIGNERS),

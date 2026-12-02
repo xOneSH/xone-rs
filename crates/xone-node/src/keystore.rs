@@ -338,3 +338,185 @@ pub fn import_keystore(
     }
     Ok(Account { address, path })
 }
+
+/// An unsigned transaction as `eth_signTransaction` takes it.
+#[cfg(feature = "ledger")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnsignedTx {
+    from: Option<Address>,
+    to: Option<Address>,
+    nonce: alloy_primitives::U256,
+    gas: alloy_primitives::U256,
+    gas_price: Option<alloy_primitives::U256>,
+    max_fee_per_gas: Option<alloy_primitives::U256>,
+    max_priority_fee_per_gas: Option<alloy_primitives::U256>,
+    #[serde(default)]
+    value: alloy_primitives::U256,
+    #[serde(alias = "input", default)]
+    data: alloy_primitives::Bytes,
+    chain_id: alloy_primitives::U256,
+    access_list: Option<Vec<serde_json::Value>>,
+}
+
+/// The RLP list of `fields`.
+#[cfg(feature = "ledger")]
+fn rlp_list(fields: &[&dyn alloy_rlp::Encodable]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for f in fields {
+        f.encode(&mut body);
+    }
+    let mut out = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: body.len(),
+    }
+    .encode(&mut out);
+    out.extend(body);
+    out
+}
+
+/// Sign the JSON transaction `json` on the device at `path` and return the raw signed
+/// transaction (ready for `eth_sendRawTransaction`) and its hash. The recovered signer must
+/// equal the device address (and `from`, when given); otherwise nothing is returned.
+///
+/// Signing payloads, as the Ledger app-ethereum doc/ethapp.adoc "SIGN ETH TRANSACTION" takes
+/// them (the app parses the RLP itself): legacy is the EIP-155 list `[nonce, gasprice,
+/// gaslimit, to, value, data, chainid, 0, 0]`; EIP-1559 is `0x02 || rlp([chainid, nonce,
+/// maxpriorityfee, maxfee, gaslimit, to, value, data, accesslist])`. The signed forms replace
+/// `chainid, 0, 0` by `v, r, s` (legacy) or append `yparity, r, s` (EIP-1559).
+#[cfg(feature = "ledger")]
+pub fn ledger_sign_with<T: xone_signer::ledger::Transport>(
+    ledger: &mut xone_signer::ledger::Ledger<T>,
+    path: &[u32],
+    json: &str,
+) -> Result<(Vec<u8>, alloy_primitives::B256), String> {
+    use alloy_primitives::{keccak256, TxKind, U256};
+    let t: UnsignedTx = serde_json::from_str(json).map_err(|e| format!("transaction: {e}"))?;
+    if t.access_list.is_some_and(|a| !a.is_empty()) {
+        return Err("transaction: a non-empty accessList is not supported".into());
+    }
+    let n128 =
+        |v: U256, w: &str| u128::try_from(v).map_err(|_| format!("transaction: {w} too large"));
+    let n64 =
+        |v: U256, w: &str| u64::try_from(v).map_err(|_| format!("transaction: {w} too large"));
+    let chain = n64(t.chain_id, "chainId")?;
+    let (nonce, gas) = (n64(t.nonce, "nonce")?, n64(t.gas, "gas")?);
+    let to = t.to.map_or(TxKind::Create, TxKind::Call);
+    let (value, data) = (t.value, &t.data);
+    let legacy = match (t.gas_price, t.max_fee_per_gas, t.max_priority_fee_per_gas) {
+        (Some(_), None, None) => true,
+        (None, Some(_), Some(_)) => false,
+        _ => {
+            return Err("transaction: give gasPrice (legacy) or maxFeePerGas with \
+                        maxPriorityFeePerGas (EIP-1559)"
+                .into())
+        }
+    };
+    let fee = n128(t.max_fee_per_gas.or(t.gas_price).unwrap_or_default(), "fee")?;
+    let tip = n128(
+        t.max_priority_fee_per_gas.unwrap_or_default(),
+        "priority fee",
+    )?;
+    let dev = ledger.address(path, false).map_err(|e| e.to_string())?;
+    if t.from.is_some_and(|f| f != dev) {
+        return Err(format!("transaction from is not the device address {dev}"));
+    }
+    let (payload, legacy_chain) = if legacy {
+        let p = rlp_list(&[&nonce, &fee, &gas, &to, &value, data, &chain, &0u8, &0u8]);
+        (p, Some(chain))
+    } else {
+        let mut p = vec![2u8];
+        p.extend(rlp_list(&[
+            &chain,
+            &nonce,
+            &tip,
+            &fee,
+            &gas,
+            &to,
+            &value,
+            data,
+            &Vec::<Address>::new(),
+        ]));
+        (p, None)
+    };
+    let sig = ledger
+        .sign_transaction(path, &payload, legacy_chain)
+        .map_err(|e| e.to_string())?;
+    let (r, s) = (U256::from_be_bytes(sig.r.0), U256::from_be_bytes(sig.s.0));
+    let raw = if legacy {
+        let v = chain * 2 + 35 + u64::from(sig.parity);
+        rlp_list(&[&nonce, &fee, &gas, &to, &value, data, &v, &r, &s])
+    } else {
+        let mut p = vec![2u8];
+        p.extend(rlp_list(&[
+            &chain,
+            &nonce,
+            &tip,
+            &fee,
+            &gas,
+            &to,
+            &value,
+            data,
+            &Vec::<Address>::new(),
+            &sig.parity,
+            &r,
+            &s,
+        ]));
+        p
+    };
+    // The node's own decoder recovers the signer (and checks chain id and low s).
+    let signer = xone_executor::tx::decode(&raw, chain)
+        .map_err(|e| format!("signed transaction does not decode: {e:?}"))?
+        .from;
+    if signer != dev {
+        return Err(format!(
+            "signature recovers {signer}, not the device address {dev}: not printing"
+        ));
+    }
+    Ok((raw.clone(), keccak256(&raw)))
+}
+
+/// Address of the Ledger account at `path` (`m/44'/60'/0'/0/N`), shown for confirmation on the
+/// device. Needs the `ledger` feature and a Linux hidraw device.
+pub fn ledger_address(path: &str) -> Result<Address, String> {
+    #[cfg(feature = "ledger")]
+    {
+        use xone_signer::{
+            ledger::{parse_path, Ledger},
+            ledger_hid::HidTransport,
+        };
+        let path = parse_path(path).map_err(|e| e.to_string())?;
+        let t = HidTransport::open().map_err(|e| e.to_string())?;
+        Ledger::new(t)
+            .address(&path, true)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(feature = "ledger"))]
+    {
+        let _ = path;
+        Err("this build has no Ledger support: rebuild with --features ledger".into())
+    }
+}
+
+/// Sign a JSON transaction on the Ledger at `path`; see [`ledger_sign_with`].
+pub fn ledger_sign(path: &str, json: &str) -> Result<(Vec<u8>, alloy_primitives::B256), String> {
+    #[cfg(feature = "ledger")]
+    {
+        use xone_signer::{
+            ledger::{parse_path, Ledger},
+            ledger_hid::HidTransport,
+        };
+        let path = parse_path(path).map_err(|e| e.to_string())?;
+        let t = HidTransport::open().map_err(|e| e.to_string())?;
+        ledger_sign_with(&mut Ledger::new(t), &path, json)
+    }
+    #[cfg(not(feature = "ledger"))]
+    {
+        let _ = (path, json);
+        Err("this build has no Ledger support: rebuild with --features ledger".into())
+    }
+}
+
+#[cfg(all(test, feature = "ledger"))]
+mod ledger_sign_tests;

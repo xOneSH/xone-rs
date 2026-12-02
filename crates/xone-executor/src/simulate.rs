@@ -473,12 +473,13 @@ fn unsigned_tx(spec: &ChainSpec, m: &crate::call::CallMsg, nonce: u64, base_fee:
         ty,
         chain_id: Some(spec.chain_id),
         nonce,
-        gas_price: cap(if dynamic {
+        gas_price: (if dynamic {
             m.max_fee.or(m.gas_price)
         } else {
             m.gas_price
-        }),
-        priority_fee: dynamic.then(|| cap(m.max_priority_fee)),
+        })
+        .unwrap_or(U256::ZERO),
+        priority_fee: dynamic.then(|| m.max_priority_fee.unwrap_or(U256::ZERO)),
         gas: m.gas,
         to: m.to,
         value: m.value,
@@ -1549,8 +1550,8 @@ mod tests {
             ty: 2,
             chain_id: Some(3_503_995_874_084_926),
             nonce: 0,
-            gas_price: 0,
-            priority_fee: Some(0),
+            gas_price: U256::from(0),
+            priority_fee: Some(U256::from(0)),
             gas: 50_000_000,
             to: Some(to),
             value: U256::from(1000u64),
@@ -1572,8 +1573,8 @@ mod tests {
             ty: 2,
             chain_id: Some(3_503_995_874_084_926),
             nonce: 0,
-            gas_price: 0,
-            priority_fee: Some(0),
+            gas_price: U256::from(0),
+            priority_fee: Some(U256::from(0)),
             gas: 50_000_000 - 0x31f38,
             to: Some(address!("c200000000000000000000000000000000000000")),
             value: U256::from(1000u64),
@@ -1590,6 +1591,308 @@ mod tests {
             alloy_primitives::b256!(
                 "d11045d2bb31034b28488cf157866971e3104cfe44dd2b5f7cbbadead4892e0f"
             )
+        );
+    }
+    fn signer_key() -> k256::ecdsa::SigningKey {
+        k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).expect("nonzero key")
+    }
+
+    fn signer_address() -> Address {
+        let p = signer_key().verifying_key().to_encoded_point(false);
+        Address::from_slice(&alloy_primitives::keccak256(&p.as_bytes()[1..])[12..])
+    }
+
+    fn sign_hash(hash: B256) -> (u8, U256, U256) {
+        let (sig, id) = signer_key()
+            .sign_prehash_recoverable(hash.as_slice())
+            .expect("sign");
+        let b = sig.to_bytes();
+        (
+            id.to_byte(),
+            U256::from_be_slice(&b[..32]),
+            U256::from_be_slice(&b[32..]),
+        )
+    }
+
+    /// EIP-155 legacy transfer signed by [`signer_address`].
+    fn signed_legacy_transfer(
+        spec: &ChainSpec,
+        nonce: u64,
+        gas: u64,
+        to: Address,
+        value: U256,
+    ) -> Bytes {
+        use alloy_primitives::TxKind;
+        use alloy_rlp::RlpEncodable;
+
+        #[derive(RlpEncodable)]
+        struct Unsigned {
+            nonce: u64,
+            gas_price: u128,
+            gas: u64,
+            to: TxKind,
+            value: U256,
+            data: Bytes,
+            chain: u64,
+            r: u8,
+            s: u8,
+        }
+        #[derive(RlpEncodable)]
+        struct Eip155 {
+            nonce: u64,
+            gas_price: u128,
+            gas: u64,
+            to: TxKind,
+            value: U256,
+            data: Bytes,
+            v: U256,
+            r: U256,
+            s: U256,
+        }
+        let to = TxKind::Call(to);
+        let chain = spec.chain_id;
+        let gas_price = 1u128;
+        let h = alloy_primitives::keccak256(alloy_rlp::encode(&Unsigned {
+            nonce,
+            gas_price,
+            gas,
+            to,
+            value,
+            data: Bytes::new(),
+            chain,
+            r: 0,
+            s: 0,
+        }));
+        let (y, r, s) = sign_hash(h);
+        alloy_rlp::encode(&Eip155 {
+            nonce,
+            gas_price,
+            gas,
+            to,
+            value,
+            data: Bytes::new(),
+            v: U256::from(35 + 2 * chain + u64::from(y)),
+            r,
+            s,
+        })
+        .into()
+    }
+
+    #[test]
+    fn a_bundle_run_stops_before_a_transaction_whose_gas_limit_exceeds_the_gas_left() {
+        let spec = xone_chainspec::apothem();
+        let from = signer_address();
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            from,
+            Account {
+                balance: WideBalance::from(U256::from(10u128.pow(18))),
+                ..Account::default()
+            },
+        );
+        let parent = Header {
+            number: 999,
+            gas_limit: 50_000,
+            timestamp: 1_600_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 1_000,
+            gas_limit: 50_000,
+            timestamp: 1_600_000_002,
+            ..Header::default()
+        };
+        // Each transfer uses 21 000 gas but asks for 30 000: after the first, 29 000 is left,
+        // so the second does not fit even though it would use less than that.
+        let raws: Vec<Bytes> = (0..3)
+            .map(|nonce| signed_legacy_transfer(&spec, nonce, 30_000, BOB, U256::from(1u64)))
+            .collect();
+        let run = balances_after_each(
+            &spec,
+            &mem,
+            &parent,
+            &header,
+            &mem,
+            &raws,
+            None,
+            header.gas_limit,
+            &AtomicBool::new(false),
+        )
+        .expect("bundle run");
+        assert!(
+            !run.txs.is_empty() && !run.txs[0].0.failed(),
+            "the first transfer should run: {:?}",
+            run.txs.first().map(|(r, _)| r)
+        );
+        assert_eq!(
+            run.txs.len(),
+            1,
+            "a transaction whose gas limit exceeds the gas left must not run (gas used: {:?})",
+            run.txs.iter().map(|(r, _)| r.gas_used).collect::<Vec<_>>()
+        );
+        assert_eq!(run.txs[0].0.gas_used, 21_000);
+    }
+
+    #[test]
+    fn a_bundle_run_stops_when_the_gas_limit_is_exactly_consumed() {
+        let spec = xone_chainspec::apothem();
+        let from = signer_address();
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            from,
+            Account {
+                balance: WideBalance::from(U256::from(10u128.pow(18))),
+                ..Account::default()
+            },
+        );
+        let parent = Header {
+            number: 999,
+            gas_limit: 21_000,
+            timestamp: 1_600_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 1_000,
+            gas_limit: 21_000,
+            timestamp: 1_600_000_002,
+            ..Header::default()
+        };
+        let raws: Vec<Bytes> = (0..3)
+            .map(|nonce| signed_legacy_transfer(&spec, nonce, 21_000, BOB, U256::from(1u64)))
+            .collect();
+        let run = balances_after_each(
+            &spec,
+            &mem,
+            &parent,
+            &header,
+            &mem,
+            &raws,
+            None,
+            header.gas_limit,
+            &AtomicBool::new(false),
+        )
+        .expect("bundle run");
+        assert!(
+            !run.txs.is_empty() && !run.txs[0].0.failed(),
+            "the first transfer should run: {:?}",
+            run.txs.first().map(|(r, _)| r)
+        );
+        assert_eq!(
+            run.txs.len(),
+            1,
+            "once the limit is exactly consumed, later transactions must not run (gas used: {:?})",
+            run.txs.iter().map(|(r, _)| r.gas_used).collect::<Vec<_>>()
+        );
+        assert_eq!(run.txs[0].0.gas_used, 21_000);
+    }
+
+    #[test]
+    fn a_bundle_that_exactly_fills_the_gas_limit_runs_every_transaction() {
+        let spec = xone_chainspec::apothem();
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            signer_address(),
+            Account {
+                balance: WideBalance::from(U256::from(10u128.pow(18))),
+                ..Account::default()
+            },
+        );
+        let parent = Header {
+            number: 999,
+            gas_limit: 42_000,
+            timestamp: 1_600_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 1_000,
+            gas_limit: 42_000,
+            timestamp: 1_600_000_002,
+            ..Header::default()
+        };
+        let raws: Vec<Bytes> = (0..2)
+            .map(|nonce| signed_legacy_transfer(&spec, nonce, 21_000, BOB, U256::from(1u64)))
+            .collect();
+        let run = balances_after_each(
+            &spec,
+            &mem,
+            &parent,
+            &header,
+            &mem,
+            &raws,
+            None,
+            header.gas_limit,
+            &AtomicBool::new(false),
+        )
+        .expect("bundle run");
+        assert_eq!(run.txs.len(), raws.len());
+        assert!(run
+            .txs
+            .iter()
+            .all(|(r, _)| !r.failed() && r.gas_used == 21_000));
+    }
+
+    #[test]
+    fn a_gas_pool_below_the_header_limit_keeps_gaslimit_at_the_header_value() {
+        let spec = xone_chainspec::apothem();
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            signer_address(),
+            Account {
+                balance: WideBalance::from(U256::from(10u128.pow(18))),
+                ..Account::default()
+            },
+        );
+        // GASLIMIT PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+        let probe_code = Bytes::from_static(&[0x45, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3]);
+        let code_hash = alloy_primitives::keccak256(&probe_code);
+        mem.codes.insert(code_hash, probe_code);
+        let probe = Address::with_last_byte(0xc0);
+        mem.accounts.insert(
+            probe,
+            Account {
+                code_hash,
+                ..Account::default()
+            },
+        );
+        let parent = Header {
+            number: 999,
+            gas_limit: 100_000,
+            timestamp: 1_600_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 1_000,
+            gas_limit: 100_000,
+            timestamp: 1_600_000_002,
+            ..Header::default()
+        };
+        let raws: Vec<Bytes> = (0..2)
+            .map(|nonce| signed_legacy_transfer(&spec, nonce, 30_000, probe, U256::ZERO))
+            .collect();
+        // The pool is smaller than the header gas limit, as when a node caps simulation gas.
+        let run = balances_after_each(
+            &spec,
+            &mem,
+            &parent,
+            &header,
+            &mem,
+            &raws,
+            None,
+            30_000,
+            &AtomicBool::new(false),
+        )
+        .expect("bundle run");
+        assert_eq!(
+            run.txs.len(),
+            1,
+            "the pool still bounds the bundle: the second transaction does not fit"
+        );
+        let (first, _) = &run.txs[0];
+        assert!(!first.failed(), "the probe call should succeed: {first:?}");
+        assert_eq!(
+            U256::from_be_slice(&first.output),
+            U256::from(header.gas_limit),
+            "GASLIMIT must read the header gas limit, not the pool"
         );
     }
 }
@@ -1613,9 +1916,9 @@ fn tx_to_msg(t: &Tx) -> CallMsg {
         from: t.from,
         to: t.to,
         gas: t.gas,
-        gas_price: Some(U256::from(t.gas_price)),
-        max_fee: (t.ty == 2).then_some(U256::from(t.gas_price)),
-        max_priority_fee: t.priority_fee.map(U256::from),
+        gas_price: Some(t.gas_price),
+        max_fee: (t.ty == 2).then_some(t.gas_price),
+        max_priority_fee: t.priority_fee,
         value: t.value,
         data: t.data.clone(),
         overrides: Overrides::default(),
@@ -1739,6 +2042,8 @@ pub struct BundleRun {
 /// (`mev_simBundle`). A failed transaction's state is kept, as in a block. The measured
 /// account is the one the fee is credited to: the author (`coinbase` when given, else the sealer of
 /// `parent`, the block `view` is the state after), or the owner of its masternode once TIPTRC21Fee is active.
+/// `gas_pool` bounds the gas the bundle may use in total. It is separate from `header.gas_limit`,
+/// which is what the GASLIMIT opcode reads.
 #[allow(
     clippy::too_many_arguments,
     reason = "a bundle run needs independent view, header, environment, coinbase and cancellation inputs"
@@ -1751,6 +2056,7 @@ pub fn balances_after_each<V: StateRead, E: Env>(
     env: &E,
     raws: &[Bytes],
     coinbase: Option<Address>,
+    gas_pool: u64,
     cancel: &AtomicBool,
 ) -> Result<BundleRun, CallError> {
     // the next block's sealer is not known; the parent's stands in for it
@@ -1771,6 +2077,7 @@ pub fn balances_after_each<V: StateRead, E: Env>(
     };
     let mut fork = Fork::new(view);
     let start = bal(&fork);
+    let mut remaining = gas_pool;
     let mut out = Vec::with_capacity(raws.len());
     for raw in raws {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1782,9 +2089,16 @@ pub fn balances_after_each<V: StateRead, E: Env>(
             extra: fork.codes.clone(),
         };
         let mut msg = tx_to_msg(&t);
+        // A block's gas pool admits a transaction only when its gas limit fits in the gas
+        // left. Stop before a transaction that does not fit, so it never runs; the caller
+        // reports the limit error when the returned list is shorter than the bundle.
+        if msg.gas > remaining {
+            break;
+        }
         msg.overrides.block.coinbase = Some(author);
         let (result, diff, codes) = call_with_state(spec, &fork, header, &env2, &msg, cancel)?;
         fork.apply(diff, codes);
+        remaining = remaining.saturating_sub(result.gas_used);
         out.push((result, bal(&fork)));
     }
     Ok(BundleRun {

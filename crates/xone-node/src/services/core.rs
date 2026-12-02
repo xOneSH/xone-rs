@@ -779,6 +779,9 @@ pub struct Core {
     /// Number of the block an Engine API backfill executes toward (0: none); `eth_syncing`
     /// reports it as the highest block.
     engine_target: AtomicU64,
+    /// The one shared read view of an in-memory state ([`Self::state_view`]): snap/1 answers and
+    /// `eth_getProof` at the same block borrow it instead of each copying the whole state.
+    state_view: Mutex<Option<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)>>,
 }
 
 /// What a branch switch changed for the pool (geth `legacypool.go:1736-1816`): the consensus encodings
@@ -1240,7 +1243,20 @@ impl Core {
                     .put_codes(codes0.iter().map(|(h, c)| (*h, c.clone())))
                     .map_err(|e| CoreError::Inconsistent(e.to_string()))?;
             }
-            Resumed::Head { .. } if !anchored && node_store.canonical_hash(0) != Some(g.hash()) => {
+            // Header pruning (`--history.bodies` and friends) deletes the canonical row of block 0
+            // with the rest below the floor; the datadir's chain marker then names the genesis.
+            Resumed::Head { .. }
+                if !anchored
+                    && match node_store.canonical_hash(0) {
+                        Some(h) => h != g.hash(),
+                        None => {
+                            dir.parent()
+                                .and_then(|d| crate::datadir::marker(d).ok())
+                                .map(|m| m.genesis_hash)
+                                != Some(g.hash().to_string())
+                        }
+                    } =>
+            {
                 return Err(CoreError::Inconsistent(
                     "the stored chain does not start at this genesis".into(),
                 ));
@@ -1302,7 +1318,13 @@ impl Core {
                 // checkpoint (it holds those of its own window, from `signs_from`), bodies and
                 // receipts for the memory window only. A minimal node holds nothing below its first
                 // retained header.
-                let first = if anchored { l.first } else { 0 };
+                // `l.first` is 1 both for a full node and for headers pruned below exactly 1
+                // (block 0 alone): the window starts at 0 only while block 0 is held
+                let first = if anchored || l.first > 1 || node_store.canonical_hash(0).is_none() {
+                    l.first
+                } else {
+                    0
+                };
                 let from = first
                     .max(c.signs_from)
                     .max((c.number + 1).saturating_sub(window));
@@ -1687,6 +1709,7 @@ impl Core {
             senders,
             fork: None,
             saving: Mutex::new(None),
+            state_view: Mutex::new(None),
             hubs: Mutex::default(),
             evidence,
             branch: Mutex::default(),
@@ -1952,7 +1975,7 @@ impl Core {
         self.head.send_replace((number, hash));
         self.import_tallies
             .head(hash, crate::observe::metrics::unix_ms());
-        self.publish(std::slice::from_ref(self.hist.read().tip()), false);
+        self.publish_tip();
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
             self.checkpoint_in_background()?;
@@ -2282,7 +2305,7 @@ impl Core {
         self.head.send_replace((number, hash));
         self.import_tallies
             .head(hash, crate::observe::metrics::unix_ms());
-        self.publish(std::slice::from_ref(self.hist.read().tip()), false);
+        self.publish_tip();
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
             self.checkpoint_in_background()?;
@@ -2856,6 +2879,15 @@ impl Core {
         Ok(dropped)
     }
 
+    /// Publish the current tip after dropping the history read guard.
+    /// Fan-out and [`Self::publish_finalized`] (which reads history again) must not
+    /// run under that guard: a queued writer would stall import, and a second
+    /// read on this thread could deadlock.
+    fn publish_tip(&self) {
+        let tip = self.hist.read().tip().clone();
+        self.publish(&[tip], false);
+    }
+
     /// Sends `blocks` (ascending) to the subscription hubs: a canonical block's header and logs, or
     /// with `removed` the logs of blocks a reorg took off (geth `eth/filters/filter_system.go:453`,
     /// `core/blockchain.go:3572`). A block whose receipts do not decode is logged and skipped: the
@@ -2933,6 +2965,20 @@ impl Core {
     /// `newPersistedHeads`: the store commit of these blocks is on the device, or they are
     /// queued until group-commit becomes steady.
     fn publish_persisted(&self, blocks: &[Stored]) {
+        // no subscriber: nothing to notify, and a queue nobody reads would grow with the height
+        let watched = self
+            .hubs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|h| !h.is_empty());
+        if !watched {
+            self.pending_persisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            return;
+        }
         let durable = self
             .chain
             .with_store(|s| s.durability() == xone_db::Durability::Durable);
@@ -2942,6 +2988,8 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             q.extend(blocks.iter().map(|s| (s.header.clone(), s.hash)));
+            let extra = q.len().saturating_sub(4096); // a store that is never steady must not grow it
+            q.drain(..extra);
             return;
         }
         let mut all = {
@@ -3342,6 +3390,78 @@ impl Core {
         Some(h)
     }
 
+    /// The shared read view of the in-memory state after canonical block `hash` (state root
+    /// `root`). One view is kept: a request at the same block borrows it, a request at another
+    /// block replaces it (the old copy is dropped before the new one is made), so the state copies
+    /// alive at once do not grow with peer or RPC traffic. The copy is built outside the slot lock,
+    /// so builds at different blocks run in parallel; the view is dropped once its block leaves the
+    /// state window ([`Self::release_state_view`]). A node on disk state has no such view
+    /// (`Store::state_rows` refuses), it reads its tables instead.
+    pub fn state_view(
+        &self,
+        hash: B256,
+        root: B256,
+    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, Missing> {
+        let slot = || {
+            self.state_view
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        {
+            let mut s = slot();
+            match s.as_ref() {
+                Some((h, v)) if *h == hash && v.root() == root => return Ok(v.clone()),
+                _ => *s = None,
+            }
+        }
+        let rows = self.chain.with_store(|s| s.state_rows(hash))?;
+        let view = std::sync::Arc::new(xone_sync::mdbx::rowsnap::RowSnap::new(root, rows));
+        let mut s = slot();
+        match s.as_ref() {
+            // a parallel build at this block was installed first: share it
+            Some((h, v)) if *h == hash && v.root() == root => Ok(v.clone()),
+            _ => {
+                *s = Some((hash, view.clone()));
+                Ok(view)
+            }
+        }
+    }
+
+    /// Drops the shared view once the head has moved its block out of the state window, so an
+    /// idle node does not keep a second state copy. Runs as the head advances ([`Self::prune`]).
+    fn release_state_view(&self) {
+        let held = self
+            .state_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(h, _)| *h);
+        let Some(hash) = held else { return };
+        let head = self.chain.head().0;
+        let number = self.chain.with_store(|s| s.header(hash)).map(|h| h.number);
+        if number.is_some_and(|n| head.saturating_sub(n) < self.retention) {
+            return;
+        }
+        let mut s = self
+            .state_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if s.as_ref().is_some_and(|(h, _)| *h == hash) {
+            *s = None;
+        }
+    }
+
+    /// The shared view held now, if any (tests).
+    #[cfg(test)]
+    pub(crate) fn held_state_view(
+        &self,
+    ) -> Option<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)> {
+        self.state_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// The state of `block` can be read: within the state window, or anywhere on an archive, which
     /// serves it from its history tables (`--gcmode archive` alone leaves the window at 4096,
     /// and the window check refused every block below it).
@@ -3386,6 +3506,7 @@ impl Core {
     }
 
     fn prune(&self) -> Result<(), CoreError> {
+        self.release_state_view();
         self.prune_history(self.prune_slack)
     }
 

@@ -22,7 +22,7 @@ use xone_builder::{
         prop_stats::PropStats,
         special::Authority,
         validate::min_gas_price,
-        Config, Error as TxError, Pool, PoolTx,
+        ApplyProber, Config, Error as TxError, Pool, PoolTx,
     },
 };
 use xone_net::eth::Raw;
@@ -386,22 +386,7 @@ impl PrefixSimulator for CoreSim {
         len: usize,
         deploy: Option<usize>,
     ) -> Result<(), String> {
-        // the pool may be called from a thread that already reads the history: wait a little,
-        // never queue behind a writer
-        let mut tries = 0;
-        let hist = loop {
-            match self.core.hist.inner.try_read() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) if tries < 20 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err("chain history busy".to_owned());
-                }
-            }
-        };
+        let hist = read_hist(&self.core)?;
         xone_executor::frame_sim::simulate_prefix(
             &self.core.spec,
             &xone_executor::frame_sim::DynView(state),
@@ -410,6 +395,51 @@ impl PrefixSimulator for CoreSim {
             f,
             len,
             deploy,
+        )
+    }
+}
+
+/// The chain history for a pool callback. The pool may be called from a thread that already
+/// reads the history: wait a little, never queue behind a writer.
+fn read_hist(
+    core: &Core,
+) -> Result<std::sync::RwLockReadGuard<'_, super::hist::HistInner>, String> {
+    let mut tries = 0;
+    loop {
+        match core.hist.inner.try_read() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("chain history busy".to_owned());
+            }
+        }
+    }
+}
+
+/// The apply-token probes of the pool (geth `legacypool.validateTx`): on the pool's head state,
+/// called with the chain's current header.
+struct CoreApplyProber {
+    core: Arc<Core>,
+}
+
+impl ApplyProber for CoreApplyProber {
+    fn probe(
+        &self,
+        state: &dyn xone_state::StateRead,
+        tx: &xone_executor::tx::Tx,
+    ) -> Result<(), String> {
+        let hist = read_hist(&self.core)?;
+        let head = hist.tip().header.clone();
+        xone_executor::apply_token::check_at_head(
+            &self.core.spec,
+            &xone_executor::frame_sim::DynView(state),
+            &*hist,
+            &head,
+            tx,
         )
     }
 }
@@ -432,6 +462,7 @@ impl PoolShared {
         // the time forks of the head from the start, not from the first new block
         pool.start_at(time, next_base).map_err(|e| e.to_string())?;
         pool.set_prefix_simulator(Arc::new(CoreSim { core: core.clone() }));
+        pool.set_apply_prober(Arc::new(CoreApplyProber { core: core.clone() }));
         Ok(Self {
             inner: Mutex::new(Inner {
                 pool,
@@ -496,7 +527,7 @@ impl PoolShared {
             .collect();
         // the best tip first: the transactions the next block most likely holds
         let tip = |t: &xone_executor::tx::Tx| {
-            let over = t.gas_price.saturating_sub(base_fee);
+            let over = t.gas_price.saturating_sub(U256::from(base_fee));
             t.priority_fee.map_or(over, |p| p.min(over))
         };
         txs.sort_by_key(|t| std::cmp::Reverse(tip(t)));

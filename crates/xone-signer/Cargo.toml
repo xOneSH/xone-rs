@@ -10,10 +10,14 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Ledger APDU backend; no USB/HID dependency (the transport is supplied by the caller).
+# Ledger APDU backend; no USB/HID dependency (Linux hidraw transport in std: ledger_hid).
 ledger = []
 # PKCS#11 HSM key backend for the reference custody service (off by default).
 pkcs11 = ["dep:cryptoki"]
+# AWS KMS key backend (SigV4 by hand over the repo TLS client; no AWS SDK). Off by default.
+aws-kms = ["dep:base64"]
+# Google Cloud KMS key backend (REST, OAuth2 access token from env/file/GCE metadata; no SDK). Off by default.
+gcp-kms = ["dep:base64"]
 
 [dependencies]
 aes.workspace = true
@@ -36,15 +40,24 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 # Apache-2.0 (allowed in deny.toml); safe wrapper over a PKCS#11 module loaded at run time.
 cryptoki = { version = "0.12", optional = true }
+base64 = { version = "0.22", optional = true }
+# stderr logger of the xone-custody binary (already in the tree through xone-node).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
 # k256: the cross-check that LocalSigner signs byte for byte as before the libsecp256k1 move.
 k256.workspace = true
 base64 = "0.22"
 tempfile = "3"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
+# The reference custody service ships only in a `pkcs11` build (the cloud KMS backends add to it).
 [[bin]]
 name = "xone-custody"
 path = "src/bin/xone-custody.rs"
+required-features = ["pkcs11"]
+
+# runs the binary above, so it needs the same feature
+[[test]]
+name = "custody_bin"
+path = "tests/custody_bin.rs"
 required-features = ["pkcs11"]

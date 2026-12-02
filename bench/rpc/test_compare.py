@@ -93,8 +93,28 @@ class Compare(unittest.TestCase):
                 ("debug_traceTransaction", ["0xaa"])]
         par = compare.parity(reqs, ua, ub)
         self.assertEqual(par["eth_getBlockByNumber"]["different"], 0)
-        self.assertEqual(par["eth_call"], {"checked": 1, "different": 1, "examples": [{"params": [{}, "0x1"], "a": "result", "b": "result"}]})
-        self.assertEqual(par["debug_traceTransaction"]["different"], 0)  # same error code on both
+        self.assertEqual(par["eth_call"], {"checked": 1, "equal": 0, "both_failed": 0, "different": 1,
+                                           "examples": [{"params": [{}, "0x1"], "a": "result", "b": "result"}],
+                                           "both_failed_examples": []})
+        self.assertEqual(par["eth_getBlockByNumber"]["equal"], 1)
+        t = par["debug_traceTransaction"]  # same error code on both: not an answer, not equal
+        self.assertEqual((t["checked"], t["equal"], t["both_failed"], t["different"]), (0, 0, 1, 0))
+
+    def test_both_failed_and_one_side_failed(self):
+        def err(code):
+            return lambda m, p: ("error", code)
+        sa, ua = serve(err(-32601)); sb, ub = serve(err(-32000)); sc, uc = serve(node("lower"))
+        for s in (sa, sb, sc):
+            self.addCleanup(stop, s)
+        dead = "http://127.0.0.1:1"
+        reqs = [("eth_call", [])]
+        for x, y in [(ua, ua), (ua, ub), (dead, dead), (ua, dead)]:  # same code, other code, transport x2, error+transport
+            e = compare.parity(reqs, x, y, timeout=2)["eth_call"]
+            self.assertEqual((e["checked"], e["equal"], e["both_failed"], e["different"]), (0, 0, 1, 0))
+        e = compare.parity(reqs, ua, uc)["eth_call"]  # an error against a result differs
+        self.assertEqual((e["checked"], e["equal"], e["both_failed"], e["different"]), (1, 0, 0, 1))
+        e = compare.parity(reqs, dead, uc, timeout=2)["eth_call"]
+        self.assertEqual((e["checked"], e["both_failed"], e["different"]), (1, 0, 1))
 
     def test_sustainable_and_regressions(self):
         def run(rate, p99, err):

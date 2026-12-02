@@ -37,7 +37,7 @@ fn typed(n: u64, size: u64, ty: u8) -> Arc<PoolTx> {
             ty,
             chain_id: None,
             nonce: n,
-            gas_price: 1,
+            gas_price: U256::from(1),
             priority_fee: None,
             gas: 21_000,
             to: None,

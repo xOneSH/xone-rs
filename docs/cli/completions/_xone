@@ -171,7 +171,7 @@ _xone() {
 '--unlock=[Accounts to unlock, comma-separated.]:<a,b,..>:_default' \
 '--password=[File with the account password (mode 0600); the password is never a flag. Read only with --mine; without it the node warns that the file is unused.]:<path>:_default' \
 '--keystore=[Keystore file of the validator key. Block production (--mine) needs it with --password, and is refused on chain id 50 in this build (--mine.shadow is allowed). Without --mine the key is not loaded and the node warns.]:<path>:_default' \
-'--signer.remote=[URL of a remote signer. --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non-loopback URLs must be https\:// unless --signer.allow-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.]:<string>:_default' \
+'--signer.remote=[URL of a remote signer. --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Accepts http\://, https\:// or unix\:/abs/path (a local socket). Non-loopback URLs must be https\:// unless --signer.allow-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.]:<string>:_default' \
 '--signer.address=[Validator address the remote signer must hold. Required with --signer.remote. The signature is recovered and must match this address.]:<string>:_default' \
 '--signer.timeout=[Remote-signer request deadline in milliseconds (default 2000).]:<n>:_default' \
 '--signer.retries=[Extra remote-signer attempts after the first, used only for a connect failure or HTTP 429/503 (default 2).]:<n>:_default' \
@@ -179,6 +179,7 @@ _xone() {
 '--signer.tls-cert=[PEM file of the client certificate presented to the remote signer (mutual TLS). Requires --signer.tls-key.]:<path>:_default' \
 '--signer.tls-key=[PEM file of the client key for --signer.tls-cert. Use an unencrypted key with file mode 0600. Encrypted PKCS#8 is refused in this build.]:<path>:_default' \
 '--signer.tls-key-password=[File whose first line is the password for --signer.tls-key. The password is never a flag, a config value, or a log line.]:<path>:_default' \
+'--signer.token-file=[File (mode 0600) whose first line is a bearer token, at least 32 bytes, sent as Authorization\: Bearer on every request to --signer.remote. The reference custody service requires one on TCP. The token is never a flag, a config value, or a log line.]:<path>:_default' \
 '--signer.allow-http=[Development-only\: allow a plaintext http\:// remote signer on a non-loopback host. Signing requests then travel unencrypted. Loopback http\:// is already allowed and does not need this flag. Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).]:: :_default' \
 '--miner.quietwindow=[ADR-010 signer quiet window in seconds (\`ChainSpec\:\:quiet_window\`\: 120 on mainnet, Apothem and net2040, 20 on the devnets). Only a larger value is accepted.]:<n>:_default' \
 '--miner.handover=[ADR-010 planned key handover\: the first signing wait in seconds, below the quiet window and down to 0. Prints a warning. A signature of our key seen from another peer still closes the fence for the full quiet window. Stop the old signer first.]:<n>:_default' \
@@ -270,14 +271,18 @@ _xone() {
 '--ui.vhosts=[Host names the node web page answers to besides loopback; needs --ui.allow-remote. A request with any other Host header, or a /rpc or /ui/api request with an Origin header from another host, gets a 403.]:<a,b,..>:_default' \
 '--rpc.gascap=[Gas cap of eth_call and eth_estimateGas (0 = no cap). Config\: \[limits\] rpc_gas_cap.]:<n>:_default' \
 '--rpc.txfeecap=[Fee cap in XDC (gas price, or fee cap, times gas) of a transaction sent via eth_sendRawTransaction (0 = no cap). Config\: \[limits\] rpc_tx_fee_cap.]:<ether>:_default' \
-'--rpc.rangelimit=[Maximum block range of eth_getLogs and trace_filter (0 = no limit). Config\: \[limits\] rpc_range_limit.]:<n>:_default' \
+'--rpc.rangelimit=[Maximum block range of eth_getLogs, trace_filter, and debug_getModifiedAccountsByNumber/ByHash (0 = no limit). Config\: \[limits\] rpc_range_limit.]:<n>:_default' \
 '--rpc.logs.maxresults=[Maximum number of logs eth_getLogs may return (0 = no limit). Config\: \[limits\] rpc_logs_max_results.]:<n>:_default' \
+'--rpc.trace.maxitems=[Maximum number of items in one debug_traceCallMany or debug_traceSequence request (0 = no limit). Config\: \[limits\] rpc_trace_max_items.]:<n>:_default' \
 '--gpo.blocks=[Recent blocks the fee oracle of eth_gasPrice and eth_maxPriorityFeePerGas samples (1 to 1024). Config\: \[limits\] rpc_gpo_blocks.]:<n>:_default' \
 '--gpo.percentile=[Percentile of the sampled tips the fee oracle suggests (0 to 100). Config\: \[limits\] rpc_gpo_percentile.]:<n>:_default' \
 '--gpo.maxprice=[Highest tip the fee oracle suggests, in wei. Config\: \[limits\] rpc_gpo_max_price.]:<n>:_default' \
 '--gpo.ignoreprice=[Tips below this, in wei, are not sampled by the fee oracle; must be below --gpo.maxprice. Config\: \[limits\] rpc_gpo_ignore_price.]:<n>:_default' \
-'--rpc.bucket.burst=[RPC token-bucket burst, in cost units. Config\: \[limits\] rpc_bucket_burst.]:<n>:_default' \
-'--rpc.bucket.rate=[RPC token-bucket refill rate, in cost units per second. Config\: \[limits\] rpc_bucket_rate.]:<n>:_default' \
+'--rpc.bucket.burst=[RPC token-bucket burst per client (an --rpc.acl principal, else remote IP; IPv6 by /64) on HTTP and WebSocket, in cost units. A batch that costs more than the burst is admitted from a full bucket and charged in full (the bucket goes into debt); with --rpc.bucket.scope transport it is charged at most the burst. Behind a reverse proxy, or with --http.addr localhost, all clients share one per-client bucket\: raise the per-client limit or rate-limit at the proxy. Config\: \[limits\] rpc_bucket_burst.]:<n>:_default' \
+'--rpc.bucket.rate=[RPC token-bucket refill rate per client (an --rpc.acl principal, else remote IP; IPv6 by /64) on HTTP and WebSocket, in cost units per second (C1 call 5, eth_getLogs 20). Behind a reverse proxy, or with --http.addr localhost, all clients share one per-client bucket\: raise the per-client limit or rate-limit at the proxy. Config\: \[limits\] rpc_bucket_rate.]:<n>:_default' \
+'--rpc.bucket.global.burst=[Burst of the one RPC bucket shared by all clients of one transport (the HTTP and WebSocket servers each have their own), in cost units (ignored with --rpc.bucket.scope transport). Config\: \[limits\] rpc_bucket_global_burst.]:<n>:_default' \
+'--rpc.bucket.global.rate=[Refill of the one RPC bucket shared by all clients of one transport (the HTTP and WebSocket servers each have their own), in cost units per second (ignored with --rpc.bucket.scope transport). Config\: \[limits\] rpc_bucket_global_rate.]:<n>:_default' \
+'--rpc.bucket.scope=[Where --rpc.bucket.rate and --rpc.bucket.burst bind\: client (each client has its own bucket, all clients together are bound by --rpc.bucket.global.*) or transport (one bucket for the whole transport, the rule before v0.2.11). Config\: \[limits\] rpc_bucket_scope.]:<client|transport>:_default' \
 '--rpc.class.concurrency=[In-flight caps for RPC classes C1, C2 and C3. Config\: \[limits\] rpc_class_concurrency.]:<c1,c2,c3>:_default' \
 '--rpc.allow-unprotected-txs=[Accept legacy transactions signed without a chain ID (no EIP-155 replay protection) via eth_sendRawTransaction. Config\: \[limits\] rpc_allow_unprotected_txs.]:: :_default' \
 '--rpc.xdc-prefix=[Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config\: \[limits\] rpc_xdc_prefix.]:: :_default' \
@@ -787,9 +792,24 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(seed)
+_arguments "${_arguments_options[@]}" : \
+'--torrent=[Metainfo file.]:file:_default' \
+'--file=[The snapshot file to serve.]:file:_default' \
+'--listen=[TCP address to listen on.]:addr:_default' \
+'--max-conns=[Peer connections at once.]:n:_default' \
+'--unchoke=[Peers unchoked at once.]:n:_default' \
+'--peer-rate=[Upload limit per peer (0\: none).]:bytes/s:_default' \
+'--total-rate=[Upload limit in total (0\: none).]:bytes/s:_default' \
+'--announce-staging=[Announce to the trackers of the .torrent; this directory holds the reply.]:dir:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (fetch)
 _arguments "${_arguments_options[@]}" : \
 '--torrent=[Metainfo file, or an https\:// URL (http\:// only on loopback).]:file|url:_default' \
+'--info-hash=[Pinned info-hash (40 hex digits, from the publisher). A metainfo with another info-hash is refused before anything is downloaded.]:hex:_default' \
 '--out=[Where the verified snapshot is written.]:file:_default' \
 '--pins=[]:file:_default' \
 '--staging=[Directory for the temporary copy of the chunks read (default\: the system temporary directory).]:dir:_default' \
@@ -841,6 +861,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (manifest)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(seed)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -907,6 +931,21 @@ _arguments "${_arguments_options[@]}" : \
 '-h[Print help]' \
 '--help[Print help]' \
 ':dir:_default' \
+&& ret=0
+;;
+(ledger-address)
+_arguments "${_arguments_options[@]}" : \
+'--path=[BIP-44 derivation path.]:path:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(ledger-sign)
+_arguments "${_arguments_options[@]}" : \
+'--tx=[JSON file with the transaction, or - for stdin.]:file:_default' \
+'--path=[BIP-44 derivation path.]:path:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
 && ret=0
 ;;
 (verify-backup)
@@ -1017,6 +1056,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verify-export)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ledger-address)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ledger-sign)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1297,6 +1344,9 @@ _arguments "${_arguments_options[@]}" : \
 '--history.bodies=[Blocks of bodies to keep; 0 keeps all.]:n:_default' \
 '--history.receipts=[Blocks of receipts to keep; 0 keeps all.]:n:_default' \
 '--history.logs=[RPC log window; receipts on disk follow --history.receipts.]:n:_default' \
+'--network=[Built-in XDC network of the datadir (default\: the network its chain marker records).]:name:(mainnet apothem devnet net2040)' \
+'(--network)--chain=[Built-in Ethereum network of the datadir (default\: the network its chain marker records).]:name:(mainnet sepolia hoodi)' \
+'--test.headers-below=[]:n:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2855,6 +2905,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(seed)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (fetch)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -2888,6 +2942,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verify-export)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ledger-address)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ledger-sign)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3496,6 +3558,8 @@ _xone__subcmd__account_commands() {
 'roles:Report the node'\''s identities without unlocking\: the p2p node id (nodekey), the validator address and its keystore file, and the password file. Prints no secret.' \
 'export:Copy keystore files (encrypted only) into a new backup directory with a manifest of addresses and digests. No password, no safety record, nothing decrypted.' \
 'verify-export:Check a backup made by \`account export\` against its manifest.' \
+'ledger-address:Print the address a Ledger (Ethereum app, USB, Linux) derives at a path, and show it on the device. Reads no key, signs nothing. Needs a build with the \`ledger\` feature.' \
+'ledger-sign:Sign an unsigned transaction (legacy or EIP-1559, JSON as eth_signTransaction takes it) on a Ledger and print the raw signed transaction and its hash. Refuses when the recovered signer is not the device address. Sends nothing. Needs a build with the \`ledger\` feature.' \
 'verify-backup:Check that a keystore file (a backup) unlocks with its password and holds the expected address. Decrypts in memory only; writes no key file, safety record or transaction.' \
 'new:Create a new key and store it encrypted.' \
 'import:Encrypt a hex private key file into the keystore.' \
@@ -3525,6 +3589,8 @@ _xone__subcmd__account__subcmd__help_commands() {
 'roles:Report the node'\''s identities without unlocking\: the p2p node id (nodekey), the validator address and its keystore file, and the password file. Prints no secret.' \
 'export:Copy keystore files (encrypted only) into a new backup directory with a manifest of addresses and digests. No password, no safety record, nothing decrypted.' \
 'verify-export:Check a backup made by \`account export\` against its manifest.' \
+'ledger-address:Print the address a Ledger (Ethereum app, USB, Linux) derives at a path, and show it on the device. Reads no key, signs nothing. Needs a build with the \`ledger\` feature.' \
+'ledger-sign:Sign an unsigned transaction (legacy or EIP-1559, JSON as eth_signTransaction takes it) on a Ledger and print the raw signed transaction and its hash. Refuses when the recovered signer is not the device address. Sends nothing. Needs a build with the \`ledger\` feature.' \
 'verify-backup:Check that a keystore file (a backup) unlocks with its password and holds the expected address. Decrypts in memory only; writes no key file, safety record or transaction.' \
 'new:Create a new key and store it encrypted.' \
 'import:Encrypt a hex private key file into the keystore.' \
@@ -3561,6 +3627,16 @@ _xone__subcmd__account__subcmd__help__subcmd__import_commands() {
 _xone__subcmd__account__subcmd__help__subcmd__import-keystore_commands() {
     local commands; commands=()
     _describe -t commands 'xone account help import-keystore commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__account__subcmd__help__subcmd__ledger-address_commands] )) ||
+_xone__subcmd__account__subcmd__help__subcmd__ledger-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone account help ledger-address commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__account__subcmd__help__subcmd__ledger-sign_commands] )) ||
+_xone__subcmd__account__subcmd__help__subcmd__ledger-sign_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone account help ledger-sign commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__account__subcmd__help__subcmd__list_commands] )) ||
 _xone__subcmd__account__subcmd__help__subcmd__list_commands() {
@@ -3611,6 +3687,16 @@ _xone__subcmd__account__subcmd__import_commands() {
 _xone__subcmd__account__subcmd__import-keystore_commands() {
     local commands; commands=()
     _describe -t commands 'xone account import-keystore commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__account__subcmd__ledger-address_commands] )) ||
+_xone__subcmd__account__subcmd__ledger-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone account ledger-address commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__account__subcmd__ledger-sign_commands] )) ||
+_xone__subcmd__account__subcmd__ledger-sign_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone account ledger-sign commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__account__subcmd__list_commands] )) ||
 _xone__subcmd__account__subcmd__list_commands() {
@@ -4550,6 +4636,8 @@ _xone__subcmd__help__subcmd__account_commands() {
 'roles:Report the node'\''s identities without unlocking\: the p2p node id (nodekey), the validator address and its keystore file, and the password file. Prints no secret.' \
 'export:Copy keystore files (encrypted only) into a new backup directory with a manifest of addresses and digests. No password, no safety record, nothing decrypted.' \
 'verify-export:Check a backup made by \`account export\` against its manifest.' \
+'ledger-address:Print the address a Ledger (Ethereum app, USB, Linux) derives at a path, and show it on the device. Reads no key, signs nothing. Needs a build with the \`ledger\` feature.' \
+'ledger-sign:Sign an unsigned transaction (legacy or EIP-1559, JSON as eth_signTransaction takes it) on a Ledger and print the raw signed transaction and its hash. Refuses when the recovered signer is not the device address. Sends nothing. Needs a build with the \`ledger\` feature.' \
 'verify-backup:Check that a keystore file (a backup) unlocks with its password and holds the expected address. Decrypts in memory only; writes no key file, safety record or transaction.' \
 'new:Create a new key and store it encrypted.' \
 'import:Encrypt a hex private key file into the keystore.' \
@@ -4580,6 +4668,16 @@ _xone__subcmd__help__subcmd__account__subcmd__import_commands() {
 _xone__subcmd__help__subcmd__account__subcmd__import-keystore_commands() {
     local commands; commands=()
     _describe -t commands 'xone help account import-keystore commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__help__subcmd__account__subcmd__ledger-address_commands] )) ||
+_xone__subcmd__help__subcmd__account__subcmd__ledger-address_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone help account ledger-address commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__help__subcmd__account__subcmd__ledger-sign_commands] )) ||
+_xone__subcmd__help__subcmd__account__subcmd__ledger-sign_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone help account ledger-sign commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__help__subcmd__account__subcmd__list_commands] )) ||
 _xone__subcmd__help__subcmd__account__subcmd__list_commands() {
@@ -5222,8 +5320,9 @@ _xone__subcmd__help__subcmd__snapshot_commands() {
 'serve:Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit. Plaintext is allowed only on loopback.' \
 'checkpoint:Query an allowlist of HTTPS checkpoint providers, compare their signed anchors, and print the pinned or quorum-matching checkpoint. Dynamic discovery is off by default. A health response alone cannot select a checkpoint.' \
 'verify:Verify a snapshot against the pins (anchor, checksums, trailer, proofs, state root) and install nothing. Touches no datadir; exit 0 only when every check passes.' \
-'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.' \
-'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests. Each piece is checked against its SHA-1 before it is written and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
+'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. A tracker is not written by this command; a metainfo from another tool may carry one.' \
+'seed:Seed a snapshot file to BitTorrent peers. The file is checked against the piece hashes of the .torrent first and nothing is served on a mismatch. Only handshakes for that info-hash are answered. Requests outside the file or above 16 KiB drop the peer. Upload is limited per peer and in total; only a few peers are unchoked. With --announce-staging the seeder tells the trackers of the .torrent that it has the whole file (event=completed, left=0) and repeats every 30 minutes. Runs until stopped. Off unless this command is run.' \
+'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests and from BitTorrent peers (HTTP tracker announce, BEP-3 peer wire, download only; no upload, no DHT). A missing piece comes from whichever source has it. Each piece is checked against its SHA-1 before it is written; a peer that sends a bad piece is banned and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
     )
     _describe -t commands 'xone help snapshot commands' commands "$@"
 }
@@ -5261,6 +5360,11 @@ _xone__subcmd__help__subcmd__snapshot__subcmd__manifest_commands() {
 _xone__subcmd__help__subcmd__snapshot__subcmd__publish_commands() {
     local commands; commands=()
     _describe -t commands 'xone help snapshot publish commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__help__subcmd__snapshot__subcmd__seed_commands] )) ||
+_xone__subcmd__help__subcmd__snapshot__subcmd__seed_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone help snapshot seed commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__help__subcmd__snapshot__subcmd__serve_commands] )) ||
 _xone__subcmd__help__subcmd__snapshot__subcmd__serve_commands() {
@@ -5730,8 +5834,9 @@ _xone__subcmd__snapshot_commands() {
 'serve:Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit. Plaintext is allowed only on loopback.' \
 'checkpoint:Query an allowlist of HTTPS checkpoint providers, compare their signed anchors, and print the pinned or quorum-matching checkpoint. Dynamic discovery is off by default. A health response alone cannot select a checkpoint.' \
 'verify:Verify a snapshot against the pins (anchor, checksums, trailer, proofs, state root) and install nothing. Touches no datadir; exit 0 only when every check passes.' \
-'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.' \
-'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests. Each piece is checked against its SHA-1 before it is written and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
+'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. A tracker is not written by this command; a metainfo from another tool may carry one.' \
+'seed:Seed a snapshot file to BitTorrent peers. The file is checked against the piece hashes of the .torrent first and nothing is served on a mismatch. Only handshakes for that info-hash are answered. Requests outside the file or above 16 KiB drop the peer. Upload is limited per peer and in total; only a few peers are unchoked. With --announce-staging the seeder tells the trackers of the .torrent that it has the whole file (event=completed, left=0) and repeats every 30 minutes. Runs until stopped. Off unless this command is run.' \
+'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests and from BitTorrent peers (HTTP tracker announce, BEP-3 peer wire, download only; no upload, no DHT). A missing piece comes from whichever source has it. Each piece is checked against its SHA-1 before it is written; a peer that sends a bad piece is banned and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'xone snapshot commands' commands "$@"
@@ -5766,8 +5871,9 @@ _xone__subcmd__snapshot__subcmd__help_commands() {
 'serve:Serve a finalized snapshot and its signed manifest over HTTP, with a bearer token, Range resume and a concurrent-download limit. Plaintext is allowed only on loopback.' \
 'checkpoint:Query an allowlist of HTTPS checkpoint providers, compare their signed anchors, and print the pinned or quorum-matching checkpoint. Dynamic discovery is off by default. A health response alone cannot select a checkpoint.' \
 'verify:Verify a snapshot against the pins (anchor, checksums, trailer, proofs, state root) and install nothing. Touches no datadir; exit 0 only when every check passes.' \
-'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.' \
-'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests. Each piece is checked against its SHA-1 before it is written and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
+'manifest:Write a BitTorrent metainfo (.torrent\: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. A tracker is not written by this command; a metainfo from another tool may carry one.' \
+'seed:Seed a snapshot file to BitTorrent peers. The file is checked against the piece hashes of the .torrent first and nothing is served on a mismatch. Only handshakes for that info-hash are answered. Requests outside the file or above 16 KiB drop the peer. Upload is limited per peer and in total; only a few peers are unchoked. With --announce-staging the seeder tells the trackers of the .torrent that it has the whole file (event=completed, left=0) and repeats every 30 minutes. Runs until stopped. Off unless this command is run.' \
+'fetch:Download a snapshot from the web seeds of a .torrent with HTTP Range requests and from BitTorrent peers (HTTP tracker announce, BEP-3 peer wire, download only; no upload, no DHT). A missing piece comes from whichever source has it. Each piece is checked against its SHA-1 before it is written; a peer that sends a bad piece is banned and a bad piece is refused; a rerun resumes. The assembled file is then verified like \`snapshot verify\`. Nothing is installed.' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'xone snapshot help commands' commands "$@"
@@ -5812,6 +5918,11 @@ _xone__subcmd__snapshot__subcmd__help__subcmd__publish_commands() {
     local commands; commands=()
     _describe -t commands 'xone snapshot help publish commands' commands "$@"
 }
+(( $+functions[_xone__subcmd__snapshot__subcmd__help__subcmd__seed_commands] )) ||
+_xone__subcmd__snapshot__subcmd__help__subcmd__seed_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone snapshot help seed commands' commands "$@"
+}
 (( $+functions[_xone__subcmd__snapshot__subcmd__help__subcmd__serve_commands] )) ||
 _xone__subcmd__snapshot__subcmd__help__subcmd__serve_commands() {
     local commands; commands=()
@@ -5836,6 +5947,11 @@ _xone__subcmd__snapshot__subcmd__manifest_commands() {
 _xone__subcmd__snapshot__subcmd__publish_commands() {
     local commands; commands=()
     _describe -t commands 'xone snapshot publish commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__snapshot__subcmd__seed_commands] )) ||
+_xone__subcmd__snapshot__subcmd__seed_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone snapshot seed commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__snapshot__subcmd__serve_commands] )) ||
 _xone__subcmd__snapshot__subcmd__serve_commands() {

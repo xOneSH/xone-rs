@@ -50,7 +50,7 @@ pub fn register(r: &mut Registry) {
     // record for the hash) the answer is the empty object, as the oracle's.
     r.add("eth_getRewardByHash", Cost::C1, |c, p| {
         let rec = c.be.consensus.reward_by_hash(p.hash(0)?);
-        Ok(rec.map_or_else(|| json!({}), numbers))
+        Ok(rec.map_or_else(|| json!({}), |r| numbers(geth_shape(r))))
     });
     r.add("eth_getStakerROI", Cost::C1, staker_roi_rpc);
     r.add(
@@ -592,6 +592,67 @@ mod signers_tests {
 }
 
 /// A stored reward record has its amounts as decimal strings; geth writes `*big.Int` as numbers.
+/// `GetRewardByHash` (`eth/api_backend.go:476-520`) serves each signer entry with the json tags
+/// `sign` and `reward` and drops the top-level `signSlots` that the stored file holds. Rows written
+/// by the build that used `Sign`/`Reward` are renamed here, and `signSlots` is removed.
+pub(crate) fn geth_shape(mut rec: Value) -> Value {
+    for k in ["signers", "signersProtector", "signersObserver"] {
+        for e in rec
+            .get_mut(k)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|m| m.values_mut())
+        {
+            for (old, new) in [("Sign", "sign"), ("Reward", "reward")] {
+                if let Some(v) = e.as_object_mut().and_then(|o| o.remove(old)) {
+                    e[new] = v;
+                }
+            }
+        }
+    }
+    rec.as_object_mut().map(|o| o.remove("signSlots"));
+    rec
+}
+
+#[cfg(test)]
+mod reward_shape_tests {
+    use super::geth_shape;
+    use serde_json::json;
+
+    #[test]
+    fn both_row_formats_serve_lowercase_without_sign_slots() {
+        let want = json!({"signers": {"0xaa": {"sign": "2", "reward": "9"}}, "rewards": {}});
+        // a row of the build that wrote `Sign`/`Reward` and `signSlots`
+        let old = json!({"signers": {"0xaa": {"Sign": "2", "Reward": "9"}}, "rewards": {}, "signSlots": 7});
+        assert_eq!(geth_shape(old), want);
+        assert_eq!(geth_shape(want.clone()), want);
+    }
+
+    /// A V1 record has no `signersProtector` or `signersObserver`: they stay absent (no `null`
+    /// keys, as the first lowercase-key build served them), and a present one is renamed like `signers`.
+    #[test]
+    fn missing_signer_groups_stay_missing() {
+        let v1 = json!({"signers": {"0xaa": {"Sign": "2", "Reward": "9"}}, "rewards": {}});
+        let got = geth_shape(v1);
+        assert_eq!(
+            got,
+            json!({"signers": {"0xaa": {"sign": "2", "reward": "9"}}, "rewards": {}})
+        );
+        let mut keys: Vec<_> = got.as_object().into_iter().flat_map(|o| o.keys()).collect();
+        keys.sort();
+        assert_eq!(keys, ["rewards", "signers"], "{got}");
+        let v2 = json!({"signers": {}, "signersProtector": {"0xbb": {"Sign": "1", "Reward": "3"}},
+            "rewards": {}});
+        assert_eq!(
+            geth_shape(v2),
+            json!({"signers": {}, "signersProtector": {"0xbb": {"sign": "1", "reward": "3"}},
+                "rewards": {}})
+        );
+        // an empty record is not given keys either
+        assert_eq!(geth_shape(json!({})), json!({}));
+    }
+}
+
 fn numbers(v: Value) -> Value {
     match v {
         Value::String(s) => s

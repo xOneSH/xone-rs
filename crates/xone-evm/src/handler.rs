@@ -117,6 +117,17 @@ fn basefee<IT: InterpreterTypes, H: Host + ?Sized>(
     Ok(())
 }
 
+/// Opcode 0x4a on XDC rules: always 0 (geth-XDC `opBlobBaseFee`).
+fn blob_base_fee_zero<IT: InterpreterTypes, H: Host + ?Sized>(
+    cx: InstructionContext<'_, H, IT>,
+) -> InstructionExecResult {
+    use revm::interpreter::interpreter_types::StackTr;
+    if !cx.interpreter.stack.push(U256::ZERO) {
+        return Err(InstructionResult::StackOverflow);
+    }
+    Ok(())
+}
+
 /// Opcode 0x44 as PREVRANDAO: `keccak256(block number)`, set in `BlockEnv::prevrandao`.
 fn prevrandao<IT: InterpreterTypes, H: Host + ?Sized>(
     cx: InstructionContext<'_, H, IT>,
@@ -156,6 +167,15 @@ pub fn instructions<DB: Database + StorageProbe>(
         i.insert_instruction(
             DIFFICULTY,
             revm::interpreter::Instruction::new(prevrandao),
+            2,
+        );
+    }
+    if !r.ethereum_rules && r.spec_id >= SpecId::CANCUN {
+        // geth-XDC `enable7516` / `opBlobBaseFee` (`core/vm/eips.go`): XDC runs no blob fee market,
+        // so BLOBBASEFEE pushes a constant 0, not the EIP-7516 price from the excess blob gas.
+        i.insert_instruction(
+            revm::bytecode::opcode::BLOBBASEFEE,
+            revm::interpreter::Instruction::new(blob_base_fee_zero),
             2,
         );
     }
@@ -319,9 +339,15 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
     /// against none (`core/state_transition.go:681-684`, `st.evm.Context.BaseFee != nil`); the BASEFEE
     /// opcode reports 12.5 gwei there ([`XdcRules::block_env`]), which must not reject a cheaper
     /// transaction.
+    ///
+    /// A TRC21 token call ([`XdcChain::token_fee`] set) carries the token price in place of its fee
+    /// cap and tip. geth compares only the transaction's own fee cap and tip with the base fee
+    /// (`preCheck`; the executor runs that check before it sets the token price) and never the
+    /// token price, so the base-fee comparison runs against zero here too.
     fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
         let priced = evm.ctx_ref().chain().rules.header_has_basefee;
-        if priced && !is_special_tx(evm.ctx_ref().tx().kind().to().copied()) {
+        let token_call = evm.ctx_ref().chain().token_fee.is_some();
+        if priced && !token_call && !is_special_tx(evm.ctx_ref().tx().kind().to().copied()) {
             return revm::handler::validation::validate_env(evm.ctx());
         }
         let basefee = std::mem::take(&mut evm.ctx().block.basefee);
@@ -419,8 +445,8 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
         let (block, tx, cfg, journal, chain, _) = evm.ctx().all_mut();
         let caller = tx.caller();
         // TRC21 token fee, geth `buyGas` (`core/state_transition.go:503-510`): the capacity must
-        // cover `gasLimit * gasPrice`; the sender's balance is not checked or charged. The nonce and
-        // sender checks are those of `preCheck` (`:593-615`).
+        // cover `gasLimit * gasPrice`; the sender's balance is not charged, only checked against the
+        // value. The nonce and sender checks are those of `preCheck` (`:593-615`).
         if let Some(capacity) = chain.token_fee {
             let need = U256::from(tx.gas_limit()) * U256::from(tx.gas_price());
             if capacity < need {
@@ -430,12 +456,25 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
                 }
                 .into());
             }
+            // geth `execute` clause 6 (`CanTransfer`): the sender's balance must cover the value,
+            // else `ErrInsufficientFundsForTransfer` rejects the transaction (not a failed call).
+            let balance = journal.true_balance(caller)?;
+            let value = tx.value();
             let mut acc = journal.load_account_with_code_mut(caller)?.data;
             pre_execution::validate_account_nonce_and_code_with_components(
                 &acc.account().info,
                 tx,
                 cfg,
             )?;
+            if let Some(b) = balance.to_u256() {
+                if !value.is_zero() && b < value {
+                    return Err(InvalidTransaction::LackOfFundForMaxFee {
+                        fee: Box::new(value),
+                        balance: Box::new(b),
+                    }
+                    .into());
+                }
+            }
             if tx.kind().is_call() {
                 acc.bump_nonce();
             }

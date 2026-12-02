@@ -92,6 +92,7 @@ pub(crate) fn gap_of_row(number: u64, b: &[u8]) -> Option<SnapshotV2> {
     })
 }
 
+#[derive(Clone)]
 pub struct Stored {
     pub hash: B256,
     pub header: Header,

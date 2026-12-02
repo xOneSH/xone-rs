@@ -168,6 +168,27 @@ fn nest(b: &Map<String, Value>, flat: &mut std::vec::IntoIter<Vec<Value>>) -> Ve
     out
 }
 
+/// Payout transaction fee and gas for `refund_payouts` transfers of `PAYOUT_MAX_COST` gas each.
+fn payout_fee(base_fee: U256, refund_payouts: u64) -> Result<(U256, u64), RpcError> {
+    let fee = base_fee
+        .checked_mul(U256::from(PAYOUT_MAX_COST))
+        .and_then(|v| v.checked_mul(U256::from(refund_payouts)))
+        .ok_or_else(|| bad("payout fee overflow"))?;
+    let gas = PAYOUT_MAX_COST
+        .checked_mul(refund_payouts)
+        .ok_or_else(|| bad("payout fee overflow"))?;
+    Ok((fee, gas))
+}
+
+/// The executor returns only the transactions it ran. A shorter list means the
+/// remaining bundle gas was exhausted, including the case where it landed on zero.
+fn all_bundle_txs_ran(executed: usize, expected: usize, remaining: u64) -> Result<(), RpcError> {
+    if executed != expected {
+        return Err(bad(&format!("bundle gas limit exceeded: {remaining}")));
+    }
+    Ok(())
+}
+
 fn sim_bundle(c: &Ctx, p: &Params) -> R {
     let req =
         p.v.first()
@@ -230,9 +251,14 @@ fn sim_bundle(c: &Ctx, p: &Params) -> R {
         }
     }
     let raws: Vec<Bytes> = items.iter().map(|i| i.raw.clone()).collect();
-    let run =
-        c.be.state
-            .balances_after_each(parent_hash, h.clone(), raws, coinbase, c.cancel)?;
+    let run = c.be.state.balances_after_each(
+        parent_hash,
+        h.clone(),
+        raws,
+        coinbase,
+        block_gas,
+        c.cancel,
+    )?;
     let outs = run.txs;
     let mut before = run.start;
     let (mut profit, mut refundable, mut gas) = (U256::ZERO, U256::ZERO, 0u64);
@@ -271,12 +297,18 @@ fn sim_bundle(c: &Ctx, p: &Params) -> R {
         }
         flat.push(logs);
     }
+    all_bundle_txs_ran(outs.len(), items.len(), block_gas)?;
     let base_fee = h.base_fee.unwrap_or(U256::ZERO);
     for it in &items {
         if let Some(pct) = it.refund_percent {
-            let fee = base_fee * U256::from(PAYOUT_MAX_COST) * U256::from(it.refund_payouts);
-            gas += PAYOUT_MAX_COST * it.refund_payouts;
-            let payout = refundable * U256::from(pct) / U256::from(100u64);
+            let (fee, payout_gas) = payout_fee(base_fee, it.refund_payouts)?;
+            gas = gas
+                .checked_add(payout_gas)
+                .ok_or_else(|| bad("payout fee overflow"))?;
+            let payout = refundable
+                .checked_mul(U256::from(pct))
+                .ok_or_else(|| bad("payout value overflow"))?
+                / U256::from(100u64);
             if fee > payout {
                 return Err(bad("bundle simulation returned negative profit"));
             }
@@ -395,5 +427,31 @@ mod tests {
                 json!({"bundleLogs": [{"txLogs": [2]}]})
             ]
         );
+    }
+
+    #[test]
+    fn a_payout_fee_that_does_not_fit_in_u256_is_refused() {
+        let err = payout_fee(U256::MAX, 1).unwrap_err();
+        assert_eq!(err.message, "payout fee overflow");
+    }
+
+    #[test]
+    fn a_payout_gas_cost_that_does_not_fit_in_u64_is_refused() {
+        let err = payout_fee(U256::from(1u64), u64::MAX).unwrap_err();
+        assert_eq!(err.message, "payout fee overflow");
+    }
+
+    #[test]
+    fn a_small_payout_fee_is_the_product_of_the_base_fee_and_the_payout_cost() {
+        let (fee, gas) = payout_fee(U256::from(2u64), 3).unwrap();
+        assert_eq!(fee, U256::from(2u64 * PAYOUT_MAX_COST * 3));
+        assert_eq!(gas, PAYOUT_MAX_COST * 3);
+    }
+
+    #[test]
+    fn all_transactions_must_have_run_or_the_gas_limit_was_exceeded() {
+        assert!(all_bundle_txs_ran(3, 3, 100).is_ok());
+        let err = all_bundle_txs_ran(1, 3, 0).unwrap_err();
+        assert_eq!(err.message, "bundle gas limit exceeded: 0");
     }
 }

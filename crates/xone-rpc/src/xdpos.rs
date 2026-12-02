@@ -124,6 +124,7 @@ fn reward_by_account(c: &Ctx, who: Address, begin: u64, end: u64) -> R {
     );
     let mut epochs = Vec::new();
     for (number, rec) in c.be.consensus.reward_rows(begin, end)? {
+        let rec = crate::xdc_ext::geth_shape(rec);
         // geth reads `signers`, then `signersProtector`, then `signersObserver`: the first that names the account
         let tier = [
             ("signers", "rewards", "MasterNode"),
@@ -578,19 +579,12 @@ fn epoch_info(c: &Ctx, p: &Params) -> R {
     {
         return crate::xdc_v3::v2_epoch_info(c, epoch);
     }
-    // Pinned geth `GetBlockInfoByEpochNum` (`api_extended.go:273-280`): a V1 epoch is answered by
-    // block number, zero hash, `round = firstBlock = epoch * Epoch`. Go `uint64` arithmetic wraps.
-    // Older XDPoSChain builds refuse it with `input epoch number < v2 begin epoch number`; the
-    // oracle is the pin, and the archive vectors record the object.
-    let e = spec.xdpos.epoch;
-    let first = epoch.wrapping_mul(e);
-    Ok(json!({
-        "hash": h256(B256::ZERO),
-        "round": first,
-        "firstBlock": first,
-        "lastBlock": first.wrapping_add(e).wrapping_sub(1),
-        "consensusVersion": "v1",
-    }))
+    // XDPoSChain `GetBlockInfoByEpochNum` (`consensus/XDPoS/api.go:830-835`): a V1 epoch is
+    // `CalculateBlockInfoByV1EpochNum`, blocks `epoch * Epoch + 1 ..= epoch * Epoch + Epoch` with the
+    // hash of the first one and no `round`. This is what the public Apothem RPC (XDPoSChain v3.0.0)
+    // answers. The older conformance pin (`api_extended.go:273-280`, zero hash, `epoch * Epoch`) and
+    // geth-XDC 1.17.10-xdc.27 (`(epoch - 1) * Epoch`) differ; the target is XDPoSChain.
+    crate::xdc_v3::v1_epoch_info(c, epoch)
 }
 
 fn epochs_between(c: &Ctx, p: &Params) -> R {

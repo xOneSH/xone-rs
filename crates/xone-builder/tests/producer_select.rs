@@ -334,7 +334,12 @@ fn the_sign_transaction_is_signed_through_the_unit_and_decodes_to_the_node_addre
     assert_eq!(tx.from(), u.0.address());
     assert_eq!(
         (tx.tx.nonce, tx.tx.gas, tx.tx.gas_price, tx.tx.to),
-        (9, 200_000, 0, Some(BLOCK_SIGNERS)),
+        (
+            9,
+            200_000,
+            alloy_primitives::U256::ZERO,
+            Some(BLOCK_SIGNERS)
+        ),
         "the state nonce is the floor"
     );
     assert_eq!(tx.tx.data, signtx::calldata(30, hash));

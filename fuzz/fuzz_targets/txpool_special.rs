@@ -90,7 +90,7 @@ fuzz_target!(|data: &[u8]| {
                 ty: 0,
                 chain_id: Some(51),
                 nonce: u64::from(*nonce % 8),
-                gas_price: if zero_price { 0 } else { TIER },
+                gas_price: U256::from(if zero_price { 0 } else { TIER }),
                 priority_fee: None,
                 gas: 100_000,
                 to,

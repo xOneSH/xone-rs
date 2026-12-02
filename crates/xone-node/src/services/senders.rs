@@ -44,6 +44,10 @@ impl Shared {
     }
 
     fn recover(&self, raw: &[u8]) -> Option<Address> {
+        // a network wrapper is not a block transaction: no decode and no KZG work for it
+        if tx::is_network_wrapper(raw) {
+            return None;
+        }
         tx::decode(raw, self.chain_id).ok().map(|t| t.from)
     }
 }
@@ -190,7 +194,11 @@ impl Senders {
             self.run(Box::new(move || {
                 for (i, h, raw, known) in items {
                     let known = known.or_else(|| s.held().remove(&h));
-                    let t = tx::decode_at(&raw, s.chain_id, known, homestead);
+                    let t = if tx::is_network_wrapper(&raw) {
+                        Err(tx::network_wrapper_in_block())
+                    } else {
+                        tx::decode_at(&raw, s.chain_id, known, homestead)
+                    };
                     let _ = tx.send((i, t));
                 }
             }));
@@ -368,6 +376,30 @@ mod tests {
                 "threads={threads}: {err:?}"
             );
             assert_eq!(got.len(), 7);
+        }
+    }
+
+    /// A blob-type transaction in network-wrapper form is not a block transaction: the stream fails
+    /// at its index with the wrapper error (no decode, no KZG work), and the warm-up recovers none.
+    #[test]
+    fn a_network_wrapper_in_a_body_fails_at_its_index() {
+        let (raw, _) = signed(0);
+        // 0x03 || rlp([[..payload..], [], [], []]): only the outer shape is read
+        let mut wrapped = vec![0x03, 0xc5, 0xc1, 0x80];
+        wrapped.extend_from_slice(&[alloy_rlp::EMPTY_LIST_CODE; 3]);
+        let raws = vec![raw, Bytes::from(wrapped)];
+        for threads in [0, 1, 4] {
+            let mut stream = Senders::with_threads(2040, threads).stream(&raws, true);
+            let mut got = Vec::new();
+            match stream.fill(&mut got, 1) {
+                Err(ExecError::Tx {
+                    index: 1,
+                    error: tx::TxError::Rlp(msg),
+                }) => assert!(msg.contains("network wrapper"), "threads={threads}: {msg}"),
+                other => panic!("threads={threads}: {other:?}"),
+            }
+            assert_eq!(got.len(), 1);
+            assert_eq!(Senders::with_threads(2040, threads).of(&raws), None);
         }
     }
 

@@ -208,6 +208,7 @@
   - [xone snapshot import](cli/commands/xone-snapshot-import.md)
   - [xone snapshot manifest](cli/commands/xone-snapshot-manifest.md)
   - [xone snapshot publish](cli/commands/xone-snapshot-publish.md)
+  - [xone snapshot seed](cli/commands/xone-snapshot-seed.md)
   - [xone snapshot serve](cli/commands/xone-snapshot-serve.md)
   - [xone snapshot verify](cli/commands/xone-snapshot-verify.md)
   - [xone snapshot](cli/commands/xone-snapshot.md)

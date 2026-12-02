@@ -1905,3 +1905,120 @@ fn erae_export_round_trips_and_a_bad_checksum_is_refused() {
         String::from_utf8_lossy(&o.stderr)
     );
 }
+
+/// Without the `ledger` feature, `account ledger-address` is hidden from `account --help` and
+/// still refuses with the rebuild hint.
+#[test]
+#[cfg(not(feature = "ledger"))]
+fn ledger_address_is_hidden_and_refused_without_the_ledger_feature() {
+    let o = xone(&["account", "--help"]);
+    assert!(o.status.success());
+    assert!(!out(&o).contains("ledger-"), "{}", out(&o));
+    let o = xone(&["account", "ledger-address"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("rebuild with --features ledger"), "{err}");
+}
+
+/// `db prune` opens the datadir as the network its chain marker records (an Apothem datadir is
+/// no longer refused as chain 50); `--network` names it, and a datadir of another chain is still
+/// refused. `--test.headers-below` reaches the restart after header pruning on the
+/// 1800-block Apothem fixture: block 0's canonical row is gone and the next open checks the
+/// genesis against the marker.
+#[test]
+fn db_prune_follows_the_marker_and_reopens_after_header_pruning() {
+    let dir = scratch("db-prune-net");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let input = dir.join("in.rlp");
+    std::fs::write(&input, vector_blocks(1800).concat()).unwrap_or_else(|e| panic!("{e}"));
+    let input = input.to_str().unwrap_or_default();
+    let data = dir.join("data");
+    let data = data.to_str().unwrap_or_default();
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let o = xone(&["--apothem", "--datadir", data, "import", input]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("head 1800 0x"), "{}", out(&o));
+    let prune = |extra: &[&str]| {
+        let mut a = vec!["db", "prune", "--datadir", data];
+        a.extend_from_slice(extra);
+        xone(&a)
+    };
+    // the marker names Apothem: no flag needed
+    let o = prune(&["--history.bodies", "1", "--history.receipts", "1"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).starts_with("pruned bodies/receipts"), "{}", out(&o));
+    let o = prune(&["--network", "apothem", "--history.bodies", "1"]);
+    assert!(o.status.success(), "{}", err(&o));
+    // another chain is refused by the marker check, as at a node start
+    let o = prune(&["--network", "mainnet", "--history.bodies", "1"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains("refusing to use it for chain 50"),
+        "{}",
+        err(&o)
+    );
+    // no marker and no flag: nothing is guessed
+    let empty = dir.join("empty");
+    let o = xone(&[
+        "db",
+        "prune",
+        "--datadir",
+        empty.to_str().unwrap_or_default(),
+        "--history.bodies",
+        "1",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("no chain marker"), "{}", err(&o));
+    // the test hook: headers below 999 go, block 0 with them
+    let o = prune(&["--test.headers-below", "1801"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("above the head 1800"), "{}", err(&o));
+    let o = prune(&["--test.headers-below", "999"]);
+    assert!(o.status.success(), "{}", err(&o));
+    // the datadir opens again (genesis from the marker), holds the top and not block 0
+    let part = dir.join("part.rlp");
+    let part = part.to_str().unwrap_or_default();
+    let node = |args: &[&str]| {
+        let mut a = vec!["--apothem", "--datadir", data];
+        a.extend_from_slice(args);
+        xone(&a)
+    };
+    let o = node(&["export", part, "1790", "1800"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = node(&["export", part, "0", "5"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("block 0 is not held"), "{}", err(&o));
+    let o = prune(&["--history.bodies", "1"]);
+    assert!(o.status.success(), "{}", err(&o));
+    // a floor of exactly 1 (only block 0's header goes) reopens too
+    let dir1 = scratch("db-prune-floor1");
+    std::fs::create_dir_all(&dir1).unwrap_or_else(|e| panic!("{e}"));
+    let data1 = dir1.join("data");
+    let data1 = data1.to_str().unwrap_or_default();
+    let o = xone(&["--apothem", "--datadir", data1, "import", input]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = xone(&[
+        "db",
+        "prune",
+        "--datadir",
+        data1,
+        "--test.headers-below",
+        "1",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = xone(&[
+        "--apothem",
+        "--datadir",
+        data1,
+        "export",
+        part,
+        "1790",
+        "1800",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = xone(&["--apothem", "--datadir", data1, "export", part, "0", "5"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("block 0 is not held"), "{}", err(&o));
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

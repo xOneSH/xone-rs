@@ -33,7 +33,7 @@ fn tx(from: Address, nonce: u64) -> Arc<PoolTx> {
             ty: 0,
             chain_id: Some(51),
             nonce,
-            gas_price: TIER,
+            gas_price: U256::from(TIER),
             priority_fee: None,
             gas: 200_000,
             to: Some(Address::repeat_byte(0x99)),

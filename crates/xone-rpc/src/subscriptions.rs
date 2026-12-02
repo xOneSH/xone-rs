@@ -1,10 +1,12 @@
 //! `newHeads`, `logs` and `newPendingTransactions` (geth `eth/filters/api.go`). The hub fans an event
-//! out to the out-queue of each subscribing connection. The queue is bounded (ADR-007 Q13, 1,024
-//! messages); a subscriber whose queue is full is dropped, never waited for. There is no replay:
-//! events published while a client is disconnected are gone (the documented event gap).
+//! out to the out-queue of each subscribing connection. The queue is bounded by message count
+//! (ADR-007 Q13, 1,024 messages) and by [`crate::outbox::MAX_QUEUE_BYTES`] bytes; a subscriber
+//! whose queue is full is dropped, never waited for. There is no replay: events published while
+//! a client is disconnected are gone (the documented event gap).
 
 use crate::{
     json::{decode_receipts, h256, header_json, log_json, Loc},
+    outbox::Outbox,
     types::{parse_address, parse_hash, RpcError},
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256};
@@ -16,7 +18,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc::{error::TrySendError, Sender};
+use tokio::sync::mpsc::error::TrySendError;
 use xone_primitives::Header;
 
 /// geth `filters.FilterCriteria` for logs: any of `addresses` and, per position, any of the topics.
@@ -238,7 +240,7 @@ struct Sub {
     id: String,
     conn: u64,
     kind: Kind,
-    tx: Sender<String>,
+    tx: Outbox,
     /// Notifications start once the `eth_subscribe` reply is queued ([`Hub::activate`]).
     active: bool,
     /// `executionWitnesses` only: (number, input) not yet sent, oldest first, at most [`WITNESS_QUEUE`].
@@ -319,7 +321,7 @@ impl Hub {
     }
 
     /// Registers a subscription that writes notifications to `tx`; returns its id (a hex quantity).
-    pub fn subscribe(&self, conn: u64, kind: Kind, tx: Sender<String>) -> String {
+    pub fn subscribe(&self, conn: u64, kind: Kind, tx: Outbox) -> String {
         let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
         g.0 += 1;
         let id = format!("{:#034x}", u128::from(g.0) << 64 | u128::from(conn));
@@ -341,7 +343,7 @@ impl Hub {
         &self,
         conn: u64,
         kind: Kind,
-        tx: Sender<String>,
+        tx: Outbox,
         per_conn: usize,
         total: usize,
     ) -> Result<String, SubRefused> {
@@ -376,7 +378,7 @@ impl Hub {
         &self,
         conn: u64,
         ids: &[String],
-        tx: &Sender<String>,
+        tx: &Outbox,
         reply: Option<String>,
     ) -> bool {
         let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -890,11 +892,16 @@ fn parse_xdpos_kinds(arg: Option<&Value>) -> Result<Kind, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbox::{Inbox, Overflow, MAX_QUEUE_BYTES};
+
+    fn queue(cap: usize) -> (Outbox, Inbox) {
+        Outbox::channel(cap, MAX_QUEUE_BYTES, Overflow::Refuse)
+    }
 
     #[test]
     fn no_notification_precedes_the_reply_and_bounds_hold() {
         let hub = Hub::default();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, rx) = queue(8);
         let a = hub
             .subscribe_bounded(1, Kind::NewHeads, tx.clone(), 2, 3)
             .unwrap();
@@ -924,7 +931,6 @@ mod tests {
         assert!(hub.unsubscribe(1, &a));
         assert!(hub.subscribe_bounded(1, Kind::NewHeads, tx, 2, 3).is_ok());
     }
-    use tokio::sync::mpsc;
 
     #[test]
     fn pending_subscriptions_get_hashes_or_full_objects_as_asked() {
@@ -946,9 +952,9 @@ mod tests {
             "invalid argument 1: json: cannot unmarshal string into Go value of type bool"
         );
         let hub = Hub::default();
-        let (htx, mut hrx) = mpsc::channel(4);
-        let (ftx, mut frx) = mpsc::channel(4);
-        let (xtx, mut xrx) = mpsc::channel(4);
+        let (htx, hrx) = queue(4);
+        let (ftx, frx) = queue(4);
+        let (xtx, xrx) = queue(4);
         hub.subscribe(1, Kind::PendingTransactions { full: false }, htx);
         hub.subscribe(2, Kind::PendingTransactions { full: true }, ftx);
         hub.subscribe(3, Kind::NewHeads, xtx);
@@ -959,12 +965,12 @@ mod tests {
         .unwrap();
         let h = alloy_primitives::keccak256(&raw);
         assert!(hub.publish_pending(h, &raw, 1).is_empty());
-        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+        let got = |rx: &Inbox| -> Value {
             serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
                 .clone()
         };
-        assert_eq!(got(&mut hrx), json!(format!("{h:#x}")));
-        let full = got(&mut frx);
+        assert_eq!(got(&hrx), json!(format!("{h:#x}")));
+        let full = got(&frx);
         assert_eq!(full["hash"], json!(format!("{h:#x}")));
         assert_eq!(full["blockHash"], Value::Null);
         assert_eq!(full["nonce"], json!("0x9"));
@@ -974,8 +980,8 @@ mod tests {
     #[test]
     fn slow_consumer_is_dropped_and_others_keep_receiving() {
         let hub = Hub::default();
-        let (slow_tx, mut slow_rx) = mpsc::channel(2);
-        let (fast_tx, mut fast_rx) = mpsc::channel(8);
+        let (slow_tx, slow_rx) = queue(2);
+        let (fast_tx, fast_rx) = queue(8);
         let slow = hub.subscribe(1, Kind::NewHeads, slow_tx);
         hub.subscribe(2, Kind::NewHeads, fast_tx);
         assert!(hub.publish_head(&json!({"number": "0x1"})).is_empty());
@@ -994,16 +1000,16 @@ mod tests {
     #[test]
     fn execution_witnesses_refuse_without_precompute_then_queue_evict_and_reorg() {
         let hub = Hub::default();
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = queue(1);
         let go = |conn, cap| {
-            let (tx, rx) = mpsc::channel(cap);
+            let (tx, rx) = queue(cap);
             let id = hub
                 .subscribe_bounded(conn, Kind::ExecutionWitnesses, tx.clone(), 9, 9)
                 .unwrap();
             assert!(hub.reply_then_activate(conn, &[id], &tx, None));
             rx
         };
-        let got = |rx: &mut mpsc::Receiver<String>| -> String {
+        let got = |rx: &Inbox| -> String {
             let m: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
             m["params"]["result"].as_str().unwrap().to_owned()
         };
@@ -1012,24 +1018,24 @@ mod tests {
         assert_eq!(off, Err(SubRefused::WitnessOff));
         hub.enable_witness_stream();
         // push order
-        let mut rx = go(1, 8);
+        let rx = go(1, 8);
         for n in 1..=3 {
             hub.publish_witness(n, &format!("{n}"));
         }
-        assert_eq!([got(&mut rx), got(&mut rx), got(&mut rx)], ["1", "2", "3"]);
+        assert_eq!([got(&rx), got(&rx), got(&rx)], ["1", "2", "3"]);
         // bound: a consumer that takes one message queues at most WITNESS_QUEUE, oldest dropped
-        let mut slow = go(2, 1);
+        let slow = go(2, 1);
         let before = WITNESS_EVICTED.load(Ordering::Relaxed);
         let last = u64::try_from(WITNESS_QUEUE).unwrap() + 3;
         for n in 1..=last {
             hub.publish_witness(n, &format!("{n}"));
         }
         assert_eq!(WITNESS_EVICTED.load(Ordering::Relaxed) - before, 2);
-        assert_eq!(got(&mut slow), "1");
+        assert_eq!(got(&slow), "1");
         hub.publish_witness(last + 1, "x");
-        assert_eq!(got(&mut slow), "5"); // 2, 3 and 4 were dropped
-                                         // reorg: the queued inputs of orphaned blocks go, the new canonical one follows
-        let mut re = go(3, 1);
+        assert_eq!(got(&slow), "5"); // 2, 3 and 4 were dropped
+                                     // reorg: the queued inputs of orphaned blocks go, the new canonical one follows
+        let re = go(3, 1);
         for (n, v) in [
             (10, "a10"),
             (11, "a11"),
@@ -1039,11 +1045,11 @@ mod tests {
         ] {
             hub.publish_witness(n, v);
         }
-        assert_eq!(got(&mut re), "a10");
+        assert_eq!(got(&re), "a10");
         hub.publish_witness(13, "b13");
-        assert_eq!(got(&mut re), "b11");
+        assert_eq!(got(&re), "b11");
         hub.publish_witness(14, "b14");
-        assert_eq!(got(&mut re), "b12");
+        assert_eq!(got(&re), "b12");
     }
 
     #[test]
@@ -1063,7 +1069,7 @@ mod tests {
     #[test]
     fn closed_connection_removes_subscriptions_and_removed_flag_is_set() {
         let hub = Hub::default();
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, rx) = queue(8);
         hub.subscribe(7, Kind::Logs(LogFilter::default()), tx);
         let ev = LogEvent {
             address: Address::ZERO,
@@ -1084,7 +1090,7 @@ mod tests {
         let a = "0x00000000000000000000000000000000000000ab";
         let push = |on: bool| {
             let hub = Hub::with_xdc_prefix(on);
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, rx) = queue(8);
             hub.subscribe(1, Kind::Logs(LogFilter::default()), tx.clone());
             hub.subscribe(1, Kind::NewHeads, tx);
             let ev = LogEvent {
@@ -1140,7 +1146,12 @@ mod bloom_tests {
 #[cfg(test)]
 mod grammar_tests {
     use super::*;
+    use crate::outbox::{Inbox, Overflow, MAX_QUEUE_BYTES};
     use serde_json::json;
+
+    fn queue(cap: usize) -> (Outbox, Inbox) {
+        Outbox::channel(cap, MAX_QUEUE_BYTES, Overflow::Refuse)
+    }
 
     fn parse(v: Value) -> Result<LogFilter, RpcError> {
         LogFilter::parse(v.as_object().expect("object"))
@@ -1204,11 +1215,10 @@ mod grammar_tests {
             parse_kind(&[json!("newFinalizedHeads")]).unwrap(),
             Kind::Finalized
         ));
-        use tokio::sync::mpsc;
         let hub = Hub::default();
-        let (ptx, mut prx) = mpsc::channel(4);
-        let (ftx, mut frx) = mpsc::channel(4);
-        let (htx, mut hrx) = mpsc::channel(4);
+        let (ptx, prx) = queue(4);
+        let (ftx, frx) = queue(4);
+        let (htx, hrx) = queue(4);
         hub.subscribe(1, Kind::Persisted, ptx);
         hub.subscribe(2, Kind::Finalized, ftx);
         hub.subscribe(3, Kind::NewHeads, htx);
@@ -1218,43 +1228,41 @@ mod grammar_tests {
         hub.publish_persisted(&persisted);
         hub.publish_finalized(&finalized);
         hub.publish_head(&head);
-        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+        let got = |rx: &Inbox| -> Value {
             serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
                 .clone()
         };
-        assert_eq!(got(&mut prx), persisted);
-        assert_eq!(got(&mut frx), finalized);
-        assert_eq!(got(&mut hrx), head);
+        assert_eq!(got(&prx), persisted);
+        assert_eq!(got(&frx), finalized);
+        assert_eq!(got(&hrx), head);
         assert!(prx.try_recv().is_err());
         assert!(frx.try_recv().is_err());
     }
 
     #[test]
     fn tx_lifecycle_events_reach_only_lifecycle_subscribers() {
-        use tokio::sync::mpsc;
         assert!(matches!(
             parse_kind(&[json!("txLifecycle")]).unwrap(),
             Kind::TxLifecycle
         ));
         let hub = Hub::default();
-        let (ltx, mut lrx) = mpsc::channel(4);
-        let (htx, mut hrx) = mpsc::channel(4);
+        let (ltx, lrx) = queue(4);
+        let (htx, hrx) = queue(4);
         hub.subscribe(1, Kind::TxLifecycle, ltx);
         hub.subscribe(2, Kind::NewHeads, htx);
         let ev = json!({"hash": "0x01", "event": "replaced", "oldHash": "0x00"});
         hub.publish_tx_lifecycle(&ev);
-        let got = |rx: &mut mpsc::Receiver<String>| -> Value {
+        let got = |rx: &Inbox| -> Value {
             serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
                 .clone()
         };
-        assert_eq!(got(&mut lrx), ev);
+        assert_eq!(got(&lrx), ev);
         assert!(hrx.try_recv().is_err());
     }
 
     #[test]
     fn xdpos_events_follow_the_block_and_the_kind_mask() {
         use alloy_rlp::Encodable;
-        use tokio::sync::mpsc;
         use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
         let spec = xone_chainspec::mainnet();
         let switch = spec.xdpos.v2.as_ref().unwrap().switch_block;
@@ -1285,20 +1293,20 @@ mod grammar_tests {
         assert!(parse_kind(&[json!("xdposEvents"), json!({"kinds": ["vote"]})]).is_err());
         assert!(parse_kind(&[json!("xdposEvents"), json!({"kinds": []})]).is_err());
         let hub = Hub::default();
-        let (atx, mut arx) = mpsc::channel(8);
-        let (qtx, mut qrx) = mpsc::channel(8);
-        let (stx, _srx) = mpsc::channel(1);
+        let (atx, arx) = queue(8);
+        let (qtx, qrx) = queue(8);
+        let (stx, _srx) = queue(1);
         hub.subscribe(1, parse_kind(&[json!("xdposEvents")]).unwrap(), atx);
         let k = parse_kind(&[json!("xdposEvents"), json!({"kinds": ["qc", "commit"]})]).unwrap();
         hub.subscribe(2, k, qtx);
         hub.subscribe(3, Kind::Xdpos(15), stx);
         let dropped = hub.publish_xdpos_block(&spec, &h, B256::repeat_byte(1));
         hub.publish_xdpos_commit(switch + 8, B256::repeat_byte(8), 8);
-        let next = |rx: &mut mpsc::Receiver<String>| -> Value {
+        let next = |rx: &Inbox| -> Value {
             serde_json::from_str::<Value>(&rx.try_recv().unwrap()).unwrap()["params"]["result"]
                 .clone()
         };
-        let all: Vec<_> = (0..4).map(|_| next(&mut arx)).collect();
+        let all: Vec<_> = (0..4).map(|_| next(&arx)).collect();
         let kinds: Vec<_> = all
             .iter()
             .map(|e| e["kind"].as_str().unwrap().to_owned())
@@ -1309,8 +1317,8 @@ mod grammar_tests {
         assert_eq!(all[1]["signatures"], 3);
         assert_eq!(all[2]["masternodes"].as_array().unwrap().len(), 2);
         assert_eq!(all[2]["epoch"], format!("{:#x}", 12 / spec.xdpos.epoch));
-        assert_eq!(next(&mut qrx)["kind"], "qc");
-        assert_eq!(next(&mut qrx)["kind"], "commit");
+        assert_eq!(next(&qrx)["kind"], "qc");
+        assert_eq!(next(&qrx)["kind"], "commit");
         assert!(qrx.try_recv().is_err());
         // the one-slot subscriber lags on the second event and is dropped
         assert_eq!(dropped.len(), 1);

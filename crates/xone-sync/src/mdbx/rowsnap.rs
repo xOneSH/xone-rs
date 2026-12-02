@@ -2,9 +2,12 @@
 //! block. Disk table walks of a non-head root can return the head tables; these
 //! rows are already rewound through the retained changeset window.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use alloy_primitives::{Bytes, B256, U256};
+use alloy_primitives::{Bytes, B256};
 use xone_snap::{
     codec::{
         AccountData, AccountRange, GetAccountRange, GetStorageRanges, GetTrieNodes, Message,
@@ -12,7 +15,7 @@ use xone_snap::{
     },
     mpt::{self, from_compact, LeafProver},
 };
-use xone_state::{trie::storage_root_hashed, Account, Missing};
+use xone_state::{trie::StateView, Missing};
 
 use crate::store::StateRows;
 
@@ -36,37 +39,37 @@ fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
         .collect()
 }
 
-/// Snap/1 answers from a copied [`StateRows`] of one canonical state.
+/// Snap/1 answers from one shared [`StateView`] of one canonical state. The view (and the
+/// account trie, built on the first request that needs it) is shared by every request at this
+/// root that holds the same `Arc<RowSnap>`, so a request copies no state.
 pub struct RowSnap {
     root: B256,
-    accounts: BTreeMap<B256, Account>,
-    storage: BTreeMap<(B256, B256), U256>,
+    view: Arc<StateView>,
+    acc_trie: Mutex<Option<Arc<mpt::Trie>>>,
 }
 
 impl RowSnap {
     pub fn new(root: B256, rows: StateRows) -> Self {
-        let mut storage: BTreeMap<(B256, B256), U256> = BTreeMap::new();
-        let mut by_acc: BTreeMap<B256, Vec<(B256, U256)>> = BTreeMap::new();
-        for (ha, hs, v) in rows.storage {
-            if v.is_zero() {
-                continue;
-            }
-            storage.insert((ha, hs), v);
-            by_acc.entry(ha).or_default().push((hs, v));
-        }
-        let mut accounts = BTreeMap::new();
-        for (h, mut acc) in rows.accounts {
-            acc.storage_root = match by_acc.get(&h) {
-                Some(slots) => storage_root_hashed(slots.iter().copied()),
-                None => storage_root_hashed(std::iter::empty()),
-            };
-            accounts.insert(h, acc);
-        }
+        Self::from_view(root, Arc::new(StateView::new(rows.accounts, rows.storage)))
+    }
+
+    /// A view over an already prepared state.
+    pub fn from_view(root: B256, view: Arc<StateView>) -> Self {
         Self {
             root,
-            accounts,
-            storage,
+            view,
+            acc_trie: Mutex::new(None),
         }
+    }
+
+    /// The state root this view answers for.
+    pub fn root(&self) -> B256 {
+        self.root
+    }
+
+    /// The prepared state behind this view (also serves `eth_getProof`).
+    pub fn view(&self) -> &Arc<StateView> {
+        &self.view
     }
 
     pub fn handle(&self, msg: &Message) -> Result<Message, Missing> {
@@ -78,20 +81,20 @@ impl RowSnap {
         })
     }
 
-    fn account_trie(&self) -> mpt::Trie {
-        let leaves: BTreeMap<_, _> = self
-            .accounts
-            .iter()
-            .map(|(h, acc)| (*h, acc.rlp()))
-            .collect();
-        mpt::Trie::build(&leaves)
+    /// The account trie, built once per shared view.
+    fn account_trie(&self) -> Arc<mpt::Trie> {
+        let mut slot = self.acc_trie.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert_with(|| Arc::new(mpt::Trie::build(self.view.encoded())))
+            .clone()
     }
 
     fn storage_trie(&self, account: B256) -> mpt::Trie {
         let leaves: BTreeMap<_, _> = self
-            .storage
-            .range((account, B256::ZERO)..=(account, B256::repeat_byte(0xff)))
-            .map(|((_, hs), v)| (*hs, alloy_rlp::encode(v)))
+            .view
+            .slots(&account)
+            .into_iter()
+            .flatten()
+            .map(|(hs, v)| (*hs, alloy_rlp::encode(v)))
             .collect();
         mpt::Trie::build(&leaves)
     }
@@ -104,21 +107,15 @@ impl RowSnap {
 
     fn account_proof(&self, keys: &[B256]) -> Vec<Bytes> {
         let mut prover = LeafProver::new(keys);
-        for (h, acc) in &self.accounts {
-            prover.add(*h, &acc.rlp());
+        for (h, leaf) in self.view.encoded() {
+            prover.add(*h, leaf);
         }
         prover.finish(keys)
     }
 
     fn storage_proof(&self, account: B256, keys: &[B256]) -> Vec<Bytes> {
         let mut prover = LeafProver::new(keys);
-        for ((ha, hs), v) in self
-            .storage
-            .range((account, B256::ZERO)..=(account, B256::repeat_byte(0xff)))
-        {
-            if *ha != account {
-                break;
-            }
+        for (hs, v) in self.view.slots(&account).into_iter().flatten() {
             prover.add(*hs, &alloy_rlp::encode(v));
         }
         prover.finish(keys)
@@ -135,7 +132,7 @@ impl RowSnap {
         }
         let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
         let (mut accounts, mut size, mut last) = (Vec::new(), 0u64, None);
-        for (h, acc) in self.accounts.range(req.origin..) {
+        for (h, acc) in self.view.accounts().range(req.origin..) {
             let body = Bytes::from(acc.slim_rlp());
             let past = last.is_some() && *h > req.limit;
             size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
@@ -184,13 +181,15 @@ impl RowSnap {
                 std::mem::take(&mut origin),
                 std::mem::replace(&mut limit, B256::repeat_byte(0xff)),
             );
-            if !self.accounts.contains_key(account) {
+            if !self.view.accounts().contains_key(account) {
                 return empty;
             }
             let (mut set, mut last, mut abort) = (Vec::new(), None, false);
-            for ((_, hs), v) in self
-                .storage
-                .range((*account, o)..=(*account, B256::repeat_byte(0xff)))
+            for (hs, v) in self
+                .view
+                .slots(account)
+                .into_iter()
+                .flat_map(|m| m.range(o..))
             {
                 if size >= hard {
                     abort = true;
@@ -236,7 +235,6 @@ impl RowSnap {
         let (mut nodes, mut used, mut loads) = (Vec::new(), 0u64, 0usize);
         let done = |used: u64, loads: usize| used > budget || loads > MAX_LOOKUPS;
         if req.root == self.root {
-            let mut acc_trie: Option<mpt::Trie> = None;
             let mut storage: BTreeMap<B256, mpt::Trie> = BTreeMap::new();
             for set in &req.paths {
                 // geth rejects a request that contains an empty path-set
@@ -249,8 +247,8 @@ impl RowSnap {
                 };
                 if rest.is_empty() {
                     loads += 1;
-                    let trie = acc_trie.get_or_insert_with(|| self.account_trie());
-                    let n = Self::node_from_trie(trie, first);
+                    let trie = self.account_trie();
+                    let n = Self::node_from_trie(&trie, first);
                     used = used.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
                     nodes.push(n);
                 } else if first.len() == 32 {
@@ -276,7 +274,8 @@ impl RowSnap {
             return TrieNodes { id: req.id, nodes };
         }
         let Some((account, _)) = self
-            .accounts
+            .view
+            .accounts()
             .iter()
             .find(|(_, acc)| acc.storage_root == req.root)
         else {
@@ -315,6 +314,8 @@ impl RowSnap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::U256;
+    use xone_state::Account;
 
     fn snap() -> RowSnap {
         let accounts = (1u8..=4)
@@ -356,7 +357,7 @@ mod tests {
         };
         assert_eq!(s.trie_nodes(&storage).nodes.len(), MAX_LOOKUPS - 1);
 
-        let stor_root = s.accounts[&B256::repeat_byte(1)].storage_root;
+        let stor_root = s.view.accounts()[&B256::repeat_byte(1)].storage_root;
         let by_storage_root = GetTrieNodes {
             root: stor_root,
             ..accounts

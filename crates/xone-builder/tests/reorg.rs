@@ -36,7 +36,7 @@ fn mk(id: u8, from: Address, nonce: u64) -> Arc<PoolTx> {
             ty: 0,
             chain_id: Some(51),
             nonce,
-            gas_price: TIER,
+            gas_price: U256::from(TIER),
             priority_fee: None,
             gas: 21_000,
             to: Some(who(0xee)),

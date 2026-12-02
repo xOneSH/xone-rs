@@ -53,8 +53,31 @@ fn apothem_replay_window_has_no_difference_and_compares_real_rows() {
         "{}",
         r["summary"]
     );
-    // Every method of the issue's list has at least one compared row or a stated reason.
+    // XDPoS_getBlockInfoByEpochNum: exactly the 18 listed V1 rows are allowlisted (pin object
+    // against the XDPoSChain v3 object); the epoch-2 row above the replayed tip is not-backed.
     let rows = r["rows"].as_array().unwrap();
+    let epoch_rows = |status: &str, note: &str| {
+        rows.iter()
+            .filter(|x| {
+                x["method"] == "XDPoS_getBlockInfoByEpochNum"
+                    && x["status"] == status
+                    && x["note"].as_str().unwrap().contains(note)
+            })
+            .count()
+    };
+    assert_eq!(epoch_rows("allowlisted", ""), 18, "{}", r["summary"]);
+    assert_eq!(
+        epoch_rows("allowlisted", "V1 epoch recorded from the conformance pin"),
+        18
+    );
+    assert_eq!(
+        epoch_rows(
+            "not-backed",
+            "above the replayed tip 1800: xOne answers epoch not reached"
+        ),
+        1
+    );
+    // Every method of the issue's list has at least one compared row or a stated reason.
     assert!(rows
         .iter()
         .all(|x| x["status"] != "not-backed" || !x["note"].as_str().unwrap().is_empty()));

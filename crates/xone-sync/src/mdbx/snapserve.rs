@@ -46,6 +46,22 @@ fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
 
 /// Changeset rows a window may hold; a longer window is refused (answered empty).
 const MAX_WINDOW_ROWS: usize = 4_000_000;
+/// Rows an in-memory trie rebuild from the flat tables may hold (a store with no trie rows, a
+/// `chain.rlp` import, or an archive walk below the window); a larger one is refused (answered
+/// empty) instead of holding the one serving task and allocating the whole state.
+const MAX_REBUILD_ROWS: usize = 1_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Whole-trie rebuilds started on this thread (tests count them).
+    static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_rebuild() {
+    #[cfg(test)]
+    REBUILDS.with(|c| c.set(c.get() + 1));
+}
+
 /// Rows read per page of a changeset or a head table.
 const WINDOW_PAGE: usize = 1024;
 
@@ -459,10 +475,15 @@ impl DiskSnap {
     /// Account trie of this snapshot, built from the flat state when the
     /// `TrieNodes` table is empty (a `chain.rlp` import does not fill it).
     fn account_trie(&self) -> Result<mpt::Trie, Missing> {
+        note_rebuild();
         let rd = self.rd()?;
         let mut leaves = BTreeMap::new();
         let mut failed: Option<Missing> = None;
         self.walk_accounts(&rd, &[], |h, acc| {
+            if leaves.len() >= MAX_REBUILD_ROWS {
+                failed = Some(Missing::ReadFailed);
+                return false;
+            }
             let rlp = match self.with_storage_root(h, acc) {
                 Ok(a) => a.rlp(),
                 Err(e) => {
@@ -481,13 +502,19 @@ impl DiskSnap {
     }
 
     fn storage_trie(&self, account: B256) -> Result<mpt::Trie, Missing> {
+        note_rebuild();
         let rd = self.rd()?;
         let mut leaves = BTreeMap::new();
         let mut from = Vec::with_capacity(64);
         from.extend_from_slice(account.as_slice());
         from.extend_from_slice(&[0u8; 32]);
+        let mut over = false;
         self.walk_slots(&rd, &from, |ha, hs, v| {
             if ha != account {
+                return false;
+            }
+            if leaves.len() >= MAX_REBUILD_ROWS {
+                over = true;
                 return false;
             }
             if !v.is_zero() {
@@ -495,6 +522,9 @@ impl DiskSnap {
             }
             true
         })?;
+        if over {
+            return Err(Missing::ReadFailed);
+        }
         Ok(mpt::Trie::build(&leaves))
     }
 
@@ -567,6 +597,19 @@ impl DiskSnap {
                 .flatten()
                 .as_deref()
                 == Some(self.root.as_slice())
+    }
+
+    /// The store holds trie rows for this snapshot (the head's, or a window's): a path they lack
+    /// is no node, and the whole trie is never rebuilt from the flat tables to look for it.
+    fn trie_rows_held(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        win: Option<&Window>,
+    ) -> Result<bool, Missing> {
+        if win.is_some() || self.trie_root_matches(rd) {
+            return Ok(true);
+        }
+        Ok(!rd.is_empty(T::TrieNodes).map_err(|_| Missing::ReadFailed)?)
     }
 
     fn node_from_trie(trie: &mpt::Trie, compact: &Bytes) -> Bytes {
@@ -903,6 +946,10 @@ impl DiskSnap {
         let (mut size, mut loads) = (0u64, 0usize);
         let rd = self.rd()?;
         let win = self.window(&rd)?;
+        // with trie rows a miss is no node (an absent 64-nibble path at the head root rebuilt the
+        // whole account or storage trie in memory for one empty answer); only a store without
+        // them (a `chain.rlp` import) rebuilds, bounded by MAX_REBUILD_ROWS
+        let rebuild = !self.trie_rows_held(&rd, win.as_deref())?;
         let mut acc_trie: Option<mpt::Trie> = None;
         let mut storage: BTreeMap<B256, mpt::Trie> = BTreeMap::new();
         for set in &req.paths {
@@ -913,7 +960,7 @@ impl DiskSnap {
                 loads += 1;
                 let mut n = node_at(win.as_deref(), &rd, &[ACCOUNT_PREFIX], first);
                 // a window's rows are the whole trie of the block: a miss is no node
-                if n.is_empty() && win.is_none() {
+                if n.is_empty() && rebuild {
                     let trie = match acc_trie.as_ref() {
                         Some(t) => t,
                         None => acc_trie.insert(self.account_trie()?),
@@ -930,7 +977,7 @@ impl DiskSnap {
                 for path in rest {
                     loads += 1;
                     let mut n = node_at(win.as_deref(), &rd, &prefix, path);
-                    if n.is_empty() && win.is_none() {
+                    if n.is_empty() && rebuild {
                         if let std::collections::btree_map::Entry::Vacant(e) =
                             storage.entry(account)
                         {
@@ -970,19 +1017,25 @@ impl DiskSnap {
             let rd = self.rd()?;
             let mut prover = LeafProver::from_paths(paths);
             let mut failed: Option<Missing> = None;
-            history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
-                if failed.is_some() {
-                    return;
+            let mut rows = 0usize;
+            note_rebuild();
+            // a walk of the whole account history for one path set: bounded like a rebuild
+            history::walk_accounts_from(&rd, self.number, self.head, &[], |h, acc| {
+                rows += 1;
+                if rows > MAX_REBUILD_ROWS {
+                    failed = Some(Missing::ReadFailed);
+                    return false;
                 }
                 let rlp = match self.with_storage_root(h, acc) {
                     Ok(a) => a.rlp(),
                     Err(e) => {
                         // a failed read fails the answer; no trie without the account
                         failed = Some(e);
-                        return;
+                        return false;
                     }
                 };
                 prover.add(h, &rlp);
+                true
             })
             .map_err(|_| Missing::ReadFailed)?;
             if let Some(e) = failed {
@@ -1076,4 +1129,97 @@ fn node_at(
 /// Header check plus an environment clone: the caller may drop the chain lock before `handle`.
 pub fn view<D: SegDir>(store: &MdbxStore<D>, hash: B256) -> Result<DiskSnap, Missing> {
     DiskSnap::open(store, hash)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+    use super::*;
+    use crate::mdbx::Config;
+    use xone_db::segments::OsDir;
+
+    fn disk_store(tag: &str) -> (std::path::PathBuf, MdbxStore<OsDir>) {
+        let dir = std::env::temp_dir().join(format!("xone-snapserve-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            retention: 128,
+            per_file: 1_000,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit: None,
+            disk_state: true,
+            cache_mb: 0,
+            geometry: Default::default(),
+        };
+        let mut s =
+            MdbxStore::open(&dir.join("chain.mdbx"), OsDir::open(&dir).unwrap(), cfg).unwrap();
+        let (g, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
+        s.init_anchor(g, flat).unwrap();
+        (dir, s)
+    }
+
+    /// On a disk-state node with trie rows, GetTrieNodes at the head root that names an
+    /// absent 64-nibble path (account or storage) is answered with an empty node and never
+    /// rebuilds the whole account or storage trie in memory.
+    #[test]
+    fn absent_path_at_head_root_does_not_rebuild_the_trie() {
+        let (dir, s) = disk_store("absent-path");
+        let (_, head) = s.head();
+        let root = Store::header(&s, head).unwrap().state_root;
+        let rd = s.env.read().unwrap();
+        assert!(
+            !rd.is_empty(T::TrieNodes).unwrap(),
+            "the store holds trie rows"
+        );
+        let (slot_key, _) = rd
+            .first(T::HashedStorages)
+            .unwrap()
+            .expect("a contract with slots");
+        drop(rd);
+        let contract = Bytes::copy_from_slice(&slot_key[..32]);
+        let mut absent = vec![0x00];
+        absent.extend_from_slice(&[0xab; 32]);
+        let absent = Bytes::from(absent);
+        let snap = view(&s, head).unwrap();
+        for paths in [
+            vec![vec![absent.clone()]],
+            vec![vec![contract.clone(), absent.clone()]],
+        ] {
+            REBUILDS.with(|c| c.set(0));
+            let Message::TrieNodes(got) = snap
+                .handle(&Message::GetTrieNodes(GetTrieNodes {
+                    id: 7,
+                    root,
+                    paths: paths.clone(),
+                    bytes: SOFT_RESPONSE_LIMIT,
+                }))
+                .unwrap()
+            else {
+                panic!("not a TrieNodes answer");
+            };
+            assert_eq!(got.nodes, vec![Bytes::new()], "{paths:?}");
+            assert_eq!(
+                REBUILDS.with(|c| c.get()),
+                0,
+                "no whole-trie rebuild for {paths:?}"
+            );
+        }
+        // a stored node is still served from the rows
+        let Message::TrieNodes(got) = snap
+            .handle(&Message::GetTrieNodes(GetTrieNodes {
+                id: 8,
+                root,
+                paths: vec![vec![Bytes::from_static(&[0x00])]],
+                bytes: SOFT_RESPONSE_LIMIT,
+            }))
+            .unwrap()
+        else {
+            panic!("not a TrieNodes answer");
+        };
+        assert!(!got.nodes[0].is_empty(), "the root node is served");
+        drop((snap, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

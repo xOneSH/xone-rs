@@ -264,35 +264,37 @@ impl SnapServer {
                 let t0 = Instant::now();
                 let reply = match root.and_then(|r| self.view_hash_of(r)) {
                     Some(hash) => {
-                        // Prefer the in-memory retained state (changesets already
-                        // rewound). Disk table walks of a non-head root can return
-                        // the head tables (Hive AccountRange test 12, GetTrieNodes
-                        // test 2).
-                        let view = self.core.chain.with_store(|s| {
-                            if let (Some(header), Ok(rows)) = (s.header(hash), s.state_rows(hash)) {
-                                Ok(SnapAnswer::Rows(rowsnap::RowSnap::new(
-                                    header.state_root,
-                                    rows,
-                                )))
-                            } else {
-                                snapserve::view(s, hash).map(SnapAnswer::Disk)
+                        let core = self.core.clone();
+                        let msg = msg.clone();
+                        // the view (a state copy, or a disk walk) and the answer are blocking work
+                        let answer = tokio::task::spawn_blocking(move || {
+                            // Prefer the in-memory retained state (changesets already
+                            // rewound). Disk table walks of a non-head root can return
+                            // the head tables (Hive AccountRange test 12, GetTrieNodes
+                            // test 2).
+                            // An in-memory view is shared by every request at this block
+                            // (`Core::state_view`): no state copy per request.
+                            let (header, disk) =
+                                core.chain.with_store(|s| (s.header(hash), s.disk_state()));
+                            let rows = match header {
+                                Some(h) if !disk => core.state_view(hash, h.state_root).ok(),
+                                _ => None,
+                            };
+                            let view = match rows {
+                                Some(v) => SnapAnswer::Rows(v),
+                                None => SnapAnswer::Disk(
+                                    core.chain.with_store(|s| snapserve::view(s, hash))?,
+                                ),
+                            };
+                            view.handle(&msg)
+                        })
+                        .await;
+                        match answer {
+                            Ok(Ok(m)) => {
+                                self.release(peer, m.encode().len(), t0.elapsed());
+                                m
                             }
-                        });
-                        match view {
-                            Ok(view) => {
-                                let msg = msg.clone();
-                                match tokio::task::spawn_blocking(move || view.handle(&msg)).await {
-                                    Ok(Ok(m)) => {
-                                        self.release(peer, m.encode().len(), t0.elapsed());
-                                        m
-                                    }
-                                    _ => {
-                                        self.release(peer, 0, t0.elapsed());
-                                        empty
-                                    }
-                                }
-                            }
-                            Err(_) => {
+                            _ => {
                                 self.release(peer, 0, t0.elapsed());
                                 empty
                             }
@@ -376,7 +378,7 @@ impl SnapServer {
 }
 
 enum SnapAnswer {
-    Rows(rowsnap::RowSnap),
+    Rows(std::sync::Arc<rowsnap::RowSnap>),
     Disk(snapserve::DiskSnap),
 }
 
@@ -513,6 +515,53 @@ mod budget_tests {
         s.tokens = full;
         assert!(ask_pre(&mut s).is_some());
         assert!(s.tokens < full, "a served preimage answer is charged");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// snap/1 requests at one block of an in-memory state share one read view: three account
+    /// range requests copy the whole state once, and every answer is the same.
+    #[test]
+    fn snap_requests_at_one_block_copy_the_state_once() {
+        use xone_snap::codec::GetAccountRange;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut s, d) = server("copies");
+        let peer = B512::repeat_byte(4);
+        let (_, head) = s.core.head();
+        let root = s
+            .core
+            .chain
+            .with_store(|st| st.header(head))
+            .unwrap()
+            .state_root;
+        let req = Message::GetAccountRange(GetAccountRange {
+            id: 3,
+            root,
+            origin: B256::ZERO,
+            limit: B256::repeat_byte(0xff),
+            bytes: 1 << 20,
+        });
+        let copies = |s: &SnapServer| s.core.chain.with_store(|st| st.state_copies());
+        let before = copies(&s);
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            match rt.block_on(s.answer(peer, Sub::Snap, req.code(), &req.encode())) {
+                Some(Eth::Sub { code, body, .. }) => match Message::decode(code, &body).unwrap() {
+                    Message::AccountRange(a) => answers.push(a.accounts.len()),
+                    m => panic!("{m:?}"),
+                },
+                other => panic!("no snap answer: {other:?}"),
+            }
+        }
+        assert!(answers[0] > 0, "the genesis state is served");
+        assert!(answers.iter().all(|n| *n == answers[0]));
+        assert_eq!(
+            copies(&s) - before,
+            1,
+            "three requests at one block copy the state once, not once per request"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

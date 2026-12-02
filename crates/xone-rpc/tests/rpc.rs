@@ -568,12 +568,20 @@ headers: 101 entries, 8 bytes
         storage.truncate(max);
         Ok(StoragePage { storage, next })
     }
-    fn modified_accounts(&self, from: u64, to: u64) -> Result<Vec<Address>, RpcError> {
+    fn modified_accounts(
+        &self,
+        from: u64,
+        to: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Address>, RpcError> {
         if from > to {
             return Err(RpcError::invalid_params("start block is above end block"));
         }
         let mut out = Vec::new();
         for n in from..=to {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(RpcError::server("request cancelled"));
+            }
             self.history(Class::State, n)?;
             let Some(h) = self.hash_by_number(n) else {
                 continue;
@@ -2230,20 +2238,37 @@ fn certik_xdc30_begin_equals_end_is_an_empty_range_not_an_error() {
     );
 }
 
-/// Hacken F-2026-19639: epoch RPCs on a V1 range use the block number (geth `GetBlockInfoByEpochNum`,
-/// `api_extended.go:238-246`: the switch block of epoch `n` is `n * Epoch`), and a range that starts in V1 is
-/// refused (`GetEpochNumbersBetween`), not answered by division. Past the V2 switch epoch the round-based
-/// answer is the engine's.
+/// Hacken F-2026-19639: epoch RPCs on a V1 range use the block number, and a range that starts in V1 is
+/// refused (`GetEpochNumbersBetween`), not answered by division. A V1 epoch of `GetBlockInfoByEpochNum` is
+/// XDPoSChain's `CalculateBlockInfoByV1EpochNum` (`consensus/XDPoS/api.go:812-835`, the answer of the public
+/// Apothem RPC, XDPoSChain v3.0.0): blocks `n * Epoch + 1 ..= n * Epoch + Epoch`, the hash of the first one,
+/// no `round`. Past the V2 switch epoch the round-based answer is the engine's.
 #[test]
 fn audit_f19639_a_v1_epoch_is_by_block_number() {
-    let r = rpc();
-    let e = xone_chainspec::apothem().xdpos.epoch;
+    let mut spec = xone_chainspec::apothem();
+    spec.xdpos.epoch = 10;
+    let r = rpc_spec(spec, Limits::default(), 0);
     let i = ask(&r, req(1, "XDPoS_getBlockInfoByEpochNum", json!([3])));
     assert!(i.get("error").is_none(), "{i}");
-    assert_eq!(i["result"]["hash"], format!("0x{}", "0".repeat(64)), "{i}");
-    assert_eq!(i["result"]["firstBlock"], 3 * e, "{i}");
-    assert_eq!(i["result"]["lastBlock"], 3 * e + e - 1);
-    assert_eq!(i["result"]["round"], 3 * e);
+    let first = ask(&r, req(1, "eth_getBlockByNumber", json!(["0x1f", false])));
+    assert_eq!(i["result"]["hash"], first["result"]["hash"], "{i}");
+    assert_eq!(i["result"]["firstBlock"], 31, "{i}");
+    assert_eq!(i["result"]["lastBlock"], 40, "{i}");
+    assert_eq!(i["result"]["consensusVersion"], "v1", "{i}");
+    assert!(i["result"].get("round").is_none(), "{i}");
+    // Same object as `XDPoS_calculateBlockInfoByV1EpochNum`.
+    let c = ask(
+        &r,
+        req(1, "XDPoS_calculateBlockInfoByV1EpochNum", json!([3])),
+    );
+    assert_eq!(i["result"], c["result"]);
+    // An epoch whose first block is above the head (100) is not reached yet.
+    let late = ask(&r, req(1, "XDPoS_getBlockInfoByEpochNum", json!([10])));
+    assert_eq!(
+        late["error"]["message"],
+        "epoch not reached: current block number 100, epoch block number 101",
+        "{late}"
+    );
     let b = ask(
         &r,
         req(1, "XDPoS_getEpochNumbersBetween", json!(["0x5", "0x40"])),
@@ -2327,11 +2352,90 @@ fn reward_by_account_reads_the_stored_records() {
     );
 }
 
+/// The default bucket is per client address: two clients under their own limit are both
+/// admitted, one over it is refused even if it opens a new connection per request, and an IPv6
+/// client is keyed by its /64.
+#[test]
+fn quota_bucket_is_per_client_address() {
+    let l = Limits {
+        bucket_burst: 10,
+        bucket_per_sec: 1,
+        ..Limits::default()
+    };
+    let r = rpc_with(l, 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let call = |id| {
+            serde_json::to_vec(&req(
+                id,
+                "eth_getBalance",
+                json!([format!("{ACCT:#x}"), "latest"]),
+            ))
+            .expect("json")
+        };
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().expect("ip"));
+        // two clients, two C1 calls each (10 units): none refused
+        for addr in ["198.51.100.1", "198.51.100.2"] {
+            let conn = r.new_conn_from(8, ip(addr));
+            for id in 1..=2 {
+                assert!(r.serve(&conn, call(id)).await.retry_after.is_none());
+            }
+        }
+        // the first client is over its limit, also on a fresh connection
+        for _ in 0..2 {
+            let conn = r.new_conn_from(8, ip("198.51.100.1"));
+            assert!(r.serve(&conn, call(3)).await.retry_after.is_some());
+        }
+        // another address is untouched
+        let conn = r.new_conn_from(8, ip("198.51.100.3"));
+        assert!(r.serve(&conn, call(4)).await.retry_after.is_none());
+        // IPv6: the same /64 shares a bucket, another /64 does not
+        for _ in 0..2 {
+            let conn = r.new_conn_from(8, ip("2001:db8:0:1::1"));
+            let _ = r.serve(&conn, call(5)).await;
+        }
+        let conn = r.new_conn_from(8, ip("2001:db8:0:1:ffff::2"));
+        assert!(r.serve(&conn, call(6)).await.retry_after.is_some());
+        let conn = r.new_conn_from(8, ip("2001:db8:0:2::1"));
+        assert!(r.serve(&conn, call(7)).await.retry_after.is_none());
+    });
+}
+
+/// The transport-wide bucket still bounds all clients together.
+#[test]
+fn quota_global_bucket_bounds_all_clients() {
+    let l = Limits {
+        bucket_burst: 10,
+        bucket_per_sec: 1,
+        global_bucket_burst: 10,
+        global_bucket_per_sec: 1,
+        ..Limits::default()
+    };
+    let r = rpc_with(l, 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let call = serde_json::to_vec(&req(
+            1,
+            "eth_getBalance",
+            json!([format!("{ACCT:#x}"), "latest"]),
+        ))
+        .expect("json");
+        let mut refused = 0;
+        for i in 1..=4u8 {
+            let conn = r.new_conn_from(8, Some(std::net::IpAddr::from([198, 51, 100, i])));
+            refused += usize::from(r.serve(&conn, call.clone()).await.retry_after.is_some());
+        }
+        assert_eq!(refused, 2);
+    });
+}
+
 #[test]
 fn quota_bucket_rejects_with_32005_and_a_retry_hint() {
     let l = Limits {
         bucket_burst: 10,
         bucket_per_sec: 1,
+        global_bucket_burst: 10,
+        global_bucket_per_sec: 1,
         ..Limits::default()
     };
     let r = rpc_with(l, 0);
@@ -4798,7 +4902,12 @@ fn storage_values_and_reward_by_hash_follow_the_oracle() {
         .expect("a response"),
     )
     .unwrap();
-    assert!(raw.contains(r#""reward":115792089237316195423570985008687907853269984665640564039457584007913129639935,"sign":2"#), "{raw}");
+    // lowercase `sign`/`reward` as XDPoSChain's `RewardLog`, no signSlots
+    assert!(
+        !raw.contains(r#""Sign""#) && !raw.contains("signSlots"),
+        "{raw}"
+    );
+    assert!(raw.contains(BIG_REWARD), "{raw}");
     assert!(raw.contains(r#""0xbb":5"#), "{raw}");
 }
 
@@ -10574,100 +10683,645 @@ fn unmark_leaves_other_u0001_strings_alone() {
     assert_eq!(unmark(raw.clone()), raw);
 }
 
-/// Over the real HTTP listener, `eth_getRewardByHash` amounts and `eth_getCandidates` /
-/// `eth_getCandidateStatus` capacities above u64 are bare decimal JSON numbers (geth-XDC writes
-/// `*big.Int`), and no `"\u0001<digits>"` mark of `json::bigint` reaches the wire.
-#[tokio::test]
-async fn reward_and_candidate_capacity_over_http_carry_no_bigint_mark() {
-    use xone_state::system_contracts::{dyn_array_slot, mapping_slot, validator_0x88 as vc};
-    const CAND: Address = Address::repeat_byte(0xc7);
-    struct CandS;
-    impl StateRead for CandS {
-        fn account(&self, a: Address) -> Option<Account> {
-            S.account(a)
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            if a != vc::ADDRESS {
-                return U256::ZERO;
-            }
-            let k = U256::from_be_bytes(k.0);
-            let list = U256::from(vc::CANDIDATES);
-            if k == list {
-                U256::from(1)
-            } else if k == dyn_array_slot(list, 0, 1) {
-                U256::from_be_slice(CAND.as_slice())
-            } else if k
-                == mapping_slot(CAND.into_word(), vc::VALIDATORS_STATE).wrapping_add(U256::from(1))
-            {
-                U256::MAX
-            } else {
-                U256::ZERO
-            }
-        }
-    }
-    struct Cands;
-    impl StateApi for Cands {
-        fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
-            f(&CandS);
-            Ok(())
-        }
-        fn code(&self, _: B256) -> Option<Bytes> {
-            None
-        }
-        fn call(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<CallOutput, RpcError> {
-            Err(RpcError::server("not used"))
-        }
-        fn estimate_gas(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<u64, RpcError> {
-            Err(RpcError::server("not used"))
-        }
-        fn trace(
-            &self,
-            _: B256,
-            _: Option<usize>,
-            _: &Tracer,
-            _: &AtomicBool,
-        ) -> Result<Vec<TraceOut>, RpcError> {
-            Ok(vec![])
-        }
-    }
-    let r = Rpc::new(
-        Backend {
-            chain: Arc::new(Chain::new(xone_chainspec::apothem(), 0)),
-            state: Arc::new(Cands),
-            pool: Arc::new(Pool),
-            net: Arc::new(Net),
-            consensus: Arc::new(Cons),
-        },
-        Limits::default(),
+#[test]
+fn unmark_cannot_be_forged_by_echoed_strings() {
+    use xone_rpc::json::{bigint, render, unmark};
+    // Escaped quote then marker-looking text, and a client id shaped like a mark.
+    let s = json!(["a\"\u{1}123", "\u{1}12", "\\\"\u{1}5"]);
+    let raw = serde_json::to_vec(&s).unwrap();
+    assert_eq!(unmark(raw.clone()), raw);
+    let out = render(
+        &json!({"id": "\u{1}12", "e": "x\"\u{1}123", "b": bigint(alloy_primitives::U256::MAX)}),
     );
-    let h = format!("{:#x}", B256::repeat_byte(0x77));
-    let cand = format!("{CAND:#x}");
-    let batch = json!([
-        req(1, "eth_getRewardByHash", json!([h])),
-        req(2, "eth_getCandidates", json!(["latest"])),
-        req(3, "eth_getCandidateStatus", json!([cand, "latest"])),
-    ])
-    .to_string();
+    let v: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    assert_eq!(v["id"], "\u{1}12");
+    assert_eq!(v["e"], "x\"\u{1}123");
+}
+
+fn bucket_limits(scope: xone_rpc::server::BucketScope) -> Limits {
+    Limits {
+        bucket_burst: 10,
+        bucket_per_sec: 1,
+        bucket_scope: scope,
+        ..Limits::default()
+    }
+}
+
+fn c1_call() -> Vec<u8> {
+    serde_json::to_vec(&req(
+        1,
+        "eth_getBalance",
+        json!([format!("{ACCT:#x}"), "latest"]),
+    ))
+    .expect("json")
+}
+
+/// The peer address of an accepted HTTP connection reaches the client map: one connection per
+/// request does not get a fresh bucket.
+#[tokio::test]
+async fn http_connection_per_request_shares_the_client_bucket() {
+    let r = rpc_with(bucket_limits(xone_rpc::server::BucketScope::Client), 0);
     let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = ls.local_addr().expect("addr");
-    let t = tokio::spawn(xone_rpc::transport::serve_http(r, ls));
-    let (_, b) = raw_http_bytes(addr, "", &batch).await;
-    t.abort();
-    let body = String::from_utf8(b).unwrap();
-    assert!(
-        !body.contains(r"\u0001"),
-        "a bigint mark on the wire: {body}"
+    let h = tokio::spawn(xone_rpc::transport::serve_http(r, ls));
+    let body = String::from_utf8(c1_call()).expect("utf8");
+    let mut heads = vec![];
+    for _ in 0..3 {
+        heads.push(raw_http_bytes(addr, "", &body).await.0);
+    }
+    assert!(heads[0].starts_with("http/1.1 200"), "{}", heads[0]);
+    assert!(heads[1].starts_with("http/1.1 200"), "{}", heads[1]);
+    assert!(heads[2].starts_with("http/1.1 429"), "{}", heads[2]);
+    h.abort();
+}
+
+/// The same for WebSocket: three sessions from one address share one bucket.
+#[tokio::test]
+async fn websocket_sessions_share_the_client_bucket() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rpc_with(bucket_limits(xone_rpc::server::BucketScope::Client), 0);
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(r, ls));
+    let mut codes = vec![];
+    for _ in 0..3 {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        ws.send(Message::text(String::from_utf8(c1_call()).expect("utf8")))
+            .await
+            .expect("send");
+        let v: Value = serde_json::from_str(
+            ws.next()
+                .await
+                .expect("msg")
+                .expect("ok")
+                .to_text()
+                .expect("text"),
+        )
+        .expect("json");
+        codes.push(v["error"]["code"].clone());
+    }
+    assert_eq!(codes, [Value::Null, Value::Null, json!(-32005)]);
+    h.abort();
+}
+
+/// An IPv4-mapped IPv6 address shares the IPv4 address's bucket.
+#[test]
+fn quota_ipv4_mapped_address_shares_the_ipv4_bucket() {
+    let r = rpc_with(bucket_limits(xone_rpc::server::BucketScope::Client), 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        for (addr, refused) in [
+            ("192.0.2.7", false),
+            ("::ffff:192.0.2.7", false),
+            ("192.0.2.7", true),
+        ] {
+            let conn = r.new_conn_from(8, Some(addr.parse().expect("ip")));
+            let rep = r.serve(&conn, c1_call()).await;
+            assert_eq!(rep.retry_after.is_some(), refused, "{addr}");
+        }
+    });
+}
+
+/// `--rpc.bucket.scope transport` is the old rule: one bucket for all clients.
+#[test]
+fn quota_transport_scope_shares_one_bucket() {
+    let r = rpc_with(bucket_limits(xone_rpc::server::BucketScope::Transport), 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let mut refused = 0;
+        for i in 1..=4u8 {
+            let conn = r.new_conn_from(8, Some(std::net::IpAddr::from([198, 51, 100, i])));
+            refused += usize::from(r.serve(&conn, c1_call()).await.retry_after.is_some());
+        }
+        assert_eq!(refused, 2);
+    });
+}
+
+fn alice() -> xone_rpc::policy::Principal {
+    xone_rpc::policy::Principal {
+        sub: Some("alice".into()),
+        methods: None,
+    }
+}
+
+/// A `sub` outside the operator's ACL is the caller's own choice (a self-signed token): rotating
+/// it from one address is still one client. A `sub` of the ACL has its own bucket.
+#[test]
+fn quota_key_is_a_principal_only_when_it_is_in_the_acl() {
+    let mut r = rpc_with(bucket_limits(xone_rpc::server::BucketScope::Client), 0);
+    Arc::get_mut(&mut r)
+        .expect("unshared")
+        .policy
+        .acl
+        .insert("alice".into(), vec!["*".into()]);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        // rotating self-chosen subs from one address: the third call is refused
+        let mut refused = vec![];
+        for i in 0..3 {
+            let conn = r.new_conn_from(8, Some("198.51.100.1".parse().expect("ip")));
+            *conn.principal.lock().unwrap() = Some(xone_rpc::policy::Principal {
+                sub: Some(format!("self-{i}")),
+                methods: None,
+            });
+            refused.push(r.serve(&conn, c1_call()).await.retry_after.is_some());
+        }
+        assert_eq!(refused, [false, false, true]);
+        // alice has her own bucket, whatever the address, and it is not that address's
+        let mut refused = vec![];
+        for i in 1..=3u8 {
+            let conn = r.new_conn_from(8, Some(std::net::IpAddr::from([198, 51, 100, i])));
+            *conn.principal.lock().unwrap() = Some(alice());
+            refused.push(r.serve(&conn, c1_call()).await.retry_after.is_some());
+        }
+        assert_eq!(refused, [false, false, true]);
+    });
+}
+
+/// A request refused by the global bucket is not charged to its client.
+#[test]
+fn quota_global_refusal_gives_the_client_tokens_back() {
+    let l = Limits {
+        bucket_burst: 20,
+        bucket_per_sec: 1,
+        global_bucket_burst: 5,
+        global_bucket_per_sec: 20, // 5 units back in 250 ms
+        ..Limits::default()
+    };
+    let r = rpc_with(l, 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let a = r.new_conn_from(8, Some("198.51.100.1".parse().expect("ip")));
+        let b = r.new_conn_from(8, Some("198.51.100.2".parse().expect("ip")));
+        assert!(r.serve(&a, c1_call()).await.retry_after.is_none()); // the global bucket is empty
+                                                                     // 5 calls would cost b all its 20 units if refusals were charged to it
+        for _ in 0..5 {
+            let _ = r.serve(&b, c1_call()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(r.serve(&b, c1_call()).await.retry_after.is_none());
+    });
+}
+
+/// A client's oversize batch goes into debt in its own bucket only: another client is not
+/// refused, and a batch refused by the class limit gives its charge back.
+#[test]
+fn an_oversize_batch_does_not_starve_others_and_a_class_refusal_refunds() {
+    // global burst 10 at 1 unit/s; A's batch costs 25: charged 10 (empty), so B waits 5 s for its
+    // 5 units; charged 25 (15 in debt) B would wait 20 s
+    let l = Limits {
+        bucket_burst: 100,
+        bucket_per_sec: 100,
+        global_bucket_burst: 10,
+        global_bucket_per_sec: 1,
+        ..Limits::default()
+    };
+    let r = rpc_with(l, 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let one = serde_json::to_vec(&req(
+            1,
+            "eth_getBalance",
+            json!([format!("{ACCT:#x}"), "latest"]),
+        ))
+        .expect("json");
+        let batch = serde_json::to_vec(&json!([
+            req(1, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(2, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(3, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(4, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(5, "eth_getBalance", json!([format!("{ACCT:#x}")]))
+        ]))
+        .expect("json");
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().expect("ip"));
+        let a = r.new_conn_from(8, ip("198.51.100.1"));
+        assert!(r.serve(&a, batch).await.retry_after.is_none());
+        let b = r.new_conn_from(8, ip("198.51.100.2"));
+        assert_eq!(
+            r.serve(&b, one).await.retry_after,
+            Some(5),
+            "B waits for the shared bucket"
+        );
+    });
+
+    let l = Limits {
+        bucket_burst: 10,
+        bucket_per_sec: 1,
+        class_concurrency: [usize::MAX >> 4, 0, 8, 2],
+        ..Limits::default()
+    };
+    let r = rpc_with(l, 0);
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async {
+        let batch = serde_json::to_vec(&json!([
+            req(1, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(2, "eth_getBalance", json!([format!("{ACCT:#x}")])),
+            req(3, "eth_getBalance", json!([format!("{ACCT:#x}")]))
+        ]))
+        .expect("json");
+        let a = r.new_conn_from(8, Some("198.51.100.1".parse().expect("ip")));
+        for _ in 0..2 {
+            // refused by the class limit (Retry-After 1), never by a bucket left in debt
+            assert_eq!(r.serve(&a, batch.clone()).await.retry_after, Some(1));
+        }
+    });
+}
+
+/// GraphQL sendRawTransaction must run the same admission checks as eth_sendRawTransaction:
+/// EIP-155 protection, the fee cap, and the method ACL.
+#[test]
+fn graphql_send_raw_transaction_applies_the_json_rpc_admission_checks() {
+    use alloy_rlp::Encodable;
+
+    fn legacy_raw(v: u64, gas_price: u64, gas: u64) -> String {
+        let to = Address::repeat_byte(0x11);
+        let mut body = Vec::new();
+        0u64.encode(&mut body);
+        gas_price.encode(&mut body);
+        gas.encode(&mut body);
+        to.encode(&mut body);
+        U256::ZERO.encode(&mut body);
+        Bytes::new().encode(&mut body);
+        v.encode(&mut body);
+        U256::from(1u64).encode(&mut body);
+        U256::from(1u64).encode(&mut body);
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: body.len(),
+        }
+        .encode(&mut out);
+        out.extend(body);
+        format!("0x{}", alloy_primitives::hex::encode(out))
+    }
+
+    let r = rpc();
+    let unprotected = legacy_raw(27, 1, 21_000);
+    let j = ask(
+        &r,
+        req(1, "eth_sendRawTransaction", json!([unprotected.clone()])),
     );
-    assert!(body.contains(BIG_REWARD), "{body}");
-    let max = U256::MAX.to_string();
-    assert!(
-        body.contains(&format!(r#""capacity":{max},"owner""#)),
-        "eth_getCandidates: {body}"
+    assert_eq!(
+        j["error"]["message"], "only replay-protected (EIP-155) transactions allowed over RPC",
+        "{j}"
     );
-    assert!(
-        body.contains(&format!(r#""capacity":{max},"#)) && body.contains("PROPOSED"),
-        "eth_getCandidateStatus: {body}"
+    let g = gql(
+        &r,
+        &format!("mutation {{ sendRawTransaction(data: \"{unprotected}\") }}"),
     );
+    assert_eq!(
+        g["errors"][0]["message"], "only replay-protected (EIP-155) transactions allowed over RPC",
+        "{g}"
+    );
+
+    // gas * price = 2 ether, above the default 1 ether cap. v is EIP-155 for chain 51.
+    let expensive = legacy_raw(51 * 2 + 35, 2_000_000_000_000, 1_000_000);
+    let j = ask(
+        &r,
+        req(2, "eth_sendRawTransaction", json!([expensive.clone()])),
+    );
+    let fee_msg = j["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        fee_msg.contains("tx fee") && fee_msg.contains("exceeds the configured cap"),
+        "{j}"
+    );
+    let g = gql(
+        &r,
+        &format!("mutation {{ sendRawTransaction(data: \"{expensive}\") }}"),
+    );
+    let msg = g["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("tx fee") && msg.contains("exceeds the configured cap"),
+        "{g}"
+    );
+
+    // A claim that allows GraphQL itself but not eth_sendRawTransaction still refuses the mutation.
+    let conn = r.new_conn(8);
+    *conn.principal.lock().unwrap() = Some(xone_rpc::policy::Principal {
+        sub: Some("alice".into()),
+        methods: Some(vec!["graphql".into()]),
+    });
+    let body = serde_json::to_vec(&json!({
+        "query": format!("mutation {{ sendRawTransaction(data: \"{unprotected}\") }}")
+    }))
+    .expect("body");
+    let reply = xone_rpc::graphql::serve(&r, &conn, body);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert_eq!(v["errors"][0]["message"], "method not allowed", "{v}");
+    let body = serde_json::to_vec(&json!({"query": "{chainID}"})).expect("body");
+    let reply = xone_rpc::graphql::serve(&r, &conn, body);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert!(v.get("errors").is_none(), "{v}");
+    assert!(v.get("data").is_some(), "{v}");
+
+    // GraphQL Bytes may omit 0x; admission must still run (not the JSON-RPC unmarshal error).
+    let bare = unprotected.trim_start_matches("0x");
+    let g = gql(
+        &r,
+        &format!("mutation {{ sendRawTransaction(data: \"{bare}\") }}"),
+    );
+    assert_eq!(
+        g["errors"][0]["message"], "only replay-protected (EIP-155) transactions allowed over RPC",
+        "{g}"
+    );
+
+    // An alias does not hide the field from admission or the method ACL.
+    let g = gql(
+        &r,
+        &format!("mutation {{ tx: sendRawTransaction(data: \"{unprotected}\") }}"),
+    );
+    assert_eq!(
+        g["errors"][0]["message"], "only replay-protected (EIP-155) transactions allowed over RPC",
+        "{g}"
+    );
+    let body = serde_json::to_vec(&json!({
+        "query": format!("mutation {{ tx: sendRawTransaction(data: \"{unprotected}\") }}")
+    }))
+    .expect("body");
+    let reply = xone_rpc::graphql::serve(&r, &conn, body);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert_eq!(v["errors"][0]["message"], "method not allowed", "{v}");
+
+    // Variables resolve before admission.
+    let body = serde_json::to_vec(&json!({
+        "query": "mutation($d: Bytes) { sendRawTransaction(data: $d) }",
+        "variables": {"d": unprotected}
+    }))
+    .expect("body");
+    let reply = xone_rpc::graphql::serve(&r, &r.new_conn(8), body);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert_eq!(
+        v["errors"][0]["message"], "only replay-protected (EIP-155) transactions allowed over RPC",
+        "{v}"
+    );
+
+    // A different field case is an unknown field, not a pool insert.
+    let g = gql(
+        &r,
+        &format!("mutation {{ sendrawtransaction(data: \"{unprotected}\") }}"),
+    );
+    let msg = g["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("Cannot query field") && msg.contains("sendrawtransaction"),
+        "{g}"
+    );
+
+    // A later unused mutation is not executed; a JSON array body is not a batch.
+    let g = gql(
+        &r,
+        &format!("query {{ chainID }} mutation {{ sendRawTransaction(data: \"{unprotected}\") }}"),
+    );
+    assert!(g.get("errors").is_none(), "{g}");
+    assert!(g.get("data").is_some(), "{g}");
+    let body = serde_json::to_vec(&json!([{
+        "query": format!("mutation {{ sendRawTransaction(data: \"{unprotected}\") }}")
+    }]))
+    .expect("body");
+    let reply = xone_rpc::graphql::serve(&r, &r.new_conn(8), body);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert_eq!(v["errors"][0]["message"], "missing query", "{v}");
+}
+
+/// Limits that let a client ask for a reply of `len` bytes by sending an id of that length:
+/// the request fits `body_bytes`, the reply fits the default `response_bytes` (20 MiB) but is
+/// larger than the session outbox's byte cap.
+fn big_reply_rpc() -> Arc<Rpc> {
+    rpc_with(
+        Limits {
+            body_bytes: 24 << 20,
+            deadline: [Duration::from_secs(60); 4],
+            ..Limits::default()
+        },
+        0,
+    )
+}
+
+fn big_id_request(len: usize) -> String {
+    let id = "x".repeat(len);
+    json!({"jsonrpc": "2.0", "id": id, "method": "net_version", "params": []}).to_string()
+}
+
+/// Generous for a debug build; the old behaviour is to wait forever.
+const BIG_REPLY_WAIT: Duration = Duration::from_secs(90);
+
+type ClientWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The next text message, skipping control frames.
+async fn next_ws_text(ws: &mut ClientWs) -> String {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(t))) => return t.as_str().to_owned(),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            other => panic!("no reply: {other:?}"),
+        }
+    }
+}
+
+async fn websocket_delivers_a_reply_of(len: usize) {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+    let r = big_reply_rpc();
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(r, ls));
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(32 << 20))
+        .max_frame_size(Some(32 << 20));
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async_with_config(format!("ws://{addr}"), Some(cfg), false)
+            .await
+            .expect("connect");
+    ws.send(Message::text(big_id_request(len)))
+        .await
+        .expect("send");
+    let reply = tokio::time::timeout(BIG_REPLY_WAIT, next_ws_text(&mut ws))
+        .await
+        .expect("a reply larger than the outbox cap is delivered, not held forever");
+    let v: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(v["id"].as_str().map(str::len), Some(len));
+    assert!(v.get("result").is_some(), "a result, not an error");
+    // the session goes on: a small request after it is answered
+    ws.send(Message::text(req(2, "net_version", json!([])).to_string()))
+        .await
+        .expect("send");
+    let small = tokio::time::timeout(BIG_REPLY_WAIT, next_ws_text(&mut ws))
+        .await
+        .expect("next reply");
+    let small: Value = serde_json::from_str(&small).expect("json");
+    assert_eq!(small["id"], json!(2));
+    h.abort();
+}
+
+/// Removes a test's temporary directory, also when the test panics.
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn ipc_delivers_a_reply_of(len: usize) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let r = big_reply_rpc();
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("xone-rpc-ipcbig-{}-{len}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).expect("dir");
+    let path = dir.0.join("b.ipc");
+    let _ = std::fs::remove_file(&path);
+    let l = xone_rpc::transport::bind_ipc(&path).expect("bind");
+    let h = tokio::spawn(xone_rpc::transport::serve_ipc_on(r, l));
+    let s = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("connect");
+    let (rd, mut wr) = s.into_split();
+    let mut rd = BufReader::new(rd);
+    wr.write_all(big_id_request(len).as_bytes())
+        .await
+        .expect("write");
+    let mut line = String::new();
+    tokio::time::timeout(BIG_REPLY_WAIT, rd.read_line(&mut line))
+        .await
+        .expect("a reply larger than the outbox cap is delivered, not held forever")
+        .expect("read");
+    let v: Value = serde_json::from_str(line.trim_end()).expect("json");
+    assert_eq!(v["id"].as_str().map(str::len), Some(len));
+    assert!(v.get("result").is_some());
+    wr.write_all(req(2, "net_version", json!([])).to_string().as_bytes())
+        .await
+        .expect("write");
+    line.clear();
+    tokio::time::timeout(BIG_REPLY_WAIT, rd.read_line(&mut line))
+        .await
+        .expect("next reply")
+        .expect("read");
+    let small: Value = serde_json::from_str(line.trim_end()).expect("json");
+    assert_eq!(small["id"], json!(2));
+    h.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_delivers_a_5_mib_reply_larger_than_the_session_outbox() {
+    websocket_delivers_a_reply_of(5 << 20).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_delivers_a_19_mib_reply_larger_than_the_session_outbox() {
+    websocket_delivers_a_reply_of(19 << 20).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_delivers_a_5_mib_reply_larger_than_the_session_outbox() {
+    ipc_delivers_a_reply_of(5 << 20).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_delivers_a_19_mib_reply_larger_than_the_session_outbox() {
+    ipc_delivers_a_reply_of(19 << 20).await;
+}
+
+/// A newHeads notification published while an over-cap reply is queued waits behind it under
+/// the normal slow-consumer rules: the subscription is kept and both arrive. With one request in
+/// flight the third request only runs once the second (over-cap) reply is queued, and the
+/// client reads nothing until then, so the writer is still busy with the first reply and the
+/// second one sits in the outbox when the head is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_notification_waits_behind_an_over_cap_reply() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+    let len = 19 << 20;
+    let r = rpc_with(
+        Limits {
+            body_bytes: 24 << 20,
+            deadline: [Duration::from_secs(60); 4],
+            ws_in_flight: 1,
+            ..Limits::default()
+        },
+        0,
+    );
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(r.clone(), ls));
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(32 << 20))
+        .max_frame_size(Some(32 << 20));
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async_with_config(format!("ws://{addr}"), Some(cfg), false)
+            .await
+            .expect("connect");
+    ws.send(Message::text(
+        req(1, "eth_subscribe", json!(["newHeads"])).to_string(),
+    ))
+    .await
+    .expect("send");
+    let sub: Value = serde_json::from_str(
+        &tokio::time::timeout(BIG_REPLY_WAIT, next_ws_text(&mut ws))
+            .await
+            .expect("subscription reply"),
+    )
+    .expect("json");
+    let sub = sub["result"].as_str().expect("sub id").to_owned();
+    // the first big reply occupies the writer (far more than the socket buffers hold), the
+    // second waits in the outbox
+    ws.send(Message::text(big_id_request(len)))
+        .await
+        .expect("send");
+    ws.send(Message::text(big_id_request(len)))
+        .await
+        .expect("send");
+    ws.send(Message::text(req(3, "eth_chainId", json!([])).to_string()))
+        .await
+        .expect("send");
+    let chain_id_ran = || {
+        r.methods
+            .snapshot()
+            .iter()
+            .any(|(m, s)| m == "eth_chainId" && s.count() > 0)
+    };
+    tokio::time::timeout(BIG_REPLY_WAIT, async {
+        while !chain_id_ran() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the over-cap reply is queued, so the next request runs");
+    let dropped = r.hub.publish_head(
+        &json!({"number": "0x7", "validators": "0x", "validator": "0x", "penalties": "0x"}),
+    );
+    assert!(dropped.is_empty(), "subscriber dropped: {dropped:?}");
+    assert_eq!(r.hub.len(), 1);
+    let (mut big, mut chain_id, mut note) = (0, false, false);
+    tokio::time::timeout(BIG_REPLY_WAIT, async {
+        while big < 2 || !chain_id || !note {
+            let v: Value = serde_json::from_str(&next_ws_text(&mut ws).await).expect("json");
+            if v["id"].as_str().map(str::len) == Some(len) {
+                assert!(v.get("result").is_some(), "a result, not an error");
+                big += 1;
+            } else if v["id"] == json!(3) {
+                chain_id = true;
+            } else if v["method"] == "eth_subscription" {
+                assert_eq!(v["params"]["subscription"], json!(sub));
+                assert_eq!(v["params"]["result"]["number"], "0x7");
+                assert_eq!(big, 2, "the notification comes after the queued reply");
+                note = true;
+            }
+        }
+    })
+    .await
+    .expect("both big replies, the small one and the notification arrive");
+    h.abort();
 }

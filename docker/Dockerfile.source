@@ -27,10 +27,12 @@ WORKDIR /src
 COPY . .
 # build.rs takes the commit from GITHUB_SHA when there is no .git (the context excludes it) and
 # the stamp date from SOURCE_DATE_EPOCH, so `xone --version` names the exact commit.
+# engine_getClientVersionV1 reads XONE_GIT_SHA at compile time; pass the same GIT_SHA build-arg
+# as an env on this RUN only (no new ARG layer).
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    GITHUB_SHA="${GIT_SHA}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+    GITHUB_SHA="${GIT_SHA}" XONE_GIT_SHA="${GIT_SHA}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
     cargo build --locked --release -p xone \
  && install -D -m 0755 target/release/xone /out/xone \
  && /out/xone --version

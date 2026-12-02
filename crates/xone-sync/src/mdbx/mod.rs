@@ -1302,9 +1302,17 @@ pub struct MdbxStore<D: SegDir> {
     defer_idx: bool,
     /// The `idx_deferred` row, [`NO_DEFER`] when absent.
     idx_from: std::sync::atomic::AtomicU64,
+    /// Whole-state copies [`Store::state_rows`] has made on this store.
+    state_copies: std::sync::atomic::AtomicU64,
 }
 
 impl<D: SegDir> MdbxStore<D> {
+    /// Whole-state copies [`Store::state_rows`] has made on this store since it was opened. A
+    /// request served from the shared state view makes none.
+    pub fn state_copies(&self) -> u64 {
+        self.state_copies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// P2, P3: opens `chain.mdbx` at `path` over the segment directory `dir`. Nothing is checked
     /// beyond that: [`crate::chain::resume`] runs `scan`, `reconcile` and `repair`.
     pub fn open(path: &Path, dir: D, cfg: Config) -> Result<Self, OpenError> {
@@ -1352,6 +1360,7 @@ impl<D: SegDir> MdbxStore<D> {
             pending_bal: std::sync::Mutex::new(None),
             defer_idx: false,
             idx_from: std::sync::atomic::AtomicU64::new(NO_DEFER),
+            state_copies: std::sync::atomic::AtomicU64::new(0),
         };
         let schema = {
             let rd = s.env.read()?;
@@ -4498,6 +4507,8 @@ impl<D: SegDir> Store for MdbxStore<D> {
             return Err(Missing::Block(hash));
         }
         let (accounts, storage) = self.state.rows_at(hash)?;
+        self.state_copies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(StateRows { accounts, storage })
     }
 

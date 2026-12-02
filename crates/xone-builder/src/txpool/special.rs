@@ -258,7 +258,7 @@ mod expiry_tests {
                 ty: 0,
                 chain_id: None,
                 nonce: 0,
-                gas_price: 1,
+                gas_price: U256::from(1),
                 priority_fee: None,
                 gas: 200_000,
                 to: Some(BLOCK_SIGNERS),

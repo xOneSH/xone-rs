@@ -128,7 +128,7 @@ pub struct LiveTxOutcome {
     pub input: Bytes,
     pub gas: u64,
     pub gas_used: u64,
-    pub gas_price: u128,
+    pub gas_price: U256,
     pub value: U256,
     pub block: u64,
     pub output: Bytes,

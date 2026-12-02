@@ -19,7 +19,7 @@ call() { curl -s -m 3 -H 'content-type: application/json' "$rpc" -d "{\"jsonrpc\
 head_n() { call eth_blockNumber | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"],16))' 2>/dev/null || echo -1; }
 
 "$xone" --dev --dev.period 1 --datadir "$dd" --http.addr 127.0.0.1 --http.port "$port" --port 0 \
-  --rpc.bucket.burst 1000000 --rpc.bucket.rate 1000000 >"$work/node.log" 2>&1 &
+  --rpc.bucket.burst 1000000 --rpc.bucket.rate 1000000 --rpc.bucket.global.burst 1000000 --rpc.bucket.global.rate 1000000 >"$work/node.log" 2>&1 &
 node=$!
 fz=
 trap 'kill $node $fz 2>/dev/null || true' EXIT

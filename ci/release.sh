@@ -65,6 +65,13 @@ ws=$(python3 -I -c 'import sys,tomllib;print(tomllib.load(open("Cargo.toml","rb"
 COMMIT=$(git rev-parse HEAD)
 SDE=$(git log -1 --format=%ct)
 export SOURCE_DATE_EPOCH=$SDE
+# engine_getClientVersionV1 reads option_env!("XONE_GIT_SHA") in crates/xone-rpc/src/engine.rs.
+# Leave a value the caller already set (for example a public-snapshot SHA); otherwise use HEAD.
+if [ -z "${XONE_GIT_SHA:-}" ]; then
+  XONE_GIT_SHA=$COMMIT
+fi
+[[ "$XONE_GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || die "XONE_GIT_SHA is not 40 lowercase hex"
+export XONE_GIT_SHA
 DIST="${XONE_DIST:-$root/dist}"
 if [ "$DRY" = 1 ]; then
   [ -n "${XONE_DIST:-}" ] || die "a dry run needs XONE_DIST set to a scratch directory (it never writes dist/)"
@@ -191,14 +198,26 @@ for f in "$DIST"/*.deb "$DIST"/*.rpm; do [ ! -e "$f" ] || tarballs+=("$(basename
 echo "release: sizes (budget $BUDGET): ${sizes[*]}"
 
 # SBOM
+# cargo-cyclonedx 0.5.10 defaults to the host triple (x86_64-unknown-linux-gnu here).
+# Prefer the host-arch musl target from TARGETS, the platform this builder actually
+# produced; otherwise the first target in the list.
+sbom_target=""
+for target in $TARGETS; do
+  if [ "$target" = "${host_arch}-unknown-linux-musl" ]; then
+    sbom_target=$target
+    break
+  fi
+done
+[ -n "$sbom_target" ] || sbom_target=${TARGETS%% *}
+[ -n "$sbom_target" ] || die "no build target for the SBOM"
 sbom=xone-$VERSION.cdx.json
 if [ "$cyclone" = 1 ]; then
-  cargo cyclonedx --manifest-path bin/xone/Cargo.toml --format json --spec-version 1.5 --override-filename "xone-sbom" >/dev/null
+  cargo cyclonedx --manifest-path bin/xone/Cargo.toml --format json --spec-version 1.5 --override-filename "xone-sbom" --target "$sbom_target" >/dev/null
   mv bin/xone/xone-sbom.json "$DIST/$sbom"
   git ls-files -o --exclude-standard | grep -E 'xone-sbom|\.cdx\.json$' | xargs -r rm -f
 else
   sbom=xone-$VERSION.cargo-tree.txt
-  cargo tree --locked -p xone -e normal --prefix none | sort -u > "$DIST/$sbom"
+  cargo tree --locked -p xone -e normal --prefix none --target "$sbom_target" | sort -u > "$DIST/$sbom"
 fi
 [ -z "$(git status --porcelain)" ] || die "the build dirtied the tree: $(git status --porcelain | head -3)"
 

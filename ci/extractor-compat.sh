@@ -15,7 +15,7 @@ CRYO=${CRYO:-$work/cryo/bin/cryo}
 [ -x "$CRYO" ] || cargo install -q --git https://github.com/paradigmxyz/cryo --rev "$CRYO_REV" cryo_cli --root "$work/cryo"
 port=$((20000 + RANDOM % 20000)); rpc="http://127.0.0.1:$port"
 "$xone" --dev --dev.period 1 --datadir "$work/dev" --http.addr 127.0.0.1 --http.port "$port" \
-  --http.api eth,net,web3,trace,debug --port 0 --rpc.bucket.burst 1000000 --rpc.bucket.rate 1000000 \
+  --http.api eth,net,web3,trace,debug --port 0 --rpc.bucket.burst 1000000 --rpc.bucket.rate 1000000 --rpc.bucket.global.burst 1000000 --rpc.bucket.global.rate 1000000 \
   >"$work/node.log" 2>&1 &
 node=$!
 trap 'kill $node 2>/dev/null || true' EXIT

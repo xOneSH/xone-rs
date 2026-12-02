@@ -117,6 +117,10 @@ pub enum SnapSyncError {
     NoPivot { from: u64, last: String },
     #[error("anchor of block {0}: {1}")]
     Anchor(u64, AnchorError),
+    /// The pivot is past the newest pinned epoch and the pins file was not refreshed: the sync stops
+    /// instead of going on unverified. The text tells the operator what to do.
+    #[error("{0}")]
+    PinsStale(String),
     #[error(
         "switch header {number}: {have} peer(s) serve {hash}, {need} needed (or pass --snap.pins)"
     )]
@@ -1087,6 +1091,87 @@ pub(crate) fn read_pins(cfg: &Config) -> R<Option<Vec<(u64, B256)>>> {
         .map_err(|e| SnapSyncError::Pins(format!("{}: {e}", p.display())))
 }
 
+/// The pins for the next pivot. A pins file is good for the epoch in which it was made, and a state
+/// download re-pivots into later epochs, so the file is read again at each pivot: the operator (or
+/// the installer) can refresh it while the sync runs. The trust root stays the file. A readable
+/// file with entries is applied by number: the file's hash wins for a number it lists, and a pin
+/// already held is kept when the file no longer lists that block, so a refresh that names only a
+/// later epoch, or a half-written file that still parses as a prefix, cannot drop the pin of the
+/// epoch still in play. A file that cannot be read, parsed or has no entries keeps the pins already
+/// held, so it never empties the trust root or falls back to peer majority. Without `--snap.pins`
+/// there is nothing to read again.
+fn reread_pins(cfg: &Config, held: &[(u64, B256)]) -> Vec<(u64, B256)> {
+    match read_pins(cfg) {
+        Ok(Some(now)) if !now.is_empty() => {
+            let pins = merge_pins(&now, held);
+            if pins != held {
+                let kept = held
+                    .iter()
+                    .filter(|p| !now.iter().any(|(n, _)| *n == p.0))
+                    .count();
+                if kept > 0 {
+                    eprintln!(
+                        "snap: the --snap.pins file changed: {} entries now, {} earlier pin(s) kept (was {})",
+                        now.len(),
+                        kept,
+                        held.len()
+                    );
+                } else {
+                    eprintln!(
+                        "snap: the --snap.pins file changed: {} entries now (was {})",
+                        now.len(),
+                        held.len()
+                    );
+                }
+            }
+            pins
+        }
+        Ok(Some(_)) => {
+            eprintln!(
+                "snap: the --snap.pins file has no entries now: the pins held before are kept"
+            );
+            held.to_vec()
+        }
+        Ok(None) => held.to_vec(),
+        Err(e) => {
+            eprintln!("snap: the --snap.pins file cannot be read again ({e}): the pins held before are kept");
+            held.to_vec()
+        }
+    }
+}
+
+/// The stop when no pin covers the pivot: the pins file names an older epoch than the pivot's. The
+/// sync does not go on unverified. The operator refreshes the file and starts again; with
+/// `--state.disk` the rows proven so far are kept in the datadir and the download resumes from its
+/// cursors (the pivot moves to the new root and the heal pass repairs what it changed).
+fn stale_pins(pivot: u64, switch: u64, pins: &[(u64, B256)], keeps_rows: bool) -> SnapSyncError {
+    let newest = match pins.iter().map(|p| p.0).max() {
+        Some(n) => format!("the newest pin is block {n}"),
+        None => "the file has no pin".to_owned(),
+    };
+    let rows = if keeps_rows {
+        "The state rows downloaded so far are kept in the datadir, and the download resumes from where it stopped."
+    } else {
+        "--state.disk is off, so the rows downloaded so far are held in memory and are lost when this stops; start with --state.disk to keep them across a stop."
+    };
+    SnapSyncError::PinsStale(format!(
+        "snap sync stopped: the --snap.pins file does not cover the pivot {pivot} (its epoch-switch block is {switch}; {newest}). \
+Refresh the file: add one line `<number> <0x hash>` for the most recent epoch-switch block, read from a node or explorer you trust \
+(docs/ops/snapshot.md, \"Trust: the pins file\"), then start again with the same command. {rows}"
+    ))
+}
+
+/// Pins from a freshly read file, plus any held pin whose block number the file does not list.
+fn merge_pins(now: &[(u64, B256)], held: &[(u64, B256)]) -> Vec<(u64, B256)> {
+    let mut pins = now.to_vec();
+    for &pin in held {
+        if !now.iter().any(|(n, _)| *n == pin.0) {
+            pins.push(pin);
+        }
+    }
+    pins
+}
+
 /// Runs snap sync into the empty datadir of `cfg`, then returns; the caller builds the node, which
 /// opens the anchored datadir. `stamp` is the p2p client name.
 pub fn run(
@@ -1218,7 +1303,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         spec.ethereum_rules,
         pins.as_ref().map(Vec::len),
     )?;
-    let pins = pins.unwrap_or_default();
+    let mut pins = pins.unwrap_or_default();
     eprintln!("snap: --syncmode snap on an empty datadir: state download at a pivot (snap/1)");
     let without_rpc;
     let cfg = if gap_rpc_preflight(cfg, spec) {
@@ -1265,6 +1350,8 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
     let span = std::cell::Cell::new((None::<u64>, 0u64, B256::ZERO));
     let mut pivot_fn = |d: &mut Drv<'_>| -> R<(Pivoted, B256)> {
         let (p, root) = fresh_root(d, &mut last_root, tries, SAME_ROOT_WAIT, |d| {
+            // the pins of this pivot: the file as it is now, not as it was at the start
+            pins = reread_pins(cfg, &pins);
             let p = pivot_window(d, cfg, spec, &pins)?;
             let root = p.anchor.state_root;
             Ok((p, root))
@@ -1302,9 +1389,9 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         // no fsync per commit while the state downloads: a crash of the process loses
         // nothing, a crash of the system rolls back to a steady commit whose rows and cursors agree;
         // the install below makes it steady and durable first
-        let store = store::open(&dir, RETENTION, Some(SNAP_UNSYNCED), true)
+        let mut store = store::open(&dir, RETENTION, Some(SNAP_UNSYNCED), true)
             .map_err(|e| SnapSyncError::Io(e.to_string()))?;
-        let (pivoted, st) = repivot_with(
+        let (pivoted, st) = match repivot_with(
             d,
             &mut pivot_fn,
             |root| {
@@ -1313,7 +1400,17 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
                     .map_err(|e| SnapSyncError::Io(e.to_string()))
             },
             |st, d| sync_snap2(st, d, cfg, spec, span.get(), &scfg),
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e @ SnapSyncError::PinsStale(_)) => {
+                // a stop the operator resolves: the rows and cursors are on the device before it ends
+                if let Err(f) = store.set_durable() {
+                    eprintln!("snap: the downloaded rows could not be flushed at the stop: {f}");
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let want = pivoted.anchor.state_root;
         let io = |e: xone_snap::client::StoreError| SnapSyncError::Io(e.to_string());
         let got = st.root().map_err(io)?;
@@ -2250,6 +2347,9 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             Ok(()) => {
                 chosen = Some((a, source));
                 break;
+            }
+            Err(AnchorError::NotPinned) if !pins.is_empty() => {
+                return Err(stale_pins(p, pv.switch_number, &pins_now, cfg.state_disk()));
             }
             Err(e @ AnchorError::NotPinned) => return Err(SnapSyncError::Anchor(p, e)),
             Err(e) => last = e.to_string(),
@@ -3644,6 +3744,138 @@ mod tests {
         std::fs::write(&file, format!("100 {:#x}\n", B256::repeat_byte(7))).unwrap();
         assert_eq!(read_pins(&cfg).unwrap().map(|p| p.len()), Some(1));
         assert!(read_pins(&Config::default()).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pins file is good for one epoch; the state download re-pivots into later ones. Each pivot
+    /// reads the file again. A refresh that names only a later epoch keeps a held pin whose number
+    /// the file no longer lists, so a pivot still in the earlier epoch stays pinned. A file that is
+    /// bad at that moment keeps the pins already held.
+    #[test]
+    fn a_repivot_reads_the_pins_file_again_and_a_bad_file_keeps_the_held_pins() {
+        let dir = std::env::temp_dir().join(format!("xone-repin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pins.txt");
+        let (e1, e2) = (
+            (900u64, B256::repeat_byte(1)),
+            (1800u64, B256::repeat_byte(2)),
+        );
+        let line = |p: (u64, B256)| format!("{} {:#x}\n", p.0, p.1);
+        std::fs::write(&file, line(e1)).unwrap();
+        let mut cfg = Config::default();
+        cfg.sync.snap_pins = Some(file.clone());
+        let held = read_pins(&cfg).unwrap().unwrap();
+        assert_eq!(held, [e1]);
+        // unchanged file: the same pins
+        assert_eq!(reread_pins(&cfg, &held), [e1]);
+        // the operator refreshes the file for the next epoch: that pin is used, and the earlier
+        // one is kept so a pivot still in that epoch is still pinned
+        std::fs::write(&file, line(e2)).unwrap();
+        let now = reread_pins(&cfg, &held);
+        assert_eq!(now, [e2, e1]);
+        // a later write of the same number replaces only that pin's hash
+        let e2b = (1800u64, B256::repeat_byte(3));
+        std::fs::write(&file, line(e2b)).unwrap();
+        let now = reread_pins(&cfg, &now);
+        assert_eq!(now, [e2b, e1]);
+        // a file with no entries, text that does not parse, or a file that is gone: the held pins stay
+        std::fs::write(&file, "# being rewritten\n").unwrap();
+        assert_eq!(reread_pins(&cfg, &now), [e2b, e1]);
+        std::fs::write(&file, "not a pin\n").unwrap();
+        assert_eq!(reread_pins(&cfg, &now), [e2b, e1]);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(reread_pins(&cfg, &now), [e2b, e1]);
+        // no --snap.pins: nothing to read again
+        assert_eq!(reread_pins(&Config::default(), &now), [e2b, e1]);
+        assert!(reread_pins(&Config::default(), &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pivot that moved past the newest pinned epoch, with a pins file that was not refreshed, is a
+    /// clean stop with a message for the operator; once the file names the pivot's epoch-switch
+    /// block, the same pivot is no longer refused for the pin. A pin of the right number with
+    /// another hash does not count.
+    #[test]
+    fn a_pivot_past_the_pinned_epoch_stops_with_a_refresh_message_until_the_file_is_refreshed() {
+        let dir = std::env::temp_dir().join(format!("xone-stale-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pins.txt");
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let (old, new) = (
+            (900u64, B256::repeat_byte(1)),
+            (1800u64, B256::repeat_byte(2)),
+        );
+        let anchor = Anchor {
+            version: xone_sync::bootstrap::FORMAT_VERSION,
+            chain_id: spec.chain_id,
+            genesis_hash: spec.genesis_hash,
+            number: 1860,
+            hash: B256::repeat_byte(9),
+            state_root: B256::repeat_byte(8),
+            created_at: 1_000,
+            max_age: 3_600,
+            provenance: xone_sync::bootstrap::Provenance {
+                switch_number: new.0,
+                switch_hash: new.1,
+                validators: vec![],
+            },
+            headers: vec![],
+        };
+        let check = |pins: &[(u64, B256)]| {
+            verify_anchor(
+                &spec,
+                &anchor,
+                &Context {
+                    now: 1_000,
+                    pins,
+                    max_age_cap: u64::MAX,
+                },
+            )
+        };
+        let line = |p: (u64, B256)| format!("{} {:#x}\n", p.0, p.1);
+        let mut cfg = Config::default();
+        cfg.sync.snap_pins = Some(file.clone());
+        // the start: the file names the epoch the sync began in
+        std::fs::write(&file, line(old)).unwrap();
+        let held = read_pins(&cfg).unwrap().unwrap();
+        // the pivot moved on, the file did not: no pin covers it, and the sync stops with the message
+        let pins = reread_pins(&cfg, &held);
+        assert_eq!(check(&pins), Err(AnchorError::NotPinned));
+        let e = stale_pins(anchor.number, new.0, &pins, true);
+        assert!(matches!(e, SnapSyncError::PinsStale(_)));
+        let text = e.to_string();
+        for want in [
+            "--snap.pins",
+            "1860",
+            "1800",
+            "newest pin is block 900",
+            "Refresh the file",
+            "start again",
+            "resumes from where it stopped",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(!is_peer_fault(&e));
+        // without --state.disk the rows are not kept, and the text says so
+        let mem = stale_pins(anchor.number, new.0, &pins, false).to_string();
+        assert!(
+            mem.contains("--state.disk is off") && !mem.contains("resumes from"),
+            "{mem}"
+        );
+        // a pin of the right number and another hash does not cover it
+        std::fs::write(&file, line((new.0, B256::repeat_byte(7)))).unwrap();
+        assert_eq!(
+            check(&reread_pins(&cfg, &pins)),
+            Err(AnchorError::NotPinned)
+        );
+        // the operator refreshes the file and starts again: the pivot passes the pin check (the
+        // proof itself is not in this anchor, so the next refusal is another one)
+        std::fs::write(&file, line(new)).unwrap();
+        let fresh = reread_pins(&cfg, &pins);
+        assert!(fresh.contains(&new));
+        assert_eq!(check(&fresh), Err(AnchorError::EmptyProof));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -48,10 +48,12 @@ node is at most 50 blocks behind. Exit 1 prints the first difference. `xone wait
 http://127.0.0.1:18545` also checks the network and that the node is not syncing. Failing fixtures:
 `ci/test-xone-compare.sh`. Run the comparison again after a day.
 
-Scripts that call `XDPoS_getBlockInfoByEpochNum` for an epoch before the V2 switch: xone answers with the pinned
-geth-XDC object, `hash` `0x0` (all zeros), `firstBlock` and `round` `epoch*900`, `lastBlock` `epoch*900+899`, not
-the `-32000 input epoch number < v2 begin epoch number` error that the mainnet public RPC returns. A script keyed on
-that error text must check for the zero `hash`, or for a `firstBlock` below the V2 switch block, instead.
+Scripts that call `XDPoS_getBlockInfoByEpochNum` for an epoch before the V2 switch: xone answers as XDPoSChain
+v3 (the public Apothem RPC) does, `firstBlock` `epoch*900+1`, `lastBlock` `epoch*900+900`, `hash` the hash of
+`firstBlock`, no `round`, `consensusVersion` `v1`. The mainnet public RPC (v2.7.0) answers `-32000 input epoch number
+< v2 begin epoch number` instead. A script keyed on that error text must check `consensusVersion`, or compare the
+epoch with the V2 switch epoch, instead. geth-XDC 1.17.10-xdc.27 answers a different range (`(epoch-1)*900` to
+`epoch*900-1`).
 
 On a snap-synced node `XDPoS_getBlockInfoByEpochNum` knows the V2 epochs from the pivot on (the node writes a
 `ConsensusEpoch` row when it imports an epoch-switch block, and pruning keeps these rows). An epoch below the first

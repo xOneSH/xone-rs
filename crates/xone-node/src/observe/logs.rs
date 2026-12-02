@@ -895,8 +895,7 @@ impl Logs {
         self
     }
 
-    /// `--ui`: keep the last [`Tail::CAP`] lines in memory for the log view; `secrets` and other
-    /// known secret shapes are masked on the way in, best effort (see [`Tail::redact`]).
+    /// `--ui`: keep the last [`Tail::CAP`] lines in memory for the log view; `secrets` never reach them.
     pub fn tail(mut self, secrets: Vec<String>) -> Self {
         self.tail = Some(Arc::new(Tail::new(secrets)));
         self

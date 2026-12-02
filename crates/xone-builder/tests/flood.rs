@@ -69,7 +69,7 @@ fn mk(id: u64, from: Address, nonce: u64, price: u128, to: Address, data: Vec<u8
             ty: 0,
             chain_id: Some(51),
             nonce,
-            gas_price: price,
+            gas_price: U256::from(price),
             priority_fee: None,
             gas: gas.min(40_000_000),
             to: Some(to),

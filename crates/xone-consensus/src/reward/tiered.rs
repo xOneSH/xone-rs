@@ -73,7 +73,7 @@ pub fn rewards_record(
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }
-    if number <= super::v1::checkpoint_period(spec) || number == v2.switch_block.saturating_add(1) {
+    if number == v2.switch_block.saturating_add(1) {
         return Ok((RewardMap::new(), Record::new()));
     }
     let proportional = spec.tip_proportional_reward.is_active(number);
@@ -111,6 +111,11 @@ pub fn rewards_record(
         )?;
         fold(&by_signer, &mut out);
         put_tier(&mut rec, keys, signers, &paid, &by_signer);
+    }
+    // geth `engine_v2_hooks.go:345-347`: recorded from `TIPProportionalReward` on; only the RPC
+    // (`GetRewardByHash`) drops it
+    if proportional {
+        rec.insert("signSlots".into(), t.slots.into());
     }
     Ok((out, rec))
 }

@@ -7,12 +7,14 @@
 //! journal for the duration of each hook, via a scoped TLS slot (no account/slot snapshot).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
+use boa_engine::vm::RuntimeLimits;
 use boa_engine::{
     js_string, Context, JsArgs, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString,
     JsValue, NativeFunction, Source,
@@ -26,6 +28,8 @@ use xone_executor::live::{EnterFrame, ExitFrame, LiveDb, LiveHooks, LiveTxOutcom
 // short-lived `RefCell` over `&mut dyn LiveDb` (shared form, so no `static mut` declaration).
 // Unsafe pointer storage stays inside scoped-tls-hkt.
 scoped_thread_local!(static CURRENT_DB: for<'a> &'a RefCell<dyn LiveDb + 'a>);
+// Set for the life of one debug_trace* request so every hook can see cancel.
+scoped_thread_local!(static CURRENT_CANCEL: AtomicBool);
 
 /// Sized wrapper so the reborrowed `&mut dyn LiveDb` can sit in a `RefCell` and unsize with it.
 struct Reborrow<'a>(&'a mut dyn LiveDb);
@@ -110,6 +114,39 @@ const ATTR: Attribute = Attribute::from_bits_truncate(
 
 const DEFAULT_BUDGET: u64 = 10_000_000;
 
+/// Finite Boa loop bound. The engine default is `u64::MAX`, so a tight `while
+/// (true)` in `setup`, `result` or the tracer source would never return.
+const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
+const RECURSION_LIMIT: usize = 512;
+const STACK_SIZE_LIMIT: usize = 10 * 1024;
+
+/// Run `f` with the request cancel flag visible to every tracer hook.
+pub fn with_request_cancel<R>(cancel: &AtomicBool, f: impl FnOnce() -> R) -> R {
+    CURRENT_CANCEL.set(cancel, f)
+}
+
+fn request_cancelled() -> bool {
+    CURRENT_CANCEL.is_set() && CURRENT_CANCEL.with(|c| c.load(Ordering::Relaxed))
+}
+
+fn stop_if_done(deadline: Option<Instant>) -> Result<(), String> {
+    if request_cancelled() {
+        return Err("request cancelled".to_owned());
+    }
+    if deadline.is_some_and(|d| Instant::now() > d) {
+        return Err("JS tracer timed out".to_owned());
+    }
+    Ok(())
+}
+
+fn apply_runtime_limits(ctx: &mut Context) {
+    let mut limits = RuntimeLimits::default();
+    limits.set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
+    limits.set_recursion_limit(RECURSION_LIMIT);
+    limits.set_stack_size_limit(STACK_SIZE_LIMIT);
+    ctx.set_runtime_limits(limits);
+}
+
 /// Limits that apply to one `debug_trace*` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsLimits {
@@ -151,8 +188,9 @@ impl JsTracer {
         limits: JsLimits,
     ) -> Result<Self, String> {
         let mut ctx = Context::default();
+        apply_runtime_limits(&mut ctx);
         install_helpers(&mut ctx, &precompiles)?;
-        let obj = eval_tracer(&mut ctx, source, config)?;
+        let obj = eval_tracer(&mut ctx, source, config, limits.deadline)?;
         let has_enter = is_fn(&obj, "enter", &mut ctx)?;
         Ok(Self {
             source: source.to_owned(),
@@ -174,6 +212,7 @@ impl JsTracer {
     }
 
     fn call_method(&mut self, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
+        stop_if_done(self.limits.deadline)?;
         let f = self
             .obj
             .get(JsString::from(name), &mut self.ctx)
@@ -195,9 +234,7 @@ impl LiveHooks for JsTracer {
     }
 
     fn step(&mut self, log: &StepLog, db: &mut dyn LiveDb) -> Result<(), String> {
-        if self.limits.deadline.is_some_and(|d| Instant::now() > d) {
-            return Err("JS tracer timed out".to_owned());
-        }
+        stop_if_done(self.limits.deadline)?;
         with_live_db(db, || {
             let log_v = log_object(log, &mut self.ctx)?;
             let db_v = db_object(&mut self.ctx)?;
@@ -237,14 +274,26 @@ impl LiveHooks for JsTracer {
     }
 
     fn reset(&mut self) -> Result<(), String> {
+        stop_if_done(self.limits.deadline)?;
         install_helpers(&mut self.ctx, &self.precompiles)?;
-        self.obj = eval_tracer(&mut self.ctx, &self.source, self.config.as_deref())?;
+        self.obj = eval_tracer(
+            &mut self.ctx,
+            &self.source,
+            self.config.as_deref(),
+            self.limits.deadline,
+        )?;
         self.has_enter = is_fn(&self.obj, "enter", &mut self.ctx)?;
         Ok(())
     }
 }
 
-fn eval_tracer(ctx: &mut Context, source: &str, config: Option<&str>) -> Result<JsObject, String> {
+fn eval_tracer(
+    ctx: &mut Context,
+    source: &str,
+    config: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<JsObject, String> {
+    stop_if_done(deadline)?;
     let wrapped = wrap_source(source);
     let value = ctx
         .eval(Source::from_bytes(wrapped.as_bytes()))
@@ -743,7 +792,10 @@ fn ctx_object(o: &LiveTxOutcome, ctx: &mut Context) -> Result<JsValue, String> {
         Some(e) => JsValue::from(JsString::from(e.as_str())),
         None => JsValue::undefined(),
     };
-    let gas_price = JsValue::from(JsBigInt::from(o.gas_price));
+    let gas_price = JsValue::from(
+        JsBigInt::from_string_radix(&format!("{:x}", o.gas_price), 16)
+            .ok_or_else(|| "invalid gas price".to_owned())?,
+    );
     let block_hash = bytes_array(o.block_hash.as_slice(), ctx);
     let tx_hash = bytes_array(o.tx_hash.as_slice(), ctx);
     let coinbase = bytes_array(o.coinbase.as_slice(), ctx);

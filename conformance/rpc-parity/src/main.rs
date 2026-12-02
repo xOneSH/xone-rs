@@ -183,6 +183,8 @@ fn classify(
             "recorded before XDPoSChain v3 added consensusVersion to EpochNumInfo".into(),
             d,
         )
+    } else if method == "XDPoS_getBlockInfoByEpochNum" && want["result"]["hash"] == ZERO_HASH {
+        v1_epoch_row(rpc, line, &got, backing.tip, d)
     } else if method == "eth_getCandidateStatus" {
         // The archives that recorded these answers read the second argument as a block number (the
         // reported epoch is number / 900). geth xdc.23 and the public Apothem node (v3.0.0) read it as an
@@ -196,6 +198,101 @@ fn classify(
         )
     } else {
         ("differ", String::new(), d)
+    }
+}
+
+const ZERO_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Apothem's V1 epoch length.
+const V1_EPOCH: u64 = 900;
+
+/// The `XDPoS_getBlockInfoByEpochNum` rows of a V1 epoch recorded from the conformance pin,
+/// as (recorded block, epoch). The pin answers a V1 epoch from `api_extended.go:273-280`: zero
+/// `hash`, `firstBlock = round = epoch * Epoch`, `lastBlock = firstBlock + Epoch - 1`. xOne answers
+/// as XDPoSChain v3 and the public Apothem RPC do (`CalculateBlockInfoByV1EpochNum`,
+/// `consensus/XDPoS/api.go:812-835`): `epoch * Epoch + 1 ..= epoch * Epoch + Epoch`, the hash of
+/// the first block, no `round`, `consensusVersion` `"v1"`. Only these rows are allowlisted, and
+/// only when both sides are exactly those two objects; any other difference is a `differ`.
+const V1_EPOCH_ROWS: &[(u64, u64)] = &[
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (16, 0),
+    (17, 0),
+    (76, 0),
+    (122, 0),
+    (899, 0),
+    (900, 1),
+    (901, 1),
+    (917, 1),
+    (1756, 1),
+    (1772, 1),
+    (1787, 1),
+    (1799, 1),
+];
+
+/// A pin-recorded V1 row of `XDPoS_getBlockInfoByEpochNum` (zero `hash`): allowlisted when it
+/// is one of [`V1_EPOCH_ROWS`] and the answers are exactly the pin and XDPoSChain v3 objects;
+/// `not-backed` when the epoch starts above the replayed tip (XDPoSChain v3 then answers
+/// `epoch not reached`, the pin answered without the block); else `differ`.
+fn v1_epoch_row(
+    rpc: &Rpc,
+    line: &Value,
+    got: &Value,
+    tip: u64,
+    d: Vec<String>,
+) -> (&'static str, String, Vec<String>) {
+    let epoch = line["request"]["params"][0].as_u64();
+    let block = line["block"].as_u64();
+    let (Some(e), Some(b)) = (epoch, block) else {
+        return ("differ", "V1 epoch row without an epoch or block".into(), d);
+    };
+    let first = e * V1_EPOCH;
+    let pin = json!({"firstBlock": first, "hash": ZERO_HASH, "lastBlock": first + V1_EPOCH - 1, "round": first});
+    if line["response"]["result"] != pin {
+        return ("differ", "not the pin's V1 object".into(), d);
+    }
+    if first + 1 > tip {
+        let reached = got["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("epoch not reached"));
+        return if reached && got["result"].is_null() {
+            (
+                "not-backed",
+                format!("epoch {e} starts at block {}, above the replayed tip {tip}: xOne answers epoch not reached, the pin answered without the block", first + 1),
+                vec![],
+            )
+        } else {
+            ("differ", String::new(), d)
+        };
+    }
+    if !V1_EPOCH_ROWS.contains(&(b, e)) {
+        return (
+            "differ",
+            format!("V1 row ({b}, epoch {e}) is not in V1_EPOCH_ROWS"),
+            d,
+        );
+    }
+    let hash = rpc
+        .handle_bytes(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [format!("{:#x}", first + 1), false]})
+                .to_string()
+                .as_bytes(),
+        )
+        .and_then(|r| serde_json::from_slice::<Value>(&r).ok())
+        .map(|r| r["result"]["hash"].clone());
+    let v3 = json!({"firstBlock": first + 1, "hash": hash, "lastBlock": first + V1_EPOCH, "consensusVersion": "v1"});
+    if got["error"].is_null() && got["result"] == v3 && v3["hash"].is_string() {
+        (
+            "allowlisted",
+            "V1 epoch recorded from the conformance pin (zero hash, firstBlock = round = epoch*900); xOne answers as XDPoSChain v3 (CalculateBlockInfoByV1EpochNum)".into(),
+            d,
+        )
+    } else {
+        ("differ", "not the XDPoSChain v3 V1 object".into(), d)
     }
 }
 

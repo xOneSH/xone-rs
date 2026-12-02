@@ -167,6 +167,9 @@ overlap is not counted twice, and the pruning done once per run is not in any bl
 | `xone_block_gas_used` | gauge | Gas used by the last imported block (0 before the first). |
 | `xone_block_import_last_seconds` | gauge | Import time of the last imported block, as recorded in `xone_block_import_seconds`. |
 | `xone_block_import_gas_total` | counter | Gas of the blocks counted in `xone_block_import_seconds` (the same value as `xone_gas_imported_total`). `rate(xone_block_import_gas_total[5m]) / rate(xone_block_import_seconds_sum[5m])` is gas per second of import time. |
+| `xone_bal_size_bytes` | histogram | RLP size of the EIP-7928 block access list kept with each imported block (a block without one is not counted). Buckets: 1, 4, 16, 64, 256 KiB, 1, 4 and 16 MiB, then `+Inf`. |
+| `xone_bal_accounts_total` | counter | Accounts listed in those block access lists. Divide by `xone_bal_size_bytes_count` for accounts per block. |
+| `xone_bal_storage_slots_total` | counter | Storage slots, written or read, listed in those block access lists. |
 | `xone_head_block_received_timestamp_seconds` | gauge | Unix time, with milliseconds, at which the current head block first reached the node: its `engine_newPayload` or its p2p `NewBlock` or `NewBlockHashes` announcement, whichever came first. A head no one announced (a downloaded or locally sealed block) takes the time it became the head. Absent until the first head. |
 
 The pair `xone_block_gas_used` and `xone_block_import_last_seconds` gives a per-block gas

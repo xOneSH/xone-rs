@@ -223,6 +223,7 @@ impl MetricsSource for NodeStats {
             engine: self.core.engine_tallies.snapshot(),
             import: self.core.import_tallies.snapshot(),
             witness: crate::observe::metrics::WITNESS_TALLIES.snapshot(),
+            bal: crate::observe::metrics::BalCounts::now(),
             shadow: crate::observe::metrics::SHADOW_TALLIES.snapshot(),
             invalid_block_dumps_dropped_total: self.core.invalid_dropped.0.load(Relaxed),
             process: crate::observe::process::sample(),

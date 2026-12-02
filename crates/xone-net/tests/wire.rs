@@ -667,6 +667,100 @@ fn list_messages_are_capped_by_item_count() {
     assert!(eth::exact_capped(&over, eth::MAX_BLOCK_ITEMS).is_err());
 }
 
+/// NewPooledHashes (eth/68–72, code 0x08) caps types, sizes and hashes at 4096
+/// (the geth txfetcher class). A body whose types and hashes are empty and
+/// whose sizes list is a long run of single-byte values sits under the 10 MiB
+/// decompressed-frame cap and must still be refused by count before a Vec of
+/// sizes is allocated. Equal-length announcements at the cap still decode;
+/// unequal lengths do not.
+#[test]
+fn pooled_hashes_are_capped_by_item_count() {
+    use alloy_rlp::Encodable;
+    use eth::NewPooledHashes;
+    const MAX_ITEMS: usize = 4096;
+
+    fn empty_list() -> Vec<u8> {
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: 0,
+        }
+        .encode(&mut out);
+        out
+    }
+
+    fn list_of_single_bytes(n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: n,
+        }
+        .encode(&mut out);
+        out.resize(out.len() + n, 0x01);
+        out
+    }
+
+    fn body(types: &[u8], sizes: &[u8], hashes: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        Bytes::copy_from_slice(types).encode(&mut p);
+        p.extend_from_slice(sizes);
+        p.extend_from_slice(hashes);
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: p.len(),
+        }
+        .encode(&mut out);
+        out.extend(p);
+        out
+    }
+
+    // Just under the 10 MiB frame cap: empty types, 10_400_000 single-byte
+    // sizes, empty hashes. The message must be refused as too many items.
+    let n = 10_400_000;
+    let oversized = body(&[], &list_of_single_bytes(n), &empty_list());
+    assert!(
+        oversized.len() < codes::MAX_MESSAGE,
+        "fixture must sit under the decompressed frame cap, got {}",
+        oversized.len()
+    );
+    assert!(matches!(
+        NewPooledHashes::decode(&oversized),
+        Err(eth::WireError::TooManyItems { max: MAX_ITEMS })
+    ));
+    assert!(matches!(
+        eth::decode_for(
+            Framing::RequestId,
+            72,
+            codes::NEW_POOLED_TX_HASHES,
+            &oversized
+        ),
+        Err(eth::WireError::TooManyItems { max: MAX_ITEMS })
+    ));
+
+    let at_cap = NewPooledHashes {
+        types: Bytes::from(vec![0x02; MAX_ITEMS]),
+        sizes: vec![1; MAX_ITEMS],
+        hashes: vec![B256::ZERO; MAX_ITEMS],
+        mask: None,
+    };
+    let back = NewPooledHashes::decode(&at_cap.encode()).unwrap();
+    assert_eq!(back, at_cap);
+
+    let mut unequal = Vec::new();
+    Bytes::from_static(&[0x02, 0x03]).encode(&mut unequal);
+    vec![100u64, 200].encode(&mut unequal);
+    vec![B256::ZERO].encode(&mut unequal);
+    let mut unequal_body = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: unequal.len(),
+    }
+    .encode(&mut unequal_body);
+    unequal_body.extend(unequal);
+    assert!(NewPooledHashes::decode(&unequal_body).is_err());
+}
+
 /// eth/66-69 receipt messages carry no eth/70 fields; eth/70+ and XDC eth/101 do.
 #[test]
 fn receipt_messages_take_the_shape_of_the_session_version() {
@@ -793,5 +887,44 @@ fn only_geth_up_to_v1_17_5_gets_the_nested_cells_layout() {
         ("reth/v2.11.0", false),
     ] {
         assert_eq!(eth::nested_cells_client(name), want, "{name}");
+    }
+}
+
+/// A NewBlock or BlockBodies whose transaction or withdrawal lists hold one-byte items is
+/// refused before the items are copied. Each item is its own allocation (about 64 bytes of memory
+/// per wire byte), and no real transaction or withdrawal is that small.
+#[test]
+fn block_item_count_amplification_is_refused() {
+    let list = |payload: Vec<u8>| {
+        let mut out = Vec::with_capacity(payload.len() + 9);
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend(payload);
+        out
+    };
+    let ones = |n: usize| list(vec![0x01; n]);
+    let empty = list(vec![]);
+    let bodies = |b: Vec<u8>| eth::decode(Framing::Bare, codes::BLOCK_BODIES, &list(b));
+
+    // NewBlock: [[header, txs, uncles], td]
+    let block = list([alloy_rlp::encode(header()), ones(1_000_000), empty.clone()].concat());
+    let new_block = list([block, alloy_rlp::encode(U256::from(1))].concat());
+    assert!(eth::decode(Framing::Bare, codes::NEW_BLOCK, &new_block).is_err());
+    // BlockBodies: one body with a long transaction list, then a long withdrawal list
+    assert!(bodies(list([ones(1_000_000), empty.clone()].concat())).is_err());
+    assert!(bodies(list(
+        [empty.clone(), empty.clone(), ones(1_000_000)].concat()
+    ))
+    .is_err());
+    // the count is per message: many bodies of a few items each, or many empty bodies
+    assert!(bodies(list([ones(1000), empty.clone()].concat()).repeat(1000)).is_err());
+    assert!(bodies(list([empty.clone(), empty.clone()].concat()).repeat(1_000_000)).is_err());
+    // a body under the cap still decodes
+    match bodies(list([ones(1000), empty].concat())).unwrap() {
+        Message::BlockBodies { bodies, .. } => assert_eq!(bodies[0].transactions.len(), 1000),
+        m => panic!("{m:?}"),
     }
 }

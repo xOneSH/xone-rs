@@ -549,6 +549,7 @@ pub fn plan(cfg: &Config, spec: &ChainSpec) -> Result<Plan, ProducerError> {
             key_path: cfg.mining.signer_tls_key.clone(),
             key_password_path: cfg.mining.signer_tls_key_password.clone(),
             allow_http: cfg.mining.signer_allow_http,
+            token_path: cfg.mining.signer_token_file.clone(),
         };
         // validate the URL and TLS files now so a bad flag fails before the database is opened
         HttpRemoteSigner::with_tls(url, std::time::Duration::from_millis(1), 0, None, &tls)
@@ -990,6 +991,38 @@ enum Runner {
     Active(Box<Worker>),
 }
 
+/// What `finish_pending` does with the block of `pending.rlp`, given the head.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingPlan {
+    /// The chain went on without the block.
+    Drop,
+    /// Seal and send it. `sibling`: a same-height sibling of the head, not a child. `v2_vote`: the block is
+    /// proposed to the BFT machine once it is sent (the one place its own proposal is fed, `seal_and_send`).
+    Send { sibling: bool, v2_vote: bool },
+}
+
+/// The block either extends the head, or is a same-height sibling on the head's parent (the highest-QC block
+/// when the head has no QC). A block above the V2 switch is a V2 proposal whichever of the two it is; at or
+/// below the switch it is a V1 block and the BFT machine is not asked about it.
+fn pending_plan(
+    h: &Header,
+    tip_number: u64,
+    tip_hash: B256,
+    tip_parent: B256,
+    switch_block: u64,
+) -> PendingPlan {
+    let extends = h.parent_hash == tip_hash && h.number == tip_number + 1;
+    let sibling = h.number == tip_number && h.parent_hash == tip_parent && tip_parent != tip_hash;
+    if extends || sibling {
+        PendingPlan::Send {
+            sibling,
+            v2_vote: h.number > switch_block,
+        }
+    } else {
+        PendingPlan::Drop
+    }
+}
+
 /// a vote or a timeout whose signature recovers to an address other than `me` that `is_masternode`
 /// accepts. A SyncInfo, or a signature that does not recover, is not.
 fn signed_by_another_masternode(
@@ -1337,33 +1370,30 @@ impl Worker {
             let tip = t.tip();
             (t.tip_number(), tip.hash, tip.header.parent_hash)
         };
-        // Extends the head, or is a same-height sibling on the head's parent
-        // (the highest-QC block when the head has no QC).
-        let extends = h.parent_hash == head && h.number == n + 1;
-        let sibling = h.number == n && h.parent_hash == parent && parent != head;
-        if extends || sibling {
-            say(format!(
-                "finishing the block {} that was being signed{}",
-                h.number,
-                if sibling {
-                    " (sibling of the head)"
-                } else {
-                    ""
+        match pending_plan(&h, n, head, parent, self.switch_block()) {
+            PendingPlan::Send { sibling, v2_vote } => {
+                say(format!(
+                    "finishing the block {} that was being signed{}",
+                    h.number,
+                    if sibling {
+                        " (sibling of the head)"
+                    } else {
+                        ""
+                    }
+                ));
+                let body = Body {
+                    transactions: txs,
+                    uncles: vec![],
+                    withdrawals: h.withdrawals_hash.map(|_| vec![]),
+                };
+                if let Err(e) = self.seal_and_send(h, body, v2_vote) {
+                    say(format!("the pending block is dropped: {e}"));
                 }
-            ));
-            let body = Body {
-                transactions: txs,
-                uncles: vec![],
-                withdrawals: h.withdrawals_hash.map(|_| vec![]),
-            };
-            if let Err(e) = self.seal_and_send(h, body, sibling) {
-                say(format!("the pending block is dropped: {e}"));
             }
-        } else {
-            say(format!(
+            PendingPlan::Drop => say(format!(
                 "the pending block {} is dropped: the chain is at {n} without it",
                 h.number
-            ));
+            )),
         }
         let _ = std::fs::remove_file(self.dir.join("pending.rlp"));
     }
@@ -3000,7 +3030,10 @@ fn load_runtime_signer(
     ),
     String,
 > {
-    if source.starts_with("http://") || source.starts_with("https://") {
+    if source.starts_with("http://")
+        || source.starts_with("https://")
+        || source.starts_with("unix:")
+    {
         let expected = password_or_file
             .filter(|s| !s.trim().is_empty())
             .map(|s| {
@@ -3581,6 +3614,7 @@ impl ProducerService {
             key_path: cfg.mining.signer_tls_key.clone(),
             key_password_path: cfg.mining.signer_tls_key_password.clone(),
             allow_http: cfg.mining.signer_allow_http,
+            token_path: cfg.mining.signer_token_file.clone(),
         };
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
@@ -3747,6 +3781,7 @@ impl ProducerService {
             key_path: cfg.mining.signer_tls_key.clone(),
             key_password_path: cfg.mining.signer_tls_key_password.clone(),
             allow_http: cfg.mining.signer_allow_http,
+            token_path: cfg.mining.signer_token_file.clone(),
         };
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
@@ -3897,7 +3932,7 @@ impl FillReport {
     ) -> Self {
         let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
         let price = |t: &PoolTx| match base_fee {
-            None => t.tx.gas_price,
+            None => t.fee_cap(),
             Some(b) => t.fee_cap().min(b.saturating_add(t.tip_cap())),
         };
         Self {
@@ -4481,5 +4516,93 @@ mod unused_key_tests {
             "no secret in a note"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pending_plan_tests {
+    use super::*;
+
+    const SWITCH: u64 = 100;
+    const HEAD: B256 = B256::repeat_byte(0xaa);
+    const PARENT: B256 = B256::repeat_byte(0xbb);
+
+    fn pending(number: u64, parent_hash: B256) -> Header {
+        Header {
+            number,
+            parent_hash,
+            ..Header::default()
+        }
+    }
+
+    fn plan(h: &Header, tip_number: u64) -> PendingPlan {
+        pending_plan(h, tip_number, HEAD, PARENT, SWITCH)
+    }
+
+    fn send(sibling: bool, v2_vote: bool) -> PendingPlan {
+        PendingPlan::Send { sibling, v2_vote }
+    }
+
+    /// A V2 block that was being signed and extends the head is proposed to the machine, like the same block
+    /// sent without a restart (the head's own block is not fed again from `on_head`).
+    #[test]
+    fn a_pending_v2_block_that_extends_the_head_is_proposed_to_the_machine() {
+        for tip in [SWITCH, SWITCH + 1, SWITCH + 50] {
+            let h = pending(tip + 1, HEAD);
+            assert_eq!(plan(&h, tip), send(false, true), "head {tip}");
+        }
+    }
+
+    #[test]
+    fn a_pending_v2_sibling_of_the_head_is_proposed_to_the_machine() {
+        for tip in [SWITCH + 1, SWITCH + 50] {
+            let h = pending(tip, PARENT);
+            assert_eq!(plan(&h, tip), send(true, true), "head {tip}");
+        }
+    }
+
+    /// At or below the switch block the block is a V1 block: no proposal, extends or sibling.
+    #[test]
+    fn a_pending_v1_block_is_not_proposed_to_the_machine() {
+        for tip in [0, 7, SWITCH - 2] {
+            assert_eq!(plan(&pending(tip + 1, HEAD), tip), send(false, false));
+        }
+        for tip in [1, 7, SWITCH - 1] {
+            assert_eq!(plan(&pending(tip, PARENT), tip), send(true, false));
+        }
+    }
+
+    /// The switch block itself is sealed as V1 (`seal_now` seals V2 only above it); the block after is V2.
+    #[test]
+    fn the_switch_block_is_v1_and_the_next_one_is_v2() {
+        assert_eq!(plan(&pending(SWITCH, HEAD), SWITCH - 1), send(false, false));
+        assert_eq!(plan(&pending(SWITCH, PARENT), SWITCH), send(true, false));
+        assert_eq!(plan(&pending(SWITCH + 1, HEAD), SWITCH), send(false, true));
+        assert_eq!(
+            plan(&pending(SWITCH + 1, PARENT), SWITCH + 1),
+            send(true, true)
+        );
+    }
+
+    /// A chain with no V2 section never proposes (`switch_block()` is `u64::MAX` then).
+    #[test]
+    fn a_chain_without_v2_never_proposes() {
+        let h = pending(1_000_000, HEAD);
+        assert_eq!(
+            pending_plan(&h, 999_999, HEAD, PARENT, u64::MAX),
+            send(false, false)
+        );
+    }
+
+    /// A block the chain went past, or on another parent, is dropped whatever the version.
+    #[test]
+    fn a_pending_block_off_the_head_is_dropped() {
+        let other = B256::repeat_byte(0xcc);
+        let tip = SWITCH + 10;
+        assert_eq!(plan(&pending(tip + 1, other), tip), PendingPlan::Drop);
+        assert_eq!(plan(&pending(tip, other), tip), PendingPlan::Drop);
+        assert_eq!(plan(&pending(tip - 1, PARENT), tip), PendingPlan::Drop);
+        assert_eq!(plan(&pending(tip + 2, HEAD), tip), PendingPlan::Drop);
+        assert_eq!(plan(&pending(tip, HEAD), tip), PendingPlan::Drop);
     }
 }

@@ -160,6 +160,12 @@ _xone() {
             xone__subcmd__account,import-keystore)
                 cmd="xone__subcmd__account__subcmd__import__subcmd__keystore"
                 ;;
+            xone__subcmd__account,ledger-address)
+                cmd="xone__subcmd__account__subcmd__ledger__subcmd__address"
+                ;;
+            xone__subcmd__account,ledger-sign)
+                cmd="xone__subcmd__account__subcmd__ledger__subcmd__sign"
+                ;;
             xone__subcmd__account,list)
                 cmd="xone__subcmd__account__subcmd__list"
                 ;;
@@ -198,6 +204,12 @@ _xone() {
                 ;;
             xone__subcmd__account__subcmd__help,import-keystore)
                 cmd="xone__subcmd__account__subcmd__help__subcmd__import__subcmd__keystore"
+                ;;
+            xone__subcmd__account__subcmd__help,ledger-address)
+                cmd="xone__subcmd__account__subcmd__help__subcmd__ledger__subcmd__address"
+                ;;
+            xone__subcmd__account__subcmd__help,ledger-sign)
+                cmd="xone__subcmd__account__subcmd__help__subcmd__ledger__subcmd__sign"
                 ;;
             xone__subcmd__account__subcmd__help,list)
                 cmd="xone__subcmd__account__subcmd__help__subcmd__list"
@@ -736,6 +748,12 @@ _xone() {
             xone__subcmd__help__subcmd__account,import-keystore)
                 cmd="xone__subcmd__help__subcmd__account__subcmd__import__subcmd__keystore"
                 ;;
+            xone__subcmd__help__subcmd__account,ledger-address)
+                cmd="xone__subcmd__help__subcmd__account__subcmd__ledger__subcmd__address"
+                ;;
+            xone__subcmd__help__subcmd__account,ledger-sign)
+                cmd="xone__subcmd__help__subcmd__account__subcmd__ledger__subcmd__sign"
+                ;;
             xone__subcmd__help__subcmd__account,list)
                 cmd="xone__subcmd__help__subcmd__account__subcmd__list"
                 ;;
@@ -985,6 +1003,9 @@ _xone() {
             xone__subcmd__help__subcmd__snapshot,publish)
                 cmd="xone__subcmd__help__subcmd__snapshot__subcmd__publish"
                 ;;
+            xone__subcmd__help__subcmd__snapshot,seed)
+                cmd="xone__subcmd__help__subcmd__snapshot__subcmd__seed"
+                ;;
             xone__subcmd__help__subcmd__snapshot,serve)
                 cmd="xone__subcmd__help__subcmd__snapshot__subcmd__serve"
                 ;;
@@ -1174,6 +1195,9 @@ _xone() {
             xone__subcmd__snapshot,publish)
                 cmd="xone__subcmd__snapshot__subcmd__publish"
                 ;;
+            xone__subcmd__snapshot,seed)
+                cmd="xone__subcmd__snapshot__subcmd__seed"
+                ;;
             xone__subcmd__snapshot,serve)
                 cmd="xone__subcmd__snapshot__subcmd__serve"
                 ;;
@@ -1203,6 +1227,9 @@ _xone() {
                 ;;
             xone__subcmd__snapshot__subcmd__help,publish)
                 cmd="xone__subcmd__snapshot__subcmd__help__subcmd__publish"
+                ;;
+            xone__subcmd__snapshot__subcmd__help,seed)
+                cmd="xone__subcmd__snapshot__subcmd__help__subcmd__seed"
                 ;;
             xone__subcmd__snapshot__subcmd__help,serve)
                 cmd="xone__subcmd__snapshot__subcmd__help__subcmd__serve"
@@ -1259,7 +1286,7 @@ _xone() {
 
     case "${cmd}" in
         xone)
-            opts="-V -h --datadir --datadir.ancient --datadir.staging --networkid --syncmode --synctarget --exitwhensynced --halt.block --halt.time --snap.pins --snap.gap-rpc --snap.beacon --era.path --era.url --beacon.light --beacon.checkpoint --beacon.light.head --beacon.api.header --light --light.checkpoint --light.upstream --state.disk --sync.overlap --gcmode --minimal --cache --cache.nocap --witness.precompute --witness.keep --cache.prewarm-pool --cpu-cores --db.max-size --db.growth-step --db.page-size --db.readahead --db.segment-readers --prune --history.transactions --history.pre-merge --history.chain --state.scheme --history.bodies --history.receipts --history.logs --history.bodies-from --history.epoch-backfill --history.receipts-from --history.retain-logs --snapshot.chunk-bytes --history.state --history.tx-state --store-reward --ots.index --ots.index.frames --trace.store --trace.store.blocks --trace.store.types --history.serve --history.serve-pin --snapshot.serve --snapshot.serve-file --snapshot.serve-token-file --snapshot.serve-max --snapshot.serve-chain-id --snapshot.serve-anchor --snapshot.serve-state-root --snapshot.serve-pins --snapshot.fallback-providers --snapshot.checkpoint --snapshot.checkpoint-quorum --snapshot.discover --history.preimages --port --discovery.port --maxpeers --nodiscover --discovery.v4.standard --discovery.v5 --discovery.v4 --snap.offer2 --snap.v2 --p2p.addr --p2p.maxupload --p2p.asmap --p2p.proxy --p2p.onlynet --p2p.inbound-per-prefix --p2p.outbound-per-group --netrestrict --peers.file --p2p.nodrop --peers.nopersist --permissions.nodes --builder.disallow --permissions.accounts --nat --bootnodes --discovery.dns --eth.requiredblocks --identity --http --graphql --exec.parallel --vmtrace --vmtrace.jsonconfig --debug.rpc-consensus-url --snapshot.interval --snapshot.dir --snapshot.keep --snapshot.background-verify --db.autocompact --prune.trigger.free-space --prune.trigger.cooldown --db.autocompact.interval --rpc.state-service --rpc.state-token --http.addr --http.port --http.api --http.corsdomain --http.vhosts --http.tls.cert --http.tls.key --http.tls.clientca --ws --ws.addr --ws.port --ws.api --ws.origins --ws.tls.cert --ws.tls.key --ws.tls.clientca --http.rpcprefix --ws.rpcprefix --ws.compression --rpc.jwtsecret --rpc.historical --rpc.txforward --rpc.txforward.local --rpc.acl --authrpc.addr --authrpc.port --authrpc.vhosts --authrpc.jwtsecret --authrpc.ipc --authrpc.ipcpath --ipcdisable --ipcpath --ipc.api --pidfile --mine --mine.shadow --miner.etherbase --unlock --password --keystore --signer.remote --signer.address --signer.timeout --signer.retries --signer.tls-ca --signer.tls-cert --signer.tls-key --signer.tls-key-password --signer.allow-http --miner.quietwindow --miner.handover --miner.gaslimit --miner.gasfloor --builder.extradata --ethstats --ethstats.allow-plaintext --verbosity --log.format --log.file --log.file.max-size --log.file.max-files --log.file.compress --log.journald --log.journald.filter --log.stdout.verbosity --log.stdout.vmodule --log.vmodule --debug.logslowblock --tracing.otlp --logs.otlp --logs.otlp.filter --tracing.otlp.queue --override.genesis --chainspec --shadow-replay --shadow-replay.expect --chainspec.update --xdcmainnet --apothem --xdcdevnet --net2040 --network --chain --config --metrics --metrics.addr --metrics.port --metrics.compat --metrics.categories --metrics.readyz.maxheadage --dev --dev.fork --dev.fork-block --dev.fork-tx --dev.fork-tx-after --dev.fork-cache --dev.period --dev.accounts --dev.mnemonic --dev.seed --dev.alloc --dev.connection-file --dev.order --dev.hardfork --dev.balance --dev.explorer --dev.explorer.addr --dev.explorer.port --metrics.push.url --metrics.push.job --metrics.push.interval --metrics.influxdb.endpoint --metrics.influxdb.database --metrics.influxdb.username --metrics.influxdb.password --metrics.influxdb.tags --metrics.influxdbv2 --metrics.influxdb.token --metrics.influxdb.organization --metrics.influxdb.bucket --kafka.brokers --kafka.topic --kafka.checkpoint --rpc.record --pprof --pprof.addr --pprof.port --pprof.push.url --pprof.push.interval --mcp --mcp.addr --mcp.port --ui --ui.addr --ui.port --ui.allow-remote --ui.vhosts --rpc.gascap --rpc.txfeecap --rpc.rangelimit --rpc.logs.maxresults --gpo.blocks --gpo.percentile --gpo.maxprice --gpo.ignoreprice --rpc.bucket.burst --rpc.bucket.rate --rpc.class.concurrency --rpc.allow-unprotected-txs --rpc.xdc-prefix --rpc.slow --rpc.evmtimeout --rpc.batch-request-limit --rpc.batch-response-max-size --txpool.pricelimit --txpool.pricebump --txpool.accountslots --txpool.globalslots --txpool.accountqueue --txpool.globalqueue --txpool.lifetime --txpool.filter --txpool.locals --txpool.priority-senders --txpool.nolocals --txpool.censor.detect --txpool.censor.addresses --txpool.censor.blocks --txpool.journal --blobpool.datacap --blobpool.maxperaccount --txpool.rejournal --txpool.ingress --txpool.gossip --txpool.gossip.mode --txpool.nolocalgossip --version --help tasks version setup profile dumpconfig config-diff license doctor checkconfig init import export bench import-era download-era init-state export-era import-erae import-era-cl download-erae export-erae snapshot account db evm p2p network sync-status verify invariants wallet-info rpc attach rpcdaemon upgrade signer exit wait-ready dumpgenesis completions manpage genesis-hash help"
+            opts="-V -h --datadir --datadir.ancient --datadir.staging --networkid --syncmode --synctarget --exitwhensynced --halt.block --halt.time --snap.pins --snap.gap-rpc --snap.beacon --era.path --era.url --beacon.light --beacon.checkpoint --beacon.light.head --beacon.api.header --light --light.checkpoint --light.upstream --state.disk --sync.overlap --gcmode --minimal --cache --cache.nocap --witness.precompute --witness.keep --cache.prewarm-pool --cpu-cores --db.max-size --db.growth-step --db.page-size --db.readahead --db.segment-readers --prune --history.transactions --history.pre-merge --history.chain --state.scheme --history.bodies --history.receipts --history.logs --history.bodies-from --history.epoch-backfill --history.receipts-from --history.retain-logs --snapshot.chunk-bytes --history.state --history.tx-state --store-reward --ots.index --ots.index.frames --trace.store --trace.store.blocks --trace.store.types --history.serve --history.serve-pin --snapshot.serve --snapshot.serve-file --snapshot.serve-token-file --snapshot.serve-max --snapshot.serve-chain-id --snapshot.serve-anchor --snapshot.serve-state-root --snapshot.serve-pins --snapshot.fallback-providers --snapshot.checkpoint --snapshot.checkpoint-quorum --snapshot.discover --history.preimages --port --discovery.port --maxpeers --nodiscover --discovery.v4.standard --discovery.v5 --discovery.v4 --snap.offer2 --snap.v2 --p2p.addr --p2p.maxupload --p2p.asmap --p2p.proxy --p2p.onlynet --p2p.inbound-per-prefix --p2p.outbound-per-group --netrestrict --peers.file --p2p.nodrop --peers.nopersist --permissions.nodes --builder.disallow --permissions.accounts --nat --bootnodes --discovery.dns --eth.requiredblocks --identity --http --graphql --exec.parallel --vmtrace --vmtrace.jsonconfig --debug.rpc-consensus-url --snapshot.interval --snapshot.dir --snapshot.keep --snapshot.background-verify --db.autocompact --prune.trigger.free-space --prune.trigger.cooldown --db.autocompact.interval --rpc.state-service --rpc.state-token --http.addr --http.port --http.api --http.corsdomain --http.vhosts --http.tls.cert --http.tls.key --http.tls.clientca --ws --ws.addr --ws.port --ws.api --ws.origins --ws.tls.cert --ws.tls.key --ws.tls.clientca --http.rpcprefix --ws.rpcprefix --ws.compression --rpc.jwtsecret --rpc.historical --rpc.txforward --rpc.txforward.local --rpc.acl --authrpc.addr --authrpc.port --authrpc.vhosts --authrpc.jwtsecret --authrpc.ipc --authrpc.ipcpath --ipcdisable --ipcpath --ipc.api --pidfile --mine --mine.shadow --miner.etherbase --unlock --password --keystore --signer.remote --signer.address --signer.timeout --signer.retries --signer.tls-ca --signer.tls-cert --signer.tls-key --signer.tls-key-password --signer.token-file --signer.allow-http --miner.quietwindow --miner.handover --miner.gaslimit --miner.gasfloor --builder.extradata --ethstats --ethstats.allow-plaintext --verbosity --log.format --log.file --log.file.max-size --log.file.max-files --log.file.compress --log.journald --log.journald.filter --log.stdout.verbosity --log.stdout.vmodule --log.vmodule --debug.logslowblock --tracing.otlp --logs.otlp --logs.otlp.filter --tracing.otlp.queue --override.genesis --chainspec --shadow-replay --shadow-replay.expect --chainspec.update --xdcmainnet --apothem --xdcdevnet --net2040 --network --chain --config --metrics --metrics.addr --metrics.port --metrics.compat --metrics.categories --metrics.readyz.maxheadage --dev --dev.fork --dev.fork-block --dev.fork-tx --dev.fork-tx-after --dev.fork-cache --dev.period --dev.accounts --dev.mnemonic --dev.seed --dev.alloc --dev.connection-file --dev.order --dev.hardfork --dev.balance --dev.explorer --dev.explorer.addr --dev.explorer.port --metrics.push.url --metrics.push.job --metrics.push.interval --metrics.influxdb.endpoint --metrics.influxdb.database --metrics.influxdb.username --metrics.influxdb.password --metrics.influxdb.tags --metrics.influxdbv2 --metrics.influxdb.token --metrics.influxdb.organization --metrics.influxdb.bucket --kafka.brokers --kafka.topic --kafka.checkpoint --rpc.record --pprof --pprof.addr --pprof.port --pprof.push.url --pprof.push.interval --mcp --mcp.addr --mcp.port --ui --ui.addr --ui.port --ui.allow-remote --ui.vhosts --rpc.gascap --rpc.txfeecap --rpc.rangelimit --rpc.logs.maxresults --rpc.trace.maxitems --gpo.blocks --gpo.percentile --gpo.maxprice --gpo.ignoreprice --rpc.bucket.burst --rpc.bucket.rate --rpc.bucket.global.burst --rpc.bucket.global.rate --rpc.bucket.scope --rpc.class.concurrency --rpc.allow-unprotected-txs --rpc.xdc-prefix --rpc.slow --rpc.evmtimeout --rpc.batch-request-limit --rpc.batch-response-max-size --txpool.pricelimit --txpool.pricebump --txpool.accountslots --txpool.globalslots --txpool.accountqueue --txpool.globalqueue --txpool.lifetime --txpool.filter --txpool.locals --txpool.priority-senders --txpool.nolocals --txpool.censor.detect --txpool.censor.addresses --txpool.censor.blocks --txpool.journal --blobpool.datacap --blobpool.maxperaccount --txpool.rejournal --txpool.ingress --txpool.gossip --txpool.gossip.mode --txpool.nolocalgossip --version --help tasks version setup profile dumpconfig config-diff license doctor checkconfig init import export bench import-era download-era init-state export-era import-erae import-era-cl download-erae export-erae snapshot account db evm p2p network sync-status verify invariants wallet-info rpc attach rpcdaemon upgrade signer exit wait-ready dumpgenesis completions manpage genesis-hash help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1921,6 +1948,10 @@ _xone() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --signer.token-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --signer.allow-http)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -2293,6 +2324,10 @@ _xone() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --rpc.trace.maxitems)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --gpo.blocks)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -2314,6 +2349,18 @@ _xone() {
                     return 0
                     ;;
                 --rpc.bucket.rate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rpc.bucket.global.burst)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rpc.bucket.global.rate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rpc.bucket.scope)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -2449,7 +2496,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__account)
-            opts="-h --help list roles export verify-export verify-backup new import import-keystore delete update safety-export safety-import help"
+            opts="-h --help list roles export verify-export ledger-address ledger-sign verify-backup new import import-keystore delete update safety-export safety-import help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2523,7 +2570,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__account__subcmd__help)
-            opts="list roles export verify-export verify-backup new import import-keystore delete update safety-export safety-import help"
+            opts="list roles export verify-export ledger-address ledger-sign verify-backup new import import-keystore delete update safety-export safety-import help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2593,6 +2640,34 @@ _xone() {
             return 0
             ;;
         xone__subcmd__account__subcmd__help__subcmd__import__subcmd__keystore)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__account__subcmd__help__subcmd__ledger__subcmd__address)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__account__subcmd__help__subcmd__ledger__subcmd__sign)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -2760,6 +2835,46 @@ _xone() {
                     return 0
                     ;;
                 --keydir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__account__subcmd__ledger__subcmd__address)
+            opts="-h --path --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --path)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__account__subcmd__ledger__subcmd__sign)
+            opts="-h --tx --path --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --tx)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --path)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -4439,7 +4554,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db__subcmd__prune)
-            opts="-h --datadir --history.bodies --history.receipts --history.logs --help"
+            opts="-h --datadir --history.bodies --history.receipts --history.logs --network --chain --test.headers-below --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4458,6 +4573,18 @@ _xone() {
                     return 0
                     ;;
                 --history.logs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --network)
+                    COMPREPLY=($(compgen -W "mainnet apothem devnet net2040" -- "${cur}"))
+                    return 0
+                    ;;
+                --chain)
+                    COMPREPLY=($(compgen -W "mainnet sepolia hoodi" -- "${cur}"))
+                    return 0
+                    ;;
+                --test.headers-below)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -5645,7 +5772,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__account)
-            opts="list roles export verify-export verify-backup new import import-keystore delete update safety-export safety-import"
+            opts="list roles export verify-export ledger-address ledger-sign verify-backup new import import-keystore delete update safety-export safety-import"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5701,6 +5828,34 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__account__subcmd__import__subcmd__keystore)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__help__subcmd__account__subcmd__ledger__subcmd__address)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__help__subcmd__account__subcmd__ledger__subcmd__sign)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -7255,7 +7410,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__snapshot)
-            opts="export-genesis export import publish serve checkpoint verify manifest fetch"
+            opts="export-genesis export import publish serve checkpoint verify manifest seed fetch"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7353,6 +7508,20 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__snapshot__subcmd__publish)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__help__subcmd__snapshot__subcmd__seed)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8771,7 +8940,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__snapshot)
-            opts="-h --help export-genesis export import publish serve checkpoint verify manifest fetch help"
+            opts="-h --help export-genesis export import publish serve checkpoint verify manifest seed fetch help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8915,13 +9084,17 @@ _xone() {
             return 0
             ;;
         xone__subcmd__snapshot__subcmd__fetch)
-            opts="-h --torrent --out --pins --staging --max-age-cap --download.max-size --network --help"
+            opts="-h --torrent --info-hash --out --pins --staging --max-age-cap --download.max-size --network --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --torrent)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --info-hash)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8957,7 +9130,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__snapshot__subcmd__help)
-            opts="export-genesis export import publish serve checkpoint verify manifest fetch help"
+            opts="export-genesis export import publish serve checkpoint verify manifest seed fetch help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9069,6 +9242,20 @@ _xone() {
             return 0
             ;;
         xone__subcmd__snapshot__subcmd__help__subcmd__publish)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__snapshot__subcmd__help__subcmd__seed)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9270,6 +9457,52 @@ _xone() {
                     return 0
                     ;;
                 --chainspec)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__snapshot__subcmd__seed)
+            opts="-h --torrent --file --listen --max-conns --unchoke --peer-rate --total-rate --announce-staging --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --torrent)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --listen)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --max-conns)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --unchoke)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --peer-rate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --total-rate)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --announce-staging)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

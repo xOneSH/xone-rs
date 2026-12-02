@@ -296,6 +296,12 @@ fn v1_owner_that_is_the_foundation_gets_no_owner_share_but_tiered_does() {
         t[&f],
         paid * U256::from(90u64) / U256::from(100u64) + paid / U256::from(10u64)
     );
+    // The stored record has geth's shape: lowercase `sign`/`reward` entries and `signSlots` (hooks:345-347); the RPC drops `signSlots`.
+    let (_, rec) = tiered::rewards_record(&spec, n, cfg, &w, &holders(root, f), root).unwrap();
+    let e = &rec["signers"][format!("{:#x}", a(1))];
+    assert!(e["sign"].is_string() && e["reward"].is_string(), "{rec:?}");
+    assert!(e.get("Sign").is_none() && e.get("Reward").is_none());
+    assert_eq!(rec["signSlots"], w.tier_counts().slots);
 }
 
 #[test]
@@ -373,12 +379,18 @@ fn v2_locate_skips_the_switch_plus_one_and_finds_the_second_switch() {
     let mut c = Chain::default();
     // Epoch switches at 101 (the V2 switch + 1, not a switch for the walk), 200 and 300.
     c.extend(0, 400, 0, |n| [101, 200, 300].contains(&n), |_| a(1));
-    let at = v2::locate(&s, &c, 400, hash(399, 0)).unwrap();
+    let at = match v2::locate(&s, &c, 400, hash(399, 0)).unwrap() {
+        v2::Location::Found(l) => l,
+        other => panic!("expected a found window, got {other:?}"),
+    };
     assert_eq!((at.start, at.end, at.switch.1), (201, 299, 200));
     // Below that there is no second switch except 101, which does not count.
+    // The walk reaches genesis and returns an empty window, as GetSigningTxCount does.
     assert_eq!(
         v2::locate(&s, &c, 250, hash(249, 0)),
-        Err(Error::WindowNotFound(250))
+        Ok(v2::Location::Empty {
+            first: Some((hash(200, 0), 200))
+        })
     );
     // A missing header is a typed error.
     c.headers.remove(&hash(350, 0));
@@ -390,6 +402,29 @@ fn v2_locate_skips_the_switch_plus_one_and_finds_the_second_switch() {
             ..
         })
     ));
+}
+
+#[test]
+fn v2_locate_reaches_genesis_as_an_empty_window() {
+    let mut s = apothem();
+    s.xdpos.v2.as_mut().unwrap().switch_block = 0;
+    let mut c = Chain::default();
+    // Switches at 0 (the V2 switch) and 1 (switch + 1, not counted). The first due
+    // epoch at 900 has no second counted switch.
+    c.extend(0, 900, 0, |n| n == 0 || n == 1 || n == 900, |_| a(1));
+    assert_eq!(
+        v2::locate(&s, &c, 900, hash(899, 0)),
+        Ok(v2::Location::Empty {
+            first: Some((hash(0, 0), 0))
+        })
+    );
+    // A later epoch finds the second switch at 0 after skipping 1.
+    c.extend(901, 1800, 0, |_| false, |_| a(1));
+    let at = match v2::locate(&s, &c, 1800, hash(1799, 0)).unwrap() {
+        v2::Location::Found(l) => l,
+        other => panic!("expected a found window, got {other:?}"),
+    };
+    assert_eq!((at.start, at.end, at.switch.1), (1, 899, 0));
 }
 
 #[test]

@@ -716,3 +716,27 @@ fn a_v2_block_from_a_non_masternode_or_with_a_wrong_coinbase_is_refused() {
     }
     println!("signer/coinbase negatives on real V2 headers: {per_net:?}");
 }
+
+// ---------------------------------------------------------------- unsealed fields
+
+/// A pre-Amsterdam XDC V2 header must not carry post-merge optional fields.
+/// Appending `withdrawals_hash` still RLP-decodes and changes the hash, but
+/// `HeaderVerifier::verify` refuses it as unsealed.
+#[test]
+fn a_valid_v2_header_with_an_appended_withdrawals_hash_is_refused_as_unsealed_fields() {
+    let v = spaced_vectors().into_iter().next().expect("a vector");
+    let spec = vector::spec_of(&v);
+    let h = header_of(&v.header);
+    assert!(h.withdrawals_hash.is_none());
+    run(&v, &spec, &h).unwrap();
+
+    let mut mutated = h.clone();
+    mutated.withdrawals_hash = Some(B256::repeat_byte(0x56));
+    let decoded: Header = alloy_rlp::decode_exact(alloy_rlp::encode(&mutated)).unwrap();
+    assert_ne!(decoded.hash(), h.hash());
+    assert!(
+        matches!(run(&v, &spec, &decoded), Err(HeaderError::UnsealedFields)),
+        "appended withdrawals_hash: {:?}",
+        run(&v, &spec, &decoded)
+    );
+}

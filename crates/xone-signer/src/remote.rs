@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,9 @@ use thiserror::Error;
 use xone_primitives::{
     AlgorithmId, CryptoError, Domain, Secp256k1Verifier, Signature, Signer, Verifier,
 };
+use zeroize::Zeroizing;
+
+use crate::token::BearerToken;
 
 /// Wire version of the XDC remote-signing envelope.
 pub const ENVELOPE_VERSION: u8 = 1;
@@ -126,6 +130,9 @@ pub struct TlsOptions {
     /// Development-only: allow `http://` to a non-loopback host.
     /// The node refuses this flag on public mainnets.
     pub allow_http: bool,
+    /// File (mode 0600) whose first line is a bearer token sent as `Authorization: Bearer` on
+    /// every request. The token is never a flag, a config value, or a log line.
+    pub token_path: Option<PathBuf>,
 }
 
 impl TlsOptions {
@@ -137,7 +144,7 @@ impl TlsOptions {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -154,7 +161,7 @@ fn url_host(host: &str) -> String {
     }
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read TLS certificate file: {e}"))?;
     CertificateDer::pem_slice_iter(&data)
         .collect::<Result<Vec<_>, _>>()
@@ -171,7 +178,10 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 /// The client key is read through `read_secret_file`: a file wider than 0600 is refused, as the
 /// keystore and node key are. Encrypted keys are not opened by this build, so the
 /// password file is never read.
-fn load_key(path: &Path, password_path: Option<&Path>) -> Result<PrivateKeyDer<'static>, String> {
+pub(crate) fn load_key(
+    path: &Path,
+    password_path: Option<&Path>,
+) -> Result<PrivateKeyDer<'static>, String> {
     const MAX_KEY_BYTES: u64 = 1 << 20;
     let data = crate::secure_file::read_secret_file(path, None, MAX_KEY_BYTES)
         .map_err(|e| format!("cannot read TLS key file: {e}"))?;
@@ -204,7 +214,7 @@ fn trust_roots(opts: &TlsOptions) -> Result<RootCertStore, String> {
     })
 }
 
-fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
+pub(crate) fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
     let roots = trust_roots(opts)?;
     let builder =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -299,6 +309,8 @@ struct Target {
     host: String,
     port: u16,
     path: String,
+    /// `unix:/abs/path`: connect to this Unix socket instead of `host:port`.
+    unix: Option<PathBuf>,
 }
 
 /// HTTP or HTTPS client for a remote signer.
@@ -314,10 +326,11 @@ pub struct HttpRemoteSigner {
     /// Unix milliseconds of the last successful `/upcheck`. Zero if never.
     last_ok_ms: Arc<AtomicU64>,
     tls: Option<Arc<ClientConfig>>,
+    token: Option<BearerToken>,
 }
 
 impl HttpRemoteSigner {
-    /// `url` is `http://` on loopback, or `https://`. See [`Self::with_tls`] for CA and client identity.
+    /// `url` is `http://` on loopback, `https://`, or `unix:/abs/path` (a local socket). See [`Self::with_tls`] for CA and client identity.
     pub fn new(
         url: &str,
         timeout: Duration,
@@ -339,13 +352,21 @@ impl HttpRemoteSigner {
         if !target.tls && tls.has_material() {
             return Err("TLS certificate options require an https:// remote signer URL".into());
         }
-        let display = format!(
-            "{}://{}:{}{}",
-            if target.tls { "https" } else { "http" },
-            url_host(&target.host),
-            target.port,
-            target.path
-        );
+        let display = match &target.unix {
+            Some(p) => format!("unix:{}", p.display()),
+            None => format!(
+                "{}://{}:{}{}",
+                if target.tls { "https" } else { "http" },
+                url_host(&target.host),
+                target.port,
+                target.path
+            ),
+        };
+        let token = tls
+            .token_path
+            .as_deref()
+            .map(BearerToken::from_file)
+            .transpose()?;
         let tls = if target.tls {
             Some(client_config(tls)?)
         } else {
@@ -360,6 +381,7 @@ impl HttpRemoteSigner {
             expected,
             last_ok_ms: Arc::new(AtomicU64::new(0)),
             tls,
+            token,
         })
     }
 
@@ -375,12 +397,31 @@ impl HttpRemoteSigner {
 }
 
 fn parse_signer_url(url: &str, allow_http: bool) -> Result<Target, String> {
+    if let Some(p) = url.strip_prefix("unix:") {
+        let p = Path::new(p);
+        if !p.is_absolute() {
+            return Err(
+                "unix: remote signer needs an absolute socket path, unix:/run/xone/custody.sock"
+                    .into(),
+            );
+        }
+        return Ok(Target {
+            tls: false,
+            host: "localhost".into(),
+            port: 80,
+            path: "/v1/sign".into(),
+            unix: Some(p.to_path_buf()),
+        });
+    }
     let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err("remote signer URL must be http:// or https:// host[:port][/path]".into());
+        return Err(
+            "remote signer URL must be http:// or https:// host[:port][/path], or unix:/abs/path"
+                .into(),
+        );
     };
     if rest.contains('@') {
         return Err(
@@ -429,6 +470,7 @@ fn parse_signer_url(url: &str, allow_http: bool) -> Result<Target, String> {
         host,
         port,
         path,
+        unix: None,
     })
 }
 
@@ -454,7 +496,14 @@ impl RemoteSigner for HttpRemoteSigner {
         let attempts = self.retries.saturating_add(1);
         let mut last = String::new();
         for i in 1..=attempts {
-            match http_reply(&self.target, "POST", &body, self.timeout, self.tls.as_ref()) {
+            match http_reply(
+                &self.target,
+                "POST",
+                &body,
+                self.timeout,
+                self.tls.as_ref(),
+                self.token.as_ref(),
+            ) {
                 Ok((status, _payload, after)) if status == 429 || status == 503 => {
                     last = format!("HTTP {status}");
                     if i < attempts {
@@ -482,15 +531,20 @@ impl RemoteSigner for HttpRemoteSigner {
 
     fn health(&self) -> Result<(), Refusal> {
         let target = Target {
-            tls: self.target.tls,
-            host: self.target.host.clone(),
-            port: self.target.port,
             path: HEALTH_PATH.to_string(),
+            ..self.target.clone()
         };
         let attempts = self.retries.saturating_add(1);
         let mut last = String::new();
         for i in 1..=attempts {
-            match http(&target, "GET", b"", self.timeout, self.tls.as_ref()) {
+            match http(
+                &target,
+                "GET",
+                b"",
+                self.timeout,
+                self.tls.as_ref(),
+                self.token.as_ref(),
+            ) {
                 Ok((200, _)) => {
                     let ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -518,15 +572,20 @@ impl RemoteSigner for HttpRemoteSigner {
 
     fn accounts(&self) -> Result<Vec<Address>, Refusal> {
         let target = Target {
-            tls: self.target.tls,
-            host: self.target.host.clone(),
-            port: self.target.port,
             path: PUBLIC_KEYS_PATH.to_string(),
+            ..self.target.clone()
         };
         let attempts = self.retries.saturating_add(1);
         let mut last = String::new();
         for i in 1..=attempts {
-            match http(&target, "GET", b"", self.timeout, self.tls.as_ref()) {
+            match http(
+                &target,
+                "GET",
+                b"",
+                self.timeout,
+                self.tls.as_ref(),
+                self.token.as_ref(),
+            ) {
                 Ok((200, payload)) => return parse_public_keys(&payload),
                 Ok((status, _)) => return Err(Refusal::Http(status)),
                 Err(PostError::Transient(msg)) => {
@@ -654,7 +713,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, Refusal> {
     hex::decode(s).map_err(|_| Refusal::Protocol("public key entry is not hex".into()))
 }
 
-fn address_from_secp(bytes: &[u8]) -> Result<Address, Refusal> {
+pub(crate) fn address_from_secp(bytes: &[u8]) -> Result<Address, Refusal> {
     let bad = || Refusal::Protocol("public key is not a valid secp256k1 point".into());
     let mut sec1 = Vec::with_capacity(65);
     if bytes.len() == 64 {
@@ -672,7 +731,7 @@ fn address_from_secp(bytes: &[u8]) -> Result<Address, Refusal> {
     Ok(Address::from_slice(&hash[12..]))
 }
 
-enum PostError {
+pub(crate) enum PostError {
     Transient(String),
     Timeout,
     Ambiguous(&'static str),
@@ -743,8 +802,9 @@ fn http(
     body: &[u8],
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
+    token: Option<&BearerToken>,
 ) -> Result<(u16, Vec<u8>), PostError> {
-    http_reply(target, method, body, timeout, tls).map(|(status, b, _)| (status, b))
+    http_reply(target, method, body, timeout, tls, token).map(|(status, b, _)| (status, b))
 }
 
 /// Status, body and `Retry-After` of one request.
@@ -756,7 +816,16 @@ fn http_reply(
     body: &[u8],
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
+    token: Option<&BearerToken>,
 ) -> Result<Reply, PostError> {
+    if let Some(sock) = &target.unix {
+        let s = UnixStream::connect(sock).map_err(|e| PostError::Transient(e.to_string()))?;
+        s.set_read_timeout(Some(timeout))
+            .map_err(|e| PostError::Transient(e.to_string()))?;
+        s.set_write_timeout(Some(timeout))
+            .map_err(|e| PostError::Transient(e.to_string()))?;
+        return exchange(s, "localhost", target, method, body, timeout, token);
+    }
     let addr = format!("{}:{}", target.host, target.port);
     let addrs: Vec<SocketAddr> = addr
         .to_socket_addrs()
@@ -800,7 +869,7 @@ fn http_reply(
             }
         }
     }
-    let mut stream = if let Some(cfg) = tls {
+    let stream = if let Some(cfg) = tls {
         let name = ServerName::try_from(target.host.clone()).map_err(|_| {
             PostError::Protocol("remote signer URL is not a valid TLS server name".into())
         })?;
@@ -810,17 +879,35 @@ fn http_reply(
     } else {
         Stream::Plain(tcp)
     };
-    let header = if method == "GET" && body.is_empty() {
+    exchange(stream, &host, target, method, body, timeout, token)
+}
+
+/// Write one request on an open stream and read the reply before `timeout`.
+fn exchange<S: Read + Write>(
+    mut stream: S,
+    host: &str,
+    target: &Target,
+    method: &str,
+    body: &[u8],
+    timeout: Duration,
+    token: Option<&BearerToken>,
+) -> Result<Reply, PostError> {
+    // zeroizing: the header carries the bearer token when one is configured
+    let mut header = Zeroizing::new(if method == "GET" && body.is_empty() {
         format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n",
             target.path, host
         )
     } else {
         format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: xone-signer\r\n",
             method, target.path, host, body.len()
         )
-    };
+    });
+    if let Some(t) = token {
+        header.push_str(&t.header_line());
+    }
+    header.push_str("\r\n");
     if let Err(e) = stream.write_all(header.as_bytes()) {
         return Err(tls_io(e, false));
     }
@@ -883,7 +970,7 @@ fn io_after_start(e: std::io::Error, body_started: bool) -> PostError {
     }
 }
 
-fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
+pub(crate) fn parse_http(buf: &[u8]) -> Result<(u16, Vec<u8>), PostError> {
     let text = std::str::from_utf8(buf)
         .map_err(|_| PostError::Protocol("response is not UTF-8".into()))?;
     let (head, rest) = text
@@ -2024,6 +2111,7 @@ mod tests {
             key_path: Some(files.enc_key.clone()),
             key_password_path: Some(files.password.clone()),
             allow_http: false,
+            token_path: None,
         };
         let err = HttpRemoteSigner::with_tls(
             "https://127.0.0.1:1/v1/sign",

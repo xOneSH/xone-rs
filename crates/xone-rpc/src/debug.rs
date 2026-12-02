@@ -11,7 +11,7 @@
 
 use crate::{
     api::{CallFrame, CallLog, CallRequest, PreAccount, TraceOut, Tracer},
-    eth::{block_of, header_of},
+    eth::{block_of, header_of, range_limit},
     flat::{flat, Where},
     json::{addr, h256, header_rlp, hex, q, qu, wide_q},
     server::{Cost, Ctx, Registry},
@@ -615,7 +615,8 @@ fn modified_by_number(c: &Ctx, p: &Params) -> R {
         None => from,
         Some(_) => p.number_or_latest(1)?,
     };
-    let addrs = c.be.chain.modified_accounts(from, to)?;
+    reject_wide_modified_accounts(c, from, to)?;
+    let addrs = c.be.chain.modified_accounts(from, to, c.cancel)?;
     Ok(Value::Array(addrs.into_iter().map(addr).collect()))
 }
 
@@ -633,8 +634,20 @@ fn modified_by_hash(c: &Ctx, p: &Params) -> R {
         c.be.chain
             .header(end)
             .ok_or_else(|| RpcError::server("unknown end block hash"))?;
-    let addrs = c.be.chain.modified_accounts(from_h.number, to_h.number)?;
+    reject_wide_modified_accounts(c, from_h.number, to_h.number)?;
+    let addrs =
+        c.be.chain
+            .modified_accounts(from_h.number, to_h.number, c.cancel)?;
     Ok(Value::Array(addrs.into_iter().map(addr).collect()))
+}
+
+/// Same `--rpc.rangelimit` cap as `eth_getLogs`: the span `to - from` may equal the limit;
+/// `0` is no limit.
+fn reject_wide_modified_accounts(c: &Ctx, from: u64, to: u64) -> Result<(), RpcError> {
+    if c.limits.logs_blocks != 0 && to.saturating_sub(from) > c.limits.logs_blocks {
+        return Err(range_limit(c.limits.logs_blocks));
+    }
+    Ok(())
 }
 
 fn hash_of(c: &Ctx, r: BlockRef) -> Result<B256, RpcError> {
@@ -941,6 +954,27 @@ fn choice(
     }
 }
 
+/// Hard cap on `stepBudget`. The default when the field is omitted is the same value.
+#[cfg(feature = "js-tracer")]
+const MAX_JS_STEP_BUDGET: u64 = 10_000_000;
+
+/// Cap a JS tracer's wall-clock timeout at the C3 class deadline.
+#[cfg(feature = "js-tracer")]
+fn cap_timeout(timeout: Duration, class_deadline: Duration) -> Duration {
+    timeout.min(class_deadline)
+}
+
+#[cfg(feature = "js-tracer")]
+fn cap_js_timeout(c: &Ctx, timeout: Duration) -> Duration {
+    cap_timeout(timeout, c.limits.deadline[Cost::C3.index()])
+}
+
+/// Cap a JS tracer's opcode-step budget at the server maximum.
+#[cfg(feature = "js-tracer")]
+fn cap_js_budget(budget: u64) -> u64 {
+    budget.min(MAX_JS_STEP_BUDGET)
+}
+
 #[cfg(feature = "js-tracer")]
 fn trace_timeout(cfg: Option<&Map<String, Value>>) -> Duration {
     match cfg.and_then(|o| o.get("timeout")) {
@@ -952,9 +986,11 @@ fn trace_timeout(cfg: Option<&Map<String, Value>>) -> Duration {
 
 #[cfg(feature = "js-tracer")]
 fn trace_budget(cfg: Option<&Map<String, Value>>) -> u64 {
-    cfg.and_then(|o| o.get("stepBudget"))
-        .and_then(Value::as_u64)
-        .unwrap_or(10_000_000)
+    cap_js_budget(
+        cfg.and_then(|o| o.get("stepBudget"))
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_JS_STEP_BUDGET),
+    )
 }
 
 #[cfg(feature = "js-tracer")]
@@ -1075,23 +1111,23 @@ fn run_js_call(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice)
         return Err(RpcError::internal("not a JS tracer"));
     };
     let pre = active_precompiles(c, number)?;
-    let js = crate::js_tracer::JsTracer::new(
-        source,
-        config.as_deref(),
-        pre,
-        crate::js_tracer::JsLimits::new(*budget, Some(Instant::now() + *timeout)),
-    )
-    .map_err(RpcError::server)?;
-    let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-    let out = c.be.state.trace_call_live(
-        block,
-        req,
-        hook,
-        *budget,
-        Some(Instant::now() + *timeout),
-        c.cancel,
-    )?;
-    Ok(out.result)
+    let timeout = cap_js_timeout(c, *timeout);
+    let budget = cap_js_budget(*budget);
+    let deadline = Some(Instant::now() + timeout);
+    crate::js_tracer::with_request_cancel(c.cancel, || {
+        let js = crate::js_tracer::JsTracer::new(
+            source,
+            config.as_deref(),
+            pre,
+            crate::js_tracer::JsLimits::new(budget, deadline),
+        )
+        .map_err(RpcError::server)?;
+        let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
+        let out =
+            c.be.state
+                .trace_call_live(block, req, hook, budget, deadline, c.cancel)?;
+        Ok(out.result)
+    })
 }
 
 /// The traces of `t` from `src`, which runs one native tracer on the transactions in question
@@ -1119,17 +1155,21 @@ where
 {
     move |source, config, timeout, budget| {
         let pre = active_precompiles(c, number)?;
+        let timeout = cap_js_timeout(c, timeout);
+        let budget = cap_js_budget(budget);
         let deadline = Some(Instant::now() + timeout);
-        let js = crate::js_tracer::JsTracer::new(
-            source,
-            config,
-            pre,
-            crate::js_tracer::JsLimits::new(budget, deadline),
-        )
-        .map_err(RpcError::server)?;
-        let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-        let outs = exec(hook, budget, deadline)?;
-        Ok(outs.into_iter().map(|o| o.result).collect())
+        crate::js_tracer::with_request_cancel(c.cancel, || {
+            let js = crate::js_tracer::JsTracer::new(
+                source,
+                config,
+                pre,
+                crate::js_tracer::JsLimits::new(budget, deadline),
+            )
+            .map_err(RpcError::server)?;
+            let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
+            let outs = exec(hook, budget, deadline)?;
+            Ok(outs.into_iter().map(|o| o.result).collect())
+        })
     }
 }
 
@@ -1294,7 +1334,26 @@ fn trace_sequence(c: &Ctx, p: &Params) -> R {
     )?;
     let (number, h) = crate::eth::state_block(c, p, 1)?;
     let t = tracer(p, 2)?;
-    Ok(Value::Array(seq_run(c, number, h, &items, &t)?))
+    seq_response(c, seq_run(c, number, h, &items, &t)?)
+}
+
+/// Write each sequence result into a size-checked buffer, as [`trace_block`] does.
+fn seq_response(c: &Ctx, items: Vec<Value>) -> R {
+    let mut buf = vec![b'['];
+    let mut first = true;
+    for v in items {
+        if !first {
+            buf.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut buf, &v).map_err(|e| RpcError::internal(e.to_string()))?;
+        if buf.len() > c.limits.response_bytes {
+            return Err(RpcError::new(-32003, "response too large"));
+        }
+    }
+    buf.push(b']');
+    c.set_raw_result(buf);
+    Ok(Value::Array(Vec::new()))
 }
 
 /// One tracer over the whole sequence, one result per item. `muxTracer` re-runs the sequence
@@ -1341,17 +1400,21 @@ fn seq_run_by(
     } = t
     {
         let pre = active_precompiles(c, number)?;
-        let deadline = Some(Instant::now() + *timeout);
-        let js = crate::js_tracer::JsTracer::new(
-            source,
-            config.as_deref(),
-            pre,
-            crate::js_tracer::JsLimits::new(*budget, deadline),
-        )
-        .map_err(RpcError::server)?;
-        let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-        let outs = live(hook, *budget, deadline)?;
-        return Ok(outs.into_iter().map(|o| o.result).collect());
+        let timeout = cap_js_timeout(c, *timeout);
+        let budget = cap_js_budget(*budget);
+        let deadline = Some(Instant::now() + timeout);
+        return crate::js_tracer::with_request_cancel(c.cancel, || {
+            let js = crate::js_tracer::JsTracer::new(
+                source,
+                config.as_deref(),
+                pre,
+                crate::js_tracer::JsLimits::new(budget, deadline),
+            )
+            .map_err(RpcError::server)?;
+            let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
+            let outs = live(hook, budget, deadline)?;
+            Ok(outs.into_iter().map(|o| o.result).collect())
+        });
     }
     let tracer = match t {
         Choice::Native(n) => n.clone(),
@@ -1413,6 +1476,14 @@ fn parse_seq_items(c: &Ctx, v: &Value) -> Result<Vec<xone_executor::simulate::Se
     let arr = v
         .as_array()
         .ok_or_else(|| RpcError::invalid_params("expected an array of calls or signed txs"))?;
+    // Checked before any item is parsed or executed; 0 is no limit.
+    let max_items = c.limits.trace_items;
+    if max_items != 0 && arr.len() > max_items {
+        return Err(RpcError::invalid_params(format!(
+            "too many items: {} > {max_items}",
+            arr.len()
+        )));
+    }
     let mut items = Vec::with_capacity(arr.len());
     for (i, el) in arr.iter().enumerate() {
         let obj = el
@@ -2087,6 +2158,44 @@ fn trace_chain(c: &Ctx, p: &Params) -> R {
     Ok(Value::Array(Vec::new()))
 }
 
+/// Stream each transaction's trace into a capped file (16 × `limits.response_bytes`).
+/// When the backend exposes a traces directory the file is written as values arrive;
+/// otherwise the same cap is applied in memory and the body finishes through
+/// `write_trace_file`.
+type TraceEmit<'a> =
+    dyn FnMut(&mut dyn FnMut(&Value) -> Result<(), RpcError>) -> Result<(), RpcError> + 'a;
+
+fn write_standard_trace(c: &Ctx, stem: &str, emit: &mut TraceEmit<'_>) -> R {
+    let cap = crate::trace_file::file_cap(c.limits.response_bytes);
+    let cancelled = || {
+        if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(RpcError::server("request cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    if let Some(dir) = c.be.state.traces_directory() {
+        let mut w = crate::trace_file::TraceFileWriter::create(&dir, stem, cap)?;
+        match emit(&mut |v| {
+            cancelled()?;
+            w.append(v)
+        }) {
+            Ok(()) => w.finish().map(|path| json!([path])),
+            Err(e) => Err(e),
+        }
+    } else {
+        let mut mem = crate::trace_file::TraceJsonArray::new(Vec::new(), cap)?;
+        emit(&mut |v| {
+            cancelled()?;
+            mem.append(v)
+        })?;
+        let body = mem.finish()?;
+        let body = String::from_utf8(body).map_err(|e| RpcError::server(e.to_string()))?;
+        let path = c.be.state.write_trace_file(stem, &body)?;
+        Ok(json!([path]))
+    }
+}
+
 /// geth `StandardTraceBadBlockToFile`: the default struct logger of a previously rejected
 /// block, written under the datadir's `traces` directory. Returns the file path. The stem is
 /// derived from the hash; path separators are refused by the writer.
@@ -2112,22 +2221,19 @@ fn standard_trace_bad_block_to_file(c: &Ctx, p: &Params) -> R {
         c.be.state
             .trace_raw_live(&raw, hook, budget, deadline, c.cancel)
     });
-    let out = run_with(
-        c,
-        number,
-        &t,
-        &|n, sink| c.be.state.trace_raw_each(&raw, n, c.cancel, sink),
-        &at,
-        #[cfg(feature = "js-tracer")]
-        Some(&js),
-    )?;
-    if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(RpcError::server("request cancelled"));
-    }
-    let body = serde_json::to_string(&out).map_err(|e| RpcError::server(e.to_string()))?;
     let stem = format!("{h:#x}-{number}-bad");
-    let path = c.be.state.write_trace_file(&stem, &body)?;
-    Ok(json!([path]))
+    write_standard_trace(c, &stem, &mut |sink| {
+        run_with_each(
+            c,
+            number,
+            &t,
+            &|n, s| c.be.state.trace_raw_each(&raw, n, c.cancel, s),
+            &at,
+            &mut |v| sink(&v),
+            #[cfg(feature = "js-tracer")]
+            Some(&js),
+        )
+    })
 }
 
 /// geth `StandardTraceBlockToFile`: the default struct logger of one block, written under the
@@ -2137,12 +2243,22 @@ fn standard_trace_to_file(c: &Ctx, p: &Params) -> R {
     let Some(b) = block_of(c, r)? else {
         return Err(RpcError::server("block not found"));
     };
+    if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(RpcError::server("request cancelled"));
+    }
     let t = tracer(p, 1)?;
-    let out = run(c, b.hash, b.header.number, None, &t, reexec(p, 1)?)?;
-    let body = serde_json::to_string(&out).map_err(|e| RpcError::server(e.to_string()))?;
     let stem = format!("{:#x}-{}", b.hash, b.header.number);
-    let path = c.be.state.write_trace_file(&stem, &body)?;
-    Ok(json!([path]))
+    write_standard_trace(c, &stem, &mut |sink| {
+        run_each(
+            c,
+            b.hash,
+            b.header.number,
+            None,
+            &t,
+            reexec(p, 1)?,
+            &mut |v| sink(&v),
+        )
+    })
 }
 
 /// geth `IntermediateRoots`: the state root after each transaction of the block.
@@ -2620,6 +2736,35 @@ mod tests {
                 "data": "0xab",
                 "position": "0x1",
             }])
+        );
+    }
+
+    #[cfg(feature = "js-tracer")]
+    #[test]
+    fn cap_js_timeout_honours_the_class_deadline_and_budget_has_a_ceiling() {
+        use std::time::Duration;
+        let max = Duration::from_secs(30);
+        assert_eq!(
+            cap_timeout(Duration::from_secs(5), max),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            cap_timeout(Duration::from_secs(3600), max),
+            Duration::from_secs(30)
+        );
+        assert_eq!(cap_js_budget(1), 1);
+        assert_eq!(cap_js_budget(10_000_000), 10_000_000);
+        assert_eq!(cap_js_budget(u64::MAX), 10_000_000);
+        let obj = |v: Value| v.as_object().cloned().unwrap();
+        assert_eq!(trace_budget(Some(&obj(json!({"stepBudget": 1})))), 1);
+        assert_eq!(
+            trace_budget(Some(&obj(json!({"stepBudget": 99_999_999_999u64})))),
+            10_000_000
+        );
+        assert_eq!(trace_budget(None), 10_000_000);
+        assert_eq!(
+            cap_timeout(trace_timeout(Some(&obj(json!({"timeout": "1h"})))), max),
+            Duration::from_secs(30)
         );
     }
 }

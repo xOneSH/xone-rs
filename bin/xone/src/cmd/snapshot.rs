@@ -178,11 +178,11 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
             Err(e) => fail(e),
         };
     }
-    if name == "manifest" || name == "fetch" {
-        let r = if name == "manifest" {
-            manifest(s)
-        } else {
-            fetch_torrent(s)
+    if matches!(name, "manifest" | "fetch" | "seed") {
+        let r = match name {
+            "manifest" => manifest(s),
+            "seed" => seed(s),
+            _ => fetch_torrent(s),
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
@@ -486,7 +486,40 @@ fn manifest(s: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-/// `--torrent` file or URL, the file downloaded from its web seeds, then `verify_snapshot` on it.
+/// `xone snapshot seed`: serve a verified file until the process is stopped.
+fn seed(s: &ArgMatches) -> Result<(), String> {
+    use xone_node::torrent;
+    let raw =
+        std::fs::read(arg(s, "torrent")).map_err(|e| format!("{}: {e}", arg(s, "torrent")))?;
+    let t = torrent::Torrent::parse(&raw)?;
+    let l = std::net::TcpListener::bind(arg(s, "listen"))
+        .map_err(|e| format!("{}: {e}", arg(s, "listen")))?;
+    let d = torrent::SeedCfg::default();
+    let cfg = torrent::SeedCfg {
+        max_conns: num(s, "max-conns", d.max_conns as u64)? as usize,
+        unchoke: num(s, "unchoke", d.unchoke as u64)? as usize,
+        peer_bps: num(s, "peer-rate", d.peer_bps)?,
+        total_bps: num(s, "total-rate", d.total_bps)?,
+        announce: s.get_one::<String>("announce-staging").map(PathBuf::from),
+        ..d
+    };
+    torrent::verify_file(&t, Path::new(arg(s, "file")))?;
+    eprintln!(
+        "xone: seeding {} (info-hash {}) on {}",
+        arg(s, "file"),
+        t.info_hash_hex(),
+        l.local_addr().map_err(|e| e.to_string())?
+    );
+    torrent::seed(
+        &t,
+        Path::new(arg(s, "file")),
+        &l,
+        &cfg,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// `--torrent` file or URL, the file downloaded from its web seeds and tracker peers, then `verify_snapshot` on it.
 fn fetch_torrent(s: &ArgMatches) -> Result<(), String> {
     use xone_node::torrent;
     let net = arg(s, "network")
@@ -506,9 +539,20 @@ fn fetch_torrent(s: &ArgMatches) -> Result<(), String> {
         std::fs::read(raw_arg).map_err(|e| format!("{raw_arg}: {e}"))?
     };
     let t = torrent::Torrent::parse(&raw)?;
+    if let Some(h) = s.get_one::<String>("info-hash") {
+        torrent::check_info_hash(&t, h)?;
+    }
     let max = super::era::download_max_size(s, xone_node::fetch::Kind::Snapshot)?;
     let t0 = Instant::now();
-    torrent::download(&t, out, max, &xone_node::fetch::fetch_range)?;
+    let id = torrent::peer_id();
+    let peers = torrent::tracker_peers(&t, &staging, &id);
+    let banned = torrent::download_ex(&t, out, max, &xone_node::fetch::fetch_range, &peers, &id)?;
+    if !banned.is_empty() {
+        eprintln!(
+            "xone: banned {} peer(s) that sent a bad piece: {banned:?}",
+            banned.len()
+        );
+    }
     eprintln!(
         "xone: fetched {} bytes, info-hash {}; verifying",
         t.length,

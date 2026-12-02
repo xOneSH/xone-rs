@@ -5,6 +5,7 @@
 
 use crate::graphql::OrDefault;
 use crate::{
+    outbox::{Inbox, Outbox, Overflow, MAX_QUEUE_BYTES},
     server::{Conn, Rpc},
     subscriptions::{parse_kind, syncing_status, SubRefused},
     types::RpcError,
@@ -32,7 +33,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, UnixListener},
-    sync::{mpsc, Notify, Semaphore},
+    sync::{Notify, Semaphore},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -837,9 +838,9 @@ pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<Tl
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let stream = match accepted {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 backoff.accepted();
-                stream
+                (stream, peer.ip())
             }
             Err(e) => {
                 if backoff.on_error("http", &e).await {
@@ -851,7 +852,8 @@ pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<Tl
         let Ok(slot) = conns.clone().try_acquire_owned() else {
             continue;
         };
-        let (st, conn) = (st.clone(), Arc::new(rpc.new_conn(1)));
+        let (stream, peer) = stream;
+        let (st, conn) = (st.clone(), Arc::new(rpc.new_conn_from(1, Some(peer))));
         let write_timeout = rpc.limits.http_write_timeout;
         let header_timeout = rpc.limits.http_header_timeout;
         let tls = tls.clone();
@@ -890,7 +892,7 @@ pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<Tl
 struct Session {
     rpc: Arc<Rpc>,
     conn: Arc<Conn>,
-    out: mpsc::Sender<String>,
+    out: Outbox,
     tasks: JoinSet<()>,
 }
 
@@ -899,9 +901,11 @@ impl Session {
         rpc: &Arc<Rpc>,
         in_flight: usize,
         who: Option<crate::policy::Principal>,
-    ) -> (Self, mpsc::Receiver<String>) {
-        let (out, rx) = mpsc::channel(rpc.limits.ws_out_buffer);
-        let conn = rpc.new_conn(in_flight);
+        peer: Option<std::net::IpAddr>,
+    ) -> (Self, Inbox) {
+        let (out, rx) =
+            Outbox::channel(rpc.limits.ws_out_buffer, MAX_QUEUE_BYTES, Overflow::Refuse);
+        let conn = rpc.new_conn_from(in_flight, peer);
         *conn
             .principal
             .lock()
@@ -1285,10 +1289,10 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
     let conns = Arc::new(Semaphore::new(rpc.limits.ws_connections));
     let mut backoff = AcceptBackoff::default();
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => {
+        let (stream, peer) = match listener.accept().await {
+            Ok((stream, peer)) => {
                 backoff.accepted();
-                stream
+                (stream, Some(peer.ip()))
             }
             Err(e) => {
                 if backoff.on_error("ws", &e).await {
@@ -1320,7 +1324,7 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
                 let svc = service_fn(move |req| {
                     let rpc = rpc.clone();
                     let slot = slot.clone();
-                    async move { Ok::<_, Infallible>(ws_upgrade_standalone(rpc, slot, req)) }
+                    async move { Ok::<_, Infallible>(ws_upgrade_standalone(rpc, slot, peer, req)) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
@@ -1381,7 +1385,7 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .flatten();
-            drive_ws(rpc, ws, who, None).await;
+            drive_ws(rpc, ws, who, None, peer).await;
             drop(slot);
         });
     }
@@ -1405,11 +1409,12 @@ async fn drive_ws<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
     who: Option<crate::policy::Principal>,
     ctl: Option<SharedCtl>,
+    peer: Option<std::net::IpAddr>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
-    let (mut s, mut rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who);
+    let (mut s, rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who, peer);
     // an oversized message is answered with close code 1009 by the writer, the one
     // owner of the sink
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
@@ -1605,9 +1610,9 @@ pub async fn serve_http_and_ws_tls(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let stream = match accepted {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 backoff.accepted();
-                stream
+                (stream, peer.ip())
             }
             Err(e) => {
                 if backoff.on_error("http+ws", &e).await {
@@ -1629,6 +1634,7 @@ pub async fn serve_http_and_ws_tls(
         let write_timeout = http.limits.http_write_timeout;
         let header_timeout = http.limits.http_header_timeout;
         let tls = tls.clone();
+        let (stream, peer) = stream;
         tasks.spawn(async move {
             let assigned = Arc::new(std::sync::Mutex::new(Assigned::None));
             // one Conn (token bucket) per TCP connection, as on the dedicated listener
@@ -1641,7 +1647,7 @@ pub async fn serve_http_and_ws_tls(
                     shared_handle(
                         st.clone(),
                         http_conns.clone(),
-                        (ws.clone(), ws_conns.clone()),
+                        (ws.clone(), ws_conns.clone(), peer),
                         assigned.clone(),
                         http_conn.clone(),
                         ctl.clone(),
@@ -1693,7 +1699,7 @@ fn is_websocket_upgrade(req: &Request<hyper::body::Incoming>) -> bool {
 async fn shared_handle(
     st: Arc<HttpState>,
     http_conns: Arc<Semaphore>,
-    (ws_rpc, ws_conns): (Arc<Rpc>, Arc<Semaphore>),
+    (ws_rpc, ws_conns, peer): (Arc<Rpc>, Arc<Semaphore>, std::net::IpAddr),
     assigned: Arc<std::sync::Mutex<Assigned>>,
     http_conn: Arc<std::sync::Mutex<Option<Arc<crate::server::Conn>>>>,
     ctl: SharedCtl,
@@ -1707,7 +1713,7 @@ async fn shared_handle(
                 Some(1),
             ));
         }
-        return Ok(ws_upgrade(ws_rpc, ws_conns, assigned, ctl, req));
+        return Ok(ws_upgrade(ws_rpc, ws_conns, peer, assigned, ctl, req));
     }
     if !ctl.http_on() {
         return Ok(http_reply(
@@ -1741,7 +1747,7 @@ async fn shared_handle(
             ));
         }
     }
-    let conn = once_per_connection(&http_conn, || st.rpc.new_conn(1));
+    let conn = once_per_connection(&http_conn, || st.rpc.new_conn_from(1, Some(peer)));
     http_handle(st, conn, req).await
 }
 
@@ -1780,6 +1786,7 @@ mod shared_conn_tests {
 fn ws_upgrade(
     rpc: Arc<Rpc>,
     ws_conns: Arc<Semaphore>,
+    peer: std::net::IpAddr,
     assigned: Arc<std::sync::Mutex<Assigned>>,
     ctl: SharedCtl,
     req: Request<hyper::body::Incoming>,
@@ -1840,12 +1847,13 @@ fn ws_upgrade(
             );
         }
     }
-    finish_ws_upgrade(rpc, who, Some(ctl), req, Box::new(ws_slot))
+    finish_ws_upgrade(rpc, who, Some(ctl), Some(peer), req, Box::new(ws_slot))
 }
 
 fn ws_upgrade_standalone(
     rpc: Arc<Rpc>,
     slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    peer: Option<std::net::IpAddr>,
     req: Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
     if !is_websocket_upgrade(&req) {
@@ -1888,13 +1896,14 @@ fn ws_upgrade_standalone(
             None,
         );
     }
-    finish_ws_upgrade(rpc, who, None, req, Box::new(slot))
+    finish_ws_upgrade(rpc, who, None, peer, req, Box::new(slot))
 }
 
 fn finish_ws_upgrade(
     rpc: Arc<Rpc>,
     who: Option<crate::policy::Principal>,
     ctl: Option<SharedCtl>,
+    peer: Option<std::net::IpAddr>,
     mut req: Request<hyper::body::Incoming>,
     guard: Box<dyn Send + Sync>,
 ) -> Response<Full<Bytes>> {
@@ -1935,7 +1944,7 @@ fn finish_ws_upgrade(
         };
         let io = TokioIo::new(upgraded);
         if deflate.is_some() {
-            drive_ws_deflate(rpc, io, who, ctl).await;
+            drive_ws_deflate(rpc, io, who, ctl, peer).await;
         } else {
             let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                 io,
@@ -1943,7 +1952,7 @@ fn finish_ws_upgrade(
                 Some(cfg),
             )
             .await;
-            drive_ws(rpc, ws, who, ctl).await;
+            drive_ws(rpc, ws, who, ctl, peer).await;
         }
         drop(guard);
     });
@@ -1955,6 +1964,7 @@ async fn drive_ws_deflate<S>(
     io: S,
     who: Option<crate::policy::Principal>,
     ctl: Option<SharedCtl>,
+    peer: Option<std::net::IpAddr>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1962,7 +1972,7 @@ async fn drive_ws_deflate<S>(
     let (rd, wr) = tokio::io::split(io);
     let mut reader = DeflateReader::new(rd, rpc.limits.body_bytes);
     let mut writer = DeflateWriter::new(wr);
-    let (mut s, mut rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who);
+    let (mut s, rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who, peer);
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
     let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let pongs = Arc::new(AtomicU64::new(0));
@@ -2155,7 +2165,7 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
         let rpc = rpc.clone();
         tokio::spawn(async move {
             let (mut rd, mut wr) = stream.into_split();
-            let (mut s, mut rx) = Session::new(&rpc, rpc.limits.ipc_in_flight, None);
+            let (mut s, rx) = Session::new(&rpc, rpc.limits.ipc_in_flight, None, None);
             let mut writer = tokio::spawn(async move {
                 let mut line = Vec::new();
                 while let Some(m) = rx.recv().await {

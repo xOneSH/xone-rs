@@ -23,10 +23,12 @@ yet). It does not list 101. An xOne node therefore peers with it on **eth/100**.
 Decision: rely on eth/100. Add 164 to 166 only if XDPoSChain announces that 100 is dropped. No drop
 date is stated in the XDPoSChain issues that were read for this note; this is unconfirmed.
 
+## Live check (2026-12-01)
+
+On Apothem, 19 XDPoSChain peers offering eth/100, eth/164 and eth/165 negotiated eth/100 with an
+xOneRS follower (`admin_peers` over IPC); xOne-family peers negotiated eth/101. A geth-XDC archive on
+the same network saw peers offering the `main` list (eth/164 to eth/166) settle on eth/100 too. Details: conformance/vectors/net/xdpos-main/README.md.
+
 ## Not yet done
 
-- Live check: an xOne node peering with an XDPoSChain `main` node on Apothem, with the version shown
-  in `admin_peers` (expected 100). Needs a `main` build and a running host; not run from tests.
-- Import of the XDPoSChain wire conformance vectors (three XDPoSChain wire-test pull requests). They are not
-  vendored in this repository, and tests must not fetch them. Add them as a fixture file with
-  source and license once a local copy exists.
+- Nothing for this note: the wire vectors are imported (conformance/vectors/net/xdpos-main).

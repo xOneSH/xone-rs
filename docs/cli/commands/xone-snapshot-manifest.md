@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Write a BitTorrent metainfo (.torrent: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.
+Write a BitTorrent metainfo (.torrent: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. A tracker is not written by this command; a metainfo from another tool may carry one.
 
 Usage: xone snapshot manifest [OPTIONS] --in <file> --out <file> --url <url>
 

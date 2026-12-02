@@ -354,12 +354,12 @@ pub fn tx_json_from(
     let mut put = |k: &str, x: Value| {
         m.insert(k.to_owned(), x);
     };
-    let fee_cap = U256::from(t.gas_price);
+    let fee_cap = t.gas_price;
     let price = match (t.ty, loc.and_then(|l| l.base_fee)) {
         // `effectiveGasPrice`: min(tip + baseFee, feeCap) once mined with a base fee.
         (2..=4, Some(base)) => {
-            let tip = U256::from(t.priority_fee.unwrap_or(t.gas_price));
-            (tip + base).min(fee_cap)
+            let tip = t.priority_fee.unwrap_or(t.gas_price);
+            tip.saturating_add(base).min(fee_cap)
         }
         _ => fee_cap,
     };
@@ -410,7 +410,7 @@ pub fn tx_json_from(
         put("maxFeePerGas", qu(fee_cap));
         put(
             "maxPriorityFeePerGas",
-            qu(U256::from(t.priority_fee.unwrap_or(0))),
+            qu(t.priority_fee.unwrap_or(U256::ZERO)),
         );
     }
     if t.ty == 3 {
@@ -510,11 +510,13 @@ pub fn receipt_json_at(
         receipts[i - 1].cumulative_gas_used
     };
     let tx_hash = keccak256(raw_tx);
-    let fee_cap = U256::from(t.gas_price);
+    let fee_cap = t.gas_price;
     let eff = match (t.ty, loc.base_fee) {
-        (2..=4, Some(base)) => {
-            (U256::from(t.priority_fee.unwrap_or(t.gas_price)) + base).min(fee_cap)
-        }
+        (2..=4, Some(base)) => t
+            .priority_fee
+            .unwrap_or(t.gas_price)
+            .saturating_add(base)
+            .min(fee_cap),
         _ => fee_cap,
     };
     let logs: Vec<Value> = rc
@@ -606,11 +608,30 @@ pub fn base64(b: &[u8]) -> String {
     out
 }
 
+/// Per-process random marker prefix: `\u0001` plus 16 hex digits. A client cannot echo it into a
+/// string it controls, because it never sees it (read from the OS).
+#[allow(clippy::disallowed_types)] // R3 rule 2: one process-wide secret is the point of the marker
+fn nonce() -> &'static str {
+    static N: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let mut b = [0u8; 8];
+        // ponytail: a failed OS read leaves the clock only; fine for an anti-forgery tag
+        if let Err(e) = getrandom::fill(&mut b) {
+            tracing::warn!("rpc: no OS randomness for the bigint mark ({e}); using the clock");
+        }
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let n = u64::from_le_bytes(b) ^ t;
+        format!("\u{1}{n:016x}")
+    })
+}
+
 /// A `*big.Int` as geth writes it: a JSON number, however large. `serde_json::Value` cannot hold a
 /// number above `u64` (its `arbitrary_precision` feature would change every crate that shares the
 /// build), so a large value is a marked string that [`render`] rewrites to the bare digits.
 pub fn bigint(v: U256) -> Value {
-    u64::try_from(v).map_or_else(|_| Value::String(format!("\u{1}{v}")), Value::from)
+    u64::try_from(v).map_or_else(|_| Value::String(format!("{}{v}", nonce())), Value::from)
 }
 
 /// `serde_json::to_vec` plus the [`bigint`] rewrite.
@@ -618,24 +639,25 @@ pub fn render(v: &Value) -> Vec<u8> {
     unmark(serde_json::to_vec(v).unwrap_or_else(|_| b"null".to_vec()))
 }
 
-/// Rewrites each `"\u0001<digits>"` of encoded JSON (a [`bigint`] mark) to the bare digits. A
-/// string whose `\u0001` is not followed by digits up to the closing quote is left as it is.
-/// ponytail: a string that is exactly `\u0001` plus digits is also rewritten; the marker cannot
-/// be told from it in encoded text.
+/// Rewrites each `"<nonce><digits>"` of encoded JSON (a [`bigint`] mark) to the bare digits. The
+/// nonce is secret per process, so client text cannot forge a mark; the opening quote must also
+/// not be escaped (an odd run of backslashes before it), as a second guard.
 pub fn unmark(raw: Vec<u8>) -> Vec<u8> {
-    const MARK: &[u8] = b"\"\\u0001";
-    if !raw.windows(MARK.len()).any(|w| w == MARK) {
+    // The nonce's `\u0001` is written escaped in encoded JSON.
+    let mark = format!("\"\\u0001{}", &nonce()[1..]).into_bytes();
+    if !raw.windows(mark.len()).any(|w| w == mark) {
         return raw;
     }
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if raw[i..].starts_with(MARK) {
-            let rest = &raw[i + MARK.len()..];
+        if raw[i..].starts_with(&mark) {
+            let slashes = out.iter().rev().take_while(|b| **b == b'\\').count();
+            let rest = &raw[i + mark.len()..];
             let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if n > 0 && rest.get(n) == Some(&b'"') {
+            if slashes % 2 == 0 && n > 0 && rest.get(n) == Some(&b'"') {
                 out.extend_from_slice(&rest[..n]);
-                i += MARK.len() + n + 1;
+                i += mark.len() + n + 1;
                 continue;
             }
         }
@@ -879,6 +901,89 @@ mod xdc_prefix_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed type-2 transaction for chain 51 with the given tip and fee cap, at full width.
+    #[allow(clippy::unwrap_used)] // test code
+    fn signed_dynamic(tip: U256, cap: U256) -> Vec<u8> {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let fields = |p: &mut Vec<u8>| {
+            51u64.encode(p);
+            0u64.encode(p);
+            tip.encode(p);
+            cap.encode(p);
+            100_000u64.encode(p);
+            alloy_primitives::TxKind::Call(Address::repeat_byte(0x42)).encode(p);
+            U256::ZERO.encode(p);
+            Bytes::new().encode(p);
+            p.push(alloy_rlp::EMPTY_LIST_CODE);
+        };
+        let list = |payload: Vec<u8>| {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: payload.len(),
+            }
+            .encode(&mut out);
+            out.extend(payload);
+            out
+        };
+        let mut unsigned = Vec::new();
+        fields(&mut unsigned);
+        let mut pre = vec![2u8];
+        pre.extend(list(unsigned));
+        let (sig, id) = key
+            .sign_prehash_recoverable(keccak256(&pre).as_slice())
+            .unwrap();
+        let b = sig.to_bytes();
+        let mut signed = Vec::new();
+        fields(&mut signed);
+        id.to_byte().encode(&mut signed);
+        U256::from_be_slice(&b[..32]).encode(&mut signed);
+        U256::from_be_slice(&b[32..]).encode(&mut signed);
+        let mut raw = vec![2u8];
+        raw.extend(list(signed));
+        raw
+    }
+
+    /// A fee field wider than 128 bits (valid on a TRC21 token call) is shown at its exact value
+    /// in the transaction and receipt objects: nothing is cut to 128 or 64 bits.
+    #[test]
+    #[allow(clippy::unwrap_used)] // test code
+    fn wide_fee_fields_are_shown_whole() {
+        let base = U256::from(12_500_000_000u64);
+        for (tip, cap) in [
+            (U256::ZERO, U256::from(1) << 130),
+            (U256::from(1) << 129, U256::from(1) << 130),
+            (U256::MAX, U256::MAX),
+        ] {
+            let raw = signed_dynamic(tip, cap);
+            let loc = Loc {
+                block: B256::repeat_byte(1),
+                number: 100_000_000,
+                time: 0,
+                index: 0,
+                base_fee: Some(base),
+                blob_base_fee: None,
+            };
+            let pool = tx_json(&raw, 51, None).unwrap();
+            assert_eq!(pool["maxFeePerGas"], qu(cap), "{pool}");
+            assert_eq!(pool["maxPriorityFeePerGas"], qu(tip), "{pool}");
+            assert_eq!(pool["gasPrice"], qu(cap), "{pool}");
+            let mined = tx_json(&raw, 51, Some(&loc)).unwrap();
+            let eff = tip.saturating_add(base).min(cap);
+            assert_eq!(mined["maxFeePerGas"], qu(cap), "{mined}");
+            assert_eq!(mined["gasPrice"], qu(eff), "{mined}");
+            let rc = Receipt {
+                tx_type: 2,
+                post_state_or_status: Bytes::from_static(&[1]),
+                cumulative_gas_used: 21_000,
+                logs: vec![],
+                frame: None,
+            };
+            let r = receipt_json(&raw, &[rc], 0, &loc, 51).unwrap();
+            assert_eq!(r["effectiveGasPrice"], qu(eff), "{r}");
+        }
+    }
 
     /// geth-XDC leaves `totalDifficulty` out of block objects, whatever the node stores.
     #[test]

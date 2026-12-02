@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod analysis;
+pub mod apply_token;
 mod bal;
 mod bal_catchup;
 pub mod call;
@@ -26,7 +27,10 @@ pub mod trace;
 pub mod tx;
 pub mod witness;
 
-pub use bal::{offer_hint, verified_hint, Bal, Hint, HintRefuse, HINT_KEYS_MAX};
+pub use bal::{
+    offer_hint, record_bal, verified_hint, Bal, BalTallies, Hint, HintRefuse, BAL_SIZE_BUCKETS,
+    BAL_TALLIES, HINT_KEYS_MAX,
+};
 pub use bal_catchup::{try_apply_bal_block, BalRefuse, LiveState};
 pub use overlay::OverlayError;
 pub use parallel::{
@@ -127,14 +131,23 @@ impl Drop for SimGasFillGuard {
 /// `Eip1559Block` and the EIP-155 signer before it. The EIP-155 signer refuses every typed
 /// transaction (`ErrTxTypeNotSupported`), so on an XDC chain a type 1 or 2 transaction before
 /// `Eip1559Block` makes the block invalid, even between `londonBlock` and `Eip1559Block`.
+/// Only the Prague signer knows a type 4 (EIP-7702) transaction; every earlier signer refuses it,
+/// and geth recovers the sender of every transaction before routing it, so a set-code transaction
+/// to 0x89 or 0x91-0x94 (which never reaches revm's own fork check) also makes the block invalid.
 /// Ethereum rules keep the upstream order (Berlin, London), checked elsewhere.
 pub fn signer_admits(spec: &ChainSpec, number: u64, timestamp: u64, ty: u8) -> bool {
-    if spec.ethereum_rules || !matches!(ty, 1 | 2) {
+    if spec.ethereum_rules {
         return true;
     }
-    spec.is_prague_at(number, timestamp)
-        || spec.is_cancun_at(number, timestamp)
-        || spec.is_eip1559(number)
+    match ty {
+        1 | 2 => {
+            spec.is_prague_at(number, timestamp)
+                || spec.is_cancun_at(number, timestamp)
+                || spec.is_eip1559(number)
+        }
+        4 => spec.is_prague_at(number, timestamp),
+        _ => true,
+    }
 }
 
 struct SimFlagsGuard;
@@ -503,6 +516,7 @@ pub fn execute_block<V: StateRead, E: Env>(
         ctx.env,
         None,
         None,
+        true,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))?;
     out.body_check = BodyVerifier::new(spec).verify(header, body, &out.receipt_encodings);
@@ -552,6 +566,7 @@ pub fn execute_verified<V: StateRead, E: Env>(
         env,
         None,
         None,
+        true,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
 }
@@ -593,6 +608,7 @@ where
         env,
         None,
         Some(&mut pull),
+        true,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
 }
@@ -623,6 +639,7 @@ pub fn execute_unsealed<V: StateRead, E: Env>(
         env,
         None,
         None,
+        true,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
 }
@@ -659,6 +676,7 @@ pub fn execute_prefix<V: StateRead, E: Env>(
         &env,
         None,
         None,
+        false,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
 }
@@ -749,6 +767,7 @@ pub fn execute_overridden<V: StateRead, E: Env>(
         env,
         None,
         None,
+        false,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))?;
     Ok(out.receipts.into_iter().map(|r| r.logs).collect())
@@ -785,6 +804,7 @@ pub fn execute_simulated<V: StateRead, E: Env>(
         env,
         None,
         None,
+        false,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
 }
@@ -906,6 +926,7 @@ pub fn trace_block<V: StateRead, E: Env>(
         env,
         Some(&mut t),
         None,
+        false,
     )?;
     Ok(t.out)
 }
@@ -946,6 +967,7 @@ pub fn trace_unsealed<V: StateRead, E: Env>(
         env,
         Some(&mut t),
         None,
+        false,
     )?;
     Ok(t.out)
 }
@@ -995,6 +1017,7 @@ pub fn trace_block_live<V: StateRead, E: Env>(
         env,
         Some(&mut t),
         None,
+        false,
     )?;
     Ok(t.live_out)
 }
@@ -1031,6 +1054,7 @@ pub fn block_access_list<V: StateRead, E: Env>(
         env,
         None,
         None,
+        false,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))?;
     match (out.bal_hash, out.bal, out.bal_json) {
@@ -1081,6 +1105,7 @@ pub fn trace_block_each<V: StateRead, E: Env>(
         env,
         Some(&mut t),
         None,
+        false,
     )?;
     Ok(())
 }
@@ -1135,6 +1160,21 @@ fn amsterdam_fits(gas: u64, gas_limit: u64, exec_sum: u64, state_sum: u64) -> bo
         && gas <= gas_limit.saturating_sub(state_sum)
 }
 
+/// A block body holds the consensus encoding of each transaction. geth `UnmarshalBinary` decodes
+/// a type-3 (or blob-carrying type-6) payload as the transaction itself, so the EIP-4844 network
+/// wrapper `type || rlp([payload, blobs, commitments, proofs])` fails there ("expected input string
+/// or byte") and the block is invalid. [`tx::decode_at`] also accepts the wrapper (pool and p2p
+/// delivery use it), so a body is checked here, before any decode or KZG work.
+fn refuse_network_wrappers(raws: &[Bytes]) -> Result<(), ExecError> {
+    match raws.iter().position(|raw| tx::is_network_wrapper(raw)) {
+        Some(index) => Err(ExecError::Tx {
+            index,
+            error: tx::network_wrapper_in_block(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Callback that tops up the pending transaction list up to a given length.
 type PullFn<'a> = dyn FnMut(&mut Vec<Tx>, usize) -> Result<(), ExecError> + 'a;
 
@@ -1154,12 +1194,14 @@ fn run_block<V: StateRead, E: Env>(
     env: &E,
     mut trace: Option<&mut BlockTrace>,
     mut pull: Option<&mut PullFn<'_>>,
+    apply_probes: bool,
 ) -> Result<Option<BlockOutcome>, ExecError> {
     let number = header.number;
     let r = rules_at(spec, number, header.timestamp, header.difficulty)?;
     let eip158 = spec.eip158.is_active(number);
     let homestead = spec.homestead.is_active(number);
     let n_txs = body.transactions.len();
+    refuse_network_wrappers(&body.transactions)?;
     let mut txs: Vec<Tx> = Vec::with_capacity(n_txs);
     // a pull stream yields transaction i as soon as its sender is known; the default
     // path still recovers the whole block first.
@@ -1405,6 +1447,8 @@ fn run_block<V: StateRead, E: Env>(
     let issuer = trc21_issuer::issuer(spec);
     let mut tokens_fee = trc21_issuer::capacities(parent_view, issuer);
     let mut fee_updated: BTreeMap<Address, U256> = BTreeMap::new();
+    // the probe environment of an apply-token transaction, built for the first one
+    let mut probe_head: Option<apply_token::ProbeHead> = None;
     let mut total_fee_used = U256::ZERO;
     let token_price = fees::trc21_gas_price(spec, number);
 
@@ -1560,6 +1604,18 @@ fn run_block<V: StateRead, E: Env>(
                 None => t,
             };
             check_denylist(spec, number, index, t.from, t.to)?;
+            // geth `Process`: the apply-token probes before the transaction, on a copy of the
+            // state so far, called with the chain's current header (the parent)
+            if apply_probes && apply_token::applies(spec, number, t) {
+                if probe_head.is_none() {
+                    probe_head = Some(apply_token::ProbeHead::of(spec, parent)?);
+                }
+                if let Some(head) = probe_head.as_ref() {
+                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                    apply_token::check_in_block(spec, head, db, t)
+                        .map_err(|reason| ExecError::Execution { index, reason })?;
+                }
+            }
             let traced = trace
                 .as_deref()
                 .filter(|b| b.wants(index))
@@ -1750,6 +1806,23 @@ fn run_block<V: StateRead, E: Env>(
                     note_tx_diff(db, &mut last_tx_diff, &mut tx_diffs);
                 }
                 Route::RandomizeTx | Route::Evm => {
+                    // a value or fee wider than 256 bits decodes (saturated) only to a target that
+                    // may skip fees ([`tx::has_wide_field`]); in the EVM geth refuses it before
+                    // `buyGas` (`ErrFeeCapVeryHigh`, `ErrTipVeryHigh`, `ErrUint256Overflow`)
+                    let saturated = t.value == U256::MAX
+                        || t.gas_price == U256::MAX
+                        || t.priority_fee == Some(U256::MAX);
+                    if saturated
+                        && body
+                            .transactions
+                            .get(index)
+                            .is_some_and(|raw| tx::has_wide_field(raw))
+                    {
+                        return Err(ExecError::Tx {
+                            index,
+                            error: TxError::Rlp("value or fee wider than 256 bits".into()),
+                        });
+                    }
                     // `gp.SubGas(msg.GasLimit)`, `core/state_transition.go`: the pool must hold the whole limit;
                     // from Amsterdam `CheckGasAmsterdam` (`core/gaspool.go:64-74`): the execution part (the
                     // limit capped by `MaxTxGas`) and the state part must each fit their dimension.
@@ -1764,15 +1837,38 @@ fn run_block<V: StateRead, E: Env>(
                     if amsterdam {
                         evm.ctx.journaled_state.db_and_state_mut().0.record();
                     }
+                    // `preCheck` (`core/state_transition.go`): tip against fee cap at full width,
+                    // before the fields are narrowed or repriced for a TRC21 token call
+                    if let Some(tip) = t.priority_fee.filter(|_| t.tip_above_fee_cap()) {
+                        return Err(ExecError::Execution {
+                            index,
+                            reason: format!(
+                                "max priority fee per gas higher than max fee per gas: address {:#x}, maxPriorityFeePerGas: {}, maxFeePerGas: {}",
+                                t.from,
+                                tip,
+                                t.gas_price
+                            ),
+                        });
+                    }
                     // `ApplyTRC21TokenFee`, `core/state_processor.go:977-993`
                     let token =
                         t.to.and_then(|to| tokens_fee.get(&to).map(|capacity| (to, *capacity)));
-                    evm.ctx.chain.token_fee = token.map(|(_, capacity)| capacity);
                     let mut env = tx_env(spec, t);
                     if token.is_some() {
+                        // geth `TransactionToMessage` replaces only `msg.GasPrice` with the token
+                        // price; `preCheck` still tests the transaction's own fee cap and tip
+                        // (`ErrTipAboveFeeCap`, `ErrFeeCapTooLow`), so run those checks first, as
+                        // for any other call. With `token_fee` set, the handler then never compares
+                        // the token price with the base fee (geth only sizes the capacity with it).
+                        evm.ctx.chain.token_fee = None;
+                        evm.ctx.set_tx(env.clone());
+                        XdcHandler::<Overlay<'_, V, E>, TxTracer>::default()
+                            .validate_env(&mut evm)
+                            .map_err(|e| evm_error(index, e))?;
                         env.gas_price = token_price;
                         env.gas_priority_fee = env.gas_priority_fee.map(|_| token_price);
                     }
+                    evm.ctx.chain.token_fee = token.map(|(_, capacity)| capacity);
                     evm.ctx.set_tx(env);
                     let mut handler = XdcHandler::<Overlay<'_, V, E>, TxTracer>::default();
                     let live_this = trace
@@ -2054,8 +2150,8 @@ fn tx_env(spec: &ChainSpec, t: &Tx) -> TxEnv {
         tx_type: t.ty,
         caller: t.from,
         gas_limit: t.gas,
-        gas_price: t.gas_price,
-        gas_priority_fee: t.priority_fee,
+        gas_price: t.gas_price_u128(),
+        gas_priority_fee: t.priority_fee_u128(),
         kind: t.to.map_or(TxKind::Create, TxKind::Call),
         value: t.value,
         data: t.data.clone(),
@@ -2729,11 +2825,12 @@ fn pay_ethereum_block_reward<V: StateRead, E: Env>(
 /// (`Finalize`, `consensus/XDPoS/xdpos.go:1498`, `:1593-1612`; V2: `engine_v2/engine.go:769-797`).
 ///
 /// A V1 block (the V2 switch block included) pays when `number % RewardCheckpoint == 0`, a V2 block
-/// when it is an epoch switch. Then `HookReward` (`eth/hooks/engine_v2_hooks.go:60-305`): nothing at
-/// the first V2 block (`:76`) or up to the first checkpoint (`:81`); a V1 block counts its fixed
-/// window (`GetSigningTxCount`, `:621`, V1 branch), a V2 block the window of the epoch switches
-/// (`:680-720`, `:949-995`); the tiered rule from `TIPFixedReward` (`:93`) also records the minted
-/// and burnt totals in the MintedRecord contract (`:173-212`).
+/// when it is an epoch switch. Then `HookReward` (`eth/hooks/engine_v2_hooks.go:283-433`): nothing at
+/// the first V2 block (`:292`). A V1 block is also skipped up to the first checkpoint. A V1 block
+/// counts its fixed window; a V2 block counts the window of the epoch switches. When the V2 walk
+/// reaches genesis before two counted switches, `GetSigningTxCount` (`:543-545`) returns an empty
+/// result and the hook continues: the tiered rule from `TIPFixedReward` still records the minted
+/// and burnt totals in the MintedRecord contract (`:390-429`).
 fn pay_checkpoint_reward<V: StateRead, E: Env>(
     spec: &ChainSpec,
     parent: &Header,
@@ -2755,7 +2852,10 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
             _ => number.is_multiple_of(period),
         }
     };
-    if !due || number <= period || v2.is_some_and(|v| number == v.switch_block.saturating_add(1)) {
+    if !due || v2.is_some_and(|v| number == v.switch_block.saturating_add(1)) {
+        return Ok(None);
+    }
+    if !is_v2_block && number <= period {
         return Ok(None);
     }
     let root = parent.state_root;
@@ -2778,52 +2878,83 @@ fn pay_checkpoint_reward<V: StateRead, E: Env>(
         let holders = Holders::read(root, parent_view, window.masternodes().iter().copied());
         (paid, record) = reward_v1::rewards_record(spec, number, &window, &holders, root)?;
     } else {
-        let at = reward_v2::locate(spec, env, number, header.parent_hash)?;
-        let blocks = SignTxCounter::new(env).collect((header.parent_hash, number - 1), at.start)?;
-        let masternodes = env
-            .masternodes_at(at.switch.1)
-            .ok_or(missing(at.switch.1))?;
-        match reward::rule(spec, number) {
-            Rule::V1 => return Err(ExecError::Unsupported("a V1 reward rule in a V2 block")),
-            Rule::V2 => {
-                let window =
-                    RewardWindow::new(at.start, at.end, blocks, masternodes, vec![], vec![])?;
-                let holders =
-                    Holders::read(root, parent_view, window.masternodes().iter().copied());
-                (paid, record) = reward_v2::rewards_record(spec, number, &window, &holders, root)?;
-            }
-            Rule::Tiered { .. } => {
-                let round = header
-                    .extra_fields_v2()
-                    .map_err(|_| ExecError::NoV2Fields(number))?
-                    .round;
-                let cfg = tiered::config(spec, round)?;
-                let pool = env
-                    .standby_pool(at.switch.1)
-                    .ok_or(ExecError::NoStandby(at.switch.1))?;
-                let (protectors, observers) = tiered::tiers(cfg, &pool);
-                let nodes: Vec<Address> = masternodes
-                    .iter()
-                    .chain(&protectors)
-                    .chain(&observers)
-                    .copied()
-                    .collect();
-                let window = RewardWindow::new(
-                    at.start,
-                    at.end,
-                    blocks,
-                    masternodes,
-                    protectors,
-                    observers,
-                )?;
-                let holders = Holders::read(root, parent_view, nodes);
-                (paid, record) =
-                    tiered::rewards_record(spec, number, cfg, &window, &holders, root)?;
-                for n in at.end + 1..number {
-                    burned += env.burn(n).ok_or(ExecError::NoBurn(n))?;
+        match reward_v2::locate(spec, env, number, header.parent_hash)? {
+            reward_v2::Location::Empty { first } => {
+                paid = reward::RewardMap::new();
+                record = reward::Record::new();
+                if matches!(reward::rule(spec, number), Rule::Tiered { .. }) {
+                    let from = first.map(|(_, n)| n).unwrap_or(0);
+                    for n in from..number {
+                        burned += env.burn(n).ok_or(ExecError::NoBurn(n))?;
+                    }
+                    let v = v2.ok_or(chain::Error::NoV2)?;
+                    let round = header
+                        .extra_fields_v2()
+                        .map_err(|_| ExecError::NoV2Fields(number))?
+                        .round;
+                    epoch_number =
+                        v.switch_epoch + round.checked_div(spec.xdpos.epoch).unwrap_or(0);
                 }
-                let v = v2.ok_or(chain::Error::NoV2)?;
-                epoch_number = v.switch_epoch + round.checked_div(spec.xdpos.epoch).unwrap_or(0);
+            }
+            reward_v2::Location::Found(at) => {
+                let blocks =
+                    SignTxCounter::new(env).collect((header.parent_hash, number - 1), at.start)?;
+                let masternodes = env
+                    .masternodes_at(at.switch.1)
+                    .ok_or(missing(at.switch.1))?;
+                match reward::rule(spec, number) {
+                    Rule::V1 => {
+                        return Err(ExecError::Unsupported("a V1 reward rule in a V2 block"))
+                    }
+                    Rule::V2 => {
+                        let window = RewardWindow::new(
+                            at.start,
+                            at.end,
+                            blocks,
+                            masternodes,
+                            vec![],
+                            vec![],
+                        )?;
+                        let holders =
+                            Holders::read(root, parent_view, window.masternodes().iter().copied());
+                        (paid, record) =
+                            reward_v2::rewards_record(spec, number, &window, &holders, root)?;
+                    }
+                    Rule::Tiered { .. } => {
+                        let round = header
+                            .extra_fields_v2()
+                            .map_err(|_| ExecError::NoV2Fields(number))?
+                            .round;
+                        let cfg = tiered::config(spec, round)?;
+                        let pool = env
+                            .standby_pool(at.switch.1)
+                            .ok_or(ExecError::NoStandby(at.switch.1))?;
+                        let (protectors, observers) = tiered::tiers(cfg, &pool);
+                        let nodes: Vec<Address> = masternodes
+                            .iter()
+                            .chain(&protectors)
+                            .chain(&observers)
+                            .copied()
+                            .collect();
+                        let window = RewardWindow::new(
+                            at.start,
+                            at.end,
+                            blocks,
+                            masternodes,
+                            protectors,
+                            observers,
+                        )?;
+                        let holders = Holders::read(root, parent_view, nodes);
+                        (paid, record) =
+                            tiered::rewards_record(spec, number, cfg, &window, &holders, root)?;
+                        for n in at.end + 1..number {
+                            burned += env.burn(n).ok_or(ExecError::NoBurn(n))?;
+                        }
+                        let v = v2.ok_or(chain::Error::NoV2)?;
+                        epoch_number =
+                            v.switch_epoch + round.checked_div(spec.xdpos.epoch).unwrap_or(0);
+                    }
+                }
             }
         }
     }
@@ -3061,6 +3192,180 @@ mod prague_tests {
         }
         fn burn(&self, _: u64) -> Option<U256> {
             None
+        }
+    }
+
+    fn rlp_list(payload: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend(payload);
+        out
+    }
+
+    /// `ty || rlp([payload, sidecar...])` from the consensus encoding `ty || payload`.
+    fn network_wrap(cons: &[u8], sidecar: &[Vec<u8>]) -> Bytes {
+        let mut inner = cons[1..].to_vec();
+        for item in sidecar {
+            inner.extend_from_slice(item);
+        }
+        let mut out = vec![cons[0]];
+        out.extend(rlp_list(inner));
+        Bytes::from(out)
+    }
+
+    /// A signed type-3 transaction for chain 1 with one blob: the versioned hash of the zero blob,
+    /// whose KZG commitment and proof are both the point at infinity.
+    fn zero_blob_tx() -> (Bytes, B256) {
+        use alloy_rlp::Encodable;
+        let commitment = zero_point();
+        let versioned = xone_evm::kzg::versioned_hash(&commitment);
+        let fields = |p: &mut Vec<u8>| {
+            1u64.encode(p);
+            0u64.encode(p);
+            U256::from(1).encode(p);
+            U256::from(10_000_000_000u64).encode(p);
+            21_000u64.encode(p);
+            alloy_primitives::TxKind::Call(Address::repeat_byte(0x42)).encode(p);
+            U256::ZERO.encode(p);
+            Bytes::new().encode(p);
+            p.push(alloy_rlp::EMPTY_LIST_CODE);
+            U256::from(1_000_000_000u64).encode(p);
+            vec![versioned].encode(p);
+        };
+        let mut unsigned = Vec::new();
+        fields(&mut unsigned);
+        let mut pre = vec![3u8];
+        pre.extend(rlp_list(unsigned));
+        let key = k256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+        let (sig, id) = key
+            .sign_prehash_recoverable(keccak256(&pre).as_slice())
+            .unwrap();
+        let b = sig.to_bytes();
+        let mut signed = Vec::new();
+        fields(&mut signed);
+        id.to_byte().encode(&mut signed);
+        U256::from_be_slice(&b[..32]).encode(&mut signed);
+        U256::from_be_slice(&b[32..]).encode(&mut signed);
+        let mut cons = vec![3u8];
+        cons.extend(rlp_list(signed));
+        (Bytes::from(cons), versioned)
+    }
+
+    /// The compressed G1 point at infinity: the commitment and the proof of the zero blob.
+    fn zero_point() -> Vec<u8> {
+        let mut p = vec![0u8; 48];
+        p[0] = 0xc0;
+        p
+    }
+
+    /// The zero-blob sidecar as three RLP lists: blobs, commitments, proofs.
+    fn zero_blob_sidecar() -> Vec<Vec<u8>> {
+        use alloy_rlp::Encodable;
+        let item = |b: &[u8]| {
+            let mut out = Vec::new();
+            b.encode(&mut out);
+            rlp_list(out)
+        };
+        vec![
+            item(&vec![0u8; 131_072]),
+            item(&zero_point()),
+            item(&zero_point()),
+        ]
+    }
+
+    /// Ethereum mainnet, a Cancun block (before Prague, so no request contracts are needed) with
+    /// the blob fields of one blob; the sender of [`zero_blob_tx`] is funded.
+    fn run_blob_body(transactions: Vec<Bytes>) -> Result<BlockOutcome, ExecError> {
+        let spec = xone_chainspec::EthereumNetwork::Mainnet.spec().unwrap();
+        let (cons, _) = zero_blob_tx();
+        let sender = tx::decode(&cons, 1).unwrap().from;
+        let mut m = Mem::default();
+        m.accounts.insert(
+            sender,
+            Account {
+                balance: WideBalance::from(U256::from(10u128.pow(18))),
+                ..Account::default()
+            },
+        );
+        let parent = Header {
+            number: 19_999_999,
+            gas_limit: 30_000_000,
+            timestamp: 1_719_999_988,
+            base_fee: Some(U256::from(1)),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            ..Header::default()
+        };
+        let header = Header {
+            number: 20_000_000,
+            gas_limit: 30_000_000,
+            timestamp: 1_720_000_000,
+            base_fee: Some(U256::from(1)),
+            blob_gas_used: Some(131_072),
+            excess_blob_gas: Some(0),
+            parent_beacon_root: Some(B256::ZERO),
+            parent_hash: parent.hash(),
+            ..Header::default()
+        };
+        let body = Body {
+            transactions,
+            uncles: vec![],
+            withdrawals: Some(vec![]),
+        };
+        execute_unsealed(&spec, &m, &header, Address::ZERO, &body, &parent, &m)
+    }
+
+    /// A type-3 transaction in a block body must be its consensus encoding: the network wrapper
+    /// (payload plus blobs, commitments and proofs, here a valid zero-blob sidecar) refuses the
+    /// block, as geth `UnmarshalBinary` refuses it, before any decode or KZG work.
+    #[test]
+    fn a_blob_tx_in_network_wrapper_form_refuses_the_block() {
+        let (cons, versioned) = zero_blob_tx();
+        let wrapped = network_wrap(&cons, &zero_blob_sidecar());
+        // the two forms carry the same transaction, and the sidecar is valid
+        assert_eq!(tx::consensus_encoding(&wrapped).unwrap(), cons.to_vec());
+        assert_eq!(
+            tx::decode(&wrapped, 1).unwrap().blob_hashes,
+            vec![versioned]
+        );
+        assert!(!tx::is_network_wrapper(&cons));
+        assert!(tx::is_network_wrapper(&wrapped));
+        // the newPayload versioned-hash pre-check takes no hashes from a wrapper
+        assert_eq!(tx::payload_blob_hashes(&[&cons], 1), vec![versioned]);
+        assert!(tx::payload_blob_hashes(&[&wrapped], 1).is_empty());
+        // control: the consensus form executes
+        let out = run_blob_body(vec![cons]).expect("the consensus form executes");
+        assert!(out.receipts[0].success, "{:?}", out.receipts);
+        match run_blob_body(vec![wrapped]) {
+            Err(ExecError::Tx {
+                index: 0,
+                error: TxError::Rlp(msg),
+            }) => assert!(msg.contains("network wrapper"), "{msg}"),
+            other => panic!("a wrapped blob tx in a block body: {other:?}"),
+        }
+    }
+
+    /// The same for a type-6 (EIP-8141 frame) transaction in the blob network wrapper: the bytes
+    /// are refused as a wrapper at their index, before the frame decoder or any KZG work. The old
+    /// code refused these bytes too (as a frame decode error), so this pins the error class only.
+    #[test]
+    fn a_frame_tx_in_network_wrapper_form_refuses_the_block() {
+        let (cons, _) = zero_blob_tx();
+        let mut frame = cons.to_vec();
+        frame[0] = 6;
+        let wrapped = network_wrap(&frame, &zero_blob_sidecar());
+        assert!(tx::is_network_wrapper(&wrapped));
+        let (plain, _) = zero_blob_tx();
+        match run_blob_body(vec![plain, wrapped]) {
+            Err(ExecError::Tx {
+                index: 1,
+                error: TxError::Rlp(msg),
+            }) => assert!(msg.contains("network wrapper"), "{msg}"),
+            other => panic!("a wrapped frame tx in a block body: {other:?}"),
         }
     }
 
@@ -3590,7 +3895,7 @@ mod prefetch_tests {
             ty: 1,
             chain_id: Some(1),
             nonce: 0,
-            gas_price: 1,
+            gas_price: U256::from(1),
             priority_fee: None,
             gas: 21_000,
             to: Some(ROUTER),
@@ -3739,8 +4044,8 @@ mod fee_owner_tests {
             ty: 2,
             chain_id: Some(51),
             nonce: 0,
-            gas_price: price,
-            priority_fee: Some(price),
+            gas_price: U256::from(price),
+            priority_fee: Some(U256::from(price)),
             gas,
             to: Some(to),
             value: U256::from(1u64),
@@ -3753,6 +4058,284 @@ mod fee_owner_tests {
             frame: None,
         }
         .unsigned_raw()
+    }
+
+    /// An EIP-155 legacy transaction for Apothem with an empty signature (the sender is known) and
+    /// a 33-byte value, which no 256-bit integer holds.
+    fn wide_value_raw(to: Address) -> Bytes {
+        use alloy_rlp::Encodable;
+        let mut p = vec![];
+        0u64.encode(&mut p);
+        U256::from(1).encode(&mut p);
+        21_000u64.encode(&mut p);
+        to.encode(&mut p);
+        let mut value = vec![1u8];
+        value.extend_from_slice(&[0u8; 32]);
+        value[..].encode(&mut p);
+        Bytes::new().encode(&mut p);
+        (51u64 * 2 + 35).encode(&mut p);
+        0u8.encode(&mut p);
+        0u8.encode(&mut p);
+        let mut out = vec![];
+        alloy_rlp::Header {
+            list: true,
+            payload_length: p.len(),
+        }
+        .encode(&mut out);
+        out.extend(p);
+        Bytes::from(out)
+    }
+
+    fn run_wide_value(
+        spec: &ChainSpec,
+        to: Address,
+        sender: Address,
+    ) -> Result<BlockOutcome, ExecError> {
+        let mut mem = Mem::default();
+        mem.accounts.insert(sender, funded());
+        let body = Body {
+            transactions: vec![wide_value_raw(to)],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let parent = Header {
+            number: 84_999_999,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 85_000_000,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_002,
+            base_fee: Some(U256::from(625_000_000_000u64)),
+            parent_hash: parent.hash(),
+            extra_data: xone_primitives::ExtraFieldsV2 {
+                round: 5,
+                quorum_cert: xone_primitives::QuorumCert {
+                    proposed_block_info: xone_primitives::BlockInfo {
+                        hash: parent.hash(),
+                        round: 4,
+                        number: 84_999_999,
+                    },
+                    signatures: vec![],
+                    gap_number: 84_999_000,
+                },
+            }
+            .encode_extra()
+            .into(),
+            ..Header::default()
+        };
+        execute_simulated(
+            spec,
+            &mem,
+            &header,
+            Address::repeat_byte(0xcb),
+            &body,
+            &[sender],
+            &parent,
+            &mem,
+            SimFlags::default(),
+        )
+    }
+
+    /// A transaction to 0x89 with a value wider than 256 bits on the sign route applies as a sign
+    /// transaction (geth decodes the value as a `big.Int` and never reads it there): gas 0, the
+    /// minimal log, the sender's nonce up by one.
+    #[test]
+    fn a_sign_tx_with_a_value_wider_than_256_bits_applies() {
+        let spec = xone_chainspec::Network::Apothem.spec();
+        let sender = Address::repeat_byte(0x10);
+        let out = run_wide_value(&spec, xone_evm::route::BLOCK_SIGNERS, sender)
+            .expect("a wide sign transaction applies");
+        let r = &out.receipts[0];
+        assert!(r.success);
+        assert_eq!((r.gas_used, out.gas_used), (0, 0));
+        assert_eq!(r.logs.len(), 1);
+        assert_eq!(r.logs[0].address, xone_evm::route::BLOCK_SIGNERS);
+        let nonce = out
+            .diff
+            .accounts
+            .get(&sender)
+            .and_then(|a| a.as_ref())
+            .map(|a| a.nonce);
+        assert_eq!(nonce, Some(1));
+    }
+
+    /// The same transaction where 0x89 takes the EVM route (before `TIPSigning`), or to 0x90 (always
+    /// the EVM), refuses the block: geth checks the value width before `buyGas` there. A guard test:
+    /// the old code refused these blocks too (as an RLP overflow), so it pins the refusal only.
+    #[test]
+    fn a_wide_value_on_the_evm_route_refuses_the_block() {
+        let mut spec = xone_chainspec::Network::Apothem.spec();
+        spec.tip_signing = xone_chainspec::ForkBlock::Never;
+        spec.effective.tip_signing = xone_chainspec::ForkBlock::Never;
+        let sender = Address::repeat_byte(0x10);
+        for (spec, to) in [
+            (&spec, xone_evm::route::BLOCK_SIGNERS),
+            (
+                &xone_chainspec::Network::Apothem.spec(),
+                xone_evm::route::RANDOMIZE,
+            ),
+        ] {
+            match run_wide_value(spec, to, sender) {
+                Err(ExecError::Tx {
+                    index: 0,
+                    error: TxError::Rlp(msg),
+                }) => assert!(msg.contains("wider than 256 bits"), "{to}: {msg}"),
+                other => panic!("{to}: {other:?}"),
+            }
+        }
+    }
+
+    /// One call from an unfunded sender to a registered TRC21 token (capacity 1 XDC) with fee cap
+    /// `cap` and tip `tip`, in block 85,000,000 of `spec` (V2, base fee of its tier).
+    fn token_call(
+        spec: &ChainSpec,
+        cap: u128,
+        tip: u128,
+    ) -> (Result<BlockOutcome, ExecError>, Address, Address) {
+        use xone_state::system_contracts::{dyn_array_slot, trc21_issuer};
+        let (author, sender, token) = (
+            Address::repeat_byte(0xcb),
+            Address::repeat_byte(0x10),
+            Address::repeat_byte(0x42),
+        );
+        let issuer = trc21_issuer::issuer(spec);
+        let capacity = U256::from(10u128.pow(18));
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            issuer,
+            Account {
+                balance: WideBalance::from(capacity),
+                ..Account::default()
+            },
+        );
+        mem.slots
+            .insert((issuer, B256::from(U256::from(1))), U256::from(1));
+        mem.slots.insert(
+            (issuer, B256::from(dyn_array_slot(U256::from(1), 0, 1))),
+            U256::from_be_bytes(token.into_word().0),
+        );
+        mem.slots
+            .insert((issuer, trc21_issuer::capacity_slot(token)), capacity);
+        let parent = Header {
+            number: 84_999_999,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 85_000_000,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_002,
+            base_fee: basefee::base_fee_for_block(spec, 85_000_000).map(U256::from),
+            parent_hash: parent.hash(),
+            extra_data: xone_primitives::ExtraFieldsV2 {
+                round: 5,
+                quorum_cert: xone_primitives::QuorumCert {
+                    proposed_block_info: xone_primitives::BlockInfo {
+                        hash: parent.hash(),
+                        round: 4,
+                        number: 84_999_999,
+                    },
+                    signatures: vec![],
+                    gap_number: 84_999_000,
+                },
+            }
+            .encode_extra()
+            .into(),
+            ..Header::default()
+        };
+        let raw = Tx {
+            ty: 2,
+            chain_id: Some(51),
+            nonce: 0,
+            gas_price: U256::from(cap),
+            priority_fee: Some(U256::from(tip)),
+            gas: 21_000,
+            to: Some(token),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: vec![],
+            from: sender,
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![],
+            frame: None,
+        }
+        .unsigned_raw();
+        let body = Body {
+            transactions: vec![raw],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let out = execute_simulated(
+            spec,
+            &mem,
+            &header,
+            author,
+            &body,
+            &[sender],
+            &parent,
+            &mem,
+            SimFlags::default(),
+        );
+        (out, issuer, token)
+    }
+
+    /// geth `preCheck` tests the fee cap and tip of a call to a TRC21 token before the token price
+    /// replaces `msg.GasPrice`: a fee cap below the base fee (`ErrFeeCapTooLow`) or a tip above the
+    /// fee cap (`ErrTipAboveFeeCap`) refuses the block. The token price must not hide them.
+    #[test]
+    fn a_trc21_token_call_keeps_its_own_fee_cap_checks() {
+        let spec = xone_chainspec::Network::Apothem.spec();
+        let base_fee = 625_000_000_000u128;
+        // control: an unfunded sender at the base fee executes, the capacity pays
+        let out = token_call(&spec, base_fee, 0)
+            .0
+            .expect("a token call at the base fee executes");
+        assert!(out.receipts[0].success);
+        for (cap, tip, want) in [
+            (base_fee - 1, 0, "basefee"),
+            (base_fee, base_fee + 1, "priority fee"),
+        ] {
+            match token_call(&spec, cap, tip).0 {
+                Err(e @ ExecError::Execution { index: 0, .. }) => {
+                    assert!(e.to_string().contains(want), "cap {cap} tip {tip}: {e}");
+                }
+                other => panic!("cap {cap} tip {tip}: {other:?}"),
+            }
+        }
+    }
+
+    /// geth never compares the token price (`msg.GasPrice` of a TRC21 token call) with the base
+    /// fee. On a chain where `Eip1559Block` is active but neither `Gas50x` nor `Gas2500x` is, the
+    /// token price (0.25 gwei after `TIPTRC21Fee`) is below the base fee (12.5 gwei); a call whose
+    /// own fee cap is the base fee executes, and the capacity pays at the token price.
+    #[test]
+    fn a_token_price_below_the_base_fee_does_not_refuse_the_call() {
+        let mut spec = xone_chainspec::Network::Apothem.spec();
+        spec.gas2500x = xone_chainspec::ForkBlock::Never;
+        spec.gas50x = xone_chainspec::ForkBlock::Never;
+        spec.effective.gas50x = xone_chainspec::ForkBlock::Never;
+        let base_fee = u128::from(basefee::base_fee_for_block(&spec, 85_000_000).unwrap());
+        let price = fees::trc21_gas_price(&spec, 85_000_000);
+        assert!(price < base_fee, "token price {price} base fee {base_fee}");
+        let (out, issuer, token) = token_call(&spec, base_fee, 0);
+        let out = out.expect("the own fee cap covers the base fee");
+        assert!(out.receipts[0].success);
+        assert_eq!(
+            out.diff
+                .storage
+                .get(&(
+                    issuer,
+                    xone_state::system_contracts::trc21_issuer::capacity_slot(token)
+                ))
+                .copied(),
+            Some(U256::from(10u128.pow(18)) - U256::from(out.gas_used) * U256::from(price)),
+            "the capacity pays gas used * token price"
+        );
     }
 
     /// Block 85,000,000 of Apothem (625 gwei tier, after `TIPTRC21Fee`). The author's owner in the
@@ -3962,6 +4545,171 @@ mod fee_owner_tests {
             other => panic!("listed recipient: {other:?}"),
         }
     }
+
+    /// A transaction with no value from `from` to `to` with the given fee cap and tip (type 2), or
+    /// gas price (legacy, `tip` `None`), each at its full 256-bit width.
+    fn wide_tx(from: Address, to: Address, cap: U256, tip: Option<U256>) -> Bytes {
+        Tx {
+            ty: if tip.is_some() { 2 } else { 0 },
+            chain_id: Some(51),
+            nonce: 0,
+            gas_price: cap,
+            priority_fee: tip,
+            gas: 100_000,
+            to: Some(to),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: vec![],
+            from,
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![],
+            frame: None,
+        }
+        .unsigned_raw()
+    }
+
+    /// geth-XDC `buyGas` (`core/state_transition.go`): for a call to a registered TRC21 token only
+    /// the token capacity must cover `gas * token price`; the fee cap of the transaction is never
+    /// compared with the sender balance, so a fee field wider than 128 bits from an unfunded sender
+    /// executes, and the capacity pays `gas used * token price`. The same transaction to an
+    /// ordinary address is refused (no balance covers gas * fee cap).
+    #[test]
+    fn a_wide_fee_to_a_trc21_token_executes_and_the_capacity_pays() {
+        use xone_state::system_contracts::{dyn_array_slot, trc21_issuer};
+        let spec = xone_chainspec::Network::Apothem.spec();
+        let (author, sender, token) = (
+            Address::repeat_byte(0xcb),
+            Address::repeat_byte(0x10),
+            Address::repeat_byte(0x42),
+        );
+        let issuer = trc21_issuer::issuer(&spec);
+        let capacity = U256::from(10u128.pow(18));
+        let mut mem = Mem::default();
+        // the issuer holds the XDC deposit behind the capacity, and pays the fee out of it
+        mem.accounts.insert(
+            issuer,
+            Account {
+                balance: WideBalance::from(capacity),
+                ..Account::default()
+            },
+        );
+        mem.slots
+            .insert((issuer, B256::from(U256::from(1))), U256::from(1));
+        mem.slots.insert(
+            (issuer, B256::from(dyn_array_slot(U256::from(1), 0, 1))),
+            U256::from_be_bytes(token.into_word().0),
+        );
+        mem.slots
+            .insert((issuer, trc21_issuer::capacity_slot(token)), capacity);
+        assert_eq!(
+            trc21_issuer::capacities(&mem, issuer).get(&token),
+            Some(&capacity)
+        );
+        let parent = Header {
+            number: 84_999_999,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 85_000_000,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_002,
+            base_fee: Some(U256::from(625_000_000_000u64)),
+            parent_hash: parent.hash(),
+            extra_data: xone_primitives::ExtraFieldsV2 {
+                round: 5,
+                quorum_cert: xone_primitives::QuorumCert {
+                    proposed_block_info: xone_primitives::BlockInfo {
+                        hash: parent.hash(),
+                        round: 4,
+                        number: 84_999_999,
+                    },
+                    signatures: vec![],
+                    gap_number: 84_999_000,
+                },
+            }
+            .encode_extra()
+            .into(),
+            ..Header::default()
+        };
+        let run = |raw: Bytes| {
+            let body = Body {
+                transactions: vec![raw],
+                uncles: vec![],
+                withdrawals: None,
+            };
+            execute_simulated(
+                &spec,
+                &mem,
+                &header,
+                author,
+                &body,
+                &[sender],
+                &parent,
+                &mem,
+                SimFlags::default(),
+            )
+        };
+        let price = U256::from(fees::trc21_gas_price(&spec, header.number));
+        let wide = [U256::from(1) << 128, U256::from(1) << 130, U256::MAX];
+        for v in wide {
+            for tip in [Some(U256::ZERO), Some(v), None] {
+                let out = run(wide_tx(sender, token, v, tip))
+                    .unwrap_or_else(|e| panic!("fee {v:#x} tip {tip:?}: {e:?}"));
+                assert!(out.receipts[0].success, "fee {v:#x} tip {tip:?}");
+                assert_eq!(out.gas_used, 21_000, "fee {v:#x} tip {tip:?}");
+                assert_eq!(
+                    out.diff
+                        .storage
+                        .get(&(issuer, trc21_issuer::capacity_slot(token)))
+                        .copied(),
+                    Some(capacity - U256::from(21_000u64) * price),
+                    "fee {v:#x} tip {tip:?}: the capacity pays gas used * token price"
+                );
+                let s = out.diff.accounts.get(&sender).and_then(|a| a.as_ref());
+                assert_eq!(s.map(|a| a.nonce), Some(1));
+                assert_eq!(
+                    s.map(|a| a.balance.clone()),
+                    Some(WideBalance::from(U256::ZERO)),
+                    "the sender pays nothing"
+                );
+                // the same fee to an ordinary address decodes, then is refused: no balance covers it
+                match run(wide_tx(sender, Address::repeat_byte(0xdd), v, tip)) {
+                    Err(e @ ExecError::Execution { index: 0, .. }) => {
+                        // geth: insufficient funds for gas * price; revm checks gas * fee cap in
+                        // u128 first and names the overflow. Either way the transaction is refused.
+                        let e = e.to_string();
+                        assert!(
+                            e.contains("fund") || e.contains("overflow payment"),
+                            "fee {v:#x} tip {tip:?}: {e}"
+                        );
+                    }
+                    other => panic!("fee {v:#x} tip {tip:?} to a plain address: {other:?}"),
+                }
+            }
+        }
+        // geth `preCheck` `ErrTipAboveFeeCap` at full width, to the token and to a plain address:
+        // a tip of 2^130 over a fee cap of 2^128 is refused (both saturate to the same `u128`);
+        // equal wide values to the token run
+        let (two128, two130) = (U256::from(1) << 128, U256::from(1) << 130);
+        for to in [token, Address::repeat_byte(0xdd)] {
+            match run(wide_tx(sender, to, two128, Some(two130))) {
+                Err(ExecError::Execution { index: 0, reason }) => {
+                    assert!(
+                        reason.contains("max priority fee per gas higher"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("tip above cap to {to}: {other:?}"),
+            }
+        }
+        for v in [two130, U256::MAX] {
+            let out = run(wide_tx(sender, token, v, Some(v))).expect("equal wide fee cap and tip");
+            assert!(out.receipts[0].success);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4016,5 +4764,215 @@ mod checkpoint_validators_tests {
         let mut apothem = spec.clone();
         apothem.chain_id = 51;
         verify_checkpoint_validators(&apothem, &Empty, &checkpoint(1800, bad)).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code: a panic is the failure report
+mod minted_record_first_checkpoint_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use xone_consensus::chain::{HeaderView, SignTx};
+    use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
+    use xone_state::system_contracts::minted_record_0x9a as minted;
+
+    fn blk_hash(n: u64) -> B256 {
+        keccak256(n.to_be_bytes())
+    }
+
+    /// A chain of headers 0..=parent of the checkpoint, with V2 from genesis and no earlier
+    /// countable epoch switch. Burns are a fixed amount per block so the MintedRecord total is
+    /// determined.
+    struct Chain {
+        headers: BTreeMap<B256, HeaderView>,
+        burn: U256,
+    }
+
+    impl Chain {
+        fn new(last: u64, burn: U256) -> Self {
+            let mut headers = BTreeMap::new();
+            for n in 0..=last {
+                let hash = blk_hash(n);
+                // Block 0 is the V2 switch (an epoch switch). Block 1 is the first V2 block
+                // (switch + 1), which the walk does not count. Nothing else is a switch.
+                let epoch_switch = n == 0 || n == 1;
+                headers.insert(
+                    hash,
+                    HeaderView {
+                        number: n,
+                        hash,
+                        parent_hash: if n == 0 { B256::ZERO } else { blk_hash(n - 1) },
+                        miner: Address::repeat_byte(1),
+                        epoch_switch,
+                    },
+                );
+            }
+            Self { headers, burn }
+        }
+    }
+
+    impl StateRead for Chain {
+        fn account(&self, _: Address) -> Option<xone_state::Account> {
+            None
+        }
+        fn storage(&self, _: Address, _: B256) -> U256 {
+            U256::ZERO
+        }
+        fn root_with(&self, _: &xone_state::StateDiff) -> Result<B256, xone_state::Missing> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    impl BlockReader for Chain {
+        fn header(&self, hash: B256, _: u64) -> Option<HeaderView> {
+            self.headers.get(&hash).copied()
+        }
+        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
+            Some(Vec::new())
+        }
+    }
+
+    impl Env for Chain {
+        fn hash_of(&self, n: u64) -> Option<B256> {
+            Some(blk_hash(n))
+        }
+        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
+            Some(vec![Address::repeat_byte(1)])
+        }
+        fn wide_balances(&self) -> Vec<(Address, xone_primitives::WideBalance)> {
+            vec![]
+        }
+        fn code(&self, _: B256) -> Option<Bytes> {
+            None
+        }
+        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
+            Some(Vec::new())
+        }
+        fn burn(&self, _: u64) -> Option<U256> {
+            Some(self.burn)
+        }
+    }
+
+    fn v2_switch_header(number: u64, round: u64, parent: &Header) -> Header {
+        Header {
+            number,
+            parent_hash: parent.hash(),
+            extra_data: ExtraFieldsV2 {
+                round,
+                quorum_cert: QuorumCert {
+                    proposed_block_info: BlockInfo {
+                        hash: parent.hash(),
+                        round: round.saturating_sub(1),
+                        // QC for the V2 switch block makes this header an epoch switch.
+                        number: 0,
+                    },
+                    signatures: vec![],
+                    gap_number: 0,
+                },
+            }
+            .encode_extra()
+            .into(),
+            ..Header::default()
+        }
+    }
+
+    /// A V2 network that switches at genesis, with the first epoch and the reward period at the
+    /// same height and the tiered-reward fork already active, must still write the MintedRecord
+    /// account at that first epoch switch (canonical HookReward skips only switch-block + 1).
+    #[test]
+    fn a_v2_tiered_epoch_at_the_first_checkpoint_writes_the_minted_record() {
+        let period = 900u64;
+        let mut spec = xone_chainspec::apothem();
+        let v2 = spec.xdpos.v2.as_mut().unwrap();
+        v2.switch_block = 0;
+        v2.switch_epoch = 0;
+        spec.xdpos.epoch = period;
+        spec.xdpos.reward_checkpoint = period;
+        spec.tip_fixed_reward = ForkBlock::At(0);
+        spec.tip_proportional_reward = ForkBlock::Never;
+        assert!(
+            !spec.xdpos.foundation_wallet.is_zero(),
+            "apothem has a foundation wallet"
+        );
+
+        let burn = U256::from(3u64);
+        let parent_number = period - 1;
+        let env = Chain::new(parent_number, burn);
+        let parent = Header {
+            number: parent_number,
+            parent_hash: blk_hash(parent_number - 1),
+            ..Header::default()
+        };
+        // locate walks from header.parent_hash = blk_hash(parent), not parent.hash().
+        let mut header = v2_switch_header(period, period, &parent);
+        header.parent_hash = blk_hash(parent_number);
+
+        let mut db = Overlay::new(&env, &env);
+        let rec = pay_checkpoint_reward(&spec, &parent, &env, &env, &header, &mut db, true)
+            .expect("checkpoint reward");
+        assert!(
+            rec.is_some(),
+            "a due V2 tiered epoch must not skip the hook"
+        );
+        let account = db
+            .account(minted::ADDRESS)
+            .expect("MintedRecord account must exist");
+        assert_eq!(account.nonce, 1);
+        let epoch = 1u64; // switch_epoch 0 + round/epoch (900/900)
+        assert_eq!(
+            db.slot(minted::ADDRESS, minted::onset_epoch()),
+            U256::from(epoch)
+        );
+        assert_eq!(
+            db.slot(minted::ADDRESS, minted::onset_block()),
+            U256::from(period)
+        );
+        assert_eq!(
+            db.slot(minted::ADDRESS, minted::post_minted(epoch)),
+            U256::ZERO
+        );
+        assert_eq!(
+            db.slot(minted::ADDRESS, minted::post_reward_block(epoch)),
+            U256::from(period)
+        );
+        assert_eq!(
+            db.slot(minted::ADDRESS, minted::post_burned(epoch)),
+            burn * U256::from(period) // blocks 0..=899
+        );
+    }
+
+    /// The V1 `number <= period` skip is unchanged: a V1 checkpoint at the first period still
+    /// writes nothing to the MintedRecord account.
+    #[test]
+    fn a_v1_checkpoint_at_the_first_period_does_not_write_the_minted_record() {
+        let period = 900u64;
+        let spec = xone_chainspec::apothem();
+        // Apothem's V2 switch is far above 900, so block 900 is a V1 checkpoint.
+        assert!(spec.xdpos.v2.as_ref().unwrap().switch_block > period);
+        let env = Chain::new(period - 1, U256::from(3u64));
+        let parent = Header {
+            number: period - 1,
+            parent_hash: blk_hash(period - 2),
+            ..Header::default()
+        };
+        let header = Header {
+            number: period,
+            parent_hash: blk_hash(period - 1),
+            extra_data: {
+                // V1 checkpoint extra: 32 vanity + 3 masternodes + 65 seal
+                let mut extra = vec![0u8; 32];
+                for i in 1..=3u8 {
+                    extra.extend_from_slice(Address::repeat_byte(i).as_slice());
+                }
+                extra.extend_from_slice(&[0u8; 65]);
+                extra.into()
+            },
+            ..Header::default()
+        };
+        let mut db = Overlay::new(&env, &env);
+        let rec = pay_checkpoint_reward(&spec, &parent, &env, &env, &header, &mut db, true)
+            .expect("V1 first checkpoint is a no-op, not an error");
+        assert!(rec.is_none());
+        assert!(db.account(minted::ADDRESS).is_none());
     }
 }

@@ -1,23 +1,36 @@
 #!/usr/bin/env bash
-# Failing fixtures for ops/xone-install.sh: a throwaway gpg key and tiny ELF "releases".
+# Failing fixtures for ops/xone-install.sh: a throwaway minisign key and tiny ELF "releases".
 set -euo pipefail
 cd "$(dirname "$0")/.."
-I=$PWD/ops/xone-install.sh
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok   $*"; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-export GNUPGHOME=$T/gnupg; mkdir -m700 "$GNUPGHOME"
-gpg --batch --passphrase '' --quick-generate-key t@example.invalid ed25519 sign never 2>/dev/null
+# The installer reads keys/xone-release.minisign.pub next to ops/ in the checkout.
+# This fixture uses a throwaway key in a copy of that layout; it does not use the release key.
+mkdir -p "$T/tree/ops" "$T/tree/keys" "$T/ms"
+chmod 700 "$T/ms"
+minisign -G -W -p "$T/tree/keys/xone-release.minisign.pub" -s "$T/ms/minisign.key" >/dev/null 2>&1
+cp ops/xone-install.sh "$T/tree/ops/xone-install.sh"
+I=$T/tree/ops/xone-install.sh
 arch=$(uname -m)
 rel() { # rel <dir> <version> <stamp>: a signed release directory
   local n=xone-$2-linux-$arch-musl d=$1; mkdir -p "$T/b/$n" "$d"
   printf '#include <stdio.h>\nint main(void){puts("%s");return 0;}\n' "$3" > "$T/s.c"
   cc -o "$T/b/$n/xone" "$T/s.c"; tar -C "$T/b" -czf "$d/$n.tar.gz" "$n"
-  (cd "$d" && sha256sum "$n.tar.gz" > SHA256SUMS && gpg --batch --yes --detach-sign -o SHA256SUMS.sig SHA256SUMS 2>/dev/null)
+  (cd "$d" && sha256sum "$n.tar.gz" > SHA256SUMS && minisign -S -W -s "$T/ms/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
 }
 export XONE_ROOT=$T/root XONE_LINK=$T/opt-xone
 rel "$T/r1" 1.0.0 'xOne/v1.0.0-abcd1234-14112026/linux/rustc1'
 rel "$T/r2" 1.1.0 'xOne/v1.1.0-abcd1235-15112026/linux/rustc1'
+# missing minisign: clear error, nothing installed
+msdir=$(dirname "$(command -v minisign)")
+oldpath=$PATH
+PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$msdir" | paste -sd:)
+"$I" install --from "$T/r1" --version 1.0.0 >/dev/null 2>"$T/noms" && fail "missing minisign accepted"
+PATH=$oldpath
+grep -q 'minisign is not on PATH' "$T/noms" || fail "missing minisign error unclear: $(cat "$T/noms")"
+[ ! -e "$XONE_ROOT/versions/1.0.0" ] || fail "state changed without minisign"
+ok "install: missing minisign is a clear error"
 "$I" install --from "$T/r1" --version 1.0.0 >/dev/null || fail "good release refused"
 [ "$("$XONE_LINK/xone")" = 'xOne/v1.0.0-abcd1234-14112026/linux/rustc1' ] || fail "active binary"
 ok "install: exact version installed and active"

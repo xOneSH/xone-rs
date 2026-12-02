@@ -233,7 +233,7 @@ async fn step(
     let Some(held) = header_at(core, to + 1) else {
         return Step::Err(format!("no stored header for block {}", to + 1));
     };
-    let Some(peer) = pick(known, Instant::now()) else {
+    let Some(peer) = pick(known, Instant::now(), 101) else {
         return Step::Wait;
     };
     let id = *next_id;
@@ -435,8 +435,8 @@ pub(crate) fn switch_rows(
 
 enum Out {
     Done,
-    More,
-    Wait,
+    More(String),
+    Wait(&'static str),
     Err(String),
 }
 
@@ -472,8 +472,17 @@ async fn epoch_run(
                 eprintln!("epoch-backfill: done");
                 return;
             }
-            Out::More => EPOCH_PAUSE,
-            Out::Wait => IDLE,
+            Out::More(line) => {
+                eprintln!("{line}");
+                EPOCH_PAUSE
+            }
+            Out::Wait(why) => {
+                if last_err.elapsed() > Duration::from_secs(30) {
+                    eprintln!("epoch-backfill: waiting, {why}");
+                    last_err = Instant::now();
+                }
+                IDLE
+            }
             Out::Err(e) => {
                 if last_err.elapsed() > Duration::from_secs(10) {
                     eprintln!("epoch-backfill: {e}");
@@ -524,7 +533,7 @@ async fn epoch_step(
     };
     if anchor.is_none() {
         let Some((h0, _, _)) = floors(core) else {
-            return Out::Wait;
+            return Out::Wait("no manifest yet");
         };
         let first = core
             .hist
@@ -546,13 +555,13 @@ async fn epoch_step(
         *anchor = epoch_anchor(core, h0);
     }
     let Some((num, hash)) = *anchor else {
-        return Out::Wait;
+        return Out::Wait("no anchor header");
     };
     if num <= v2.switch_block {
         return Out::Done;
     }
-    let Some(peer) = pick(known, Instant::now()) else {
-        return Out::Wait;
+    let Some(peer) = pick(known, Instant::now(), 100) else {
+        return Out::Wait("no eth/100 or eth/101 peer");
     };
     let id = *next_id;
     *next_id = next_id.saturating_add(1);
@@ -566,13 +575,13 @@ async fn epoch_step(
         .send(
             &peer,
             Message::GetBlockHeaders {
-                id: Some(id),
+                id: (known.get(&peer).is_none_or(|p| p.version >= 101)).then_some(id),
                 query,
             },
         )
         .is_err()
     {
-        return Out::Wait;
+        return Out::Wait("peer refused the request");
     }
     let got = wait_msg(events, known, &peer, id, stop, |m| match m {
         Message::BlockHeaders { headers, .. } => Some(headers.clone()),
@@ -592,9 +601,9 @@ async fn epoch_step(
         return into_out(set_aside(known, peer, "no header below the anchor".into()));
     }
     match apply_reply(core, hash, &headers) {
-        Ok(a) => {
+        Ok((a, line)) => {
             *anchor = Some(a);
-            Out::More
+            Out::More(line)
         }
         Err(Bad::Peer(e)) => {
             drop_peer(peers, known, peer, &e);
@@ -615,7 +624,7 @@ fn apply_reply(
     core: &Core,
     anchor: alloy_primitives::B256,
     headers: &[Header],
-) -> Result<(u64, alloy_primitives::B256), Bad> {
+) -> Result<((u64, alloy_primitives::B256), String), Bad> {
     super::engine_sync::accept_reverse_headers(anchor, headers).map_err(Bad::Peer)?;
     let rows = switch_rows(&core.spec, headers);
     core.chain
@@ -625,7 +634,17 @@ fn apply_reply(
         })
         .map_err(|e| Bad::Local(e.to_string()))?;
     let oldest = &headers[headers.len() - 1];
-    Ok((oldest.number, oldest.hash()))
+    let span = match (rows.last(), rows.first()) {
+        (Some((lo, r)), Some((hi, _))) => format!(
+            "rows {lo}..{hi}, epoch {}",
+            switch_of_row(*lo, r).map_or(0, |w| w.epoch)
+        ),
+        _ => "no switch rows".into(),
+    };
+    Ok((
+        (oldest.number, oldest.hash()),
+        format!("epoch-backfill: {span}, anchor block {}", oldest.number),
+    ))
 }
 
 /// The switches among the stored headers from `h0` up to the first `ConsensusEpoch` row: the window
@@ -639,7 +658,7 @@ fn gap_rows(core: &Core, h0: u64, first_row: Option<u64>) -> Vec<(u64, Vec<u8>)>
 fn into_out(s: Step) -> Out {
     match s {
         Step::Err(e) => Out::Err(e),
-        Step::Wait => Out::Wait,
+        Step::Wait => Out::Wait("no eth/101 peer or no manifest"),
         Step::Done => Out::Done,
     }
 }
@@ -662,13 +681,14 @@ fn header_at(core: &Core, n: u64) -> Option<Header> {
     })
 }
 
-/// an eth/101 peer that is not set aside. eth/101 carries request ids the follower cannot steal; an
-/// eth/100 reply has no id, so `wait_msg` could never match it and such a peer is not picked. A peer that
+/// a peer of at least `min_version` that is not set aside. eth/101 carries request ids the follower cannot
+/// steal; an eth/100 reply has none, so `wait_msg` takes the peer's next id-less reply of the kind (the
+/// epoch walk checks the hash chain, so a stolen or wrong reply is refused). A peer that
 /// timed out or answered short is set aside for [`ASIDE`], so the next request goes to another peer.
-fn pick(known: &HashMap<PeerId, Peer>, now: Instant) -> Option<PeerId> {
+fn pick(known: &HashMap<PeerId, Peer>, now: Instant, min_version: u64) -> Option<PeerId> {
     known
         .iter()
-        .filter(|(_, p)| p.version >= 101 && p.aside.is_none_or(|t| t <= now))
+        .filter(|(_, p)| p.version >= min_version && p.aside.is_none_or(|t| t <= now))
         .min_by_key(|(id, _)| *id)
         .map(|(id, _)| *id)
 }
@@ -759,6 +779,11 @@ async fn wait_msg<T>(
     stop: &mut watch::Receiver<bool>,
     take: impl Fn(&Message) -> Option<T>,
 ) -> Result<T, String> {
+    // an eth/100 peer answers without an id
+    let id = known
+        .get(peer)
+        .is_none_or(|p| p.version >= 101)
+        .then_some(id);
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     loop {
         if *stop.borrow() {
@@ -775,7 +800,7 @@ async fn wait_msg<T>(
                 let Some(ev) = ev else { return Err("peer event stream closed".into()); };
                 match ev {
                     Event::Message { peer: p, msg } if p == *peer => {
-                        if msg_id(&msg) == Some(id) {
+                        if msg_id(&msg) == id {
                             if let Some(v) = take(&msg) {
                                 return Ok(v);
                             }
@@ -814,29 +839,57 @@ mod peer_pick_tests {
         let (a, b) = (PeerId::from([1u8; 64]), PeerId::from([2u8; 64]));
         let mut known = HashMap::from([(a, peer(101)), (b, peer(101))]);
         let now = Instant::now();
-        assert_eq!(pick(&known, now), Some(a));
+        assert_eq!(pick(&known, now, 101), Some(a));
         assert!(matches!(
             set_aside(&mut known, a, "request timed out".into()),
             Step::Err(_)
         ));
-        assert_eq!(pick(&known, Instant::now()), Some(b));
+        assert_eq!(pick(&known, Instant::now(), 101), Some(b));
         // after the aside period the first peer can be picked again
         assert_eq!(
-            pick(&known, Instant::now() + ASIDE + Duration::from_secs(1)),
+            pick(&known, Instant::now() + ASIDE + Duration::from_secs(1), 101),
             Some(a)
         );
         // a stop is not the peer's fault
         let mut known = HashMap::from([(a, peer(101))]);
         let _ = set_aside(&mut known, a, "stopped".into());
-        assert_eq!(pick(&known, Instant::now()), Some(a));
+        assert_eq!(pick(&known, Instant::now(), 101), Some(a));
     }
 
     #[test]
-    fn an_eth100_peer_whose_replies_carry_no_id_is_not_picked() {
-        // a bare (eth/100) reply has no request id, so it could never be matched
+    fn an_eth100_peer_is_picked_for_the_epoch_walk_only() {
         let a = PeerId::from([1u8; 64]);
         let known = HashMap::from([(a, peer(100))]);
-        assert_eq!(pick(&known, Instant::now()), None);
+        assert_eq!(pick(&known, Instant::now(), 101), None);
+        assert_eq!(pick(&known, Instant::now(), 100), Some(a));
+    }
+
+    /// An id-less eth/100 reply is taken from an eth/100 peer, an id'd one from an eth/101 peer, and
+    /// the same chain gives the same rows either way.
+    #[tokio::test]
+    async fn an_eth100_reply_is_accepted_like_an_eth101_one() {
+        let (a, b) = (PeerId::from([1u8; 64]), PeerId::from([2u8; 64]));
+        let mut known = HashMap::from([(a, peer(100)), (b, peer(101))]);
+        let hs = vec![Header::default()];
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let reply = |peer, id| Event::Message {
+            peer,
+            msg: Message::BlockHeaders {
+                id,
+                headers: hs.clone(),
+            },
+        };
+        let take = |m: &Message| match m {
+            Message::BlockHeaders { headers, .. } => Some(headers.clone()),
+            _ => None,
+        };
+        tx.send(reply(a, None)).await.unwrap();
+        let got100 = wait_msg(&mut rx, &mut known, &a, 7, &mut stop, take).await;
+        tx.send(reply(b, Some(7))).await.unwrap();
+        let got101 = wait_msg(&mut rx, &mut known, &b, 7, &mut stop, take).await;
+        assert_eq!(got100, Ok(hs.clone()));
+        assert_eq!(got101, Ok(hs));
     }
 }
 
@@ -981,7 +1034,8 @@ mod tests {
             Err(Bad::Peer(_))
         ));
         assert!(rows(&s.core).is_empty(), "nothing written");
-        let (n, h) = apply_reply(&s.core, anchor, &chain).ok().unwrap();
+        let ((n, h), line) = apply_reply(&s.core, anchor, &chain).ok().unwrap();
+        assert!(line.contains("anchor block"), "{line}");
         assert_eq!((n, h), (sb, chain[1800].hash()));
         assert_eq!(rows(&s.core), [sb, sb + 1, sb + 900, sb + 1800]);
     }

@@ -1207,11 +1207,17 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
     if raw.len() <= 1 && raw.first().is_none_or(|b| *b <= 0x7f) {
         return Err(RpcError::server("typed transaction too short"));
     }
-    // geth `SubmitTransaction` checks the fee before the pool sees the transaction. Bytes that do
-    // not decode go on to the pool, which reports why. The sender is not needed: no recovery.
+    // geth `SubmitTransaction` refuses a special transaction (to 0x89 or 0x90) and checks the fee
+    // before the pool sees the transaction. Bytes that do not decode go on to the pool, which
+    // reports why. The sender is not needed: no recovery.
     if let Ok(t) =
         xone_executor::tx::decode_from(&raw, c.be.chain.spec().chain_id, Some(Address::ZERO))
     {
+        if xone_evm::route::is_special_tx(t.to) {
+            return Err(RpcError::server(
+                "don't allow transaction sent to BlockSigners & RandomizeSMC smart contract via API",
+            ));
+        }
         check_tx_fee(t.gas_price, t.gas, c.limits.tx_fee_cap)?;
         check_protected(&t, c.limits.allow_unprotected_txs)?;
     }
@@ -1349,11 +1355,11 @@ pub(crate) fn check_protected(t: &xone_executor::tx::Tx, allow: bool) -> Result<
 
 /// geth `internal/ethapi/api.go` `checkTxFee`: `gasPrice * gas` in ether (the fee cap for a type 2
 /// transaction) above `cap` is refused; a `cap` of 0 is no cap.
-pub(crate) fn check_tx_fee(gas_price: u128, gas: u64, cap: f64) -> Result<(), RpcError> {
+pub(crate) fn check_tx_fee(gas_price: U256, gas: u64, cap: f64) -> Result<(), RpcError> {
     if cap == 0.0 {
         return Ok(());
     }
-    let wei = U256::from(gas_price) * U256::from(gas);
+    let wei = gas_price.saturating_mul(U256::from(gas));
     let fee = wei.to_string().parse::<f64>().unwrap_or(f64::INFINITY) / 1e18;
     if fee > cap {
         return Err(RpcError::server(format!(
@@ -1410,7 +1416,7 @@ pub(crate) type LogBlocks = Vec<(Option<u64>, B256)>;
 
 /// geth-XDC `invalidParamsErr("exceed maximum block range %d", limit)` (`eth/filters/filter.go`):
 /// the span `to - from` may equal the limit; the default limit is 10,000 (v1.17.10-xdc.26).
-fn range_limit(limit: u64) -> RpcError {
+pub(crate) fn range_limit(limit: u64) -> RpcError {
     RpcError::invalid_params(format!("exceed maximum block range {limit}"))
 }
 
@@ -1425,71 +1431,71 @@ pub(crate) fn log_blocks(
     // reorg or prune between consecutive number reads cannot mix branches. A `blockHash`
     // query names its block and has no range to pin.
     let tip = c.be.chain.chain_view(None);
-    let blocks: Vec<(Option<u64>, B256)> =
-        if let Some(h) = o.get("blockHash").and_then(Value::as_str) {
-            let bh = crate::types::parse_hash(h)?;
-            let header =
-                c.be.chain
-                    .header(bh)
-                    .ok_or_else(|| RpcError::server("unknown block"))?;
-            // The same retention refusal as a range query, never an empty list.
+    let blocks: Vec<(Option<u64>, B256)> = if o.get("blockHash").is_some_and(|v| !v.is_null()) {
+        let h = o
+            .get("blockHash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("invalid blockHash"))?;
+        let bh = crate::types::parse_hash(h)?;
+        let header =
             c.be.chain
-                .history_logs_filtered(header.number, header.number, &filter.addresses)?;
-            vec![(None, bh)]
-        } else {
-            // do not silently substitute the head for a pending log range.
-            for k in ["fromBlock", "toBlock"] {
-                if o.get(k).and_then(Value::as_str) == Some("pending") {
-                    return Err(RpcError::invalid_params("pending logs are not supported"));
-                }
-            }
-            let earliest = c.be.chain.earliest();
-            let end = |k: &str, d: u64, fin: Option<u64>, safe: Option<u64>| match o
-                .get(k)
-                .and_then(Value::as_str)
-            {
-                None => Ok(d),
-                Some(s) => resolve_tag(s, d, fin, safe, earliest),
-            };
-            let (from, to) = (
-                end("fromBlock", tip.head.0, tip.finalized, tip.safe)?,
-                end("toBlock", tip.head.0, tip.finalized, tip.safe)?,
-            );
-            // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
-            // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
-            // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
-            if !c.be.chain.spec().ethereum_rules
-                && c.limits.logs_blocks != 0
-                && to.saturating_sub(from) > c.limits.logs_blocks
-            {
-                return Err(range_limit(c.limits.logs_blocks));
-            }
-            if from > tip.head.0 || to > tip.head.0 {
-                return Err(RpcError::invalid_params(
-                    "block range extends beyond current head block",
-                ));
-            }
-            if from > to {
-                return Err(RpcError::invalid_params("invalid block range params"));
-            }
-            if c.limits.logs_blocks != 0 && to - from > c.limits.logs_blocks {
-                return Err(range_limit(c.limits.logs_blocks));
-            }
-            c.be.chain
-                .history_logs_filtered(from, to, &filter.addresses)?;
-            let view = c.be.chain.chain_view(Some((from, to.min(tip.head.0))));
-            if view.generation != tip.generation {
-                return Err(chain_changed());
-            }
-            let want = to.min(view.head.0).saturating_sub(from).saturating_add(1);
-            if from <= view.head.0 && u64::try_from(view.hashes.len()) != Ok(want) {
-                let missing = (from..=to.min(view.head.0))
-                    .find(|n| !view.hashes.iter().any(|(bn, _)| bn == n))
-                    .unwrap_or(from);
-                return Err(incomplete(missing, "canonical hash"));
-            }
-            view.hashes.into_iter().map(|(n, h)| (Some(n), h)).collect()
+                .header(bh)
+                .ok_or_else(|| RpcError::server("unknown block"))?;
+        // The same retention refusal as a range query, never an empty list.
+        c.be.chain
+            .history_logs_filtered(header.number, header.number, &filter.addresses)?;
+        vec![(None, bh)]
+    } else {
+        // Same type and pending checks as the polling-filter path.
+        crate::filters::bound(o, "fromBlock")?;
+        crate::filters::bound(o, "toBlock")?;
+        let earliest = c.be.chain.earliest();
+        let end = |k: &str, d: u64, fin: Option<u64>, safe: Option<u64>| match o
+            .get(k)
+            .and_then(Value::as_str)
+        {
+            None => Ok(d),
+            Some(s) => resolve_tag(s, d, fin, safe, earliest),
         };
+        let (from, to) = (
+            end("fromBlock", tip.head.0, tip.finalized, tip.safe)?,
+            end("toBlock", tip.head.0, tip.finalized, tip.safe)?,
+        );
+        // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
+        // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
+        // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
+        if !c.be.chain.spec().ethereum_rules
+            && c.limits.logs_blocks != 0
+            && to.saturating_sub(from) > c.limits.logs_blocks
+        {
+            return Err(range_limit(c.limits.logs_blocks));
+        }
+        if from > tip.head.0 || to > tip.head.0 {
+            return Err(RpcError::invalid_params(
+                "block range extends beyond current head block",
+            ));
+        }
+        if from > to {
+            return Err(RpcError::invalid_params("invalid block range params"));
+        }
+        if c.limits.logs_blocks != 0 && to - from > c.limits.logs_blocks {
+            return Err(range_limit(c.limits.logs_blocks));
+        }
+        c.be.chain
+            .history_logs_filtered(from, to, &filter.addresses)?;
+        let view = c.be.chain.chain_view(Some((from, to.min(tip.head.0))));
+        if view.generation != tip.generation {
+            return Err(chain_changed());
+        }
+        let want = to.min(view.head.0).saturating_sub(from).saturating_add(1);
+        if from <= view.head.0 && u64::try_from(view.hashes.len()) != Ok(want) {
+            let missing = (from..=to.min(view.head.0))
+                .find(|n| !view.hashes.iter().any(|(bn, _)| bn == n))
+                .unwrap_or(from);
+            return Err(incomplete(missing, "canonical hash"));
+        }
+        view.hashes.into_iter().map(|(n, h)| (Some(n), h)).collect()
+    };
     Ok((tip, blocks))
 }
 
@@ -1642,65 +1648,7 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
 pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
     let filter = LogFilter::parse(o).map_err(|e| crate::types::arg_err(0, e))?;
-    let tip = c.be.chain.chain_view(None);
-    let blocks: Vec<(Option<u64>, B256)> =
-        if let Some(h) = o.get("blockHash").and_then(Value::as_str) {
-            let bh = crate::types::parse_hash(h)?;
-            let header =
-                c.be.chain
-                    .header(bh)
-                    .ok_or_else(|| RpcError::server("unknown block"))?;
-            c.be.chain
-                .history_logs_filtered(header.number, header.number, &filter.addresses)?;
-            vec![(None, bh)]
-        } else {
-            let earliest = c.be.chain.earliest();
-            let end = |k: &str, d: u64, fin: Option<u64>, safe: Option<u64>| match o
-                .get(k)
-                .and_then(Value::as_str)
-            {
-                None => Ok(d),
-                Some(s) => resolve_tag(s, d, fin, safe, earliest),
-            };
-            let (from, to) = (
-                end("fromBlock", tip.head.0, tip.finalized, tip.safe)?,
-                end("toBlock", tip.head.0, tip.finalized, tip.safe)?,
-            );
-            // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
-            // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
-            // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
-            if !c.be.chain.spec().ethereum_rules
-                && c.limits.logs_blocks != 0
-                && to.saturating_sub(from) > c.limits.logs_blocks
-            {
-                return Err(range_limit(c.limits.logs_blocks));
-            }
-            if from > tip.head.0 || to > tip.head.0 {
-                return Err(RpcError::invalid_params(
-                    "block range extends beyond current head block",
-                ));
-            }
-            if from > to {
-                return Err(RpcError::invalid_params("invalid block range params"));
-            }
-            if c.limits.logs_blocks != 0 && to - from > c.limits.logs_blocks {
-                return Err(range_limit(c.limits.logs_blocks));
-            }
-            c.be.chain
-                .history_logs_filtered(from, to, &filter.addresses)?;
-            let view = c.be.chain.chain_view(Some((from, to.min(tip.head.0))));
-            if view.generation != tip.generation {
-                return Err(chain_changed());
-            }
-            let want = to.min(view.head.0).saturating_sub(from).saturating_add(1);
-            if from <= view.head.0 && u64::try_from(view.hashes.len()) != Ok(want) {
-                let missing = (from..=to.min(view.head.0))
-                    .find(|n| !view.hashes.iter().any(|(bn, _)| bn == n))
-                    .unwrap_or(from);
-                return Err(incomplete(missing, "canonical hash"));
-            }
-            view.hashes.into_iter().map(|(n, h)| (Some(n), h)).collect()
-        };
+    let (tip, blocks) = log_blocks(c, o, &filter)?;
     let skip = {
         let useful = !filter.addresses.is_empty() || filter.topics.iter().any(|t| !t.is_empty());
         let lo = blocks.iter().find_map(|(n, _)| *n);
@@ -1927,11 +1875,10 @@ fn price_histogram(
 
 /// Effective gas price paid per gas: the fee cap on a legacy transaction, otherwise
 /// `min(fee cap, base fee + tip)`.
-fn effective_gas_price(fee_cap: u128, tip_cap: Option<u128>, base: U256) -> U256 {
-    let cap = U256::from(fee_cap);
+fn effective_gas_price(fee_cap: U256, tip_cap: Option<U256>, base: U256) -> U256 {
     match tip_cap {
-        None => cap,
-        Some(tip) => cap.min(base.saturating_add(U256::from(tip))),
+        None => fee_cap,
+        Some(tip) => fee_cap.min(base.saturating_add(tip)),
     }
 }
 
@@ -2012,8 +1959,7 @@ fn u64_of(f: f64) -> u64 {
 /// geth `EffectiveGasTip` (`core/types/transaction.go:384-415`): the tip cap without a base fee;
 /// below the base fee the fee cap itself (geth leaves `dst` at the cap on `ErrGasFeeCapTooLow`);
 /// else `min(tip cap, fee cap - base fee)`.
-fn effective_tip(fee_cap: u128, tip_cap: u128, base: Option<U256>) -> U256 {
-    let (cap, tip) = (U256::from(fee_cap), U256::from(tip_cap));
+fn effective_tip(cap: U256, tip: U256, base: Option<U256>) -> U256 {
     match base {
         None => tip,
         Some(b) if cap < b => cap,
@@ -2236,17 +2182,20 @@ mod logs_overflow_tests {
 
 #[cfg(test)]
 mod fee_tests {
+    use alloy_primitives::U256;
     #[test]
     fn tx_fee_cap_matches_geth() {
         // 1 XDC cap: 21000 gas at 50 gwei is fine, 1e6 gas at 2000 gwei (2 XDC) is not
-        assert!(super::check_tx_fee(50_000_000_000, 21_000, 1.0).is_ok());
-        let e = super::check_tx_fee(2_000_000_000_000, 1_000_000, 1.0).unwrap_err();
+        let g = |x: u128| U256::from(x);
+        assert!(super::check_tx_fee(g(50_000_000_000), 21_000, 1.0).is_ok());
+        let e = super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 1.0).unwrap_err();
         assert_eq!(
             e.to_value()["message"],
             "tx fee (2.00 ether) exceeds the configured cap (1.00 ether)"
         );
-        assert!(super::check_tx_fee(2_000_000_000_000, 1_000_000, 0.0).is_ok());
-        assert!(super::check_tx_fee(u128::MAX, u64::MAX, 1e9).is_err());
+        assert!(super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 0.0).is_ok());
+        assert!(super::check_tx_fee(g(u128::MAX), u64::MAX, 1e9).is_err());
+        assert!(super::check_tx_fee(U256::MAX, u64::MAX, 1e9).is_err());
     }
 
     #[test]
@@ -2255,7 +2204,7 @@ mod fee_tests {
             ty: 0,
             chain_id,
             nonce: 0,
-            gas_price: 1,
+            gas_price: U256::from(1),
             priority_fee: None,
             gas: 21_000,
             to: None,
@@ -2286,11 +2235,11 @@ mod fee_history_tests {
     fn effective_tip_is_geths() {
         let g = |x: u64| U256::from(x);
         // no base fee: the tip cap
-        assert_eq!(effective_tip(100, 7, None), g(7));
+        assert_eq!(effective_tip(g(100), g(7), None), g(7));
         // under the base fee: geth leaves the fee cap
-        assert_eq!(effective_tip(10, 7, Some(g(12))), g(10));
-        assert_eq!(effective_tip(100, 7, Some(g(12))), g(7));
-        assert_eq!(effective_tip(15, 7, Some(g(12))), g(3));
+        assert_eq!(effective_tip(g(10), g(7), Some(g(12))), g(10));
+        assert_eq!(effective_tip(g(100), g(7), Some(g(12))), g(7));
+        assert_eq!(effective_tip(g(15), g(7), Some(g(12))), g(3));
     }
 
     #[test]
@@ -2523,14 +2472,17 @@ mod histogram_tests {
 
     #[test]
     fn special_zero_fee_transactions_are_skipped_by_effective_price() {
-        assert_eq!(effective_gas_price(0, None, U256::ZERO), U256::ZERO);
-        assert!(effective_gas_price(0, None, U256::ZERO) < U256::from(2));
         assert_eq!(
-            effective_gas_price(20, Some(2), U256::from(10)),
+            effective_gas_price(U256::ZERO, None, U256::ZERO),
+            U256::ZERO
+        );
+        assert!(effective_gas_price(U256::ZERO, None, U256::ZERO) < U256::from(2));
+        assert_eq!(
+            effective_gas_price(U256::from(20), Some(U256::from(2)), U256::from(10)),
             U256::from(12)
         );
         assert_eq!(
-            effective_gas_price(20, None, U256::from(10)),
+            effective_gas_price(U256::from(20), None, U256::from(10)),
             U256::from(20)
         );
     }
@@ -2661,8 +2613,10 @@ fn sample_tip(c: &Ctx, last: U256) -> Result<U256, RpcError> {
         for raw in &b.txs {
             let t = xone_executor::tx::decode(raw, id)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            let tip = U256::from(t.priority_fee.unwrap_or(t.gas_price))
-                .min(U256::from(t.gas_price).saturating_sub(base));
+            let tip = t
+                .priority_fee
+                .unwrap_or(t.gas_price)
+                .min(t.gas_price.saturating_sub(base));
             tips.push((tip, t.from));
         }
         Ok(block_tips(

@@ -176,8 +176,8 @@ fn workload(
             ty: 2,
             chain_id: Some(chain_id),
             nonce: 0,
-            gas_price: 2_000_000_000,
-            priority_fee: Some(1),
+            gas_price: U256::from(2_000_000_000u64),
+            priority_fee: Some(U256::from(1)),
             gas,
             to: Some(to),
             value: if code.is_none() {

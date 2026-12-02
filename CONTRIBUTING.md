@@ -40,7 +40,7 @@
 
 ## Version stamp
 
-`xone --version` is the one version string: `xone/v<semver>-<commit8>[-dirty]-<DDMMYYYY>/<os>-<arch>/rustc<version>`. The p2p client name, `web3_clientVersion`, the ethstats `node` and `client` fields and the `xone_build_info` label read the same string. The word `unknown` must not appear in it. A release build refuses a stamp with `unknown` or `-dirty`. Before v0.3.0 the client name was `xOneRS`; the Engine `engine_getClientVersionV1` `name` is `xone` and its `code` is `XO` (`XR` up to v0.2.10).
+`xone --version` is the one version string: `xone/v<semver>-<commit8>[-dirty]-<DDMMYYYY>/<os>-<arch>/rustc<version>`. The p2p client name, `web3_clientVersion`, the ethstats `node` and `client` fields and the `xone_build_info` label read the same string. The word `unknown` must not appear in it. A release build refuses a stamp with `unknown` or `-dirty`. Before v0.3.0 the client name was `xOneRS`; the Engine `engine_getClientVersionV1` `name` is `xone` and its `code` stays `XR`.
 
 ## Scope and conduct
 

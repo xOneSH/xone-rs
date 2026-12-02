@@ -9,9 +9,9 @@ Set the version once: `V=0.1.0` (the tag without `v`).
 
 | # | Step | Command | Target |
 |---|---|---|---|
-| 1 | Get the artifacts | `curl -fLO` the four files of the release: `xone-$V-linux-x86_64.tar.gz`, `xone-$V.provenance.json`, `xone-$V.cdx.json`, `SHA256SUMS`, and `SHA256SUMS.sig` | 2 min |
-| 2 | Import the release public key you were given by the owner (key id is in the release notes) | `gpg --import xone-release.pub` | 1 min |
-| 3 | Verify | `gpg --verify SHA256SUMS.sig SHA256SUMS && sha256sum -c SHA256SUMS` — both must say good; stop on anything else | 1 min |
+| 1 | Get the artifacts | `curl -fLO` the release files: `xone-$V-linux-x86_64.tar.gz`, `xone-$V.provenance.json`, `xone-$V.cdx.json`, `SHA256SUMS`, and `SHA256SUMS.minisig` | 2 min |
+| 2 | Confirm `minisign` is on PATH and take the pinned primary public key from the tree (key id is in the file's untrusted comment and in the release notes) | `keys/xone-release.minisign.pub` | 1 min |
+| 3 | Verify | `minisign -Vm SHA256SUMS -p keys/xone-release.minisign.pub && sha256sum -c SHA256SUMS` — both must say good; stop on anything else. If `minisign` is missing, install it and retry; do not skip this step | 1 min |
 | 4 | Install | `tar -xzf xone-$V-linux-x86_64.tar.gz && install -d /opt/xone && cp -r xone-$V-linux-x86_64/. /opt/xone/` | 1 min |
 | 5 | Check the stamp | `/opt/xone/xone --version` must read `xOne/v$V-<commit8>-<DDMMYYYY>/linux-x86_64/rustc1.94.0`, with no `unknown` and no `-dirty` | 30 s |
 | 6 | User and data | `useradd --system --home-dir /data/xone --shell /usr/sbin/nologin xone && install -d -o xone -g xone -m 0700 /data/xone` | 1 min |
@@ -33,7 +33,7 @@ Existing `/etc/xone/*.env` files from xOneGo hosts work unchanged: the variable 
 ## One command (verified, switchable)
 
 Steps 2 to 5 and the swap in one script, `ops/xone-install.sh` (tested by `ci/test-xone-install.sh`). Put the
-release files in one directory, import the key (step 2), then:
+release files in one directory, have `minisign` and the pinned primary key (step 2), then:
 
 ```bash
 ops/xone-install.sh install --from ./release --version $V   # verify, check the stamp, install, switch

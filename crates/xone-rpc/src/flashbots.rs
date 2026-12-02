@@ -386,9 +386,9 @@ pub fn ensure_payment(
         return Err(refused());
     };
     let tip = {
-        let fee = U256::from(tx.gas_price).saturating_sub(base_fee);
+        let fee = tx.gas_price.saturating_sub(base_fee);
         match tx.priority_fee {
-            Some(p) => fee.min(U256::from(p)),
+            Some(p) => fee.min(p),
             None => fee,
         }
     };
@@ -574,8 +574,8 @@ mod tests {
             ty: 2,
             chain_id: Some(1),
             nonce: 0,
-            gas_price: 10 + tip,
-            priority_fee: Some(tip),
+            gas_price: U256::from(10 + tip),
+            priority_fee: Some(U256::from(tip)),
             gas: 21000,
             to: Some(to),
             value: U256::from(value),

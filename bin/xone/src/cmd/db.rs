@@ -3316,7 +3316,8 @@ mod diff_tests {
     }
 }
 
-/// `xone db prune --datadir <dir> [--history.bodies n] [--history.receipts n]`.
+/// `xone db prune --datadir <dir> [--network name | --chain name] [--history.bodies n]
+/// [--history.receipts n]`.
 fn prune_cmd(s: &ArgMatches) -> ExitCode {
     match prune_datadir(s) {
         Ok(msg) => {
@@ -3325,6 +3326,31 @@ fn prune_cmd(s: &ArgMatches) -> ExitCode {
         }
         Err(e) => fail(format!("db prune: {e}")),
     }
+}
+
+/// The chain `db prune` opens the datadir as: `--chain` (a built-in Ethereum network),
+/// `--network` (a built-in XDC network), else the network the datadir's chain marker records.
+/// A datadir with no marker needs one of the flags. The marker check at open still refuses a
+/// datadir of another chain.
+fn prune_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), String> {
+    let xdc = |n: xone_chainspec::Network| {
+        xone_node::Profile::of(n).ok_or_else(|| format!("{}: no built-in profile", n.name()))
+    };
+    if let Some(c) = s.get_one::<String>("chain") {
+        cfg.ethereum_chain = Some(
+            c.parse::<xone_chainspec::EthereumNetwork>()
+                .map_err(|e| e.to_string())?,
+        );
+    } else if let Some(n) = s.get_one::<String>("network") {
+        cfg.profile = Some(xdc(n
+            .parse::<xone_chainspec::Network>()
+            .map_err(|e| e.to_string())?)?);
+    } else if let Some(eth) = ethereum_network_of(&cfg.datadir) {
+        cfg.ethereum_chain = Some(eth);
+    } else {
+        cfg.profile = Some(xdc(xone_node::snapshot::network_of(&cfg.datadir)?)?);
+    }
+    Ok(())
 }
 
 fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
@@ -3340,19 +3366,26 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
     let bodies = parse("history.bodies")?;
     let receipts = parse("history.receipts")?;
     let logs = parse("history.logs")?;
-    if bodies == 0 && receipts == 0 {
+    let headers_below = parse("test.headers-below")?;
+    if bodies == 0 && receipts == 0 && headers_below == 0 {
         return Err("set --history.bodies and/or --history.receipts (0 keeps that class)".into());
     }
     let mut cfg = xone_node::Config {
         datadir,
         ..xone_node::Config::default()
     };
+    prune_chain(s, &mut cfg)?;
     cfg.sync.body_history = bodies;
     cfg.sync.receipt_history = receipts;
     cfg.sync.log_history = logs;
     let core = super::datadir_opts(&cfg)?;
     let before = core.held().map(|h| (h.bodies_from, h.receipts_from));
-    core.prune_history(0).map_err(|e| e.to_string())?;
+    if bodies != 0 || receipts != 0 {
+        core.prune_history(0).map_err(|e| e.to_string())?;
+    }
+    if headers_below != 0 {
+        prune_headers_below(&core, headers_below)?;
+    }
     let after = core
         .held()
         .map(|h| (h.bodies_from, h.receipts_from, h.logs_from));
@@ -3362,6 +3395,40 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
         "pruned bodies/receipts {:?} -> {:?}",
         before, after
     ))
+}
+
+/// Test hook (`--test.headers-below n`, hidden): deletes the headers below block `n`, and the
+/// bodies, receipts and state diffs up to block `n`, regardless of the consensus window, so the restart of a node whose canonical row of
+/// block 0 is gone (the genesis is then checked against the chain marker) can be reached
+/// on a short chain such as the 1800-block Apothem fixture. It writes a state checkpoint of the
+/// head first, so the restart replays no block. The datadir may not follow the chain
+/// after this; refused on XDC mainnet (chain 50) and Ethereum mainnet (chain 1).
+fn prune_headers_below(core: &xone_node::services::core::Core, n: u64) -> Result<(), String> {
+    use xone_sync::store::Store as _;
+    let chain_id = core.spec.chain_id;
+    if chain_id == 50 || chain_id == 1 {
+        return Err(format!(
+            "--test.headers-below is a test hook and is refused for chain id {chain_id}"
+        ));
+    }
+    let (head, _) = core.head();
+    if n > head {
+        return Err(format!("--test.headers-below {n} is above the head {head}"));
+    }
+    // a state checkpoint of the head first: the restart then starts there and replays nothing
+    // (a replay from an older checkpoint verifies blocks against the headers this deletes)
+    core.checkpoint().map_err(|e| e.to_string())?;
+    // records (bodies, receipts, state diffs) go up to and including block n: the state base
+    // (the block below the first diff) must keep its header
+    let records = n.saturating_add(1).min(head);
+    core.chain
+        .with_store_mut(|st| {
+            st.set_prune_budget(None);
+            st.prune(n, records)
+        })
+        .map_err(|e| e.to_string())?;
+    core.hist.write().prune(n, records, records, 0);
+    Ok(())
 }
 
 // `xone db unwind --datadir <dir> --to <n>`: roll the stopped node's head back

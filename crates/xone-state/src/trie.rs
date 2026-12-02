@@ -343,51 +343,7 @@ pub fn account_and_storage_proofs(
     addr: Address,
     slots: &[B256],
 ) -> Result<AccountProof, ProofError> {
-    let ha = keccak256(addr);
-    let slot_map = slots_by_account(storage);
-    let accounts = accounts_with_storage_roots(accounts.into_iter().collect(), &slot_map);
-    let acc = accounts.get(&ha).cloned();
-    let encoded: BTreeMap<B256, Vec<u8>> = accounts.iter().map(|(h, a)| (*h, a.rlp())).collect();
-    let (got, account_proof) = prove_hashed(&encoded, ha);
-    if got != root {
-        return Err(ProofError::AccountRoot);
-    }
-    let storage_root = acc
-        .as_ref()
-        .map(|a| a.storage_root)
-        .unwrap_or(EMPTY_ROOT_HASH);
-    let slot_leaves: BTreeMap<B256, U256> = slot_map
-        .get(&ha)
-        .cloned()
-        .map_or_else(BTreeMap::new, std::convert::identity);
-    let encoded_slots: BTreeMap<B256, Vec<u8>> = slot_leaves
-        .iter()
-        .map(|(h, v)| (*h, alloy_rlp::encode(v)))
-        .collect();
-    let hashed_slots: Vec<B256> = slots.iter().map(keccak256).collect();
-    // `prove_hashed_many` answers for every input; a `None` is a failure to prove, not a root
-    let Some((got_storage, proofs)) = prove_hashed_many(&encoded_slots, &hashed_slots) else {
-        return Err(ProofError::StorageRoot);
-    };
-    if got_storage != storage_root {
-        return Err(ProofError::StorageRoot);
-    }
-    let storage_proofs = slots
-        .iter()
-        .map(|slot| {
-            let hs = keccak256(slot);
-            let value = slot_leaves.get(&hs).copied().unwrap_or(U256::ZERO);
-            // a key asked twice (or in two encodings) gets the same proof each time
-            let proof = proofs.get(&hs).cloned().unwrap_or_else(Vec::new);
-            (*slot, value, proof)
-        })
-        .collect();
-    Ok(AccountProof {
-        account: acc,
-        account_proof,
-        storage_root,
-        storage: storage_proofs,
-    })
+    StateView::new(accounts, storage).proof(root, addr, slots)
 }
 
 /// Account and storage proofs of several addresses in one state-trie walk, then one storage-trie
@@ -400,96 +356,199 @@ pub fn account_and_storage_proofs_many(
     targets: &[(Address, Vec<B256>)],
 ) -> Result<Vec<(Address, AccountProof)>, ProofError> {
     proof_budget(targets)?;
-    let slot_map = slots_by_account(storage);
-    let accounts = accounts_with_storage_roots(accounts.into_iter().collect(), &slot_map);
-    let encoded: BTreeMap<B256, Vec<u8>> = accounts.iter().map(|(h, a)| (*h, a.rlp())).collect();
-    let mut hashed: Vec<B256> = targets.iter().map(|(a, _)| keccak256(a)).collect();
-    hashed.sort();
-    hashed.dedup();
-    let Some((got, proofs)) = prove_hashed_many(&encoded, &hashed) else {
-        return Err(ProofError::AccountRoot);
-    };
-    if got != root {
-        return Err(ProofError::AccountRoot);
-    }
-    let slot_leaves = slot_map;
-    let mut storage_cache: BTreeMap<(B256, B256), (U256, Vec<alloy_primitives::Bytes>)> =
-        BTreeMap::new();
-    let mut slots_by_addr: BTreeMap<Address, Vec<B256>> = BTreeMap::new();
-    for (addr, slots) in targets {
-        slots_by_addr
-            .entry(*addr)
-            .or_default()
-            .extend(slots.iter().copied());
-    }
-    for (addr, slots) in &mut slots_by_addr {
-        slots.sort();
-        slots.dedup();
-        if slots.is_empty() {
-            continue;
+    StateView::new(accounts, storage).proofs_many(root, targets)
+}
+
+/// One state, read-only, prepared once from hashed rows: every account with the storage root of
+/// its slots, its leaf encoding, and the slots by account. Proofs and snap/1 answers borrow it, so
+/// a caller that keeps one view per state root (behind an `Arc`) serves many requests from one
+/// copy of the state instead of one copy per request.
+#[derive(Debug, Default)]
+pub struct StateView {
+    accounts: BTreeMap<B256, Account>,
+    encoded: BTreeMap<B256, Vec<u8>>,
+    slots: BTreeMap<B256, BTreeMap<B256, U256>>,
+}
+
+impl StateView {
+    /// From hashed rows; zero slots are dropped and each account's `storage_root` is refreshed
+    /// from its slot rows (the flat may keep a stale root).
+    pub fn new(
+        accounts: impl IntoIterator<Item = (B256, Account)>,
+        storage: impl IntoIterator<Item = (B256, B256, U256)>,
+    ) -> Self {
+        let slots = slots_by_account(storage);
+        let accounts = accounts_with_storage_roots(accounts.into_iter().collect(), &slots);
+        let encoded = accounts.iter().map(|(h, a)| (*h, a.rlp())).collect();
+        Self {
+            accounts,
+            encoded,
+            slots,
         }
+    }
+
+    /// Accounts by hashed address, with their storage roots.
+    pub fn accounts(&self) -> &BTreeMap<B256, Account> {
+        &self.accounts
+    }
+
+    /// Account leaves (`Account::rlp`) by hashed address.
+    pub fn encoded(&self) -> &BTreeMap<B256, Vec<u8>> {
+        &self.encoded
+    }
+
+    /// Non-zero slots of hashed account `ha`, by hashed slot.
+    pub fn slots(&self, ha: &B256) -> Option<&BTreeMap<B256, U256>> {
+        self.slots.get(ha)
+    }
+
+    /// [`account_and_storage_proofs`] against this view.
+    pub fn proof(
+        &self,
+        root: B256,
+        addr: Address,
+        slots: &[B256],
+    ) -> Result<AccountProof, ProofError> {
         let ha = keccak256(addr);
-        let storage_root = accounts
-            .get(&ha)
+        let acc = self.accounts.get(&ha).cloned();
+        let (got, account_proof) = prove_hashed(&self.encoded, ha);
+        if got != root {
+            return Err(ProofError::AccountRoot);
+        }
+        let storage_root = acc
+            .as_ref()
             .map(|a| a.storage_root)
             .unwrap_or(EMPTY_ROOT_HASH);
-        let leaves = slot_leaves.get(&ha);
-        let encoded_slots: BTreeMap<B256, Vec<u8>> = match leaves {
-            Some(m) => m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect(),
-            None => BTreeMap::new(),
-        };
+        let empty = BTreeMap::new();
+        let slot_leaves = self.slots.get(&ha).unwrap_or(&empty);
+        let encoded_slots: BTreeMap<B256, Vec<u8>> = slot_leaves
+            .iter()
+            .map(|(h, v)| (*h, alloy_rlp::encode(v)))
+            .collect();
         let hashed_slots: Vec<B256> = slots.iter().map(keccak256).collect();
-        let Some((got_storage, mut node_proofs)) = prove_hashed_many(&encoded_slots, &hashed_slots)
-        else {
+        // `prove_hashed_many` answers for every input; a `None` is a failure to prove, not a root
+        let Some((got_storage, proofs)) = prove_hashed_many(&encoded_slots, &hashed_slots) else {
             return Err(ProofError::StorageRoot);
         };
         if got_storage != storage_root {
             return Err(ProofError::StorageRoot);
         }
-        for slot in slots.iter().copied() {
-            let hs = keccak256(slot);
-            let value = leaves
-                .and_then(|m| m.get(&hs).copied())
-                .unwrap_or(U256::ZERO);
-            let proof = node_proofs.remove(&hs).unwrap_or_else(Vec::new);
-            storage_cache.insert((ha, slot), (value, proof));
-        }
+        let storage_proofs = slots
+            .iter()
+            .map(|slot| {
+                let hs = keccak256(slot);
+                let value = slot_leaves.get(&hs).copied().unwrap_or(U256::ZERO);
+                // a key asked twice (or in two encodings) gets the same proof each time
+                let proof = proofs.get(&hs).cloned().unwrap_or_else(Vec::new);
+                (*slot, value, proof)
+            })
+            .collect();
+        Ok(AccountProof {
+            account: acc,
+            account_proof,
+            storage_root,
+            storage: storage_proofs,
+        })
     }
-    let mut out = Vec::with_capacity(targets.len());
-    let mut total = 0usize;
-    for (addr, slots) in targets {
-        let ha = keccak256(addr);
-        let acc = accounts.get(&ha).cloned();
-        let account_proof = proofs.get(&ha).cloned().unwrap_or_else(Vec::new);
-        let storage_root = acc
-            .as_ref()
-            .map(|a| a.storage_root)
-            .unwrap_or(EMPTY_ROOT_HASH);
-        total = total.saturating_add(proof_bytes(&account_proof));
-        let mut storage_proofs = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let (value, proof) = if let Some(v) = storage_cache.get(&(ha, *slot)) {
-                v.clone()
-            } else {
-                (U256::ZERO, Vec::new())
+
+    /// [`account_and_storage_proofs_many`] against this view; `targets` is checked against the
+    /// budgets first.
+    pub fn proofs_many(
+        &self,
+        root: B256,
+        targets: &[(Address, Vec<B256>)],
+    ) -> Result<Vec<(Address, AccountProof)>, ProofError> {
+        proof_budget(targets)?;
+        let accounts = &self.accounts;
+        let mut hashed: Vec<B256> = targets.iter().map(|(a, _)| keccak256(a)).collect();
+        hashed.sort();
+        hashed.dedup();
+        let Some((got, proofs)) = prove_hashed_many(&self.encoded, &hashed) else {
+            return Err(ProofError::AccountRoot);
+        };
+        if got != root {
+            return Err(ProofError::AccountRoot);
+        }
+        let slot_leaves = &self.slots;
+        let mut storage_cache: BTreeMap<(B256, B256), (U256, Vec<alloy_primitives::Bytes>)> =
+            BTreeMap::new();
+        let mut slots_by_addr: BTreeMap<Address, Vec<B256>> = BTreeMap::new();
+        for (addr, slots) in targets {
+            slots_by_addr
+                .entry(*addr)
+                .or_default()
+                .extend(slots.iter().copied());
+        }
+        for (addr, slots) in &mut slots_by_addr {
+            slots.sort();
+            slots.dedup();
+            if slots.is_empty() {
+                continue;
+            }
+            let ha = keccak256(addr);
+            let storage_root = accounts
+                .get(&ha)
+                .map(|a| a.storage_root)
+                .unwrap_or(EMPTY_ROOT_HASH);
+            let leaves = slot_leaves.get(&ha);
+            let encoded_slots: BTreeMap<B256, Vec<u8>> = match leaves {
+                Some(m) => m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect(),
+                None => BTreeMap::new(),
             };
-            total = total.saturating_add(proof_bytes(&proof));
-            storage_proofs.push((*slot, value, proof));
+            let hashed_slots: Vec<B256> = slots.iter().map(keccak256).collect();
+            let Some((got_storage, mut node_proofs)) =
+                prove_hashed_many(&encoded_slots, &hashed_slots)
+            else {
+                return Err(ProofError::StorageRoot);
+            };
+            if got_storage != storage_root {
+                return Err(ProofError::StorageRoot);
+            }
+            for slot in slots.iter().copied() {
+                let hs = keccak256(slot);
+                let value = leaves
+                    .and_then(|m| m.get(&hs).copied())
+                    .unwrap_or(U256::ZERO);
+                let proof = node_proofs.remove(&hs).unwrap_or_else(Vec::new);
+                storage_cache.insert((ha, slot), (value, proof));
+            }
         }
-        if total > MAX_MULTI_PROOF_BYTES {
-            return Err(ProofError::OutputLimit);
+        let mut out = Vec::with_capacity(targets.len());
+        let mut total = 0usize;
+        for (addr, slots) in targets {
+            let ha = keccak256(addr);
+            let acc = accounts.get(&ha).cloned();
+            let account_proof = proofs.get(&ha).cloned().unwrap_or_else(Vec::new);
+            let storage_root = acc
+                .as_ref()
+                .map(|a| a.storage_root)
+                .unwrap_or(EMPTY_ROOT_HASH);
+            total = total.saturating_add(proof_bytes(&account_proof));
+            let mut storage_proofs = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let (value, proof) = if let Some(v) = storage_cache.get(&(ha, *slot)) {
+                    v.clone()
+                } else {
+                    (U256::ZERO, Vec::new())
+                };
+                total = total.saturating_add(proof_bytes(&proof));
+                storage_proofs.push((*slot, value, proof));
+            }
+            if total > MAX_MULTI_PROOF_BYTES {
+                return Err(ProofError::OutputLimit);
+            }
+            out.push((
+                *addr,
+                AccountProof {
+                    account: acc,
+                    account_proof,
+                    storage_root,
+                    storage: storage_proofs,
+                },
+            ));
         }
-        out.push((
-            *addr,
-            AccountProof {
-                account: acc,
-                account_proof,
-                storage_root,
-                storage: storage_proofs,
-            },
-        ));
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// The `eth_getProof` fields derived from one account and its slots.

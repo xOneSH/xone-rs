@@ -114,7 +114,7 @@ pub fn open_tuned(
 pub struct Loaded {
     pub number: u64,
     pub hash: B256,
-    /// The first block held: 1 for a node that followed from genesis, the first retained header of an
+    /// The first block held: 1 for a node that followed from genesis, else the first retained header of an
     /// imported snapshot otherwise.
     pub first: u64,
     /// Bodies below this block are not held ([`records`] gives empty ones).
@@ -144,7 +144,12 @@ pub fn load(store: &NodeStore) -> Result<Option<Loaded>, FileError> {
         m.entries[1].first_block,
         m.entries[2].first_block,
     );
-    let first = if anchor.is_some() { h_from } else { 1 };
+    // a full node whose headers were pruned (`--history.bodies`) starts at its first retained one
+    let first = if anchor.is_some() || h_from > 1 {
+        h_from
+    } else {
+        1
+    };
     let (number, hash) = store.head();
     let head = store
         .canonical_header(number)

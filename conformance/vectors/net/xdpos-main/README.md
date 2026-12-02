@@ -34,7 +34,10 @@ Request-id (XDC166 frame = xOne eth/101 frame) and bare (XDC100 = eth/100 frame)
 - `NewBlock` (TD 1) and the status handshake of XDC164-166: need a full block or a live chain.
 - Transaction and announce suite behaviours (live-peer tests, no static bytes).
 
-## Live check
+## Live check (2026-12-01)
 
-Pending live check: no Apothem peering with an XDPoSChain `main` node is recorded in
-`docs/ops/xdc-eth-versions.md` (no tagged release carries the new list yet).
+An xOneRS Apothem follower read over IPC `admin_peers`: 19 XDPoSChain peers
+advertising eth/100, eth/164 and eth/165 all negotiated eth/100; xOne-family peers negotiated
+eth/101. On the same network a geth-XDC 1.17.10-xdc.27 archive saw XDPoSChain peers advertising
+eth/100 and eth/164 to eth/166 (the `main` list) and also settled on eth/100. The fallback works in the
+field; eth/164 to eth/166 stay unimplemented while XDPoSChain keeps offering eth/100.

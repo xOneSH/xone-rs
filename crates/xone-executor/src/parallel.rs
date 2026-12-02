@@ -508,6 +508,19 @@ fn plain_evm<V: StateRead>(spec: &ChainSpec, txs: &[Tx], r: &XdcRules, parent_vi
         if t.to.is_some_and(|to| tokens_fee.contains_key(&to)) {
             return false;
         }
+        // apply-token probes run on the state before the tx and fail the block; keep them serial
+        if crate::apply_token::is_apply_tx(spec, t) {
+            return false;
+        }
+        // the serial path refuses it at full width; the EVM sees saturated fee fields
+        if t.tip_above_fee_cap() {
+            return false;
+        }
+        // a field saturated at decode (wider than 256 bits) is refused at its index on the serial
+        // path; keep such a transaction out of speculation
+        if t.value == U256::MAX || t.gas_price == U256::MAX || t.priority_fee == Some(U256::MAX) {
+            return false;
+        }
     }
     true
 }
@@ -1142,7 +1155,7 @@ mod tests {
                 ty: 1,
                 chain_id: Some(spec.chain_id),
                 nonce: if one_sender { u64::from(i) } else { 0 },
-                gas_price: 1_000_000_000,
+                gas_price: U256::from(1_000_000_000u64),
                 priority_fee: None,
                 gas: 21_000,
                 to: Some(Address::with_last_byte(if shared {
@@ -1364,8 +1377,8 @@ mod tests {
                     ty: 2,
                     chain_id: Some(spec.chain_id),
                     nonce: *nonce - 1,
-                    gas_price: 2_000_000_000,
-                    priority_fee: Some(1),
+                    gas_price: U256::from(2_000_000_000u64),
+                    priority_fee: Some(U256::from(1)),
                     gas: 1_000_000,
                     to: Some(to),
                     value: U256::from(1_000u64 + u64::try_from(i).unwrap()),

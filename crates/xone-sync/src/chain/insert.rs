@@ -602,6 +602,7 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
             self.wr().queue_tx_state(number, diffs);
         }
         if let Some(raw) = ex.bal {
+            xone_executor::record_bal(&raw);
             self.wr().queue_bal(number, block.hash(), raw);
         }
         Ok(Executed::Rec(Box::new(Record {

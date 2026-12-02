@@ -669,7 +669,7 @@ mod tests {
                 ty: 0,
                 chain_id: Some(51),
                 nonce,
-                gas_price: 625_000_000_000,
+                gas_price: U256::from(625_000_000_000u64),
                 priority_fee: None,
                 gas: 200_000,
                 to: Some(to),

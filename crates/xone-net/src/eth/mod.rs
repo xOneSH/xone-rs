@@ -15,7 +15,10 @@ mod status69;
 pub mod v100;
 pub mod v101;
 
-pub use pooled::{custody_indices, is_blob_tx, CustodyBitmap, NewPooledHashes, CUSTODY_BITMAP_ALL};
+pub use pooled::{
+    custody_indices, is_blob_tx, CustodyBitmap, NewPooledHashes, CUSTODY_BITMAP_ALL,
+    MAX_POOLED_HASH_ITEMS,
+};
 pub use status62::Status62;
 pub use status69::{
     uses_status68, uses_status69, BlockRange, ForkId as StatusForkId, Status68, Status69,
@@ -198,11 +201,11 @@ fn list_payload<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
 /// The optional trailing withdrawals: absent, or a list. An empty string is not "absent" here (the
 /// derived `Option` decoder takes it for that, which breaks canonical re-encoding; geth's
 /// `rlp:"optional"` field rejects it, found by the `net_chain` fuzz target).
-fn trailing_withdrawals(p: &mut &[u8]) -> alloy_rlp::Result<Option<Vec<Raw>>> {
+fn trailing_withdrawals(p: &mut &[u8], budget: &mut usize) -> alloy_rlp::Result<Option<Vec<Raw>>> {
     if p.is_empty() {
         return Ok(None);
     }
-    let w = Vec::<Raw>::decode(p)?;
+    let w = raw_list_capped(p, budget)?;
     if p.is_empty() {
         Ok(Some(w))
     } else {
@@ -215,15 +218,8 @@ fn trailing_withdrawals(p: &mut &[u8]) -> alloy_rlp::Result<Option<Vec<Raw>>> {
 
 impl Decodable for BlockBody {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut p = list_payload(buf)?;
-        let transactions = Vec::<Raw>::decode(&mut p)?;
-        let uncles = Vec::<Header>::decode(&mut p)?;
-        let withdrawals = trailing_withdrawals(&mut p)?;
-        Ok(Self {
-            transactions,
-            uncles,
-            withdrawals,
-        })
+        let mut budget = MAX_RAW_ITEMS;
+        decode_body_spec(buf, false, &mut budget)
     }
 }
 
@@ -241,15 +237,7 @@ impl Decodable for Block {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut p = list_payload(buf)?;
         let header = Header::decode(&mut p)?;
-        let transactions = Vec::<Raw>::decode(&mut p)?;
-        let uncles = Vec::<Header>::decode(&mut p)?;
-        let withdrawals = trailing_withdrawals(&mut p)?;
-        Ok(Self {
-            header,
-            transactions,
-            uncles,
-            withdrawals,
-        })
+        decode_block_rest(&mut p, header, false)
     }
 }
 
@@ -481,11 +469,50 @@ fn exact_headers(body: &[u8], subnet: bool) -> Result<Vec<Header>, WireError> {
     }
 }
 
-fn decode_body_spec(buf: &mut &[u8], subnet: bool) -> alloy_rlp::Result<BlockBody> {
+/// The smallest withdrawal (`[index, validator, address, amount]`) encodes in 25 bytes and every
+/// signed transaction in more, so the raw transaction and withdrawal items of one message (and the
+/// bodies holding them) number at most this many.
+pub const MAX_RAW_ITEMS: usize = codes::MAX_MESSAGE / 24;
+
+/// A list of raw items, refused before any item is copied when it holds more than `budget` items;
+/// the count is taken from `budget`, so one budget can bound every list of a message. Each
+/// [`Raw`] is its own allocation, so a list of one-byte items would otherwise cost about 64 bytes
+/// of memory per wire byte.
+fn raw_list_capped(buf: &mut &[u8], budget: &mut usize) -> alloy_rlp::Result<Vec<Raw>> {
+    let mut payload = list_payload(buf)?;
+    let mut count = 0usize;
+    let mut probe = payload;
+    while !probe.is_empty() {
+        count += 1;
+        if count > *budget {
+            return Err(alloy_rlp::Error::Custom("list of too many items"));
+        }
+        let mut p = probe;
+        let ih = alloy_rlp::Header::decode(&mut p)?;
+        probe = p
+            .get(ih.payload_length..)
+            .ok_or(alloy_rlp::Error::InputTooShort)?;
+    }
+    *budget -= count;
+    let mut out = Vec::with_capacity(count);
+    while !payload.is_empty() {
+        out.push(Raw::decode(&mut payload)?);
+    }
+    Ok(out)
+}
+
+fn decode_body_spec(
+    buf: &mut &[u8],
+    subnet: bool,
+    budget: &mut usize,
+) -> alloy_rlp::Result<BlockBody> {
+    *budget = budget
+        .checked_sub(1)
+        .ok_or(alloy_rlp::Error::Custom("list of too many items"))?;
     let mut p = list_payload(buf)?;
-    let transactions = Vec::<Raw>::decode(&mut p)?;
+    let transactions = raw_list_capped(&mut p, budget)?;
     let uncles = Header::decode_list_spec(&mut p, subnet)?;
-    let withdrawals = trailing_withdrawals(&mut p)?;
+    let withdrawals = trailing_withdrawals(&mut p, budget)?;
     Ok(BlockBody {
         transactions,
         uncles,
@@ -494,9 +521,6 @@ fn decode_body_spec(buf: &mut &[u8], subnet: bool) -> alloy_rlp::Result<BlockBod
 }
 
 fn exact_bodies(body: &[u8], subnet: bool) -> Result<Vec<BlockBody>, WireError> {
-    if !subnet {
-        return exact(body);
-    }
     let mut b = body;
     let h = alloy_rlp::Header::decode(&mut b)?;
     if !h.list {
@@ -509,8 +533,9 @@ fn exact_bodies(body: &[u8], subnet: bool) -> Result<Vec<BlockBody>, WireError> 
         return Err(WireError::Trailing);
     }
     let mut out = Vec::new();
+    let mut budget = MAX_RAW_ITEMS;
     while !payload.is_empty() {
-        out.push(decode_body_spec(&mut payload, true)?);
+        out.push(decode_body_spec(&mut payload, subnet, &mut budget)?);
     }
     Ok(out)
 }
@@ -518,9 +543,15 @@ fn exact_bodies(body: &[u8], subnet: bool) -> Result<Vec<BlockBody>, WireError> 
 fn decode_block_spec(buf: &mut &[u8], subnet: bool) -> alloy_rlp::Result<Block> {
     let mut p = list_payload(buf)?;
     let header = Header::decode_spec(&mut p, subnet)?;
-    let transactions = Vec::<Raw>::decode(&mut p)?;
-    let uncles = Header::decode_list_spec(&mut p, subnet)?;
-    let withdrawals = trailing_withdrawals(&mut p)?;
+    decode_block_rest(&mut p, header, subnet)
+}
+
+/// The fields of a block after its header, the raw lists bounded by [`MAX_RAW_ITEMS`].
+fn decode_block_rest(p: &mut &[u8], header: Header, subnet: bool) -> alloy_rlp::Result<Block> {
+    let mut budget = MAX_RAW_ITEMS;
+    let transactions = raw_list_capped(p, &mut budget)?;
+    let uncles = Header::decode_list_spec(p, subnet)?;
+    let withdrawals = trailing_withdrawals(p, &mut budget)?;
     Ok(Block {
         header,
         transactions,

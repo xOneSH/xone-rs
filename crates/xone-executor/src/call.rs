@@ -378,14 +378,13 @@ fn unsigned_hash(
     list: &AccessList,
     base_fee: bool,
 ) -> B256 {
-    let cap = |v: Option<U256>| u128::try_from(v.unwrap_or(U256::ZERO)).unwrap_or(u128::MAX);
     let dynamic = m.gas_price.is_none() && (base_fee || m.max_fee.is_some());
     crate::tx::Tx {
         ty: if dynamic { 2 } else { 1 },
         chain_id: Some(spec.chain_id),
         nonce,
-        gas_price: cap(if dynamic { m.max_fee } else { m.gas_price }),
-        priority_fee: dynamic.then(|| cap(m.max_priority_fee)),
+        gas_price: (if dynamic { m.max_fee } else { m.gas_price }).unwrap_or(U256::ZERO),
+        priority_fee: dynamic.then(|| m.max_priority_fee.unwrap_or(U256::ZERO)),
         gas: m.gas,
         to: m.to,
         value: m.value,
@@ -695,10 +694,7 @@ pub fn call_traced_live<V: StateRead, E: Env>(
         input: m.data.clone(),
         gas: m.gas,
         gas_used: res.gas_used,
-        gas_price: m
-            .gas_price
-            .map_or(Ok(0), u128::try_from)
-            .unwrap_or(u128::MAX),
+        gas_price: m.gas_price.unwrap_or(U256::ZERO),
         value: m.value,
         block: header.number,
         output: res.output.clone(),
@@ -755,10 +751,7 @@ pub fn call_traced_live_with_state<V: StateRead, E: Env>(
         input: m.data.clone(),
         gas: m.gas,
         gas_used: res.gas_used,
-        gas_price: m
-            .gas_price
-            .map_or(Ok(0), u128::try_from)
-            .unwrap_or(u128::MAX),
+        gas_price: m.gas_price.unwrap_or(U256::ZERO),
         value: m.value,
         block: header.number,
         output: res.output.clone(),

@@ -12,12 +12,15 @@ pub mod custody;
 pub mod keystore_dir;
 #[cfg(feature = "ledger")]
 pub mod ledger;
+#[cfg(feature = "ledger")]
+pub mod ledger_hid;
 pub mod local_keystore;
 pub mod nodekey;
 pub mod pq_keystore;
 pub mod remote;
 pub mod secret;
 mod secure_file;
+pub mod token;
 
 pub use local_keystore::{KeystoreError, LocalSigner};
 pub use nodekey::{NodeKey, NodeKeyError};

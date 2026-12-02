@@ -56,7 +56,7 @@ Use the keystore that `geth account new` (or the XDC tooling) wrote. xOneRS read
 
 `--signer.remote` and `--signer.address` send signing requests to an HTTP service instead of a local keystore. The envelope, retry policy, and operator flags are in [remote-signer.md](remote-signer.md). A PKCS#11 HSM is reached through the reference service in [remote-signer.md](remote-signer.md#run-the-reference-custody-service); cloud KMS is still a later item. A seat move between hosts is still the manual sequence: stop the old signer, confirm it is gone, then start the new one (ADR-010 section 8).
 
-> **Warning:** xone-custody is a reference/test implementation, not supported for production keys: it does not authenticate callers, so any local process can request signatures.
+> **Warning:** xone-custody is a reference/test implementation, not supported for production keys. Authentication is the only control: it accepts callers on a 0600 Unix socket by default, with a bearer token on loopback TCP, or with a client certificate under mutual TLS, and anyone who can reach that socket or holds that token or certificate can get any digest signed, including any transaction (the domain is not part of what is signed). It keeps no anti-equivocation record and has not had an external review.
 
 ## Keystore accounts: `xone account`
 

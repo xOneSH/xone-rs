@@ -546,6 +546,36 @@ pub fn account(m: &ArgMatches) -> ExitCode {
             Err(e) => fail(e),
         };
     }
+    if let Some(("ledger-address", s)) = m.subcommand() {
+        let path = s.get_one::<String>("path").map_or("", String::as_str);
+        return match keystore::ledger_address(path) {
+            Ok(a) => {
+                println!("{}", a.to_checksum(None));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
+    }
+    if let Some(("ledger-sign", s)) = m.subcommand() {
+        let path = s.get_one::<String>("path").map_or("", String::as_str);
+        let src = s.get_one::<String>("tx").map_or("", String::as_str);
+        let json = if src == "-" {
+            std::io::read_to_string(std::io::stdin())
+        } else {
+            std::fs::read_to_string(src)
+        };
+        return match json
+            .map_err(|e| format!("{src}: {e}"))
+            .and_then(|j| keystore::ledger_sign(path, &j))
+        {
+            Ok((raw, hash)) => {
+                println!("raw: 0x{}", alloy_primitives::hex::encode(raw));
+                println!("hash: {hash}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
+    }
     if let Some(("verify-backup", s)) = m.subcommand() {
         let file = PathBuf::from(s.get_one::<String>("file").map_or("", String::as_str));
         let expect = match s

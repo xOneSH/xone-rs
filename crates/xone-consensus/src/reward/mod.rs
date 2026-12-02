@@ -361,7 +361,7 @@ pub(crate) fn fold(by_signer: &BTreeMap<Address, RewardMap>, into: &mut RewardMa
 /// the amounts are decimal strings, the RPC turns them into JSON numbers.
 pub type Record = serde_json::Map<String, serde_json::Value>;
 
-/// Adds `signers_key` (`{signer: {sign, reward}}`) and `rewards_key` (`{signer: {holder: wei}}`) of
+/// Adds `signers_key` (`{signer: {sign, reward}}`: geth's `RewardLog` json tags, as `--store-reward` writes it) and `rewards_key` (`{signer: {holder: wei}}`) of
 /// one tier to `rec`. `signs` are the sign counts, `paid` the per-signer reward, `by_signer` its split.
 pub(crate) fn put_tier(
     rec: &mut Record,

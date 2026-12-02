@@ -39,10 +39,12 @@ pub struct Tx {
     pub ty: u8,
     pub chain_id: Option<u64>,
     pub nonce: u64,
-    /// Legacy and type 1: the gas price. Type 2: the fee cap.
-    pub gas_price: u128,
-    /// Type 2 only.
-    pub priority_fee: Option<u128>,
+    /// Legacy and type 1: the gas price. Type 2 and later: the fee cap. Kept at the full 256-bit
+    /// width of the encoding (geth keeps a `big.Int` / `uint256`): a TRC21 token call never pays
+    /// with it, so a wider value is valid there. Use [`Tx::gas_price_u128`] for the EVM.
+    pub gas_price: U256,
+    /// Type 2 and later: the priority fee, at the full width of the encoding.
+    pub priority_fee: Option<U256>,
     pub gas: u64,
     pub to: Option<Address>,
     pub value: U256,
@@ -55,7 +57,7 @@ pub struct Tx {
     /// Type 4 (EIP-7702) only.
     pub authorizations: Vec<Auth>,
     /// Type 6 (EIP-8141, Bogota) only: the frames, signatures and nonce keys. `from` is the
-    /// sender, `nonce` the sequence and `gas_price` the max fee (saturated); `gas` is 0 until the
+    /// sender, `nonce` the sequence and `gas_price` the max fee; `gas` is 0 until the
     /// executor validates the transaction.
     pub frame: Option<Box<xone_evm::frame::FrameTx>>,
 }
@@ -76,10 +78,10 @@ pub struct Auth {
 #[derive(RlpDecodable)]
 struct Legacy {
     nonce: u64,
-    gas_price: U256,
+    gas_price: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: Bytes,
     v: U256,
     r: U256,
@@ -89,7 +91,7 @@ struct Legacy {
 #[derive(RlpEncodable)]
 struct UnsignedLegacy<'a> {
     nonce: u64,
-    gas_price: u128,
+    gas_price: U256,
     gas: u64,
     to: TxKind,
     value: U256,
@@ -102,20 +104,20 @@ struct UnsignedLegacy<'a> {
 #[derive(RlpEncodable)]
 struct LegacyHomestead<'a> {
     nonce: u64,
-    gas_price: U256,
+    gas_price: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: &'a Bytes,
 }
 
 #[derive(RlpEncodable)]
 struct LegacyEip155<'a> {
     nonce: u64,
-    gas_price: U256,
+    gas_price: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: &'a Bytes,
     chain_id: u64,
     r: u8,
@@ -126,10 +128,10 @@ struct LegacyEip155<'a> {
 struct T1 {
     chain_id: u64,
     nonce: u64,
-    gas_price: U256,
+    gas_price: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: Bytes,
     access_list: Vec<AccessItem>,
     y: u8,
@@ -141,10 +143,10 @@ struct T1 {
 struct T1Signing<'a> {
     chain_id: u64,
     nonce: u64,
-    gas_price: U256,
+    gas_price: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: &'a Bytes,
     access_list: &'a Vec<AccessItem>,
 }
@@ -153,11 +155,11 @@ struct T1Signing<'a> {
 struct T2 {
     chain_id: u64,
     nonce: u64,
-    priority_fee: U256,
-    fee_cap: U256,
+    priority_fee: Wide,
+    fee_cap: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: Bytes,
     access_list: Vec<AccessItem>,
     y: u8,
@@ -169,11 +171,11 @@ struct T2 {
 struct T2Signing<'a> {
     chain_id: u64,
     nonce: u64,
-    priority_fee: U256,
-    fee_cap: U256,
+    priority_fee: Wide,
+    fee_cap: Wide,
     gas: u64,
     to: TxKind,
-    value: U256,
+    value: Wide,
     data: &'a Bytes,
     access_list: &'a Vec<AccessItem>,
 }
@@ -182,8 +184,8 @@ struct T2Signing<'a> {
 struct T3 {
     chain_id: u64,
     nonce: u64,
-    priority_fee: u128,
-    fee_cap: u128,
+    priority_fee: U256,
+    fee_cap: U256,
     gas: u64,
     to: TxKind,
     value: U256,
@@ -200,8 +202,8 @@ struct T3 {
 struct T3Signing<'a> {
     chain_id: u64,
     nonce: u64,
-    priority_fee: u128,
-    fee_cap: u128,
+    priority_fee: U256,
+    fee_cap: U256,
     gas: u64,
     to: TxKind,
     value: U256,
@@ -215,8 +217,8 @@ struct T3Signing<'a> {
 struct T4 {
     chain_id: u64,
     nonce: u64,
-    priority_fee: u128,
-    fee_cap: u128,
+    priority_fee: U256,
+    fee_cap: U256,
     gas: u64,
     to: TxKind,
     value: U256,
@@ -232,8 +234,8 @@ struct T4 {
 struct T4Signing<'a> {
     chain_id: u64,
     nonce: u64,
-    priority_fee: u128,
-    fee_cap: u128,
+    priority_fee: U256,
+    fee_cap: U256,
     gas: u64,
     to: TxKind,
     value: U256,
@@ -262,14 +264,105 @@ fn rlp(e: alloy_rlp::Error) -> TxError {
     TxError::Rlp(e.to_string())
 }
 
-/// A fee field wider than 128 bits. geth keeps it as a `big.Int` and never reads it on the sign
-/// route (to 0x89), so a special transaction keeps its signature hash (taken from the wide value)
-/// and gets a saturated price; any other transaction is refused, as it could not pay for its gas.
-fn narrow(w: U256, to: TxKind) -> Result<u128, TxError> {
-    match u128::try_from(w) {
-        Ok(v) => Ok(v),
-        Err(_) if xone_evm::route::is_special_tx(kind(to)) => Ok(u128::MAX),
-        Err(_) => Err(TxError::Rlp("fee wider than 128 bits".into())),
+/// A fee value at the width the EVM takes (revm `TxEnv` is `u128`): a value wider than 128 bits
+/// saturates. No sender balance covers `gas * 2^128`, so a non-token transaction with such a
+/// price still fails its funds check, and a TRC21 token call is repriced at the token price
+/// before it reaches the EVM (geth `buyGas` checks only the token fee capacity).
+pub fn saturate(w: U256) -> u128 {
+    u128::try_from(w).unwrap_or(u128::MAX)
+}
+
+/// An RLP integer of any width, kept as its minimal big-endian bytes. geth decodes the value and
+/// fee fields of legacy, type-1 and type-2 transactions into a `big.Int` (`core/types/tx_legacy.go`,
+/// `tx_access_list.go`, `tx_dynamic_fee.go`), so a field wider than 256 bits decodes, and the
+/// signing hash covers its exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wide(Bytes);
+
+impl From<U256> for Wide {
+    fn from(v: U256) -> Self {
+        let b = v.to_be_bytes::<32>();
+        let lead = b.iter().take_while(|x| **x == 0).count();
+        Self(Bytes::copy_from_slice(&b[lead..]))
+    }
+}
+
+impl Wide {
+    /// `None` when wider than 256 bits.
+    fn to_u256(&self) -> Option<U256> {
+        (self.0.len() <= 32).then(|| U256::from_be_slice(&self.0))
+    }
+}
+
+impl Encodable for Wide {
+    fn encode(&self, out: &mut dyn alloy_rlp::BufMut) {
+        self.0[..].encode(out);
+    }
+
+    fn length(&self) -> usize {
+        self.0[..].length()
+    }
+}
+
+impl Decodable for Wide {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let b = alloy_rlp::Header::decode_bytes(buf, false)?;
+        // geth `rlp` refuses a big integer with leading zero bytes (`ErrCanonInt`)
+        if b.first() == Some(&0) {
+            return Err(alloy_rlp::Error::LeadingZero);
+        }
+        Ok(Self(Bytes::copy_from_slice(b)))
+    }
+}
+
+/// Targets whose transactions geth may apply without reading the value or the fee: 0x89 on the
+/// sign route (from `TIPSigning`) and 0x91 to 0x94 on the empty route (inside the `TIPXDCX`
+/// receiver window), both taken before `buyGas` and the `BitLen() > 256` checks
+/// (`core/state_processor.go:235-258`). Decoding does not know the block, so a wide field to one
+/// of these targets decodes (saturated, see [`field`]); on a block where the target takes the EVM
+/// route instead, the executor refuses it ([`has_wide_field`]). 0x90 and every other target always
+/// run in the EVM, so a wide field there is refused here.
+fn may_skip_fees(to: TxKind) -> bool {
+    use xone_evm::route::{
+        BLOCK_SIGNERS, TRADING_STATE, XDCX, XDCX_LENDING, XDCX_LENDING_FINALIZED_TRADE,
+    };
+    kind(to).is_some_and(|a| {
+        [
+            BLOCK_SIGNERS,
+            XDCX,
+            TRADING_STATE,
+            XDCX_LENDING,
+            XDCX_LENDING_FINALIZED_TRADE,
+        ]
+        .contains(&a)
+    })
+}
+
+/// A value or fee field at 256 bits: a wider one saturates where [`may_skip_fees`], else it is
+/// refused (geth `ErrFeeCapVeryHigh`, `ErrTipVeryHigh`, `ErrUint256Overflow`).
+fn field(w: &Wide, to: TxKind) -> Result<U256, TxError> {
+    match w.to_u256() {
+        Some(v) => Ok(v),
+        None if may_skip_fees(to) => Ok(U256::MAX),
+        None => Err(TxError::Rlp("value or fee wider than 256 bits".into())),
+    }
+}
+
+/// Whether a legacy, type-1 or type-2 transaction carries a value or fee field wider than 256
+/// bits. Only a transaction to a [`may_skip_fees`] target decodes with one; the executor refuses
+/// it when that target takes the EVM route in its block.
+pub fn has_wide_field(raw: &[u8]) -> bool {
+    let wide = |ws: &[&Wide]| ws.iter().any(|w| w.to_u256().is_none());
+    match raw.first() {
+        Some(0xc0..) => {
+            alloy_rlp::decode_exact::<Legacy>(raw).is_ok_and(|t| wide(&[&t.gas_price, &t.value]))
+        }
+        Some(1) => {
+            alloy_rlp::decode_exact::<T1>(&raw[1..]).is_ok_and(|t| wide(&[&t.gas_price, &t.value]))
+        }
+        Some(2) => alloy_rlp::decode_exact::<T2>(&raw[1..])
+            .is_ok_and(|t| wide(&[&t.priority_fee, &t.fee_cap, &t.value])),
+        _ => false,
     }
 }
 
@@ -324,6 +417,24 @@ fn recover_at(
 }
 
 impl Tx {
+    /// [`Tx::gas_price`] at the EVM width ([`saturate`]).
+    pub fn gas_price_u128(&self) -> u128 {
+        saturate(self.gas_price)
+    }
+
+    /// geth `preCheck` / `ValidateTransaction` `ErrTipAboveFeeCap`: the tip is above the fee cap,
+    /// compared at full width. Check this before the fields are narrowed for the EVM (two values
+    /// above 2^128 saturate to the same `u128`) or repriced for a TRC21 token call (geth keeps the
+    /// transaction's own fee cap and tip in the message and checks them).
+    pub fn tip_above_fee_cap(&self) -> bool {
+        self.priority_fee.is_some_and(|tip| tip > self.gas_price)
+    }
+
+    /// [`Tx::priority_fee`] at the EVM width ([`saturate`]).
+    pub fn priority_fee_u128(&self) -> Option<u128> {
+        self.priority_fee.map(saturate)
+    }
+
     /// The consensus encoding of this type 1 or 2 transaction with `v`, `r` and `s` zero
     /// (geth `Hash()` of an unsigned `types.NewTx`): the signing fields and three empty items.
     pub fn unsigned_raw(&self) -> Bytes {
@@ -335,7 +446,7 @@ impl Tx {
                 &T4Signing {
                     chain_id,
                     nonce: self.nonce,
-                    priority_fee: self.priority_fee.unwrap_or(0),
+                    priority_fee: self.priority_fee.unwrap_or(U256::ZERO),
                     fee_cap: self.gas_price,
                     gas: self.gas,
                     to,
@@ -352,7 +463,7 @@ impl Tx {
                 &T3Signing {
                     chain_id,
                     nonce: self.nonce,
-                    priority_fee: self.priority_fee.unwrap_or(0),
+                    priority_fee: self.priority_fee.unwrap_or(U256::ZERO),
                     fee_cap: self.gas_price,
                     gas: self.gas,
                     to,
@@ -387,11 +498,11 @@ impl Tx {
                 T2Signing {
                     chain_id,
                     nonce: self.nonce,
-                    priority_fee: U256::from(tip),
-                    fee_cap: U256::from(self.gas_price),
+                    priority_fee: Wide::from(tip),
+                    fee_cap: Wide::from(self.gas_price),
                     gas: self.gas,
                     to,
-                    value: self.value,
+                    value: Wide::from(self.value),
                     data: &self.data,
                     access_list: &self.access_list,
                 }
@@ -402,10 +513,10 @@ impl Tx {
                 T1Signing {
                     chain_id,
                     nonce: self.nonce,
-                    gas_price: U256::from(self.gas_price),
+                    gas_price: Wide::from(self.gas_price),
                     gas: self.gas,
                     to,
-                    value: self.value,
+                    value: Wide::from(self.value),
                     data: &self.data,
                     access_list: &self.access_list,
                 }
@@ -505,6 +616,29 @@ type Sidecar = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 /// Empty `blobs` is valid on eth/72 (cells follow separately); commitments and proofs remain.
 pub fn blob_sidecar(raw: &[u8]) -> Option<Sidecar> {
     type3_sidecar(raw).ok().flatten()
+}
+
+/// Whether `raw` is a blob-type transaction in network-wrapper form: `type || rlp([payload, ...])`,
+/// whose first list item is itself a list (in the consensus encoding it is the chain id). Reads
+/// two RLP headers, copies nothing. A block body holds only the consensus encoding (geth
+/// `UnmarshalBinary` refuses the wrapper), so block-side callers refuse or skip such bytes
+/// before any decode or KZG work.
+pub fn is_network_wrapper(raw: &[u8]) -> bool {
+    if raw.first().copied().is_none_or(|t| !is_blob_type(t)) {
+        return false;
+    }
+    let mut buf = &raw[1..];
+    match alloy_rlp::Header::decode(&mut buf) {
+        Ok(outer) if outer.list && outer.payload_length == buf.len() => {
+            alloy_rlp::Header::decode(&mut buf).is_ok_and(|first| first.list)
+        }
+        _ => false,
+    }
+}
+
+/// The error a block-side caller gives for [`is_network_wrapper`] bytes.
+pub fn network_wrapper_in_block() -> TxError {
+    TxError::Rlp("typed transaction: network wrapper in a block body".into())
 }
 
 /// Blobs, commitments and proofs from a type-3 network wrapper, if `raw` carries one.
@@ -717,6 +851,8 @@ pub fn payload_blob_hashes(raws: &[impl AsRef<[u8]>], chain_id: u64) -> Vec<B256
     raws.iter()
         .map(AsRef::as_ref)
         .filter(|raw| raw.first().copied().is_some_and(is_blob_type))
+        // a wrapper is not a block transaction: no hashes, and no KZG work for it
+        .filter(|raw| !is_network_wrapper(raw))
         .filter_map(|raw| decode(raw, chain_id).ok())
         .flat_map(|t| t.blob_hashes)
         .collect()
@@ -754,10 +890,10 @@ pub fn decode_at(
                 &T1Signing {
                     chain_id: t.chain_id,
                     nonce: t.nonce,
-                    gas_price: t.gas_price,
+                    gas_price: t.gas_price.clone(),
                     gas: t.gas,
                     to: t.to,
-                    value: t.value,
+                    value: t.value.clone(),
                     data: &t.data,
                     access_list: &t.access_list,
                 },
@@ -766,11 +902,11 @@ pub fn decode_at(
                 ty: 1,
                 chain_id: Some(t.chain_id),
                 nonce: t.nonce,
-                gas_price: narrow(t.gas_price, t.to)?,
+                gas_price: field(&t.gas_price, t.to)?,
                 priority_fee: None,
                 gas: t.gas,
                 to: kind(t.to),
-                value: t.value,
+                value: field(&t.value, t.to)?,
                 from: recover(hash, t.y, t.r, t.s, sender)?,
                 data: t.data,
                 access_list: t.access_list,
@@ -789,11 +925,11 @@ pub fn decode_at(
                 &T2Signing {
                     chain_id: t.chain_id,
                     nonce: t.nonce,
-                    priority_fee: t.priority_fee,
-                    fee_cap: t.fee_cap,
+                    priority_fee: t.priority_fee.clone(),
+                    fee_cap: t.fee_cap.clone(),
                     gas: t.gas,
                     to: t.to,
-                    value: t.value,
+                    value: t.value.clone(),
                     data: &t.data,
                     access_list: &t.access_list,
                 },
@@ -802,11 +938,11 @@ pub fn decode_at(
                 ty: 2,
                 chain_id: Some(t.chain_id),
                 nonce: t.nonce,
-                gas_price: narrow(t.fee_cap, t.to)?,
-                priority_fee: Some(narrow(t.priority_fee, t.to)?),
+                gas_price: field(&t.fee_cap, t.to)?,
+                priority_fee: Some(field(&t.priority_fee, t.to)?),
                 gas: t.gas,
                 to: kind(t.to),
-                value: t.value,
+                value: field(&t.value, t.to)?,
                 from: recover(hash, t.y, t.r, t.s, sender)?,
                 data: t.data,
                 access_list: t.access_list,
@@ -908,8 +1044,8 @@ pub fn decode_at(
                 ty: 6,
                 chain_id: Some(f.chain_id),
                 nonce: f.nonce_seq,
-                gas_price: u128::try_from(f.max_fee()).unwrap_or(u128::MAX),
-                priority_fee: Some(u128::try_from(f.max_priority_fee()).unwrap_or(u128::MAX)),
+                gas_price: f.max_fee(),
+                priority_fee: Some(f.max_priority_fee()),
                 gas: 0,
                 to: None,
                 value: U256::ZERO,
@@ -963,10 +1099,10 @@ fn legacy(
     let (hash, y, chain) = if t.v == U256::from(27) || t.v == U256::from(28) {
         let h = LegacyHomestead {
             nonce: t.nonce,
-            gas_price: t.gas_price,
+            gas_price: t.gas_price.clone(),
             gas: t.gas,
             to: t.to,
-            value: t.value,
+            value: t.value.clone(),
             data: &t.data,
         };
         (
@@ -981,10 +1117,10 @@ fn legacy(
         check_chain(id, chain_id)?;
         let h = LegacyEip155 {
             nonce: t.nonce,
-            gas_price: t.gas_price,
+            gas_price: t.gas_price.clone(),
             gas: t.gas,
             to: t.to,
-            value: t.value,
+            value: t.value.clone(),
             data: &t.data,
             chain_id: id,
             r: 0,
@@ -1002,11 +1138,11 @@ fn legacy(
         ty: 0,
         chain_id: chain,
         nonce: t.nonce,
-        gas_price: narrow(t.gas_price, t.to)?,
+        gas_price: field(&t.gas_price, t.to)?,
         priority_fee: None,
         gas: t.gas,
         to: kind(t.to),
-        value: t.value,
+        value: field(&t.value, t.to)?,
         from: recover_at(hash, y, t.r, t.s, sender, homestead)?,
         data: t.data,
         access_list: vec![],
@@ -1022,6 +1158,73 @@ mod consensus_tests {
     use super::*;
     use alloy_rlp::Header;
 
+    /// A legacy transaction for chain 51 to `to` with a 33-byte value, signed; and its signer.
+    fn wide_value_signed(to: Address, value: &[u8]) -> (Vec<u8>, Address) {
+        let fields = |p: &mut Vec<u8>| {
+            0u64.encode(p);
+            U256::from(1).encode(p);
+            21_000u64.encode(p);
+            to.encode(p);
+            value.encode(p);
+            Bytes::new().encode(p);
+        };
+        let list = |p: Vec<u8>| {
+            let mut out = vec![];
+            alloy_rlp::Header {
+                list: true,
+                payload_length: p.len(),
+            }
+            .encode(&mut out);
+            out.extend(p);
+            out
+        };
+        let mut unsigned = vec![];
+        fields(&mut unsigned);
+        51u64.encode(&mut unsigned);
+        0u8.encode(&mut unsigned);
+        0u8.encode(&mut unsigned);
+        let key = k256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+        let (sig, id) = key
+            .sign_prehash_recoverable(keccak256(list(unsigned)).as_slice())
+            .unwrap();
+        let pk = key.verifying_key().to_encoded_point(false);
+        let signer = Address::from_slice(&keccak256(&pk.as_bytes()[1..])[12..]);
+        let b = sig.to_bytes();
+        let mut signed = vec![];
+        fields(&mut signed);
+        (51u64 * 2 + 35 + u64::from(id.to_byte())).encode(&mut signed);
+        U256::from_be_slice(&b[..32]).encode(&mut signed);
+        U256::from_be_slice(&b[32..]).encode(&mut signed);
+        (list(signed), signer)
+    }
+
+    /// A value wider than 256 bits decodes to 0x89 and 0x91 to 0x94 (saturated, with the signer of
+    /// the exact bytes) and is refused to 0x90 or any other target; a leading zero is refused.
+    #[test]
+    fn a_value_wider_than_256_bits_decodes_only_where_fees_may_be_skipped() {
+        let mut wide = vec![1u8];
+        wide.extend_from_slice(&[0u8; 32]);
+        for to in [
+            xone_evm::route::BLOCK_SIGNERS,
+            xone_evm::route::XDCX,
+            xone_evm::route::XDCX_LENDING_FINALIZED_TRADE,
+        ] {
+            let (raw, signer) = wide_value_signed(to, &wide);
+            let t = decode(&raw, 51).unwrap();
+            assert_eq!((t.from, t.value), (signer, U256::MAX));
+            assert!(has_wide_field(&raw));
+        }
+        for to in [xone_evm::route::RANDOMIZE, Address::repeat_byte(9)] {
+            let (raw, _) = wide_value_signed(to, &wide);
+            assert!(matches!(decode(&raw, 51), Err(TxError::Rlp(_))), "{to}");
+        }
+        let (raw, _) = wide_value_signed(xone_evm::route::BLOCK_SIGNERS, &[0, 1]);
+        assert!(matches!(decode(&raw, 51), Err(TxError::Rlp(_))));
+        let (raw, _) = wide_value_signed(xone_evm::route::BLOCK_SIGNERS, &[1]);
+        assert!(!has_wide_field(&raw));
+        assert_eq!(decode(&raw, 51).unwrap().value, U256::from(1));
+    }
+
     #[test]
     fn an_unsigned_legacy_tx_round_trips_with_its_sender() {
         let from = Address::repeat_byte(7);
@@ -1029,7 +1232,7 @@ mod consensus_tests {
             ty: 0,
             chain_id: Some(551),
             nonce: 3,
-            gas_price: 9,
+            gas_price: U256::from(9),
             priority_fee: None,
             gas: 21_000,
             to: Some(Address::repeat_byte(1)),
@@ -1131,11 +1334,11 @@ mod consensus_tests {
             &T2Signing {
                 chain_id: 1,
                 nonce: 0,
-                priority_fee: U256::from(1),
-                fee_cap: U256::from(2),
+                priority_fee: Wide::from(U256::from(1)),
+                fee_cap: Wide::from(U256::from(2)),
                 gas: 21_000,
                 to,
-                value: U256::ZERO,
+                value: Wide::from(U256::ZERO),
                 data: &Bytes::new(),
                 access_list: &vec![],
             },
@@ -1194,8 +1397,8 @@ mod consensus_tests {
             &T3Signing {
                 chain_id,
                 nonce: 0,
-                priority_fee: 1,
-                fee_cap: 2,
+                priority_fee: U256::from(1),
+                fee_cap: U256::from(2),
                 gas: 21_000,
                 to,
                 value: U256::ZERO,
@@ -1241,7 +1444,7 @@ mod consensus_tests {
             ty: 0,
             chain_id: Some(7),
             nonce: 0,
-            gas_price: 1,
+            gas_price: U256::from(1),
             priority_fee: None,
             gas: 21_000,
             to: Some(Address::repeat_byte(1)),

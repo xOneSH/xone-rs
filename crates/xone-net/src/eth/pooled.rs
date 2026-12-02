@@ -34,6 +34,9 @@ pub struct NewPooledHashes {
     pub mask: Option<CustodyBitmap>,
 }
 
+/// geth txfetcher-class cap on announced types, sizes and hashes.
+pub const MAX_POOLED_HASH_ITEMS: usize = 4096;
+
 impl NewPooledHashes {
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
         let mut b = body;
@@ -44,9 +47,16 @@ impl NewPooledHashes {
         if b.len() != h.payload_length {
             return Err(WireError::Trailing);
         }
-        let types = Bytes::decode(&mut b)?;
-        let sizes = Vec::<u64>::decode(&mut b)?;
-        let hashes = Vec::<B256>::decode(&mut b)?;
+        // Count (or measure) each field first so a long sizes list cannot grow
+        // a Vec past the cap, then require the three lengths to match.
+        let types = decode_types_capped(&mut b, MAX_POOLED_HASH_ITEMS)?;
+        let sizes = decode_u64_list_capped(&mut b, MAX_POOLED_HASH_ITEMS)?;
+        let hashes = decode_b256_list_capped(&mut b, MAX_POOLED_HASH_ITEMS)?;
+        if types.len() != sizes.len() || sizes.len() != hashes.len() {
+            return Err(WireError::Rlp(alloy_rlp::Error::Custom(
+                "types, sizes and hashes must have the same length",
+            )));
+        }
         let mask = if b.is_empty() {
             None
         } else {
@@ -80,6 +90,71 @@ impl NewPooledHashes {
         out.extend(p);
         out
     }
+}
+
+/// Number of RLP items in `payload`, refused as soon as the count exceeds `max`.
+fn count_list_items(payload: &[u8], max: usize) -> Result<usize, WireError> {
+    let mut count = 0usize;
+    let mut probe = payload;
+    while !probe.is_empty() {
+        count += 1;
+        if count > max {
+            return Err(WireError::TooManyItems { max });
+        }
+        let mut p = probe;
+        let ih = Header::decode(&mut p)?;
+        probe = p
+            .get(ih.payload_length..)
+            .ok_or(alloy_rlp::Error::InputTooShort)?;
+    }
+    Ok(count)
+}
+
+fn take_list_payload<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], WireError> {
+    let h = Header::decode(buf)?;
+    if !h.list {
+        return Err(alloy_rlp::Error::UnexpectedString.into());
+    }
+    let (payload, rest) = buf
+        .split_at_checked(h.payload_length)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
+    *buf = rest;
+    Ok(payload)
+}
+
+fn decode_types_capped(buf: &mut &[u8], max: usize) -> Result<Bytes, WireError> {
+    let h = Header::decode(buf)?;
+    if h.list {
+        return Err(alloy_rlp::Error::UnexpectedList.into());
+    }
+    if h.payload_length > max {
+        return Err(WireError::TooManyItems { max });
+    }
+    let (bytes, rest) = buf
+        .split_at_checked(h.payload_length)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
+    *buf = rest;
+    Ok(Bytes::copy_from_slice(bytes))
+}
+
+fn decode_u64_list_capped(buf: &mut &[u8], max: usize) -> Result<Vec<u64>, WireError> {
+    let mut payload = take_list_payload(buf)?;
+    let count = count_list_items(payload, max)?;
+    let mut out = Vec::with_capacity(count);
+    while !payload.is_empty() {
+        out.push(u64::decode(&mut payload)?);
+    }
+    Ok(out)
+}
+
+fn decode_b256_list_capped(buf: &mut &[u8], max: usize) -> Result<Vec<B256>, WireError> {
+    let mut payload = take_list_payload(buf)?;
+    let count = count_list_items(payload, max)?;
+    let mut out = Vec::with_capacity(count);
+    while !payload.is_empty() {
+        out.push(B256::decode(&mut payload)?);
+    }
+    Ok(out)
 }
 
 pub fn decode_mask(buf: &mut &[u8]) -> Result<CustodyBitmap, WireError> {

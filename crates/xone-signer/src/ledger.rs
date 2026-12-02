@@ -1,12 +1,14 @@
 //! Ledger Ethereum-app account signing (feature `ledger`, off by default).
 //!
 //! APDU layout: Ledger `app-ethereum` doc/ethapp.adoc (LedgerHQ/app-ethereum, Apache-2.0,
-//! AGPL-compatible). This module builds and parses APDUs only; a transport (USB HID, for
-//! example `ledger-transport-hid`, Apache-2.0) implements [`Transport`] and is not linked here,
-//! so the feature adds no USB or HID dependency. A device never signs blocks or votes: use it
-//! for transactions and messages only (`--signer.ledger` is refused with `--mine`).
+//! AGPL-compatible). This module builds and parses APDUs only; a [`Transport`] carries them
+//! (`ledger_hid`, std-only Linux hidraw, so the feature adds no USB or HID dependency).
+//! `xone account ledger-address` reads an address; nothing in this build signs with a device,
+//! and there is no `--signer.ledger` flag. It is meant for transactions and messages, never
+//! blocks or votes; when a signing flag is added, it must be refused with `--mine`.
+//! [`Ledger::sign_transaction_for`] checks that the signature recovers to the expected address.
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{keccak256, Address, B256};
 
 const CLA: u8 = 0xE0;
 const INS_GET_ADDRESS: u8 = 0x02;
@@ -26,6 +28,8 @@ pub enum LedgerError {
     UserRejected,
     #[error("ledger refused the data (enable blind signing or contract data in the app settings)")]
     InvalidData,
+    #[error("ledger signature does not recover to the expected address")]
+    WrongSigner,
     #[error("ledger status {0:#06x}")]
     Status(u16),
     #[error("short or malformed ledger response")]
@@ -198,9 +202,30 @@ impl<T: Transport> Ledger<T> {
             parity,
         })
     }
+
+    /// [`Self::sign_transaction`], then require the signature to recover, over
+    /// `keccak256(payload)`, to `expected` (normally [`Self::address`] at the same `path`).
+    pub fn sign_transaction_for(
+        &mut self,
+        path: &[u32],
+        payload: &[u8],
+        legacy_chain_id: Option<u64>,
+        expected: Address,
+    ) -> Result<Signature, LedgerError> {
+        let sig = self.sign_transaction(path, payload, legacy_chain_id)?;
+        let mut rsv = [0u8; 65];
+        rsv[..32].copy_from_slice(sig.r.as_slice());
+        rsv[32..64].copy_from_slice(sig.s.as_slice());
+        rsv[64] = sig.parity;
+        match xone_primitives::ecrecover(&keccak256(payload), &rsv) {
+            Ok(a) if a == expected => Ok(sig),
+            _ => Err(LedgerError::WrongSigner),
+        }
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code: a panic is the failure report
 mod tests {
     use super::*;
 
@@ -292,6 +317,27 @@ mod tests {
         assert_eq!(
             l.sign_transaction(&default_path(0), &[1], None),
             Err(LedgerError::UserRejected)
+        );
+    }
+
+    #[test]
+    fn sign_transaction_for_checks_the_recovered_address() {
+        use xone_primitives::{Domain, Signer};
+        let key = crate::LocalSigner::from_dev_seed("ledger-recover").unwrap();
+        let payload = [0xc0u8, 1, 2, 3];
+        let s = key.sign(Domain::TxTyped, &keccak256(payload)).unwrap();
+        let reply = |b: &[u8]| {
+            let mut r = vec![b[64]]; // typed: v is the parity
+            r.extend_from_slice(&b[..64]);
+            r.extend([0x90, 0x00]);
+            r
+        };
+        let mut l = Ledger::new(Fake(vec![reply(&s.bytes), reply(&s.bytes)]));
+        l.sign_transaction_for(&default_path(0), &payload, None, key.address())
+            .unwrap();
+        assert_eq!(
+            l.sign_transaction_for(&default_path(0), &payload, None, Address::repeat_byte(1)),
+            Err(LedgerError::WrongSigner)
         );
     }
 }

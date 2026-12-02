@@ -528,6 +528,29 @@ pub struct WitnessCounts {
     pub evicted: u64,
 }
 
+/// `xone_executor::BAL_TALLIES` at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BalCounts {
+    pub buckets: [u64; 8],
+    pub count: u64,
+    pub bytes: u64,
+    pub accounts: u64,
+    pub slots: u64,
+}
+
+impl BalCounts {
+    pub fn now() -> Self {
+        let t = &xone_executor::BAL_TALLIES;
+        Self {
+            buckets: std::array::from_fn(|i| t.buckets[i].load(Relaxed)),
+            count: t.count.load(Relaxed),
+            bytes: t.bytes.load(Relaxed),
+            accounts: t.accounts.load(Relaxed),
+            slots: t.slots.load(Relaxed),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCounts {
     pub txs: [[u64; 2]; 6],
@@ -594,6 +617,8 @@ pub struct Snapshot {
     pub import: ImportCounts,
     /// Witness cache hits and misses and precompute time.
     pub witness: WitnessCounts,
+    /// Block access lists kept with imported blocks.
+    pub bal: BalCounts,
     /// Live shadow replay.
     pub shadow: ShadowCounts,
     /// The one build stamp.
@@ -906,6 +931,35 @@ fn engine(o: &mut String, s: &Snapshot) {
     );
     family(
         o,
+        "xone_bal_size_bytes",
+        "histogram",
+        "RLP size of the EIP-7928 block access list kept with each imported block.",
+    );
+    for (b, n) in xone_executor::BAL_SIZE_BUCKETS.iter().zip(s.bal.buckets) {
+        let _ = writeln!(o, "xone_bal_size_bytes_bucket{{le=\"{b}\"}} {n}");
+    }
+    let _ = writeln!(
+        o,
+        "xone_bal_size_bytes_bucket{{le=\"+Inf\"}} {c}\nxone_bal_size_bytes_sum {}\nxone_bal_size_bytes_count {c}",
+        s.bal.bytes,
+        c = s.bal.count
+    );
+    family(
+        o,
+        "xone_bal_accounts_total",
+        "counter",
+        "Accounts listed in the block access lists of imported blocks.",
+    );
+    let _ = writeln!(o, "xone_bal_accounts_total {}", s.bal.accounts);
+    family(
+        o,
+        "xone_bal_storage_slots_total",
+        "counter",
+        "Storage slots (written or read) listed in the block access lists of imported blocks.",
+    );
+    let _ = writeln!(o, "xone_bal_storage_slots_total {}", s.bal.slots);
+    family(
+        o,
         "xone_witness_stream_evicted_total",
         "counter",
         "executionWitnesses inputs dropped from a full subscriber queue (oldest first).",
@@ -1168,6 +1222,7 @@ fn category(name: &str) -> Option<usize> {
             "xone_shadow_",
             "xone_mine_",
             "xone_witness_",
+            "xone_bal_",
             "xone_firehose_",
             "xone_supply_",
             "chain_head_",
@@ -1369,6 +1424,22 @@ fn encode_all(s: &Snapshot) -> String {
         let _ = writeln!(
             o,
             "xone_rpc_tx_forward_total{{result=\"{k}\"}} {}",
+            v.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    family(
+        &mut o,
+        "xone_rpc_bucket_refused_total",
+        "counter",
+        "RPC requests refused by a token bucket per scope (client: the per-client or per-connection bucket, global: the transport-wide one).",
+    );
+    for (k, v) in [
+        ("client", &xone_rpc::server::REFUSED_CLIENT),
+        ("global", &xone_rpc::server::REFUSED_GLOBAL),
+    ] {
+        let _ = writeln!(
+            o,
+            "xone_rpc_bucket_refused_total{{scope=\"{k}\"}} {}",
             v.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
@@ -3091,6 +3162,47 @@ mod readiness_reasons {
             "xone_block_import_last_seconds",
             "xone_block_import_gas_total",
             "xone_head_block_received_timestamp_seconds",
+        ] {
+            assert_eq!(super::category(name), Some(0), "{name}");
+        }
+    }
+
+    /// The block access lists kept with imported blocks are counted by size, accounts and slots.
+    #[test]
+    fn bal_families_render_after_a_list_is_recorded() {
+        let a = |n: u8| alloy_primitives::Address::repeat_byte(n);
+        let k = |n: u64| {
+            alloy_primitives::B256::from(alloy_primitives::U256::from(n).to_be_bytes::<32>())
+        };
+        let mut b = xone_executor::Bal::default();
+        b.balance(1, a(1), alloy_primitives::U256::from(50));
+        b.storage_write(1, a(2), k(1), k(9));
+        b.storage_read(a(4), k(5));
+        let raw = b.encode();
+        xone_executor::record_bal(&raw);
+        xone_executor::record_bal(&[0xff]); // not a list: not counted
+        let out = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot {
+            bal: crate::observe::metrics::BalCounts::now(),
+            ..Default::default()
+        });
+        // other tests may record too: the global is at least this list
+        for name in [
+            "xone_bal_size_bytes_count",
+            "xone_bal_accounts_total",
+            "xone_bal_storage_slots_total",
+        ] {
+            let v: u64 = out
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            assert!(v >= 1, "{name} {v}");
+        }
+        assert!(out.contains("xone_bal_size_bytes_bucket{le=\"1024\"}"));
+        for name in [
+            "xone_bal_size_bytes",
+            "xone_bal_accounts_total",
+            "xone_bal_storage_slots_total",
         ] {
             assert_eq!(super::category(name), Some(0), "{name}");
         }

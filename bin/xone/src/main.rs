@@ -463,6 +463,7 @@ fn log_secrets(cfg: &Config) -> Vec<String> {
         &cfg.mining.password_file,
         &cfg.mining.keystore,
         &cfg.mining.signer_tls_key_password,
+        &cfg.mining.signer_token_file,
         &cfg.metrics_push.influx_password_file,
     ];
     for p in files.into_iter().flatten() {
@@ -1079,6 +1080,40 @@ mod tests {
         assert!(pages
             .iter()
             .any(|(p, _)| p == "commands/xone-db-stage-run.md"));
+    }
+
+    /// `account ledger-address` and `ledger-sign` are in --help, the pages and the completions
+    /// only in a build with the `ledger` feature; a build without it still parses them and refuses.
+    #[test]
+    fn ledger_subcommands_show_only_in_a_ledger_build() {
+        let mut c = flags::command();
+        let acct = c.find_subcommand_mut("account").unwrap();
+        for n in ["ledger-address", "ledger-sign"] {
+            let sub = acct.find_subcommand(n).unwrap();
+            assert_eq!(sub.is_hide_set(), !cfg!(feature = "ledger"), "{n}");
+        }
+        let help = acct.render_long_help().to_string();
+        assert_eq!(
+            help.contains("ledger-address"),
+            cfg!(feature = "ledger"),
+            "{help}"
+        );
+        assert_eq!(
+            help.contains("ledger-sign"),
+            cfg!(feature = "ledger"),
+            "{help}"
+        );
+        let pages = flags::command_pages();
+        assert_eq!(
+            pages
+                .iter()
+                .any(|(p, _)| p == "commands/xone-account-ledger-address.md"),
+            cfg!(feature = "ledger")
+        );
+        let m = flags::command()
+            .try_get_matches_from(["xone", "account", "ledger-address"])
+            .unwrap();
+        assert!(matches!(m.subcommand(), Some(("account", _))));
     }
 
     /// the committed completions and manual page are what the command tree generates.

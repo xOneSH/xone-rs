@@ -59,6 +59,8 @@ The client retries only a connect failure, or HTTP 429 or 503, up to `--signer.r
 
 Non-loopback remote signers must use `https://`. The client uses rustls (TLS 1.2 and 1.3 only). With no `--signer.tls-ca`, the public webpki roots are trusted. When `--signer.tls-ca` is set, only the certificates in that file are trusted; a server certificate that chains to a different CA, including a public CA, is refused. `--signer.tls-cert` and `--signer.tls-key` present a client certificate (mutual TLS). The key must be an unencrypted PEM with file mode 0600; encrypted PKCS#8 is refused in this build. If a password file is supplied with `--signer.tls-key-password`, its contents are never a flag, a config value, or a log line.
 
+`--signer.token-file` sends a bearer token (first line of a 0600 file, at least 32 bytes) as `Authorization: Bearer` on every request, over any scheme. `--signer.remote unix:/abs/path` connects to a local Unix socket instead of TCP; TLS flags do not apply to it.
+
 Invalid, expired, or untrusted server certificates are refused. Credentials in the URL (`https://user:pass@host`) are refused and are not logged. TLS certificate flags require an `https://` URL.
 
 `--signer.allow-http` is a development-only override for plaintext HTTP to a non-loopback host. The node refuses it on XDC mainnet and Ethereum mainnet.
@@ -71,18 +73,61 @@ Before production is enabled, the node issues `GET /v1/publicKeys` on the same h
 
 ## Run the reference custody service
 
-> **Warning:** xone-custody is a reference/test implementation, not supported for production keys: it does not authenticate callers, so any local process can request signatures.
+> **Warning:** xone-custody is a reference/test implementation, not supported for production keys. Authentication is the only control: it accepts callers on a 0600 Unix socket by default, with a bearer token on loopback TCP, or with a client certificate under mutual TLS, and anyone who can reach that socket or holds that token or certificate can get any digest signed, including any transaction (the domain is not part of what is signed). It keeps no anti-equivocation record and has not had an external review.
 
-`xone-custody` (crate `xone-signer`, feature `pkcs11`, off by default) answers `/upcheck`, `/v1/publicKeys` and `/v1/sign` for one key held by label in a PKCS#11 HSM:
+`xone-custody` (crate `xone-signer`; the binary is built only with feature `pkcs11`, off by default) answers `/upcheck`, `/v1/publicKeys` and `/v1/sign` for one key held by label in a PKCS#11 HSM:
 
 ```sh
 cargo build -p xone-signer --features pkcs11 --bin xone-custody
-xone-custody --listen 127.0.0.1:9000 --state-dir /var/lib/xone-custody \
+install -d -m 0700 /var/lib/xone-custody
+xone-custody --state-dir /var/lib/xone-custody \
   --pkcs11.module /usr/lib/softhsm/libsofthsm2.so --pkcs11.slot 0 \
   --pkcs11.label masternode --pkcs11.pin-file /etc/xone/hsm.pin --address 0x…
+# node, same host and same user:
+xone --mine --signer.remote unix:/var/lib/xone-custody/custody.sock --signer.address 0x…
 ```
 
-The PIN file must be mode 0600. The HSM signs the digest with `CKM_ECDSA`; the service makes `s` low, finds `v` by recovery and refuses a signature that does not recover to the HSM key address. The highest fence token is written and fsynced (file and directory) before the key is used, and a lower token gets HTTP 409. This build speaks plain HTTP on loopback only; put a TLS terminator in front for a remote node. The service cannot see the height or round, so the signing safety record stays in the node. Cloud KMS, TLS and mutual TLS in the service are not in this build.
+Callers are authenticated:
+
+- By default the service listens on `unix:<state-dir>/custody.sock`. The socket is created mode 0600, and the directory that holds it must be owned by the service user and closed to group and others (0700); the service refuses to start otherwise, and refuses to replace a file at that path that is not a socket. Only the service user (and root) can connect. The node reaches it with `--signer.remote unix:/abs/path`, so the node and the service run as the same user.
+- A plain TCP `--listen 127.0.0.1:9000` (loopback only) needs `--auth-token-file FILE`. The file must be mode 0600; its first line is the token, at least 32 printable bytes (for example `openssl rand -hex 32`). Every request except `/upcheck` must carry `Authorization: Bearer <token>`, compared in constant time; anything else gets HTTP 401. The node sends the token from `--signer.token-file`, which has the same file rules. The token is never a flag, a config value, or a log line. A token can also be required on the Unix socket or under mutual TLS.
+- Mutual TLS (below) authenticates by client certificate and may listen on any address.
+
+Only the domains a producing node sends are signed: `xone/seal-v1`, `xone/validator-v1`, `xone/seal-v2`, `xone/vote-v2`, `xone/timeout-v2`, `xone/syncinfo-v2` and `xone/sign-tx`. Transaction (`xone/tx-*`), EIP-7702 authorization and p2p (`xone/rlpx`, `xone/discv4`, `xone/enr-v4`) domains get HTTP 403 `domain_not_allowed`. The domain is a label, not part of what the HSM signs: the signature must verify over the digest the node computed, and the service cannot see what that digest is. So any allowed domain signs any digest, and `xone/sign-tx` is itself a transaction domain. Authentication is the control: anyone who can connect to the socket, or who holds the token or a client certificate, can get any transaction or consensus message signed with the key. The domain check only refuses requests a producing node never makes.
+
+A fence more than 10 minutes ahead of the service clock gets HTTP 400 `fence_too_far_ahead` and is not stored (the node's fence is its wall-clock milliseconds at start), so one request cannot lock later holders out. If the fence file already holds a value that far ahead, the service refuses to start and names the file: check the clock, or stop every node using the key and reset the file.
+
+The PIN file must be mode 0600, and the PIN is held only in zeroizing memory. `--pkcs11.module` must be an absolute path to a regular file owned by root or the service user, not group- or world-writable, in a directory with the same rules. If the HSM session is lost (token reset, session closed, user logged out), the next signing request opens a new session, logs in again, and retries once; the failure and the re-login are logged without the PIN. The HSM signs the digest with `CKM_ECDSA`; the service makes `s` low, finds `v` by recovery and refuses a signature that does not recover to the HSM key address. The highest fence token is written and fsynced (file and directory) before the key is used, and a lower token gets HTTP 409.
+
+At most 32 connections are served at once; one more is answered HTTP 503 and closed (the node retries a 503; under TLS it is closed without an answer, and the log says so). Each request must arrive in full within 5 seconds, the TLS handshake included, and within 16 KiB; an oversized or malformed `Content-Length` or a chunked body is refused without reading it. An accept error (for example running out of file descriptors) is logged and retried with backoff; it does not stop the service. The service logs to stderr, one text line per event at `info` and above (accept errors, the connection cap, HSM re-logins, the plain-HTTP warning of a TCP listener, a warning naming a non-loopback mutual TLS address); no digest, key, PIN or token is logged.
+
+The service cannot see the height or round, so the signing safety record stays in the node: the same fence with two different digests is signed twice.
+
+Mutual TLS: add `--tls-cert server.pem --tls-key server.key --tls-client-ca client-ca.pem` (all three together; the key must be mode 0600). The listener then speaks TLS 1.2/1.3 and refuses any caller without a certificate chaining to the client CA. Only with these flags may `--listen` be a non-loopback address; without them it must be loopback and needs `--auth-token-file`. A client certificate is the authentication here (a token is optional), and anyone holding one can get any digest signed. The node presents its certificate with `--signer.tls-cert` / `--signer.tls-key` and trusts the service certificate with `--signer.tls-ca`, as in the TLS section above.
+
+AWS KMS (build with `--features pkcs11,aws-kms`, off by default; no AWS SDK): an `ECC_SECG_P256K1` key, `SIGN_VERIFY`. The service signs requests with SigV4 itself and calls `GetPublicKey` at start and `Sign` (`MessageType=DIGEST`, `ECDSA_SHA_256`) per request:
+
+```sh
+AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… [AWS_SESSION_TOKEN=…] \
+xone-custody --state-dir /var/lib/xone-custody \
+  --aws-kms.key-id alias/masternode --aws-kms.region eu-west-1
+```
+
+`--aws-kms.credentials-file FILE` (mode 0600, `NAME=value` lines) replaces the environment variables. `--aws-kms.endpoint URL` overrides `https://kms.<region>.amazonaws.com` (a VPC endpoint; `http://` only to loopback). Credentials are never logged. The IAM policy needs only `kms:GetPublicKey` and `kms:Sign` on the key.
+
+Google Cloud KMS (build with `--features pkcs11,gcp-kms`, off by default; no Google SDK, no new crypto dependency): a key version with algorithm `EC_SIGN_SECP256K1_SHA256` (purpose `ASYMMETRIC_SIGN`). The service reads `.../publicKey` (PEM) at start and calls `:asymmetricSign` with the SHA-256 digest per request:
+
+```sh
+GOOGLE_OAUTH_ACCESS_TOKEN=… \
+xone-custody --state-dir /var/lib/xone-custody \
+  --gcp-kms.key-version projects/P/locations/global/keyRings/R/cryptoKeys/K/cryptoKeyVersions/1
+```
+
+The service authenticates to Google Cloud with an OAuth2 access token, so it signs no JWT. Order: `--gcp-kms.token-file FILE` (mode 0600, re-read on every call, so a refresher can rewrite it), else `GOOGLE_OAUTH_ACCESS_TOKEN`, else the GCE metadata server (`GCE_METADATA_HOST`, default `metadata.google.internal`; the token is cached and fetched again 60 s before it expires). A static token or file must be renewed by the operator; on GCE use the metadata server. `--gcp-kms.endpoint URL` overrides `https://cloudkms.googleapis.com` (`http://` only to loopback). The token is never logged. The service account needs only `cloudkms.cryptoKeyVersions.viewPublicKey` and `cloudkms.cryptoKeyVersions.useToSign` (role `roles/cloudkms.signerVerifier`).
+
+Every key backend (PKCS#11, AWS KMS, Google Cloud KMS, software key) sits behind the same listener: the caller authentication, the 32-connection cap, the 5-second request deadline and the domain and fence checks above apply to all of them. The cloud credentials only let the service reach its KMS; they do not authenticate callers.
+
+Software key (tests and development, any build of the binary): `--software-key-file FILE --chain-id N` instead of the `--pkcs11.*` flags. FILE holds one hex secp256k1 key, mode 0600. The service prints a warning and refuses chain ids 50 and 1.
 
 ## Not in this item
 

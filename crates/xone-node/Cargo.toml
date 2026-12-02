@@ -67,6 +67,8 @@ rustix = { version = "1", default-features = false, features = ["process", "fs",
 default = []
 # `--pprof` listener. Off by default; the binary forwards this as `profiling`.
 profiling = ["dep:pprof"]
+# `xone account ledger-address`: Ledger over Linux hidraw (no USB library). Off by default.
+ledger = ["xone-signer/ledger"]
 
 [dev-dependencies]
 xone-snap = { workspace = true, features = ["testkit"] }

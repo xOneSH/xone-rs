@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CodeQL data-flow pass: Rust (build mode none) and the GitHub workflows, with the
 # security-extended suites. SARIF goes to target/codeql/; a count per rule is printed. Exit 1 on an
-# error-level result that docs/security/codeql-triage.md does not dismiss.
+# error-level result that docs/security/codeql-triage.md does not dismiss, or on a dismissal row that matches no
+# result (ci/codeql_triage.py; rows are keyed on the SARIF partialFingerprints, not line numbers).
 #
 #   ci/codeql.sh              (bundle cached in ${CODEQL_CACHE:-$HOME/.cache/xone-codeql})
 #
@@ -33,34 +34,7 @@ for lang in ${CODEQL_LANGS:-rust actions}; do
   "$cq" database analyze "$db" "codeql/$lang-queries:codeql-suites/$lang-security-extended.qls" \
     --format=sarif-latest --output="$out/$lang.sarif" --threads="$threads" --ram="$ram" >"$out/analyze-$lang.log" 2>&1 \
     || { echo "codeql: analyze $lang failed, see $out/analyze-$lang.log" >&2; exit 1; }
-  python3 -I - "$out/$lang.sarif" docs/security/codeql-triage.md "$lang" <<'PY' || fail=1
-import collections, json, re, sys
-sarif, triage, lang = sys.argv[1:]
-# dismissed rows: | rule | path:line | reason |
-dismissed = set()
-for row in open(triage):
-    m = re.match(r"\|\s*`?([\w/.-]+)`?\s*\|\s*`?([^|`]+?)`?\s*\|", row)
-    if m and "/" in m.group(1):
-        dismissed.add((m.group(1), m.group(2).strip()))
-count, errors = collections.Counter(), []
-for run in json.load(open(sarif))["runs"]:
-    rules = {r["id"]: r for r in run["tool"]["driver"].get("rules", [])}
-    for r in run.get("results", []):
-        rid = r["ruleId"]
-        loc = r["locations"][0]["physicalLocation"]
-        where = f'{loc["artifactLocation"]["uri"]}:{loc.get("region", {}).get("startLine", 0)}'
-        level = r.get("level") or rules.get(rid, {}).get("defaultConfiguration", {}).get("level", "warning")
-        gone = (rid, where) in dismissed
-        count[(rid, level, "dismissed" if gone else "open")] += 1
-        if level == "error" and not gone:
-            errors.append(f"{rid} {where}")
-print(f"codeql {lang}: {sum(count.values())} results")
-for (rid, level, state), n in sorted(count.items()):
-    print(f"{n:6} {level:7} {state:9} {rid}")
-for e in errors:
-    print(f"ERROR {e}", file=sys.stderr)
-sys.exit(1 if errors else 0)
-PY
+  python3 -I ci/codeql_triage.py "$out/$lang.sarif" docs/security/codeql-triage.md "$lang" --root . || fail=1
 done
 [ "$fail" = 0 ] && echo "codeql: PASS"
 exit "$fail"

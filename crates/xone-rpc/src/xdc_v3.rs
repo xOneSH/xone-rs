@@ -172,8 +172,9 @@ pub(crate) fn v2_epoch_info(c: &Ctx, epoch: u64) -> R {
     }))
 }
 
-/// `CalculateBlockInfoByV1EpochNum`: blocks `epoch * Epoch + 1 ..= epoch * Epoch + Epoch`.
-fn v1_epoch_info(c: &Ctx, epoch: u64) -> R {
+/// `CalculateBlockInfoByV1EpochNum`: blocks `epoch * Epoch + 1 ..= epoch * Epoch + Epoch`. Also the
+/// V1 answer of `XDPoS_getBlockInfoByEpochNum` (XDPoSChain `GetBlockInfoByEpochNum`, `api.go:830-835`).
+pub(crate) fn v1_epoch_info(c: &Ctx, epoch: u64) -> R {
     let e = c.be.chain.spec().xdpos.epoch;
     let first = epoch
         .checked_mul(e)

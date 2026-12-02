@@ -39,7 +39,7 @@ fn tx(from: Address, nonce: u64, price: u128) -> Arc<PoolTx> {
             ty: 0,
             chain_id: Some(51),
             nonce,
-            gas_price: price,
+            gas_price: U256::from(price),
             priority_fee: None,
             gas: 200_000,
             to: Some(who(99)),

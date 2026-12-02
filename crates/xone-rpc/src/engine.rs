@@ -165,7 +165,7 @@ fn four_byte_hex(s: &str) -> String {
 
 /// Two-letter Engine API `ClientCode` (execution-apis identification.md).
 /// `XO` (xOneRS) collides with no code in the list; the spec allows any unused two-letter code.
-/// Builds up to v0.2.10 answer `XR`.
+/// Earlier builds, v0.2.11 included, answer `XR`.
 const CLIENT_CODE: &str = "XO";
 
 fn client_version(_c: &Ctx, _p: &crate::types::Params) -> Result<Value, RpcError> {
@@ -260,7 +260,7 @@ fn get_inclusion_list(c: &Ctx, _p: &crate::types::Params) -> Result<Value, RpcEr
             .collect();
     let list = crate::focil::build(pending, |r| {
         let t = xone_executor::tx::decode(r, chain_id).ok()?;
-        Some((t.gas_price, t.ty == 3))
+        Some((t.gas_price_u128(), t.ty == 3))
     });
     Ok(Value::Array(
         list.iter()

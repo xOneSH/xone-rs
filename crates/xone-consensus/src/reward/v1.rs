@@ -71,7 +71,12 @@ pub(super) fn flat(
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }
-    if number <= checkpoint_period(spec) {
+    let is_v2 = spec
+        .xdpos
+        .v2
+        .as_ref()
+        .is_some_and(|v| number > v.switch_block);
+    if !is_v2 && number <= checkpoint_period(spec) {
         return Ok((RewardMap::new(), Record::new()));
     }
     let chain_reward = inflation(

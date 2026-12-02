@@ -28,7 +28,7 @@ pub struct Listed {
 /// tolerated and never makes a payload unsatisfied (`bogota.md`, EIP-7805).
 pub fn decode(raw: &[u8], chain_id: u64) -> Option<Listed> {
     let t = xone_executor::tx::decode(raw, chain_id).ok()?;
-    let fee = U256::from(t.gas).saturating_mul(U256::from(t.gas_price));
+    let fee = U256::from(t.gas).saturating_mul(t.gas_price);
     Some(Listed {
         from: t.from,
         nonce: t.nonce,

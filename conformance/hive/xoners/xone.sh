@@ -94,6 +94,8 @@ FLAGS=(
     --authrpc.jwtsecret /jwtsecret
     --rpc.bucket.burst 1000000
     --rpc.bucket.rate 1000000
+    --rpc.bucket.global.burst 1000000
+    --rpc.bucket.global.rate 1000000
     --rpc.rangelimit 0
     --txpool.pricelimit 1
     --rpc.batch-response-max-size 67108864
@@ -119,6 +121,11 @@ fi
 
 if [ -n "${HIVE_GRAPHQL_ENABLED:-}" ] && [ "$HIVE_GRAPHQL_ENABLED" != "0" ]; then
     FLAGS+=(--graphql)
+fi
+
+# Hive test setting only (geth's Hive client does the same); the client default stays safe and refuses unprotected txs.
+if [ -n "${HIVE_ALLOW_UNPROTECTED_TX:-}" ] && [ "$HIVE_ALLOW_UNPROTECTED_TX" != "0" ]; then
+    FLAGS+=(--rpc.allow-unprotected-txs)
 fi
 
 if [ -n "${HIVE_BOOTNODE:-}" ]; then

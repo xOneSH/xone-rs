@@ -1,5 +1,0 @@
-# binaries measured (sha256, bytes, source)
-4e3aa95116f3556d6d714c5ec823ea4aa7ab7975b7d01451b6275c6808257a64 135741640 reth: https://github.com/paradigmxyz/reth/releases/download/v2.11.0/reth-v2.11.0-x86_64-unknown-linux-gnu.tar.gz
-45335929e149413c9f680209c87fa14adc5750387da6f5f30b7b2bd24d2d54ea 64685240 geth: https://gethstore.blob.core.windows.net/builds/geth-linux-amd64-1.17.10-1df30b18.tar.gz
-94ddb0438bea3146467e5f38e0550b780aa3d1f55f1f1ec3ea3cdf9f74e22074 289428179 nethermind: https://github.com/NethermindEth/nethermind/releases/download/2.2.2/nethermind-2.2.2-be201120-linux-x64.zip
-7deb281a292017e12a6ec00a01ab150e0739ea3dcb63a23e53ab698b383b17b3 50258160 xone: cargo build --release -p xone of the #3040 tree (version stamp c8dc360b-dirty)

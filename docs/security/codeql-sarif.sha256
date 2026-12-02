@@ -1,0 +1,10 @@
+# CodeQL 2.27.6 SARIF digests, see codeql-triage.md "SARIF digests".
+# run          language  results  kind     sha256                                                            note
+triage-1201  rust      571      file     37b9df4c0cf972c85858b1b88cd93f320d819dcb5368b118275ba3b0efb304f4  regenerated 2026-12-01; the original was not kept
+triage-1201  rust      571      results  3ef3a7b094262ddf93a14d7c51e486937ca4ed0a101bab74f000fbb556de0e05  regenerated 2026-12-01
+triage-1201  actions   0        file     66ea90e2a3981bdd0ed4734d533d4e049fc234e90e2a8bbd1aff7c9cdf48fa95  regenerated 2026-12-01
+triage-1201  actions   0        results  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  regenerated 2026-12-01 (no results)
+main-1201    rust      574      file     2cb404454a4e5d08cbc1a16690017afb359ec8fbca56cec9b5386df920c3b870  2026-12-01
+main-1201    rust      574      results  7b215e336f8080433b0e6cb1354a94c6800dc5f39ea6a10c351627228f47b4f6  2026-12-01
+main-1201    actions   0        file     8a2f177366aeca5386d0acc1d0e1e8d1d6f4d7593c9c267fc867fae0ad8421b5  2026-12-01
+main-1201    actions   0        results  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  2026-12-01 (no results)

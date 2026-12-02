@@ -5,9 +5,13 @@ Run as: python3 -I bench/rpc/compare.py URL_A URL_B REQUESTS.jsonl --rate R[,R2,
 Both nodes must be synced to the same height (same block window) and read-only; point it at localhost
 RPC of each, never at a validator or producer. Three steps:
   1. Result check: every distinct request goes once to A and once to B. Results are compared as JSON with
-     hex strings case-insensitive and nothing else normalised (as conformance/rpc-parity does). Two errors
-     with the same code count as equal. A mismatch is reported per method and the exit status is 1; the
-     timing below is still printed, and it says nothing about a method that returned different results.
+     hex strings case-insensitive and nothing else normalised (as conformance/rpc-parity does). A request
+     that failed on both nodes (JSON-RPC errors of any code, or transport failures) is not an answer
+     and never counts as equal: it is reported as "both_failed", with examples, and is left out of
+     "checked". A request that failed on one node only is "different". A mismatch is reported per
+     method and the exit status is 1; --max-both-failed N (default 0 = report only) also gives 1 when
+     more than N requests failed on both. The timing below is still printed, and it says nothing about
+     a method that returned different results.
   2. Timing: for each rate, bench/replay/replay.py (open loop, latency from the scheduled time) sends
      rate x duration requests (the set repeated as needed) to A, then to B. Per method it reports n,
      errors, p50, p95, p99 and the A/B p95 ratio.
@@ -50,7 +54,8 @@ def answer(url, method, params, timeout):
 
 
 def parity(reqs, url_a, url_b, timeout=60.0):
-    """Per method: how many distinct requests were sent, how many differ, and the first three."""
+    """Per method, over distinct requests: checked = equal + different (both sides answered, or one
+    failed); both_failed (neither side answered) is counted apart. Keeps the first three examples."""
     seen, res = set(), {}
     for m, p in reqs:
         key = json.dumps([m, p], sort_keys=True)
@@ -58,10 +63,17 @@ def parity(reqs, url_a, url_b, timeout=60.0):
             continue
         seen.add(key)
         a, b = answer(url_a, m, p, timeout), answer(url_b, m, p, timeout)
-        ok = a == b if a[0] != "result" or b[0] != "result" else same(a[1], b[1])
-        e = res.setdefault(m, {"checked": 0, "different": 0, "examples": []})
+        e = res.setdefault(m, {"checked": 0, "equal": 0, "both_failed": 0, "different": 0,
+                               "examples": [], "both_failed_examples": []})
+        if a[0] != "result" and b[0] != "result":
+            e["both_failed"] += 1
+            if len(e["both_failed_examples"]) < 3:
+                e["both_failed_examples"].append({"params": p, "a": a, "b": b})
+            continue
         e["checked"] += 1
-        if not ok:
+        if a[0] == "result" and b[0] == "result" and same(a[1], b[1]):
+            e["equal"] += 1
+        else:
             e["different"] += 1
             if len(e["examples"]) < 3:
                 e["examples"].append({"params": p, "a": a[0], "b": b[0]})
@@ -99,7 +111,10 @@ def regressions(runs, baseline, threshold):
 
 def render(report):
     """A Markdown table for bench/report/: one row per method and rate."""
-    lines = ["| rate/s | method | A p50 | A p95 | A p99 | A err | B p50 | B p95 | B p99 | B err | A/B p95 |",
+    lines = ["| method | checked | equal | both failed | different |", "|---|---:|---:|---:|---:|"]
+    for m, e in sorted(report["parity"].items()):
+        lines.append(f"| {m} | {e['checked']} | {e['equal']} | {e['both_failed']} | {e['different']} |")
+    lines += ["", "| rate/s | method | A p50 | A p95 | A p99 | A err | B p50 | B p95 | B p99 | B err | A/B p95 |",
              "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["runs"]:
         for m in sorted(r["a"]["methods"]):
@@ -120,6 +135,7 @@ def main(argv):
     p.add_argument("--duration", type=float, default=30.0)
     p.add_argument("--baseline"); p.add_argument("--threshold", type=float, default=0.20)
     p.add_argument("--slo-ms", type=float, default=1000.0)
+    p.add_argument("--max-both-failed", type=int, default=0)
     p.add_argument("--out"); p.add_argument("--md")
     a = p.parse_args(argv)
     rates = [float(x) for x in a.rate.split(",")]
@@ -148,6 +164,8 @@ def main(argv):
         with open(a.md, "w") as f:
             f.write(render(report))
     if any(e["different"] for e in par.values()):
+        return 1
+    if a.max_both_failed and sum(e["both_failed"] for e in par.values()) > a.max_both_failed:
         return 1
     return 3 if report.get("regressions") else 0
 

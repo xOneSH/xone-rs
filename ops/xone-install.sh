@@ -5,7 +5,9 @@
 #   xone-install.sh list
 #   xone-install.sh use V [--format-unchanged | --backup DIR]
 #
-# DIR holds xone-V-linux-<arch>-musl.tar.gz, SHA256SUMS and SHA256SUMS.sig (the files of ci/release.sh).
+# DIR holds xone-V-linux-<arch>-musl.tar.gz, SHA256SUMS and SHA256SUMS.minisig (the files of ci/release.sh).
+# SHA256SUMS.minisig is verified with minisign against the pinned primary public key
+# keys/xone-release.minisign.pub (next to this script in the checkout).
 # Each version lives in $XONE_ROOT/versions/V; $XONE_LINK (default /opt/xone) is a symlink to the active one.
 # The link changes only by one atomic rename. No step touches a datadir, a unit or a key.
 set -euo pipefail
@@ -46,8 +48,13 @@ cmd_install() {
   local arch; arch=$(uname -m)
   local tgz=xone-$v-linux-$arch-musl.tar.gz
   [ -f "$from/$tgz" ] || die "no artifact for linux-$arch version $v in $from (looked for $tgz)"
-  [ -f "$from/SHA256SUMS" ] && [ -f "$from/SHA256SUMS.sig" ] || die "SHA256SUMS or SHA256SUMS.sig missing in $from"
-  gpg --batch --verify "$from/SHA256SUMS.sig" "$from/SHA256SUMS" 2>/dev/null || die "bad signature on SHA256SUMS; nothing installed"
+  command -v minisign >/dev/null 2>&1 || die "minisign is not on PATH; install minisign to verify SHA256SUMS; nothing installed"
+  local repo pub
+  repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+  pub=$repo/keys/xone-release.minisign.pub
+  [ -f "$pub" ] || die "pinned primary public key missing ($pub); nothing installed"
+  [ -f "$from/SHA256SUMS" ] && [ -f "$from/SHA256SUMS.minisig" ] || die "SHA256SUMS or SHA256SUMS.minisig missing in $from"
+  minisign -V -q -p "$pub" -m "$from/SHA256SUMS" -x "$from/SHA256SUMS.minisig" >/dev/null 2>&1 || die "bad signature on SHA256SUMS; nothing installed"
   (cd "$from" && grep -F " $tgz" SHA256SUMS | sha256sum -c - >/dev/null 2>&1) || die "checksum of $tgz does not match SHA256SUMS; nothing installed"
   mkdir -p "$ROOT/versions"
   stage=$(mktemp -d "$ROOT/.incoming.XXXXXX")

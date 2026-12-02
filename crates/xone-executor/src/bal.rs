@@ -8,6 +8,62 @@ use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Upper bounds, bytes, of the stored-list size histogram (`xone_bal_size_bytes`).
+pub const BAL_SIZE_BUCKETS: [u64; 8] = [
+    1 << 10,
+    4 << 10,
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    16 << 20,
+];
+
+/// Process-wide tallies of the block access lists kept with imported blocks.
+#[derive(Debug)]
+pub struct BalTallies {
+    pub buckets: [AtomicU64; 8],
+    pub count: AtomicU64,
+    pub bytes: AtomicU64,
+    pub accounts: AtomicU64,
+    /// Storage slots listed, written or only read.
+    pub slots: AtomicU64,
+}
+
+pub static BAL_TALLIES: BalTallies = BalTallies {
+    buckets: [const { AtomicU64::new(0) }; 8],
+    count: AtomicU64::new(0),
+    bytes: AtomicU64::new(0),
+    accounts: AtomicU64::new(0),
+    slots: AtomicU64::new(0),
+};
+
+/// Counts one list kept with an imported block. A list that does not decode is not counted.
+pub fn record_bal(raw: &[u8]) {
+    let Ok(list) = alloy_rlp::decode_exact::<Vec<AccountAccess>>(raw) else {
+        return;
+    };
+    let t = &BAL_TALLIES;
+    let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    for (b, n) in BAL_SIZE_BUCKETS.iter().zip(&t.buckets) {
+        if size <= *b {
+            n.fetch_add(1, Relaxed);
+        }
+    }
+    t.count.fetch_add(1, Relaxed);
+    t.bytes.fetch_add(size, Relaxed);
+    t.accounts
+        .fetch_add(u64::try_from(list.len()).unwrap_or(u64::MAX), Relaxed);
+    let slots: usize = list
+        .iter()
+        .map(|a| a.storage_changes.len() + a.storage_reads.len())
+        .sum();
+    t.slots
+        .fetch_add(u64::try_from(slots).unwrap_or(u64::MAX), Relaxed);
+}
 
 /// EIP-7928 `ITEM_COST`: gas-limit divisor of the list size cap.
 pub(crate) const ITEM_COST: u64 = 2000;

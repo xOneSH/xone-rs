@@ -4,21 +4,152 @@
 
 ## Unreleased
 
-## v0.2.11 - candidate, cut 2026-12-01 (not released)
+## v0.2.12 - 2026-12-02
 
-Release candidate; not released. The heading takes the release date when it ships.
+- **Standard-trace file pruning deletes only names this node generates, and a stem that is empty or contains a NUL byte is refused.** Keeping the 16 newest `*.json` files in the traces directory could remove an unrelated file an operator had placed there. Prune now matches only `0x{hash}-{number}.json` and `0x{hash}-{number}-bad.json`. Path separators and `..` in the stem were already refused.
+- **`mev_simBundle` keeps the block gas limit in the simulated header.** Before, a node
+  that capped simulation gas below the parent's gas limit also lowered the header's gas limit,
+  so the GASLIMIT opcode returned the cap. The cap now bounds only the total gas of the bundle,
+  and GASLIMIT reads the header gas limit.
+- **The `debug_traceCallMany` and `debug_traceSequence` item cap is configurable.** The 1,000-item cap is now `--rpc.trace.maxitems` (`[limits] rpc_trace_max_items`), with the same default. A request with more items is still refused with `-32602` (`too many items`) before any execution; 0 lifts the cap, as for the other RPC limits.
+- **A V2 tiered epoch at or below the first reward checkpoint still writes the MintedRecord account.** HookReward on XDPoSChain skips only the block after the V2 switch. xOneRS also returned no reward when the block number was at or below the V1 reward period, so a network that starts V2 at genesis (or a low block) with a tiered-reward fork already active omitted the 0x9a account at the first epoch switch and wrote the onset at a later epoch. The period skip is now only for V1 blocks. When the V2 signing-window walk reaches genesis before two epoch switches, the window is empty (as GetSigningTxCount is) and the tiered hook still records a zero mint, the burn sum, and increments the account nonce.
+- **A TRC21 or XDCX apply transaction is checked before it runs.** After the XDCX receiver window opens, a leader can include `apply(token)` to the TRC21 issuer or the XDCX listing contract. XDPoSChain probes `balanceOf` and `minFee` (and `decimals` for a listing apply) on a copy of the pre-transaction state and refuses the block when the token's layout is wrong, or when those calls revert. xOneRS ran the call as an ordinary transaction and accepted the block. The same probes now run on a throwaway copy of the state, and a failed probe makes the block invalid. As in XDPoSChain, the probe calls run under the parent header (its number, time, author and fork rules), and the second probe runs on the state the first one left, including whatever the first call wrote. The transaction pool now refuses an apply transaction whose token fails the probes on the head state, and the block producer drops one, with that sender's later transactions. `eth_call`, `eth_estimateGas`, `eth_simulateV1` and the tracers never run the probes, as in XDPoSChain. The probe reads a return value the way the ABI unpacker does (a whole number of 32-byte words, first word, `decimals` within a byte), and a call to the zero address never counts as an apply call. Outside the receiver window the check does nothing.
+- **`debug_traceCallMany` and `debug_traceSequence` cap the item list and check the response size as results are written.** Before, a request could carry any number of items (each run at the call gas cap) and every result was kept, then encoded, with no `response_bytes` check. A list longer than 1,000 items is now refused with `-32602` (`too many items`) before any execution. Results are written into a size-checked buffer the same way `debug_traceBlockByNumber` is, and a reply above `--rpc.batch-response-max-size` is `-32003` (`response too large`).
+- **`debug_standardTraceBlockToFile` and `debug_standardTraceBadBlockToFile` stream each transaction to a capped 0600 file.** Before, the methods built the whole block trace in memory, made a second JSON copy, and wrote it under the datadir with no size limit, default permissions and no cleanup. Each transaction is now written as it is produced. The file is created with mode 0600, a file larger than 16 times `--rpc.batch-response-max-size` is refused (`-32003`, "trace file too large"), and at most 16 generated standard-trace files are kept in the traces directory.
+- **Block import drops the history read lock before notifying subscribers.** Import used to pass a temporary read of the tip into publish, so the read guard lived for the whole fan-out, including a second history read for finalized-head notifications. A writer waiting on that lock could stall import, and a second read on the same thread could deadlock. The tip is now cloned and the guard is dropped first.
+- **Polling filter queues and the WebSocket out buffer are bounded by bytes, not only by
+  message count.** Each queue also caps buffered payloads at 4 MiB. A polling filter that
+  exceeds the count or the byte cap is dropped and its buffered messages are released at
+  once, instead of being held until the next poll or the five-minute idle sweep. A
+  WebSocket connection that is over the cap is treated as a slow consumer: further
+  notifications are refused and the subscription is dropped; messages already queued
+  stay available for the client to read, up to the cap.
+- **A JavaScript tracer cannot pin the debug worker with an unbounded loop, and
+  `timeout` / `stepBudget` no longer exceed the server caps.** A `debug_trace*`
+  tracer built with `--features js-tracer` now runs Boa with a loop, recursion
+  and stack limit. The caller's `timeout` is capped at the C3 class deadline
+  (30 s by default) and `stepBudget` at 10,000,000 steps. Every tracer hook
+  checks the request deadline and cancel flag; a looping `result`, `setup` or
+  top-level programme returns an error instead of holding a C3 permit until
+  restart.
+- **`eth_sendRawTransaction` refuses a transaction to the XDC BlockSigners or
+  RandomizeSMC contract.** A call whose `to` is `0x89` or `0x90` is rejected
+  with the canonical client's message, before the pool sees it. Contract
+  creation and any other destination are unchanged. `eth_sendRawTransactionSync`
+  uses the same admission path.
+- **snap/1 `GetTrieNodes` on a disk-state node no longer rebuilds a trie for a missing path.** A path
+  at the head root that the stored trie rows lack (for example an absent 64-nibble account path) is
+  answered with an empty node. It used to rebuild the whole account trie, or a whole storage trie, in
+  memory to look for it. Only a store with no trie rows (a `chain.rlp` import) still rebuilds, and that
+  rebuild, like the account-history walk for a path set below the window, now stops at 1,000,000 rows
+  and answers empty instead of holding the serving task.
+- **`--rpc.rangelimit` now also bounds `debug_getModifiedAccountsByNumber` and
+  `debug_getModifiedAccountsByHash`.** A span whose `to - from` exceeds the limit is refused
+  with the same `-32602` / `exceed maximum block range` wording as `eth_getLogs`. A span equal
+  to the limit is still served; `0` remains no limit. The per-block walk also stops when the
+  request is cancelled. The `--rpc.rangelimit` help and the `[limits] rpc_range_limit` field
+  description now name these methods as well.
+- **`mev_simBundle` answers -32602 when payout fee or gas overflow, and stops a
+  bundle before a transaction whose gas limit exceeds the gas left.** Before,
+  `baseFee` times the 30 000-gas payout cost times the refund count wrapped, and
+  every transaction ran before the gas limit was checked. Overflow is refused as
+  `payout fee overflow`. A short result list is reported as
+  `bundle gas limit exceeded: N`.
+- **`eth_getLogs`, `overlay_getLogs` and `eth_getLogsWithProof` answer -32602 for a non-string
+  `fromBlock`, `toBlock` or `blockHash`.** Before, they dropped the value and silently answered for
+  the head. `eth_getLogsWithProof` now also refuses `"pending"`, as `eth_getLogs` already does;
+  before, it resolved `"pending"` to the head.
+- **snap/1 answers and `eth_getProof` / `eth_getMultiProof` share one read view of an in-memory state.**
+  Each snap/1 request, each proof call and each execution witness used to copy the whole state first.
+  They now borrow one view per block, built on the first request at that block and replaced when a
+  request arrives at another block. Proofs and snap/1 answers are unchanged, and so are the RPC and wire
+  formats. The view is kept in memory until a request at another block replaces it. A node on disk state
+  has no such view and is unaffected.
+- **GraphQL `sendRawTransaction` now applies the JSON-RPC admission checks.** A caller
+  with `--rpc.acl` needs `eth_sendRawTransaction` in their policy as well as `graphql`.
+  The mutation uses the same fee cap, EIP-155 unprotected-transaction rule, and
+  forward-only admission as `eth_sendRawTransaction`. GraphQL byte parsing and its
+  line and column errors are unchanged.
+- **Snap sync with `--snap.pins` now follows a refreshed pins file, and stops cleanly when the pivot passes the pinned epoch.** A pins file is good for one epoch (about 30 minutes on XDC mainnet), but a state download re-pivots across many epochs. The pins were read once at start, so the first re-pivot into a later epoch ended the sync with an anchor error. Now the file is read again at each pivot: a refresh (for example by a script that appends the latest epoch-switch block) is used without a restart. A pin that is already held stays when the new file no longer lists its block number. A file that cannot be read, parsed or has no entries keeps the pins already held. When the pivot is past the newest pinned epoch and the file was not refreshed, sync stops with a message that says to add the latest epoch-switch block to the pins file and start again with the same command. With `--state.disk` the downloaded rows and cursors are flushed at that stop and the download resumes from where it stopped; without it the rows are held in memory and the message says they are lost. The trust root is still the operator's file: the epoch-switch headers between the pinned epoch and the pivot are not verified, so a pivot that no pin reaches is refused. No flag or default changes.
+
+- **An RPC batch that costs more than the bucket burst is charged in full.** Before, the cost was clamped to the burst, so a 100-call C1 batch (500 units) was admitted for 400 on the default per-client bucket. Now such a batch is still admitted from a full bucket, but the bucket goes into debt for the whole cost and the client waits it off at the configured rate. Only the per-client bucket of the default client scope carries the debt. The per-connection bucket (`--rpc.bucket.scope transport`, IPC, Engine API) still charges at most its burst, and a new connection starts with a fresh burst, as before. The shared bucket is charged at most its burst, so the work admitted across many clients can exceed the global rate by up to the largest batch cost over the global burst (2.5 times at the defaults in client scope; up to 25 times with C3 batches in transport scope, where the global burst is 400); each client stays held to its own rate. Further, a batch refused by a class limit is given back, and eviction keeps indebted clients. `--rpc.bucket.rate`, `--rpc.bucket.burst` and the two `--rpc.bucket.global.*` values are limited to 1..1000000000 (CLI and config file; `rate * 1000` used to overflow). The `--rpc.bucket.global.*` help now says the bucket is shared per transport: HTTP and WebSocket each have their own.
+
+- **The default RPC rate limit is per client, not one bucket for the whole transport.** Before, every
+  HTTP request was charged to its connection's bucket and to one transport-wide bucket with the same
+  limits (200 units/s, burst 400), so all clients together got about 40 C1 calls/s or 10 `eth_getLogs`/s,
+  and a client that opened a connection per request was not limited by its connection at all. Now
+  `--rpc.bucket.rate` and `--rpc.bucket.burst` bind each client (a principal of `--rpc.acl`, else the
+  remote IP of an HTTP or WebSocket connection; IPv6 by /64; at most 65,536 clients tracked). All clients
+  together are bound by the new `--rpc.bucket.global.rate` (default 2000) and `--rpc.bucket.global.burst`
+  (default 4000). `--rpc.bucket.scope transport` keeps the per-connection bucket and makes the global bucket
+  `--rpc.bucket.rate`/`--rpc.bucket.burst`, so all clients together get the old limit (a refusal by the
+  global bucket is now given back to the connection's bucket). New counter
+  `xone_rpc_bucket_refused_total{scope}` (`client`: the per-client or, in transport scope, the
+  per-connection bucket; `global`). **On upgrade,** a node that raised `--rpc.bucket.rate` and
+  `--rpc.bucket.burst` to lift the limit must also raise `--rpc.bucket.global.rate` and
+  `--rpc.bucket.global.burst`, or use `--rpc.bucket.scope transport`. Behind a reverse proxy all clients
+  share one address and one per-client bucket. `bench/rpc/compare.py` counts a request that failed on
+  both nodes as `both_failed`, not as equal.
+- **A value or fee field wider than 256 bits no longer makes a sign or XDCx empty transaction
+  invalid.** XDPoSChain decodes these fields at any width and applies a transaction to 0x89 (sign
+  route, from TIPSigning) or 0x91-0x94 (empty route, inside the TIPXDCX receiver window) without
+  reading them, so the block is valid; xOneRS refused it at decode. Such a field now decodes to those
+  targets; to any other target, or when the target takes the EVM route in its block, the transaction
+  is still refused. Known gap: a legacy transaction before EIP-1559 to a TRC21 token with a gas price
+  wider than 256 bits (and a value of at most 256 bits) is accepted by XDPoSChain but still refused at
+  decode here.
+
+- **A fee field wider than 128 bits no longer makes a block invalid.** A legacy, access-list or
+  dynamic-fee transaction to a TRC21 token may carry a gas price, fee cap or tip above 2^128:
+  XDPoSChain keeps the full value and charges the token at the token price, so the block is valid.
+  xOneRS refused such a transaction at decode and stopped at that block. The fee fields are now kept
+  at 256 bits through decode, receipts and RPC output (`eth_getTransactionByHash`, receipts, GraphQL
+  `gasPrice` / `maxFeePerGas` / `maxPriorityFeePerGas`, which were cut to 64 bits). A transaction
+  that is not a token call with such a fee still fails its funds check.
+
+- **BLOBBASEFEE (0x4a) pushes 0 on XDC networks.** From the Cancun block (mainnet 98,802,000,
+  Apothem 71,551,800) XDPoSChain pushes a constant 0, as XDC runs no blob fee market. xOneRS pushed
+  the EIP-7516 value 1, so a call that reads the opcode stored a different value and used different
+  gas. Ethereum networks keep the EIP-7516 value.
+
+- **`xone db prune` opens the datadir as its own network.** It used to resolve XDC mainnet and refuse
+  every other datadir (an Apothem datadir: `initialised for chain 51 ... refusing to use it for chain
+  50`). It now takes the network the datadir's chain marker records, or `--network` (XDC) /
+  `--chain` (Ethereum). A datadir with no marker needs one of the flags.
+
+- **`xone account ledger-address` and `ledger-sign` are listed only in a `ledger` build.** A default
+  build hides them from `--help`, the command pages and the manual page (shell completions still
+  offer them), and still refuses them with the rebuild hint.
+
+- **`xone-custody` is built only with the `pkcs11` feature again.** A default build (and the release
+  build) no longer produces the reference custody service. Cloud KMS builds are `--features
+  pkcs11,aws-kms` or `--features pkcs11,gcp-kms`.
 
 - **`engine_getClientVersionV1` reports the client code `XO`.** The two-letter `code` was `XR`
-  (v0.2.10 and earlier); it is now `XO` for xOneRS. `name`, `version` and `commit` are unchanged.
+  (v0.2.11 and earlier); it is now `XO` for xOneRS. `name`, `version` and `commit` are unchanged.
   A consensus client or dashboard that matched on `XR` needs the new code.
 
-- **`--ui`: an experimental, read-only node web page (off by default).** It shows head, sync, peers,
-  gas, the tx pool and a tail of the last 2000 log lines, on its own listener (`127.0.0.1:8756` by
-  default), and forwards only a fixed list of read methods to the node's own HTTP RPC (so `--http`
-  must be on). It answers only a loopback `Host` header; with `--ui.allow-remote` also an IP address
-  or a name in `--ui.vhosts`. `/rpc` and `/ui/api/*` refuse a cross-origin `Origin`. The log tail cuts
-  each line at 4 KiB and masks known secret shapes on a best-effort basis; it can still show a
-  secret, so treat it as sensitive. The page has no login. See `docs/ops/monitoring.md`.
+- **`XDPoS_getBlockInfoByEpochNum` answers a V1 epoch as XDPoSChain does.** For an epoch below the V2
+  switch epoch the answer is now the `XDPoS_calculateBlockInfoByV1EpochNum` object: `firstBlock` is
+  `epoch*900+1`, `lastBlock` is `epoch*900+900`, `hash` is the hash of `firstBlock`, there is no `round`,
+  and `consensusVersion` is `"v1"`. This is what the public Apothem RPC (XDPoSChain v3.0.0) answers.
+  It replaces the earlier object of this cycle (zero `hash`, `firstBlock` and `round` `epoch*900`). An
+  epoch whose first block is above the head answers `epoch not reached: ...`. A node that does not hold
+  the first block of the epoch (snap sync below the pivot) answers `block N not found`.
+
+- **`xone-custody` authenticates callers; new `--signer.token-file` and `unix:` signer URLs.** The
+  reference custody service now listens by default on `unix:<state-dir>/custody.sock` (mode 0600, in
+  a 0700 directory it owns), and a plain loopback TCP listener needs `--auth-token-file`
+  (mutual TLS stays available). It signs only the
+  domains a producing node sends (transaction, EIP-7702 authorization and p2p domains get HTTP 403),
+  refuses a fence more than 10 minutes ahead of its clock, caps concurrent connections at 32, gives
+  each request 5 seconds, survives accept errors, refuses an oversized `Content-Length` instead of
+  panicking, checks the PKCS#11 module path, keeps the PIN in zeroizing memory and logs the HSM back
+  in after a lost session. The node sends a bearer token from `--signer.token-file` and accepts
+  `--signer.remote unix:/abs/path`. The service logs to stderr. Authentication is its only
+  control: whoever reaches the socket or holds the token can sign any transaction. It stays a
+  reference/test implementation. See
+  `docs/ops/remote-signer.md`.
 
 - **`eth_getHeaderByNumber` below the history floor says `"class":"Header"`.** The `4444 pruned history
   unavailable` error used to name `Body`, because the method read the whole block. It now checks header

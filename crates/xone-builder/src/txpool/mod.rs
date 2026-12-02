@@ -179,14 +179,17 @@ impl PoolTx {
             .collect()
     }
 
-    /// geth `GasFeeCap`; the gas price of a legacy or access-list transaction.
+    /// geth `GasFeeCap`; the gas price of a legacy or access-list transaction. Saturated at
+    /// `u128::MAX` for the pool's price ordering ([`xone_executor::tx::saturate`]).
     pub fn fee_cap(&self) -> u128 {
-        self.tx.gas_price
+        self.tx.gas_price_u128()
     }
 
     /// geth `GasTipCap`; equal to the gas price for a legacy or access-list transaction.
     pub fn tip_cap(&self) -> u128 {
-        self.tx.priority_fee.unwrap_or(self.tx.gas_price)
+        self.tx
+            .priority_fee_u128()
+            .unwrap_or(self.tx.gas_price_u128())
     }
 
     /// geth `types.IsSpecialTx`: a target of 0x89 or 0x90 (`xone_evm::route::is_special_tx`).
@@ -204,7 +207,7 @@ impl PoolTx {
     /// geth `Cost`: `gas * gasPrice + value`; `None` above 2^256-1 (which no balance can pay).
     pub fn cost(&self) -> Option<U256> {
         U256::from(self.tx.gas)
-            .checked_mul(U256::from(self.tx.gas_price))?
+            .checked_mul(self.tx.gas_price)?
             .checked_add(self.tx.value)
     }
 
@@ -284,6 +287,18 @@ pub enum Error {
         side: &'static str,
         address: Address,
     },
+    /// geth-XDC `ValidateXDCZApplyTransaction` / `ValidateXDCXApplyTransaction`
+    /// (`legacypool.go`, `validateTx`): an `apply(token)` call whose token failed a probe. The
+    /// text is the validator's.
+    #[error("{0}")]
+    ApplyToken(String),
+}
+
+/// Runs the apply-token probes for a transaction on the pool's head state, with the head header
+/// (geth `ValidateXDCZApplyTransaction` / `ValidateXDCXApplyTransaction` with a nil block
+/// number). The node supplies it ([`Pool::set_apply_prober`]); without one the pool does not probe.
+pub trait ApplyProber: Send + Sync {
+    fn probe(&self, state: &dyn StateRead, tx: &Decoded) -> Result<(), String>;
 }
 
 /// EIP-8141 admission, static part: the frame checks and a recognized validation prefix
@@ -415,6 +430,8 @@ pub struct Pool {
     pub(crate) keyed: BTreeMap<Address, Arc<PoolTx>>,
     /// Runs the validation prefix of a frame transaction that needs simulation.
     pub(crate) sim: Option<Arc<dyn frame::PrefixSimulator>>,
+    /// Runs the apply-token probes of a TRC21 or XDCX listing `apply(token)` call.
+    pub(crate) apply_prober: Option<Arc<dyn ApplyProber>>,
     pub(crate) priced: Priced,
     pub(crate) nonces: Noncer,
     /// The next [`Pool::reset_touched`] must be a full reset (set by a change the touched set cannot describe).
@@ -445,6 +462,13 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Lets the pool refuse an `apply(token)` call whose token fails the apply-token probes.
+    pub fn set_apply_prober(&mut self, prober: Arc<dyn ApplyProber>) {
+        self.apply_prober = Some(prober);
+    }
+}
+
+impl Pool {
     /// A pool at the head (`number`, `gas_limit`). `authority` says who may send special
     /// transactions; give [`Authority::Syncing`] until the node is synced.
     pub fn new(
@@ -470,6 +494,7 @@ impl Pool {
             all: Lookup::default(),
             keyed: BTreeMap::new(),
             sim: None,
+            apply_prober: None,
             priced: Priced::default(),
             nonces: Noncer::default(),
             full_next: false,
@@ -910,7 +935,7 @@ mod trc21_short_calldata_tests {
                     ty: 0,
                     chain_id: Some(51),
                     nonce,
-                    gas_price: 625_000_000_000,
+                    gas_price: U256::from(625_000_000_000u64),
                     priority_fee: None,
                     gas: 200_000,
                     to: Some(token),
@@ -989,8 +1014,8 @@ mod frame_admit_tests {
             ty: 6,
             chain_id: Some(1),
             nonce: 0,
-            gas_price: 10,
-            priority_fee: Some(1),
+            gas_price: U256::from(10),
+            priority_fee: Some(U256::from(1)),
             gas: 0,
             to: None,
             value: U256::ZERO,

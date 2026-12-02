@@ -425,16 +425,20 @@ impl ChainApi for RpcChain {
             .with_store(|s| s.log_index_hint(from, to, addrs, topics))
     }
     fn chain_view(&self, range: Option<(u64, u64)>) -> ChainView {
+        // The engine tags are copied before the store read lock is taken.
+        // `set_engine_forkchoice` holds `engine_choice` while it takes the store write
+        // lock, so taking `engine_choice` inside `with_store` inverts the lock order and
+        // can stall the node.
+        let (engine_safe, engine_fin) = self
+            .engine_choice
+            .lock()
+            .ok()
+            .map(|g| (g.0, g.1))
+            .unwrap_or((None, None));
         // Store generation and the in-memory canonical index are read together so a
         // published commit, prune, or unwind cannot be mixed into the same response.
         self.core.chain.with_store(|s| {
             let generation = s.generation();
-            let (engine_safe, engine_fin) = self
-                .engine_choice
-                .lock()
-                .ok()
-                .map(|g| (g.0, g.1))
-                .unwrap_or((None, None));
             let finalized = engine_fin.or_else(|| s.committed().map(|l| l.number));
             let h = self.core.hist.read();
             let tip = h.tip();
@@ -695,7 +699,12 @@ impl ChainApi for RpcChain {
             Ok(StoragePage { storage, next })
         })
     }
-    fn modified_accounts(&self, from: u64, to: u64) -> Result<Vec<Address>, RpcError> {
+    fn modified_accounts(
+        &self,
+        from: u64,
+        to: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Address>, RpcError> {
         if from > to {
             return Err(RpcError::invalid_params("start block is above end block"));
         }
@@ -707,6 +716,9 @@ impl ChainApi for RpcChain {
         }
         let mut out = std::collections::BTreeSet::new();
         for n in from..=to {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(RpcError::server("request cancelled"));
+            }
             self.history(Class::State, n)?;
             let Some(h) = self.hash_by_number(n) else {
                 return Err(RpcError::server(format!(
@@ -1461,13 +1473,13 @@ fn engine_build_payload_with(
             if let Ok(tx) = xone_executor::tx::decode(raw, spec.chain_id) {
                 let price = match tx.priority_fee {
                     Some(prio) => {
-                        let cap = U256::from(tx.gas_price);
-                        cap.min(base + U256::from(prio))
+                        let cap = tx.gas_price;
+                        cap.min(base.saturating_add(prio))
                     }
-                    None => U256::from(tx.gas_price),
+                    None => tx.gas_price,
                 };
                 let tip = price.saturating_sub(base);
-                value += tip * U256::from(rec.gas_used);
+                value = value.saturating_add(tip.saturating_mul(U256::from(rec.gas_used)));
             }
         }
     }
@@ -2031,13 +2043,13 @@ fn testing_build(
             if let Ok(tx) = xone_executor::tx::decode(raw, spec.chain_id) {
                 let price = match tx.priority_fee {
                     Some(prio) => {
-                        let cap = U256::from(tx.gas_price);
-                        cap.min(base + U256::from(prio))
+                        let cap = tx.gas_price;
+                        cap.min(base.saturating_add(prio))
                     }
-                    None => U256::from(tx.gas_price),
+                    None => tx.gas_price,
                 };
                 let tip = price.saturating_sub(base);
-                value += tip * U256::from(rec.gas_used);
+                value = value.saturating_add(tip.saturating_mul(U256::from(rec.gas_used)));
             }
         }
     }
@@ -2089,18 +2101,13 @@ impl RpcState {
                     RpcError::server(format!("no state for block hash {}", header.parent_hash))
                 })?
         } else {
-            let rows = self
-                .core
-                .chain
-                .with_store(|s| s.state_rows(header.parent_hash))
-                .map_err(|e| RpcError::server(e.to_string()))?;
-            xone_state::trie::account_and_storage_proofs_many(
-                rows.accounts,
-                rows.storage,
-                parent.state_root,
-                &targets,
-            )
-            .map_err(|e| RpcError::server(e.to_string()))?
+            // the shared in-memory view of the parent state: no state copy per witness
+            self.core
+                .state_view(header.parent_hash, parent.state_root)
+                .map_err(|e| RpcError::server(e.to_string()))?
+                .view()
+                .proofs_many(parent.state_root, &targets)
+                .map_err(|e| RpcError::server(e.to_string()))?
         };
         // geth `stateless.Witness.Headers`: the parent first, then each older header down to the
         // lowest one BLOCKHASH read (at most 256 back).
@@ -2265,21 +2272,22 @@ impl StateApi for RpcState {
                 slots,
             );
         }
-        let rows = match old {
-            Some(rows) => rows,
+        match old {
+            Some(rows) => xone_state::trie::account_and_storage_proofs(
+                rows.accounts,
+                rows.storage,
+                header.state_root,
+                address,
+                slots,
+            ),
+            // the shared in-memory view of the state at `block`: no state copy per call
             None => self
                 .core
-                .chain
-                .with_store(|s| s.state_rows(block))
-                .map_err(|e| RpcError::server(e.to_string()))?,
-        };
-        xone_state::trie::account_and_storage_proofs(
-            rows.accounts,
-            rows.storage,
-            header.state_root,
-            address,
-            slots,
-        )
+                .state_view(block, header.state_root)
+                .map_err(|e| RpcError::server(e.to_string()))?
+                .view()
+                .proof(header.state_root, address, slots),
+        }
         .map_err(|e| RpcError::server(e.to_string()))
     }
     fn get_multi_proof(
@@ -2325,20 +2333,21 @@ impl StateApi for RpcState {
             }
             return Ok(out);
         }
-        let rows = match old {
-            Some(rows) => rows,
+        match old {
+            Some(rows) => xone_state::trie::account_and_storage_proofs_many(
+                rows.accounts,
+                rows.storage,
+                header.state_root,
+                targets,
+            ),
+            // the shared in-memory view of the state at `block`: no state copy per call
             None => self
                 .core
-                .chain
-                .with_store(|s| s.state_rows(block))
-                .map_err(|e| RpcError::server(e.to_string()))?,
-        };
-        xone_state::trie::account_and_storage_proofs_many(
-            rows.accounts,
-            rows.storage,
-            header.state_root,
-            targets,
-        )
+                .state_view(block, header.state_root)
+                .map_err(|e| RpcError::server(e.to_string()))?
+                .view()
+                .proofs_many(header.state_root, targets),
+        }
         .map_err(|e| RpcError::server(e.to_string()))
     }
     fn code(&self, code_hash: B256) -> Option<Bytes> {
@@ -2735,16 +2744,11 @@ impl StateApi for RpcState {
         let h: [u8; 32] = hash.into();
         Ok(crate::invalid::load_rlp(&self.core.dir, &h).map(Into::into))
     }
+    fn traces_directory(&self) -> Option<std::path::PathBuf> {
+        Some(self.core.dir.join("traces"))
+    }
     fn write_trace_file(&self, stem: &str, body: &str) -> Result<String, RpcError> {
-        let dir = self.core.dir.join("traces");
-        std::fs::create_dir_all(&dir).map_err(|e| RpcError::server(e.to_string()))?;
-        // stem is a block hash and number; refuse path separators
-        if stem.contains('/') || stem.contains('\\') || stem.contains("..") {
-            return Err(RpcError::invalid_params("invalid trace file stem"));
-        }
-        let path = dir.join(format!("{stem}.json"));
-        std::fs::write(&path, body).map_err(|e| RpcError::server(e.to_string()))?;
-        Ok(path.display().to_string())
+        xone_rpc::trace_file::write_body(&self.core.dir.join("traces"), stem, body.as_bytes())
     }
     /// re-execute `block` on its parent state, then prove every account and slot it read
     /// against the parent state root and carry the headers back to the lowest BLOCKHASH read.
@@ -3297,12 +3301,13 @@ impl StateApi for RpcState {
         header: xone_primitives::Header,
         raws: Vec<Bytes>,
         coinbase: Option<Address>,
+        gas_pool: u64,
         cancel: &AtomicBool,
     ) -> Result<xone_executor::simulate::BundleRun, RpcError> {
         let spec = &self.core.spec;
         self.with_block(block, |state, parent, hist| {
             xone_executor::simulate::balances_after_each(
-                spec, state, parent, &header, hist, &raws, coinbase, cancel,
+                spec, state, parent, &header, hist, &raws, coinbase, gas_pool, cancel,
             )
             .map_err(|e| RpcError::server(e.to_string()))
         })?
@@ -4343,6 +4348,8 @@ fn engine_limits(lim: &Limits) -> Limits {
     let mut e = lim.clone();
     e.bucket_burst = 1_000_000;
     e.bucket_per_sec = 1_000_000;
+    e.global_bucket_burst = 1_000_000;
+    e.global_bucket_per_sec = 1_000_000;
     e.class_concurrency = [usize::MAX >> 4, 1024, 256, 256];
     e.body_bytes = e.body_bytes.max(ENGINE_BODY_BYTES);
     e.response_bytes = e.response_bytes.max(ENGINE_BODY_BYTES);
@@ -4374,8 +4381,16 @@ fn limits(l: &NodeLimits, cache_mb: u32) -> Limits {
         slow: (l.rpc_slow_ms > 0).then(|| std::time::Duration::from_millis(l.rpc_slow_ms)),
         logs_blocks: l.rpc_range_limit,
         logs_results: usize::try_from(l.rpc_logs_max_results).unwrap_or(d.logs_results),
+        trace_items: usize::try_from(l.rpc_trace_max_items).unwrap_or(d.trace_items),
         bucket_burst: l.rpc_bucket_burst,
         bucket_per_sec: l.rpc_bucket_rate,
+        bucket_scope: if l.rpc_bucket_scope == "transport" {
+            xone_rpc::server::BucketScope::Transport
+        } else {
+            xone_rpc::server::BucketScope::Client
+        },
+        global_bucket_burst: l.rpc_bucket_global_burst,
+        global_bucket_per_sec: l.rpc_bucket_global_rate,
         class_concurrency: [
             d.class_concurrency[0],
             l.rpc_class_concurrency[0] as usize,
@@ -5071,11 +5086,14 @@ impl RpcService {
             );
         }
         eprintln!(
-            "rpc: eth_getLogs range limit {} results limit {}; bucket burst {} rate {}/s; class concurrency {:?}",
+            "rpc: eth_getLogs range limit {} results limit {}; bucket scope {:?} burst {} rate {}/s, global bucket burst {} rate {}/s; class concurrency {:?}",
             lim.logs_blocks,
             lim.logs_results,
+            lim.bucket_scope,
             lim.bucket_burst,
             lim.bucket_per_sec,
+            lim.global_bucket_burst,
+            lim.global_bucket_per_sec,
             lim.class_concurrency
         );
         let acl = match cfg.rpc_acl.as_deref() {
@@ -5787,6 +5805,71 @@ mod head_tests {
         drop(core);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// `chain_view` must not wait on `engine_choice` while it holds the store
+    /// read lock, because `set_engine_forkchoice` holds `engine_choice` while it takes
+    /// the store write lock.
+    #[test]
+    fn engine_forkchoice_and_chain_view_do_not_deadlock() {
+        let net = Network::Apothem;
+        let dir = std::env::temp_dir().join(format!(
+            "xone-node-rpc-engine-lock-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let rpc = Arc::new(RpcChain {
+            core: core.clone(),
+            progress: Arc::new(Progress::default()),
+            peers: xone_net::peers::Peers::new(
+                xone_net::peers::Config::new(
+                    "rpc-lock-order-test",
+                    core.spec.chain_id,
+                    core.genesis,
+                ),
+                secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+            )
+            .0,
+            pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
+            mining: super::super::producer::MiningCtl::new(None, Default::default()),
+            engine_choice: Mutex::new((None, None)),
+            engine_invalid: Mutex::new(InvalidTips::default()),
+            builder: EngineBuilder::new(
+                core.clone(),
+                Arc::new(PoolShared::new(core.clone()).unwrap()),
+                super::super::producer::GasTargets::new(60_000_000, None),
+                Bytes::new(),
+            ),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (r, t) = (rpc.clone(), tx.clone());
+        // the forkchoice side: hold `engine_choice`, let a reader start, then take the
+        // store write lock as `set_engine_forkchoice` does
+        std::thread::spawn(move || {
+            let g = r.engine_choice.lock().unwrap();
+            let (r2, t2) = (r.clone(), t.clone());
+            std::thread::spawn(move || {
+                let v = r2.chain_view(Some((0, 0)));
+                let _ = t2.send(("view", v.head.0));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            r.core.chain.with_store_mut(|_| ());
+            drop(g);
+            let _ = t.send(("forkchoice", 0));
+        });
+        drop(tx);
+        let mut done = Vec::new();
+        for _ in 0..2 {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok((who, _)) => done.push(who),
+                Err(_) => panic!("lock-order deadlock: finished only {done:?}"),
+            }
+        }
+        assert!(done.contains(&"view") && done.contains(&"forkchoice"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -6090,6 +6173,18 @@ mod engine_ipc_tests {
             e.ipc_connections,
             ENGINE_IPC_CONNECTIONS.min(public.ipc_connections)
         );
+    }
+
+    /// `--rpc.trace.maxitems` reaches the RPC limits, and its default is the 1,000-item cap.
+    #[test]
+    fn trace_item_cap_reaches_the_rpc_limits() {
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(limits(&cfg.limits, cfg.sync.cache_mb).trace_items, 1_000);
+        cfg.set("rpc.trace.maxitems", "25").unwrap();
+        assert_eq!(limits(&cfg.limits, cfg.sync.cache_mb).trace_items, 25);
+        cfg.set("rpc.trace.maxitems", "0").unwrap();
+        assert_eq!(limits(&cfg.limits, cfg.sync.cache_mb).trace_items, 0);
+        assert!(cfg.set("rpc.trace.maxitems", "-1").is_err());
     }
 
     /// A group- or other-writable directory without the sticky bit is warned about; an owner-only

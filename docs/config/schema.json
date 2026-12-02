@@ -448,17 +448,44 @@
         },
         "rpc_bucket_burst": {
           "default": 400,
-          "description": "`--rpc.bucket.burst`: token-bucket burst in cost units.",
+          "description": "`--rpc.bucket.burst`: per-client token-bucket burst in cost units.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 1000000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_bucket_global_burst": {
+          "default": 4000,
+          "description": "`--rpc.bucket.global.burst`: burst of the one bucket shared by all clients.",
+          "format": "uint64",
+          "maximum": 1000000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_bucket_global_rate": {
+          "default": 2000,
+          "description": "`--rpc.bucket.global.rate`: refill of the one bucket shared by all clients, units per second.",
+          "format": "uint64",
+          "maximum": 1000000000,
+          "minimum": 1,
           "type": "integer"
         },
         "rpc_bucket_rate": {
           "default": 200,
-          "description": "`--rpc.bucket.rate`: token-bucket refill in cost units per second.",
+          "description": "`--rpc.bucket.rate`: per-client token-bucket refill in cost units per second.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 1000000000,
+          "minimum": 1,
           "type": "integer"
+        },
+        "rpc_bucket_scope": {
+          "default": "client",
+          "description": "`--rpc.bucket.scope`: `client` (the bucket above is per client) or `transport` (one bucket).",
+          "enum": [
+            "client",
+            "transport"
+          ],
+          "type": "string"
         },
         "rpc_class_concurrency": {
           "default": [
@@ -553,7 +580,7 @@
         },
         "rpc_range_limit": {
           "default": 10000,
-          "description": "`--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` block range; 0 is no limit.",
+          "description": "`--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` / `debug_getModifiedAccountsByNumber` / `debug_getModifiedAccountsByHash` block range; 0 is no limit.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -567,6 +594,13 @@
         "rpc_slow_ms": {
           "default": 0,
           "description": "`--rpc.slow`: log each RPC request that runs at least this long; 0 is off.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_trace_max_items": {
+          "default": 1000,
+          "description": "`--rpc.trace.maxitems`: most items in one `debug_traceCallMany` or `debug_traceSequence` request; 0 is no limit.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -965,6 +999,14 @@
         "signer_tls_key_password": {
           "default": null,
           "description": "`--signer.tls-key-password`: file holding the key password (never the password itself).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer_token_file": {
+          "default": null,
+          "description": "`--signer.token-file`: file (mode 0600) holding the bearer token for the remote signer\n(never the token itself).",
           "type": [
             "string",
             "null"
@@ -1952,7 +1994,10 @@
         "rpc_batch_items": 100,
         "rpc_body_bytes": 5242880,
         "rpc_bucket_burst": 400,
+        "rpc_bucket_global_burst": 4000,
+        "rpc_bucket_global_rate": 2000,
         "rpc_bucket_rate": 200,
+        "rpc_bucket_scope": "client",
         "rpc_class_concurrency": [
           32,
           8,
@@ -1972,6 +2017,7 @@
         "rpc_range_limit": 10000,
         "rpc_response_bytes": 20971520,
         "rpc_slow_ms": 0,
+        "rpc_trace_max_items": 1000,
         "rpc_tx_fee_cap": 1.0,
         "rpc_ws_connections": 128,
         "rpc_xdc_prefix": false,
@@ -2072,6 +2118,7 @@
         "signer_tls_cert": null,
         "signer_tls_key": null,
         "signer_tls_key_password": null,
+        "signer_token_file": null,
         "unlock": []
       }
     },
@@ -2504,7 +2551,7 @@
         "enabled": false,
         "port": 8756
       },
-      "description": "`--ui`: experimental, disabled-by-default read-only node web page (head, peers, tx pool, gas)."
+      "description": "`--ui`: disabled-by-default read-only node web page (head, peers, tx pool, gas)."
     },
     "ui_allow_remote": {
       "default": false,

@@ -42,7 +42,7 @@ fn tx(from: Address, nonce: u64, to: Address, price: u128, data: Vec<u8>) -> Arc
             ty: 0,
             chain_id: Some(51),
             nonce,
-            gas_price: price,
+            gas_price: U256::from(price),
             priority_fee: None,
             gas: 200_000,
             to: Some(to),
@@ -545,7 +545,7 @@ fn typed(from: Address, nonce: u64, ty: u8, price: u128, tip: Option<u128>) -> A
     let mut t = tx(from, nonce, who(9), price, vec![]);
     let inner = Arc::make_mut(&mut t);
     inner.tx.ty = ty;
-    inner.tx.priority_fee = tip;
+    inner.tx.priority_fee = tip.map(U256::from);
     t
 }
 
@@ -595,6 +595,39 @@ fn ethereum_rules_accept_type1_and_type2_when_eip1559_block_is_unset() {
         matches!(&err, Error::TypeNotSupported(m) if m.contains("XDC pool not yet at EIP-1559")),
         "{err}"
     );
+}
+
+/// geth `ValidateTransaction` compares the tip with the fee cap as big integers: a tip of 2^130
+/// over a fee cap of 2^128 is refused, though both saturate to the same `u128`; equal wide values
+/// pass this check.
+#[test]
+fn a_wide_tip_above_a_wide_fee_cap_is_refused_at_full_width() {
+    let eth = Pool::new(
+        eth_spec(),
+        &Config::default(),
+        Authority::candidates([]),
+        60,
+        50_000_000,
+    )
+    .unwrap();
+    let wide = |cap: U256, tip: U256| {
+        let mut t = typed(who(3), 0, 2, 1, Some(1));
+        let inner = Arc::make_mut(&mut t);
+        inner.tx.gas_price = cap;
+        inner.tx.priority_fee = Some(tip);
+        t
+    };
+    let (two128, two130) = (U256::from(1) << 128, U256::from(1) << 130);
+    let above = wide(two128, two130);
+    assert_eq!((above.fee_cap(), above.tip_cap()), (u128::MAX, u128::MAX));
+    assert_eq!(validate::basics(&eth, &above), Err(Error::TipAboveFeeCap));
+    for v in [two130, U256::MAX] {
+        assert_ne!(
+            validate::basics(&eth, &wide(v, v)),
+            Err(Error::TipAboveFeeCap),
+            "equal {v:#x}"
+        );
+    }
 }
 
 /// a low-fee Ethereum-rules transaction is not rejected by the XDC 250 gwei / Gas50x floor.

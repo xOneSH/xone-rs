@@ -164,10 +164,19 @@ pub mod signer_cache {
 
     type Key = (B256, [u8; EXTRA_SEAL]);
 
-    #[derive(Default)]
     struct Gens {
         cur: HashMap<Key, Address>,
         old: HashMap<Key, Address>,
+    }
+
+    /// Sized for [`CAPACITY`] at the start, so the heap stays flat while the cache fills.
+    impl Default for Gens {
+        fn default() -> Self {
+            Self {
+                cur: HashMap::with_capacity(CAPACITY),
+                old: HashMap::with_capacity(CAPACITY),
+            }
+        }
     }
 
     static CACHE: Mutex<Option<Gens>> = Mutex::new(None);

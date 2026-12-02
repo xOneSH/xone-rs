@@ -219,7 +219,7 @@ pub struct Config {
     pub pprof_push: PprofPush,
     /// `--mcp`: disabled-by-default read-only MCP diagnosis interface.
     pub mcp: Listen,
-    /// `--ui`: experimental, disabled-by-default read-only node web page (head, peers, tx pool, gas).
+    /// `--ui`: disabled-by-default read-only node web page (head, peers, tx pool, gas).
     pub ui: Listen,
     /// `--ui.allow-remote`: permit a non-loopback `--ui.addr`.
     pub ui_allow_remote: bool,
@@ -890,6 +890,9 @@ pub struct Mining {
     /// `--signer.allow-http`: development-only plaintext HTTP to a non-loopback host.
     /// Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).
     pub signer_allow_http: bool,
+    /// `--signer.token-file`: file (mode 0600) holding the bearer token for the remote signer
+    /// (never the token itself).
+    pub signer_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1073,14 +1076,27 @@ pub struct Limits {
     pub rpc_evm_timeout_ms: u64,
     /// `--rpc.slow`: log each RPC request that runs at least this long; 0 is off.
     pub rpc_slow_ms: u64,
-    /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` block range; 0 is no limit.
+    /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` / `debug_getModifiedAccountsByNumber` / `debug_getModifiedAccountsByHash` block range; 0 is no limit.
     pub rpc_range_limit: u64,
     /// `--rpc.logs.maxresults`: max logs a query may return; 0 is no limit.
     pub rpc_logs_max_results: u64,
-    /// `--rpc.bucket.burst`: token-bucket burst in cost units.
+    /// `--rpc.trace.maxitems`: most items in one `debug_traceCallMany` or `debug_traceSequence` request; 0 is no limit.
+    pub rpc_trace_max_items: u64,
+    /// `--rpc.bucket.burst`: per-client token-bucket burst in cost units.
+    #[schemars(range(min = 1, max = 1_000_000_000))]
     pub rpc_bucket_burst: u64,
-    /// `--rpc.bucket.rate`: token-bucket refill in cost units per second.
+    /// `--rpc.bucket.rate`: per-client token-bucket refill in cost units per second.
+    #[schemars(range(min = 1, max = 1_000_000_000))]
     pub rpc_bucket_rate: u64,
+    /// `--rpc.bucket.scope`: `client` (the bucket above is per client) or `transport` (one bucket).
+    #[schemars(extend("enum" = ["client", "transport"]))]
+    pub rpc_bucket_scope: String,
+    /// `--rpc.bucket.global.burst`: burst of the one bucket shared by all clients.
+    #[schemars(range(min = 1, max = 1_000_000_000))]
+    pub rpc_bucket_global_burst: u64,
+    /// `--rpc.bucket.global.rate`: refill of the one bucket shared by all clients, units per second.
+    #[schemars(range(min = 1, max = 1_000_000_000))]
+    pub rpc_bucket_global_rate: u64,
     /// `--rpc.class.concurrency`: C1, C2, C3 in-flight caps; C0 stays the transport default.
     pub rpc_class_concurrency: [u32; 3],
     /// `--gpo.blocks`: recent blocks the fee oracle samples (1 to 1024).
@@ -1416,7 +1432,8 @@ defaults!(Mining {
     signer_tls_cert: None,
     signer_tls_key: None,
     signer_tls_key_password: None,
-    signer_allow_http: false
+    signer_allow_http: false,
+    signer_token_file: None
 });
 defaults!(Logging {
     verbosity: 3,
@@ -1455,8 +1472,12 @@ defaults!(Limits {
     rpc_slow_ms: 0,
     rpc_range_limit: 10_000,
     rpc_logs_max_results: 10_000,
+    rpc_trace_max_items: 1_000,
     rpc_bucket_burst: 400,
     rpc_bucket_rate: 200,
+    rpc_bucket_scope: "client".into(),
+    rpc_bucket_global_burst: 4000,
+    rpc_bucket_global_rate: 2000,
     rpc_class_concurrency: [32, 8, 2],
     rpc_gpo_blocks: 20,
     rpc_gpo_percentile: 60,
@@ -1555,6 +1576,18 @@ fn byte_size(key: &str, v: &str) -> Result<u64, ConfigError> {
 fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, ConfigError> {
     v.parse()
         .map_err(|_| invalid(key, v, "not a number in range"))
+}
+
+/// Largest bucket rate or burst: `rate * 1000` and the refill product stay far from overflow.
+const MAX_RPC_BUCKET: u64 = 1_000_000_000;
+
+/// A bucket rate or burst: 1 to `MAX_RPC_BUCKET`.
+fn bucket_num(key: &str, v: &str) -> Result<u64, ConfigError> {
+    match num::<u64>(key, v)? {
+        0 => Err(invalid(key, v, "must be at least 1")),
+        n if n > MAX_RPC_BUCKET => Err(invalid(key, v, "at most 1000000000")),
+        n => Ok(n),
+    }
 }
 
 /// A Go `time.ParseDuration` value (`5s`, `1m30s`, `250ms`, `0`) in whole milliseconds.
@@ -1925,7 +1958,14 @@ impl Config {
             }
         }
         let l = &self.limits;
-        let positive: [(&str, u64); 8] = [
+        if !matches!(l.rpc_bucket_scope.as_str(), "client" | "transport") {
+            return Err(invalid(
+                "limits.rpc_bucket_scope",
+                &l.rpc_bucket_scope,
+                "client or transport",
+            ));
+        }
+        let positive: [(&str, u64); 12] = [
             ("limits.rpc_http_connections", l.rpc_http_connections.into()),
             ("limits.rpc_http_in_flight", l.rpc_http_in_flight.into()),
             ("limits.rpc_ws_connections", l.rpc_ws_connections.into()),
@@ -1934,7 +1974,21 @@ impl Config {
             ("limits.rpc_body_bytes", l.rpc_body_bytes),
             ("limits.rpc_response_bytes", l.rpc_response_bytes),
             ("limits.disk_sample_secs", l.disk_sample_secs.into()),
+            ("limits.rpc_bucket_rate", l.rpc_bucket_rate),
+            ("limits.rpc_bucket_burst", l.rpc_bucket_burst),
+            ("limits.rpc_bucket_global_rate", l.rpc_bucket_global_rate),
+            ("limits.rpc_bucket_global_burst", l.rpc_bucket_global_burst),
         ];
+        for (k, v) in [
+            ("limits.rpc_bucket_rate", l.rpc_bucket_rate),
+            ("limits.rpc_bucket_burst", l.rpc_bucket_burst),
+            ("limits.rpc_bucket_global_rate", l.rpc_bucket_global_rate),
+            ("limits.rpc_bucket_global_burst", l.rpc_bucket_global_burst),
+        ] {
+            if v > MAX_RPC_BUCKET {
+                return Err(invalid(k, &v.to_string(), "at most 1000000000"));
+            }
+        }
         for (k, v) in positive {
             if v == 0 {
                 return Err(invalid(
@@ -3062,6 +3116,7 @@ impl Config {
             "signer.tls-key" => self.mining.signer_tls_key = Some(v.into()),
             "signer.tls-key-password" => self.mining.signer_tls_key_password = Some(v.into()),
             "signer.allow-http" => self.mining.signer_allow_http = flag(key, v)?,
+            "signer.token-file" => self.mining.signer_token_file = Some(v.into()),
             "unlock" => self.mining.unlock = list(v),
             "verbosity" => {
                 let n: u8 = num(key, v)?;
@@ -3343,27 +3398,24 @@ impl Config {
             "rpc.batch-response-max-size" => self.limits.rpc_response_bytes = num(key, v)?,
             "rpc.rangelimit" => self.limits.rpc_range_limit = num(key, v)?,
             "rpc.logs.maxresults" => self.limits.rpc_logs_max_results = num(key, v)?,
+            "rpc.trace.maxitems" => self.limits.rpc_trace_max_items = num(key, v)?,
             "rpc.bucket.burst" => {
-                let n = num(key, v)?;
-                if n == 0 {
-                    return Err(ConfigError::Invalid {
-                        key: key.into(),
-                        value: v.into(),
-                        why: "must be at least 1",
-                    });
-                }
-                self.limits.rpc_bucket_burst = n;
+                self.limits.rpc_bucket_burst = bucket_num(key, v)?;
             }
             "rpc.bucket.rate" => {
-                let n = num(key, v)?;
-                if n == 0 {
-                    return Err(ConfigError::Invalid {
-                        key: key.into(),
-                        value: v.into(),
-                        why: "must be at least 1",
-                    });
+                self.limits.rpc_bucket_rate = bucket_num(key, v)?;
+            }
+            "rpc.bucket.scope" => {
+                if !matches!(v, "client" | "transport") {
+                    return Err(invalid(key, v, "client or transport"));
                 }
-                self.limits.rpc_bucket_rate = n;
+                self.limits.rpc_bucket_scope = v.into();
+            }
+            "rpc.bucket.global.burst" => {
+                self.limits.rpc_bucket_global_burst = bucket_num(key, v)?;
+            }
+            "rpc.bucket.global.rate" => {
+                self.limits.rpc_bucket_global_rate = bucket_num(key, v)?;
             }
             "rpc.class.concurrency" => {
                 let parts: Vec<&str> = v
@@ -4783,9 +4835,15 @@ mod tests {
 
     #[test]
     fn rpc_bucket_and_class_flags_keep_defaults_and_accept_overrides() {
-        let c = Config::default();
+        let mut c = Config::default();
         assert_eq!(c.limits.rpc_bucket_burst, 400);
         assert_eq!(c.limits.rpc_bucket_rate, 200);
+        assert_eq!(c.limits.rpc_bucket_scope, "client");
+        c.set("rpc.bucket.scope", "transport").unwrap();
+        assert!(c.set("rpc.bucket.scope", "ip").is_err());
+        c.set("rpc.bucket.scope", "client").unwrap();
+        assert_eq!(c.limits.rpc_bucket_global_burst, 4000);
+        assert_eq!(c.limits.rpc_bucket_global_rate, 2000);
         assert_eq!(c.limits.rpc_class_concurrency, [32, 8, 2]);
         let mut c = Config::default();
         c.set("rpc.bucket.rate", "1000").unwrap();
@@ -4795,6 +4853,12 @@ mod tests {
         assert_eq!(c.limits.rpc_bucket_burst, 800);
         assert_eq!(c.limits.rpc_class_concurrency, [64, 16, 4]);
         assert!(c.set("rpc.bucket.rate", "0").is_err());
+        for k in ["burst", "rate", "global.burst", "global.rate"] {
+            let k = format!("rpc.bucket.{k}");
+            c.set(&k, "1000000000").unwrap();
+            assert!(c.set(&k, "1000000001").is_err(), "{k}");
+            assert!(c.set(&k, "2305843009213693952").is_err(), "{k}");
+        }
         assert!(c.set("rpc.class.concurrency", "1,2").is_err());
     }
 }
@@ -4912,6 +4976,28 @@ disk_stop_pct = 5
             let e = ok(bad).unwrap_err();
             assert!(e.contains(what), "{bad}: {e}");
         }
+    }
+
+    /// A config file gets the same checks as the flags for the RPC bucket values.
+    #[test]
+    fn rpc_bucket_values_from_a_file_are_checked() {
+        for bad in [
+            "rpc_bucket_scope = \"Client\"",
+            "rpc_bucket_scope = \"ip\"",
+            "rpc_bucket_rate = 0",
+            "rpc_bucket_burst = 0",
+            "rpc_bucket_global_rate = 0",
+            "rpc_bucket_global_burst = 0",
+            "rpc_bucket_rate = 2305843009213693952",
+            "rpc_bucket_burst = 1000000001",
+            "rpc_bucket_global_rate = 1000000001",
+            "rpc_bucket_global_burst = 1000000001",
+        ] {
+            let c = Config::from_toml(&format!("[limits]\n{bad}")).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let ok = Config::from_toml("[limits]\nrpc_bucket_scope = \"transport\"").unwrap();
+        assert!(ok.validate().is_ok());
     }
 
     /// The schema's defaults are the values dumpconfig prints for an empty config.

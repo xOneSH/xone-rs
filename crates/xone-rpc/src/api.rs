@@ -10,6 +10,7 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
+    path::PathBuf,
     rc::Rc,
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
@@ -413,7 +414,13 @@ pub trait ChainApi: Send + Sync {
         ))
     }
     /// Addresses written by the state diffs of blocks `from..=to` (`debug_getModifiedAccounts*`).
-    fn modified_accounts(&self, _from: u64, _to: u64) -> Result<Vec<Address>, RpcError> {
+    /// The caller caps the span; `cancel` is checked between blocks.
+    fn modified_accounts(
+        &self,
+        _from: u64,
+        _to: u64,
+        _cancel: &AtomicBool,
+    ) -> Result<Vec<Address>, RpcError> {
         Err(RpcError::server(
             "debug_getModifiedAccounts is not served by this backend",
         ))
@@ -973,6 +980,11 @@ pub trait StateApi: Send + Sync {
             "debug_standardTraceBlockToFile is not served by this backend",
         ))
     }
+    /// Directory under the datadir for `debug_standardTrace*ToFile`. `None` (the default)
+    /// keeps the in-memory fallback that finishes through [`Self::write_trace_file`].
+    fn traces_directory(&self) -> Option<PathBuf> {
+        None
+    }
     /// geth `debug_executionWitness`: `block` re-executes on its parent state; the answer
     /// holds the parent-state trie nodes, codes, key preimages and ancestor headers it read.
     fn execution_witness(
@@ -1142,13 +1154,15 @@ pub trait StateApi: Send + Sync {
         ))
     }
     /// Signed `raws` in order on the state after `block`, under `header` (the next block), with the
-    /// fee recipient's balance before and after each (`mev_simBundle`). Writes nothing.
+    /// fee recipient's balance before and after each (`mev_simBundle`). `gas_pool` bounds the total
+    /// gas of the bundle; the header's own gas limit is what the GASLIMIT opcode reads. Writes nothing.
     fn balances_after_each(
         &self,
         _block: B256,
         _header: xone_primitives::Header,
         _raws: Vec<Bytes>,
         _coinbase: Option<Address>,
+        _gas_pool: u64,
         _cancel: &AtomicBool,
     ) -> Result<xone_executor::simulate::BundleRun, RpcError> {
         Err(RpcError::server(

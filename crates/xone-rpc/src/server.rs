@@ -10,10 +10,11 @@ use crate::{
     types::{Params, RpcError, R},
 };
 use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv6Addr};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant},
@@ -290,12 +291,21 @@ pub struct Limits {
     /// Concurrency per class C0..C3 (C0 is bounded by the transport's own in-flight limit).
     pub class_concurrency: [usize; 4],
     pub deadline: [Duration; 4],
+    /// Per client (principal, else remote IP; IPv6 by /64) in `BucketScope::Client`, else the
+    /// one transport-wide bucket. A connection with neither has its own bucket.
     pub bucket_burst: u64,
     pub bucket_per_sec: u64,
+    pub bucket_scope: BucketScope,
+    /// One ceiling for the whole transport, all clients together (`--rpc.bucket.global.*`).
+    pub global_bucket_burst: u64,
+    pub global_bucket_per_sec: u64,
     /// `--rpc.rangelimit`; 0 is no limit.
     pub logs_blocks: u64,
     /// `--rpc.logs.maxresults`; 0 is no limit.
     pub logs_results: usize,
+    /// `--rpc.trace.maxitems`: most items in one `debug_traceCallMany` or `debug_traceSequence`
+    /// request; 0 is no limit.
+    pub trace_items: usize,
     /// `eth_call`/`eth_estimateGas` gas cap (geth `--rpc.gascap`); 0 is no cap.
     pub call_gas_cap: u64,
     /// Fee cap in ether for a sent transaction (geth `--rpc.txfeecap`); 0 is no cap.
@@ -384,8 +394,12 @@ impl Default for Limits {
             ],
             bucket_burst: 400,
             bucket_per_sec: 200,
+            bucket_scope: BucketScope::Client,
+            global_bucket_burst: 4_000,
+            global_bucket_per_sec: 2_000,
             logs_blocks: 10_000,
             logs_results: 10_000,
+            trace_items: 1_000,
             call_gas_cap: 50_000_000,
             tx_fee_cap: 1.0,
             allow_unprotected_txs: false,
@@ -400,14 +414,15 @@ impl Default for Limits {
     }
 }
 
-/// A token bucket in cost units. The same arithmetic as `xone_node::TokenBucket`, which this crate
-/// cannot use (xone-node ranks above xone-rpc in `ci/layering.py`); ponytail: replace with the
-/// shared primitive when it moves to a lower crate.
+/// A token bucket in cost units. Like `TokenBucket` (crates/xone-primitives/src/limits/bucket.rs)
+/// but a cost above the burst is admitted from a full bucket and put into debt, where that one
+/// never admits it; this crate cannot use it (layering, `ci/layering.py`).
 #[derive(Debug)]
 pub struct Bucket {
     cap: u64,
     rate: u64,
-    level: u64,
+    /// Below zero after a cost above the burst: the debt is repaid at `rate` before the next take.
+    level: i128,
     last_ms: u64,
 }
 
@@ -417,27 +432,43 @@ impl Bucket {
         Self {
             cap,
             rate: per_sec,
-            level: cap,
+            level: i128::from(cap),
             last_ms: now_ms,
         }
     }
+    /// Refilled to the burst: the same as a new bucket.
+    fn full(&self, now_ms: u64) -> bool {
+        let dt = now_ms.saturating_sub(self.last_ms);
+        self.level + i128::from(dt) * i128::from(self.rate) >= i128::from(self.cap)
+    }
+    /// Gives back what a `take` of `cost` took, when a later bucket refused the request.
+    fn refund(&mut self, cost: u64) {
+        self.level = (self.level + i128::from(cost) * 1000).min(i128::from(self.cap));
+    }
+    /// `take` for a shared bucket: the cost is clamped to the burst, so it never goes into debt.
+    fn take_capped(&mut self, now_ms: u64, cost: u64) -> Result<(), u64> {
+        self.take(now_ms, cost.min(self.cap / 1000))
+    }
+    fn refund_capped(&mut self, cost: u64) {
+        self.refund(cost.min(self.cap / 1000));
+    }
     /// `Ok` and the cost is taken, or `Err(seconds)` until the bucket holds `cost`. A cost above
-    /// the burst needs a full bucket and empties it, so a batch that costs more than
-    /// `bucket_burst` is admitted after the Retry-After instead of never.
+    /// the burst needs a full bucket and is debited in full, so the bucket goes into debt and
+    /// the batch is paid for at the configured rate, not at a discount.
     pub fn take(&mut self, now_ms: u64, cost: u64) -> Result<(), u64> {
         let dt = now_ms.saturating_sub(self.last_ms);
         self.last_ms = self.last_ms.max(now_ms);
-        self.level = self
-            .level
-            .saturating_add(dt.saturating_mul(self.rate))
-            .min(self.cap);
-        let need = cost.saturating_mul(1000).min(self.cap);
+        self.level =
+            (self.level + i128::from(dt) * i128::from(self.rate)).min(i128::from(self.cap));
+        let cost = i128::from(cost) * 1000;
+        let need = cost.min(i128::from(self.cap));
         if need <= self.level {
-            self.level -= need;
+            self.level -= cost;
             return Ok(());
         }
-        let missing = need - self.level;
-        Err(missing.div_ceil(self.rate.max(1) * 1000).max(1))
+        let missing = u128::try_from(need - self.level).unwrap_or(0);
+        let per_sec = u128::from(self.rate.max(1)) * 1000;
+        Err(u64::try_from(missing.div_ceil(per_sec).max(1)).unwrap_or(u64::MAX))
     }
 }
 
@@ -445,21 +476,115 @@ impl Bucket {
 mod bucket_burst_tests {
     use super::Bucket;
 
-    /// a cost above the burst waits for a full bucket, then is admitted and empties it.
+    /// a cost above the burst is admitted from a full bucket and charged in full: the old clamp
+    /// charged only the burst, so the second batch would have been admitted after 2 s.
     #[test]
-    fn a_cost_above_the_burst_is_admitted_from_a_full_bucket() {
+    fn a_cost_above_the_burst_is_charged_in_full() {
         let mut b = Bucket::new(400, 200, 0);
-        assert_eq!(b.take(0, 405), Ok(()));
-        let wait = b.take(0, 405).err();
-        assert_eq!(wait, Some(2));
-        assert_eq!(b.take(2_000, 405), Ok(()));
-        assert!(b.take(2_000, 1).is_err());
+        assert_eq!(b.take(0, 2000), Ok(()));
+        assert_eq!(b.take(0, 1), Err(9));
+        // 1600 units of debt at 200/s: a full bucket again after 10 s
+        assert_eq!(b.take(2_000, 2000), Err(8));
+        assert_eq!(b.take(9_999, 2000), Err(1));
+        assert_eq!(b.take(10_000, 2000), Ok(()));
+        // a shared bucket is charged at most its burst: never in debt, full again after 2 s
+        let mut g = Bucket::new(400, 200, 0);
+        assert_eq!(g.take_capped(0, 10_000), Ok(()));
+        assert_eq!(g.take_capped(2_000, 10_000), Ok(()));
+        // a refund of an oversize charge restores the bucket
+        let mut r = Bucket::new(10, 1, 0);
+        assert_eq!(r.take(0, 500), Ok(()));
+        r.refund(500);
+        assert_eq!(r.take(0, 10), Ok(()));
+    }
+}
+
+/// Most clients tracked at once. At the cap a batch of the longest idle is dropped, so the
+/// scan is paid once per `MAX_CLIENTS / 8` new clients.
+const MAX_CLIENTS: usize = 65_536;
+
+/// Who a bucket belongs to: a principal of the `--rpc.acl` list, else the remote address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ClientKey {
+    Principal(String),
+    Ip(IpAddr),
+}
+
+/// The bucket key of a remote address: IPv4-mapped IPv6 as IPv4, other IPv6 by its /64.
+fn client_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+        v4 => v4,
+    }
+}
+
+/// Where the bucket limits bind (`--rpc.bucket.scope`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BucketScope {
+    /// `--rpc.bucket.rate/burst` apply to each client; the global bucket bounds all together.
+    #[default]
+    Client,
+    /// One bucket for the whole transport, sized by `--rpc.bucket.rate/burst` (the old rule).
+    Transport,
+}
+
+/// Requests refused by the per-client (or per-connection) bucket and by the global bucket.
+pub static REFUSED_CLIENT: AtomicU64 = AtomicU64::new(0);
+pub static REFUSED_GLOBAL: AtomicU64 = AtomicU64::new(0);
+
+/// Per-client buckets, bounded by `MAX_CLIENTS`; `evictions` counts the eviction passes.
+#[derive(Default)]
+struct Clients(HashMap<ClientKey, Bucket>, u64);
+
+impl Clients {
+    fn take(&mut self, l: &Limits, key: &ClientKey, now: u64, units: u64) -> Result<(), u64> {
+        if !self.0.contains_key(key) && self.0.len() >= MAX_CLIENTS {
+            self.evict(now);
+        }
+        self.0
+            .entry(key.clone())
+            .or_insert_with(|| Bucket::new(l.bucket_burst, l.bucket_per_sec, now))
+            .take(now, units)
+    }
+
+    fn refund(&mut self, key: &ClientKey, units: u64) {
+        if let Some(b) = self.0.get_mut(key) {
+            b.refund(units);
+        }
+    }
+
+    /// Frees at least `MAX_CLIENTS / 8` slots: refilled buckets first (same as a new one), then
+    /// the longest idle.
+    fn evict(&mut self, now: u64) {
+        self.1 += 1;
+        self.0.retain(|_, b| !b.full(now));
+        let want = self.0.len().saturating_sub(MAX_CLIENTS - MAX_CLIENTS / 8);
+        if want == 0 {
+            return;
+        }
+        // indebted buckets last: evicting one would wipe its debt
+        let mut by_age: Vec<((bool, u64), ClientKey)> = self
+            .0
+            .iter()
+            .map(|(k, b)| ((b.level < 0, b.last_ms), k.clone()))
+            .collect();
+        by_age.select_nth_unstable_by_key(want - 1, |e| e.0);
+        for (_, k) in &by_age[..want] {
+            self.0.remove(k);
+        }
     }
 }
 
 /// Per-connection state: its bucket and in-flight permits.
 pub struct Conn {
+    /// Used when `client` is `None` (IPC, Engine API) and in `BucketScope::Transport`.
     pub bucket: Mutex<Bucket>,
+    /// Remote IP of an HTTP or WebSocket connection: in `BucketScope::Client` its requests are
+    /// charged to that client's bucket.
+    pub client: Option<IpAddr>,
     pub in_flight: Arc<Semaphore>,
     pub id: u64,
     /// Authenticated principal of this connection or request.
@@ -492,6 +617,7 @@ pub struct Rpc {
     /// Public live probes (`eth_syncing`, `eth_blockNumber`, ...).
     live_pool: Option<LiveRpcPool>,
     pub(crate) global_bucket: Mutex<Bucket>,
+    clients: Mutex<Clients>,
     /// Set by the node's watchdog: C2 and C3 answer `-32005 "node busy"` (ADR-007 section 3, rule 6).
     pub shed: AtomicBool,
     /// `--rpc.record`: every dispatched request, minus the denied methods.
@@ -567,7 +693,15 @@ impl Rpc {
             class_sem: [sem(0), sem(1), sem(2), sem(3)],
             engine_pool: start_named_pool("xone-engine-rpc", 4, LANE_QUEUE),
             live_pool: start_named_pool("xone-live-rpc", 4, LANE_QUEUE),
-            global_bucket: Mutex::new(Bucket::new(limits.bucket_burst, limits.bucket_per_sec, 0)),
+            global_bucket: Mutex::new(match limits.bucket_scope {
+                BucketScope::Client => {
+                    Bucket::new(limits.global_bucket_burst, limits.global_bucket_per_sec, 0)
+                }
+                BucketScope::Transport => {
+                    Bucket::new(limits.bucket_burst, limits.bucket_per_sec, 0)
+                }
+            }),
+            clients: Mutex::default(),
             limits,
             policy: Default::default(),
             hub,
@@ -591,6 +725,12 @@ impl Rpc {
     }
 
     pub fn new_conn(&self, in_flight: usize) -> Conn {
+        self.new_conn_from(in_flight, None)
+    }
+
+    /// A connection from `client`: its requests share that address's bucket, so opening a new
+    /// connection per request does not get a full bucket each time.
+    pub fn new_conn_from(&self, in_flight: usize, client: Option<IpAddr>) -> Conn {
         let mut n = lock(&self.next_conn);
         *n += 1;
         Conn {
@@ -599,10 +739,69 @@ impl Rpc {
                 self.limits.bucket_per_sec,
                 self.now_ms(),
             )),
+            client,
             in_flight: Arc::new(Semaphore::new(in_flight)),
             id: *n,
             principal: Mutex::new(None),
         }
+    }
+
+    /// Charges `units` to the client's (or the connection's) bucket, then to the transport-wide
+    /// one (giving the first back if the second refuses); `Err(seconds)` to wait.
+    pub(crate) fn charge(&self, conn: &Conn, units: u64) -> Result<(), u64> {
+        self.charge_ticket(conn, units).map(|_| ())
+    }
+
+    /// `charge`, and the bucket owner it charged, for [`Self::uncharge`]. Only a client's own
+    /// bucket carries debt; a per-connection bucket (transport scope, IPC, Engine API) charges
+    /// at most its burst, as before.
+    pub(crate) fn charge_ticket(&self, conn: &Conn, units: u64) -> Result<Option<ClientKey>, u64> {
+        let now = self.now_ms();
+        let key = self.client_key(conn);
+        let own = match &key {
+            Some(k) => lock(&self.clients).take(&self.limits, k, now, units),
+            None => lock(&conn.bucket).take_capped(now, units),
+        };
+        if let Err(secs) = own {
+            REFUSED_CLIENT.fetch_add(1, Ordering::Relaxed);
+            return Err(secs);
+        }
+        // the shared bucket is charged at most its burst: one client must not put it into debt
+        let global = lock(&self.global_bucket).take_capped(now, units);
+        if global.is_err() {
+            REFUSED_GLOBAL.fetch_add(1, Ordering::Relaxed);
+            // a refusal by the shared bucket must not drain this client's tokens
+            self.refund_own(conn, &key, units);
+        }
+        global.map(|()| key)
+    }
+
+    fn client_key(&self, conn: &Conn) -> Option<ClientKey> {
+        (self.limits.bucket_scope == BucketScope::Client)
+            .then(|| {
+                // Only a `sub` of the operator's ACL names a client: any other is chosen by the
+                // caller (a self-signed token), so it would be a new bucket per request.
+                lock(&conn.principal)
+                    .as_ref()
+                    .and_then(|p| p.sub.clone())
+                    .filter(|s| self.policy.acl.contains_key(s))
+                    .map(ClientKey::Principal)
+                    .or(conn.client.map(|ip| ClientKey::Ip(client_ip(ip))))
+            })
+            .flatten()
+    }
+
+    fn refund_own(&self, conn: &Conn, key: &Option<ClientKey>, units: u64) {
+        match key {
+            Some(k) => lock(&self.clients).refund(k, units),
+            None => lock(&conn.bucket).refund_capped(units),
+        }
+    }
+
+    /// Gives back a successful `charge` when the request is refused before any work is done.
+    pub(crate) fn uncharge(&self, conn: &Conn, key: &Option<ClientKey>, units: u64) {
+        self.refund_own(conn, key, units);
+        lock(&self.global_bucket).refund_capped(units);
     }
 
     /// The time budget of one method: the class deadline, or `evm_timeout` for `eth_call` when
@@ -951,11 +1150,7 @@ impl Rpc {
     /// Charges one subscription request to the connection's and the transport's token buckets
     /// (ADR-007 section 4, like any C1 call); `Err(seconds)` to wait.
     pub fn take_subscription(&self, conn: &Conn) -> Result<(), u64> {
-        let now = self.now_ms();
-        let units = Cost::C1.units();
-        lock(&conn.bucket)
-            .take(now, units)
-            .and_then(|()| lock(&self.global_bucket).take(now, units))
+        self.charge(conn, Cost::C1.units())
     }
 
     fn rejected(&self, e: RpcError, retry_after: Option<u64>) -> Reply {
@@ -1023,13 +1218,12 @@ impl Rpc {
             per_class[c.index()] += 1;
         }
         // The batch counts as the sum of its parts (ADR-007 section 4).
-        let now = self.now_ms();
-        let taken = lock(&conn.bucket)
-            .take(now, units)
-            .and_then(|()| lock(&self.global_bucket).take(now, units));
-        if let Err(secs) = taken {
-            return self.rejected_msg(&msg, RpcError::limit(json!(secs)), Some(secs));
-        }
+        let ticket = match self.charge_ticket(conn, units) {
+            Ok(t) => t,
+            Err(secs) => {
+                return self.rejected_msg(&msg, RpcError::limit(json!(secs)), Some(secs));
+            }
+        };
         // One permit per class in use (C0 is unbounded), taken in ascending class order so two
         // batches cannot deadlock; all or none.
         let mut permits = Vec::new();
@@ -1041,7 +1235,10 @@ impl Rpc {
             }
             match sem.clone().try_acquire_owned() {
                 Ok(p) => permits.push(p),
-                Err(_) => return self.rejected_msg(&msg, RpcError::limit(json!(1)), Some(1)),
+                Err(_) => {
+                    self.uncharge(conn, &ticket, units);
+                    return self.rejected_msg(&msg, RpcError::limit(json!(1)), Some(1));
+                }
             }
             // up to one more permit per extra member a parallel run could start, if free
             allow[c] = 1;
@@ -1090,6 +1287,7 @@ impl Rpc {
                 drop(permits);
                 out
             }) else {
+                self.uncharge(conn, &ticket, units);
                 return self.rejected_msg(&msg, RpcError::limit(json!("node busy")), None);
             };
             match tokio::time::timeout(deadline, job).await {
@@ -1294,5 +1492,116 @@ mod live_rpc_pool_tests {
         go.send(()).unwrap();
         running.await.unwrap().unwrap();
         queued.await.unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod client_map_tests {
+    use super::*;
+
+    fn ip(i: usize) -> ClientKey {
+        ClientKey::Ip(IpAddr::from(u32::try_from(i).unwrap().to_be_bytes()))
+    }
+
+    /// Many distinct addresses cannot grow the map past `MAX_CLIENTS`; the oldest go first, a
+    /// busy client survives with its tokens, and the eviction passes stay rare (each frees
+    /// `MAX_CLIENTS / 8` slots), so the work per new key is amortised O(1).
+    #[test]
+    fn client_map_stays_bounded_and_keeps_busy_clients() {
+        // 1 unit/s: nothing refills within the test's few seconds of fake time
+        let l = Limits {
+            bucket_per_sec: 1,
+            ..Limits::default()
+        };
+        let mut c = Clients::default();
+        for i in 0..MAX_CLIENTS {
+            assert_eq!(c.take(&l, &ip(i), u64::try_from(i).unwrap(), 5), Ok(()));
+        }
+        let t0 = u64::try_from(MAX_CLIENTS).unwrap() + 10;
+        let busy = ip(MAX_CLIENTS + 1_000_000);
+        assert_eq!(c.take(&l, &busy, t0, 300), Ok(()));
+        let new_keys = MAX_CLIENTS;
+        for j in 0..new_keys {
+            let now = t0 + u64::try_from(j).unwrap();
+            assert_eq!(c.take(&l, &ip(MAX_CLIENTS + j), now, 5), Ok(()));
+            // touched now and then, so it is never the newest entry when a pass runs
+            if j % 1000 == 0 {
+                assert_eq!(c.take(&l, &busy, now, 0), Ok(()));
+            }
+            assert!(c.0.len() <= MAX_CLIENTS);
+        }
+        let b = c.0.get(&busy).expect("the busy client was evicted");
+        assert_eq!(
+            b.level,
+            i128::from(100_000 + (b.last_ms - t0)),
+            "its tokens were reset"
+        );
+        assert!(!c.0.contains_key(&ip(0)), "the oldest entry survived");
+        // one pass per MAX_CLIENTS / 8 new keys, plus the first
+        assert!(
+            c.1 <= u64::try_from(new_keys / (MAX_CLIENTS / 8)).unwrap() + 2,
+            "{}",
+            c.1
+        );
+    }
+
+    /// The longest idle bucket is in debt: eviction takes the others first.
+    #[test]
+    fn eviction_keeps_an_indebted_bucket() {
+        let l = Limits {
+            bucket_per_sec: 1,
+            ..Limits::default()
+        };
+        let ip =
+            |i: usize| ClientKey::Ip(std::net::Ipv4Addr::from(u32::try_from(i).unwrap()).into());
+        let mut c = Clients::default();
+        assert_eq!(c.take(&l, &ip(0), 0, 5_000), Ok(()));
+        for i in 1..MAX_CLIENTS {
+            assert_eq!(c.take(&l, &ip(i), u64::try_from(i).unwrap(), 400), Ok(()));
+        }
+        // nothing has refilled yet (1 unit/s), so the ordered pass decides
+        assert_eq!(c.take(&l, &ip(MAX_CLIENTS), 70_000, 5), Ok(()));
+        assert!(c.0.contains_key(&ip(0)), "the debt was wiped");
+        assert!(
+            !c.0.contains_key(&ip(1)),
+            "an unindebted entry went instead"
+        );
+    }
+
+    /// Refilled buckets go before busy ones.
+    #[test]
+    fn refilled_entries_are_evicted_first() {
+        let l = Limits::default();
+        let mut c = Clients::default();
+        for i in 0..MAX_CLIENTS {
+            assert_eq!(c.take(&l, &ip(i), 0, 5), Ok(()));
+        }
+        // client 0 is drained again at 10 s; every other bucket has refilled by then
+        assert_eq!(c.take(&l, &ip(0), 10_000, 400), Ok(()));
+        assert_eq!(c.take(&l, &ip(MAX_CLIENTS), 10_000, 5), Ok(()));
+        assert!(c.0.contains_key(&ip(0)));
+        assert_eq!(c.0.len(), 2);
+    }
+
+    /// What a client was charged comes back when the global bucket refuses.
+    #[test]
+    fn refund_restores_the_client_bucket() {
+        let l = Limits::default();
+        let mut c = Clients::default();
+        let k = ip(1);
+        assert_eq!(c.take(&l, &k, 0, 400), Ok(()));
+        assert!(c.take(&l, &k, 0, 5).is_err());
+        c.refund(&k, 400);
+        assert_eq!(c.take(&l, &k, 0, 400), Ok(()));
+    }
+
+    #[test]
+    fn ipv4_mapped_and_v6_prefix_share_a_key() {
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(client_ip(mapped), v4);
+        let a: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:0:1:ffff::2".parse().unwrap();
+        assert_eq!(client_ip(a), client_ip(b));
     }
 }

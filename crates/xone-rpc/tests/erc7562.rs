@@ -138,8 +138,8 @@ fn run(name: &str, cfg: Erc7562Config) -> (Value, Value) {
         from: tx.from,
         to: tx.to,
         gas: tx.gas,
-        max_fee: Some(U256::from(tx.gas_price)),
-        max_priority_fee: tx.priority_fee.map(U256::from),
+        max_fee: Some(tx.gas_price),
+        max_priority_fee: tx.priority_fee,
         value: tx.value,
         data: tx.data.clone(),
         ..CallMsg::default()

@@ -61,3 +61,25 @@ fn ethereum_rules_keep_the_upstream_signers() {
         assert!(signer_admits(&spec, 13_000_000, 1_628_000_013, ty));
     }
 }
+
+/// Only geth-XDC's Prague signer knows a set-code (type 4) transaction. Mainnet has no Prague
+/// block, so a type 4 transaction makes any mainnet block invalid, even one to 0x89 that never
+/// reaches revm; Apothem admits it from its Prague block on.
+#[test]
+fn xdc_chains_refuse_set_code_transactions_before_prague() {
+    let m = Network::Mainnet.spec();
+    assert_eq!(m.prague, ForkBlock::Never);
+    for n in [at(m.eip1559), 100_000_000] {
+        assert!(signer_admits(&m, n, 0, 2), "mainnet {n}: type 2 control");
+        assert!(!signer_admits(&m, n, 0, 4), "mainnet {n}: no Prague signer");
+    }
+    let a = Network::Apothem.spec();
+    let prague = at(a.prague);
+    assert!(
+        !signer_admits(&a, prague - 1, 0, 4),
+        "apothem before Prague"
+    );
+    for n in [prague, prague + 1] {
+        assert!(signer_admits(&a, n, 0, 4), "apothem {n}: Prague signer");
+    }
+}

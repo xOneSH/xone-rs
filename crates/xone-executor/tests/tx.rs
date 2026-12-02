@@ -142,7 +142,13 @@ fn dynamic_fee_sender_is_recovered() {
     let t = decode(&raw, 51).unwrap();
     assert_eq!(
         (t.from, t.ty, t.priority_fee, t.gas_price, t.to),
-        (address_of(&key()), 2, Some(2), 3, None)
+        (
+            address_of(&key()),
+            2,
+            Some(U256::from(2)),
+            U256::from(3),
+            None
+        )
     );
 }
 
@@ -242,11 +248,15 @@ fn wide_price(to: Address) -> Vec<u8> {
     })
 }
 
-/// geth keeps the fee as a `big.Int` and never reads it on the sign route (to 0x89): the block is
-/// valid. Any other target cannot pay such a price and stays refused.
+/// geth keeps the fee as a `big.Int`: a gas price of 2^200 decodes for every target and keeps
+/// its exact value. The sign route (to 0x89) never reads it; any other target pays with it only
+/// when it is not a TRC21 token call, and then fails its funds check in the executor.
 #[test]
-fn wide_gas_price_decodes_on_the_sign_route_only() {
-    let sign_tx = decode(&wide_price(Address::with_last_byte(0x89)), 51).unwrap();
-    assert_eq!(sign_tx.from, address_of(&key()));
-    assert!(decode(&wide_price(Address::with_last_byte(9)), 51).is_err());
+fn wide_gas_price_decodes_and_keeps_its_value() {
+    for to in [Address::with_last_byte(0x89), Address::with_last_byte(9)] {
+        let t = decode(&wide_price(to), 51).unwrap();
+        assert_eq!(t.from, address_of(&key()));
+        assert_eq!(t.gas_price, U256::from(1) << 200);
+        assert_eq!(t.gas_price_u128(), u128::MAX);
+    }
 }

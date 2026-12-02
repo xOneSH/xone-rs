@@ -579,3 +579,45 @@ fn bounded_prune_steps_resume_and_leave_the_floor_until_done() {
     drop(core);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Header pruning deletes the canonical row of block 0; a restart with the same genesis still
+/// opens (the datadir's chain marker names it), and another genesis is still refused.
+#[test]
+fn a_restart_after_header_pruning_checks_the_genesis_from_the_marker() {
+    use xone_sync::store::Store;
+    let disk = |dir: &Path, net: Network| {
+        Core::open_full(
+            net.spec(),
+            &net.genesis().unwrap(),
+            &dir.join("xone"),
+            5,
+            false,
+            false,
+            true,
+        )
+    };
+    let dir = scratch("prune-genesis");
+    let n = 20;
+    let blocks = vectors(n);
+    let core = disk(&dir, Network::Apothem).unwrap();
+    for b in &blocks[1..=n] {
+        let (h, body) = parts(b);
+        core.import(h, body, xone_node::services::core::now())
+            .unwrap();
+    }
+    core.chain.with_store_mut(|s| s.prune(5, 10)).unwrap();
+    drop(core);
+    let net = Network::Apothem;
+    let marker = serde_json::json!({
+        "chain_id": net.spec().chain_id,
+        "genesis_hash": net.spec().genesis_hash.to_string(),
+    });
+    std::fs::write(dir.join("xone-chain.json"), marker.to_string()).unwrap();
+    disk(&dir, Network::Apothem).map(drop).unwrap();
+    let e = disk(&dir, Network::Devnet).err().unwrap();
+    assert!(
+        e.to_string().contains("does not start at this genesis"),
+        "{e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

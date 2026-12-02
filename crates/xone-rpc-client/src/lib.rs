@@ -548,11 +548,19 @@ fn parse_http(buf: &[u8], limit: usize) -> Result<(u16, Vec<u8>), Error> {
             if size == 0 {
                 break;
             }
+            // Refuse a size above the remaining limit before adding offsets, and
+            // use checked addition so a size near usize::MAX cannot overflow.
+            if size > limit || out.len() > limit.saturating_sub(size) {
+                return Err(Error::TooLarge { limit });
+            }
+            let start = nl.checked_add(2).ok_or_else(|| bad("chunk size"))?;
+            let data_end = start.checked_add(size).ok_or_else(|| bad("chunk size"))?;
             let data = rest
-                .get(nl + 2..nl + 2 + size)
+                .get(start..data_end)
                 .ok_or_else(|| bad("short chunk"))?;
             out.extend_from_slice(data);
-            rest = rest.get(nl + 4 + size..).unwrap_or(&[]);
+            let next = data_end.checked_add(2).ok_or_else(|| bad("short chunk"))?;
+            rest = rest.get(next..).unwrap_or(&[]);
         }
         body = out;
     }
@@ -560,4 +568,51 @@ fn parse_http(buf: &[u8], limit: usize) -> Result<(u16, Vec<u8>), Error> {
         return Err(Error::TooLarge { limit });
     }
     Ok((status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chunked_body_with_a_huge_declared_size_is_refused() {
+        let buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        let result = std::panic::catch_unwind(|| parse_http(buf, 1 << 20));
+        match result {
+            Ok(Err(Error::TooLarge { limit: 1_048_576 })) => {}
+            Ok(other) => panic!("expected TooLarge, got {other:?}"),
+            Err(_) => panic!("parse_http panicked on a huge declared chunk size"),
+        }
+    }
+
+    #[test]
+    fn a_chunked_body_at_usize_max_with_a_matching_limit_is_refused() {
+        // When the declared size equals the limit at usize::MAX, the size-above-limit
+        // guard does not fire; the data-end offset must still be added without overflow.
+        let buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        let result = std::panic::catch_unwind(|| parse_http(buf, usize::MAX));
+        match result {
+            Ok(Err(_)) => {}
+            Ok(other) => panic!("expected an error, got {other:?}"),
+            Err(_) => panic!("parse_http panicked when adding a usize::MAX chunk size"),
+        }
+    }
+
+    #[test]
+    fn a_well_formed_chunked_body_is_decoded() {
+        let buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        match parse_http(buf, 1 << 20) {
+            Ok((200, body)) if body == b"hello world" => {}
+            other => panic!("expected the decoded body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chunk_just_over_the_response_limit_is_refused() {
+        let buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n";
+        match parse_http(buf, 15) {
+            Err(Error::TooLarge { limit: 15 }) => {}
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
 }

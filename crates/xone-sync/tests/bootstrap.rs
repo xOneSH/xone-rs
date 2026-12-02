@@ -1307,7 +1307,10 @@ fn reward_and_penalty_engines_read_exactly_the_table_floors() {
         switches: vec![n - 900, n - 1800],
     };
     let ok = chain(r.floor(Class::Header), r.floor(Class::Body));
-    let located = reward::v2::locate(&spec, &ok, n, hash_of(n - 1)).unwrap();
+    let located = match reward::v2::locate(&spec, &ok, n, hash_of(n - 1)).unwrap() {
+        reward::v2::Location::Found(l) => l,
+        other => panic!("expected a found window, got {other:?}"),
+    };
     assert_eq!((located.start, located.end), (n - 1799, n - 901));
     let short = chain(r.floor(Class::Header) + 1, r.floor(Class::Body));
     assert!(is_missing(

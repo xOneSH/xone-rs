@@ -1,0 +1,14 @@
+{
+ "source": "XinFinOrg/XDPoSChain v3.0.0-testnet-2, core/vm/eips.go opBlobBaseFee and enable7516: XDC runs no blob fee market, BLOBBASEFEE pushes a constant 0 (GasQuickStep)",
+ "code": "4a60005500",
+ "program": "BLOBBASEFEE (2), PUSH1 0 (3), SSTORE slot 0, STOP",
+ "gasLimit": 200000,
+ "cases": [
+  { "network": "mainnet", "number": 98801999, "success": false, "slot0": "0x0", "gasUsed": 200000, "why": "before Cancun: invalid opcode, all gas spent" },
+  { "network": "mainnet", "number": 98802000, "success": true, "slot0": "0x0", "gasUsed": 23205, "why": "Cancun: pushes 0; SSTORE 0 to 0 is a cold no-op (2100 + 100) on top of 21000 + 2 + 3" },
+  { "network": "mainnet", "number": 98802001, "success": true, "slot0": "0x0", "gasUsed": 23205, "why": "Cancun" },
+  { "network": "apothem", "number": 71551799, "success": false, "slot0": "0x0", "gasUsed": 200000, "why": "before Cancun" },
+  { "network": "apothem", "number": 71551800, "success": true, "slot0": "0x0", "gasUsed": 23205, "why": "Cancun" },
+  { "network": "apothem", "number": 84333000, "success": true, "slot0": "0x0", "gasUsed": 23205, "why": "Prague" }
+ ]
+}

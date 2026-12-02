@@ -46,6 +46,8 @@ default = ["jemalloc"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # CPU profiles on `--pprof`. Off by default so the release binary does not link pprof.
 profiling = ["xone-node/profiling", "tikv-jemallocator?/profiling", "dep:jemalloc_pprof"]
+# `account ledger-address` over Linux hidraw. Off by default.
+ledger = ["xone-node/ledger"]
 # Geth-compatible JS tracers. Off by default; see xone-rpc/js-tracer.
 js-tracer = ["xone-rpc/js-tracer"]
 

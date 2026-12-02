@@ -404,8 +404,8 @@ pub fn encode_block(t: &Traced<'_>) -> Result<Vec<u8>, String> {
         m.u64(2, tx.nonce);
         let base = h.base_fee.unwrap_or(U256::ZERO);
         let price = match tx.priority_fee {
-            Some(tip) => U256::from(tx.gas_price).min(base + U256::from(tip)),
-            None => U256::from(tx.gas_price),
+            Some(tip) => tx.gas_price.min(base.saturating_add(tip)),
+            None => tx.gas_price,
         };
         m.big(3, price);
         m.u64(4, tx.gas);
@@ -422,11 +422,11 @@ pub fn encode_block(t: &Traced<'_>) -> Result<Vec<u8>, String> {
         gas_before = r.cumulative_gas_used;
         m.u64(10, gas_used);
         if tx.priority_fee.is_some() {
-            m.big(11, U256::from(tx.gas_price));
+            m.big(11, tx.gas_price);
         }
         m.u64(12, u64::from(tx.ty));
         if let Some(tip) = tx.priority_fee {
-            m.big(13, U256::from(tip));
+            m.big(13, tip);
         }
         for a in &tx.access_list {
             let mut e = Pb::default();

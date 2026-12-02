@@ -46,7 +46,8 @@ def main():
     cmd = [a.binary, "--dev", "--datadir", dd, "--http", "--http.addr", "127.0.0.1",
            "--http.port", str(port), "--port", str(free_port()), "--authrpc.port", str(free_port()),
            "--nodiscover", "--maxpeers", "0", "--ipcdisable",
-           "--rpc.bucket.burst", "100000000", "--rpc.bucket.rate", "100000000"]
+           "--rpc.bucket.burst", "100000000", "--rpc.bucket.rate", "100000000",
+           "--rpc.bucket.global.burst", "100000000", "--rpc.bucket.global.rate", "100000000"]
     node = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         c = None

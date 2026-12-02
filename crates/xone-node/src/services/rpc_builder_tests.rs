@@ -1860,3 +1860,122 @@ fn new_payload_status_paths_cover_hash_blobs_syncing_invalid_and_valid() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `eth_getProof` and `eth_getMultiProof` on the in-memory state prove from the one shared read view of the block's state: the calls at one block reuse it (no whole-state
+/// copy per call), and the proofs are the ones a fresh whole-state build gives.
+#[test]
+fn get_proof_reuses_one_shared_state_view() {
+    use xone_rpc::api::StateApi;
+    let (_, a) = key(1);
+    let core = eth_chain("proof-view", &[a], 6).core.clone();
+    let rpc = RpcState::new(core.clone());
+    let (_, head) = core.head();
+    let root = core
+        .chain
+        .with_store(|s| s.header(head))
+        .unwrap()
+        .state_root;
+    let slots = [B256::ZERO];
+    assert!(core.held_state_view().is_none());
+    let copies = || core.chain.with_store(|s| s.state_copies());
+    let before = copies();
+    let p1 = rpc.get_proof(head, a, &slots).unwrap();
+    let (h, v1) = core
+        .held_state_view()
+        .expect("eth_getProof keeps the view of its block");
+    assert_eq!((h, v1.root()), (head, root));
+    let p2 = rpc.get_proof(head, a, &slots).unwrap();
+    let m = rpc.get_multi_proof(head, &[(a, slots.to_vec())]).unwrap();
+    assert_eq!(
+        copies() - before,
+        1,
+        "three proof calls at one block copy the state once, not once per call"
+    );
+    let (_, v2) = core.held_state_view().unwrap();
+    assert!(
+        Arc::ptr_eq(&v1, &v2),
+        "every call at the block borrows one view"
+    );
+    assert!(Arc::ptr_eq(&v1, &core.state_view(head, root).unwrap()));
+    let rows = core.chain.with_store(|s| s.state_rows(head)).unwrap();
+    let want =
+        xone_state::trie::account_and_storage_proofs(rows.accounts, rows.storage, root, a, &slots)
+            .unwrap();
+    assert!(want.account.is_some());
+    assert_eq!(p1, want);
+    assert_eq!(p2, want);
+    assert_eq!(m, vec![(a, want)]);
+}
+
+/// The shared state view is dropped once the head moves its block out of the state window: an
+/// idle node does not keep a second state copy.
+#[test]
+fn the_state_view_is_released_when_its_block_leaves_the_window() {
+    let json = genesis(&[], 6);
+    let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-builder-view-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = super::super::core::Opts {
+        retention: 4,
+        ..Default::default()
+    };
+    let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+    let core = Arc::new(Core::open_opts(spec, &g, &dir.join("xone"), 0, opts).unwrap());
+    let st = EngineBuilder::new(
+        core.clone(),
+        Arc::new(PoolShared::new(core.clone()).unwrap()),
+        super::super::producer::GasTargets::new(60_000_000, None),
+        Bytes::from_static(b"xone-test"),
+    );
+    let (_, head) = core.head();
+    let root = core
+        .chain
+        .with_store(|s| s.header(head))
+        .unwrap()
+        .state_root;
+    core.state_view(head, root).unwrap();
+    extend(&st, 3);
+    assert!(
+        core.held_state_view().is_some(),
+        "kept while its block is in the window"
+    );
+    let (_, b) = engine_build_payload(&st, core.head().1, attrs_at(20)).unwrap();
+    let h = store(&st, &b);
+    core.engine_set_canonical(h, super::super::core::now())
+        .unwrap();
+    assert!(
+        core.held_state_view().is_none(),
+        "dropped once its block left the window"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A state copy is built outside the view lock: while one build waits on the store, the held
+/// view can still be read (another block's build is not serialised behind it).
+#[test]
+fn a_state_view_build_does_not_hold_the_view_lock() {
+    let core = eth_chain("view-lock", &[], 6).core.clone();
+    let (_, head) = core.head();
+    let root = core
+        .chain
+        .with_store(|s| s.header(head))
+        .unwrap()
+        .state_root;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let builder = core.chain.with_store_mut(|_| {
+        // the build blocks on the store read held here
+        let c = core.clone();
+        let builder = std::thread::spawn(move || c.state_view(head, root).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let c = core.clone();
+        std::thread::spawn(move || tx.send(c.held_state_view().is_none()).unwrap());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "the view lock is free while a build waits on the store"
+        );
+        builder
+    });
+    builder.join().unwrap().unwrap();
+    assert!(core.held_state_view().is_some());
+}

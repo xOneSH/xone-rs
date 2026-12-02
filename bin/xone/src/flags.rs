@@ -1311,7 +1311,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "http://127.0.0.1:9000/v1/sign",
-        "URL of a remote signer. --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Non-loopback URLs must be https:// unless --signer.allow-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.",
+        "URL of a remote signer. --mine uses this instead of --keystore and --password. The request is a versioned XDC envelope (algorithm, domain, digest, fencing token). Accepts http://, https:// or unix:/abs/path (a local socket). Non-loopback URLs must be https:// unless --signer.allow-http is set (that flag is refused on public mainnets). A request is retried only on a connect failure or HTTP 429/503; a timeout after the request is sent is not retried.",
         "xone",
     ),
     f(
@@ -1368,6 +1368,14 @@ pub const FLAGS: &[Flag] = &[
         "unset",
         "/d/key.pass",
         "File whose first line is the password for --signer.tls-key. The password is never a flag, a config value, or a log line.",
+        "xone",
+    ),
+    f(
+        "signer.token-file",
+        P,
+        "unset",
+        "/d/signer.token",
+        "File (mode 0600) whose first line is a bearer token, at least 32 bytes, sent as Authorization: Bearer on every request to --signer.remote. The reference custody service requires one on TCP. The token is never a flag, a config value, or a log line.",
         "xone",
     ),
     f(
@@ -2107,7 +2115,7 @@ pub const FLAGS: &[Flag] = &[
         N,
         "5000",
         "0",
-        "Maximum block range of eth_getLogs and trace_filter (0 = no limit). Config: [limits] rpc_range_limit.",
+        "Maximum block range of eth_getLogs, trace_filter, and debug_getModifiedAccountsByNumber/ByHash (0 = no limit). Config: [limits] rpc_range_limit.",
         "not in geth-XDC at the pin",
     ),
     f(
@@ -2116,6 +2124,14 @@ pub const FLAGS: &[Flag] = &[
         "10000",
         "0",
         "Maximum number of logs eth_getLogs may return (0 = no limit). Config: [limits] rpc_logs_max_results.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "rpc.trace.maxitems",
+        N,
+        "1000",
+        "0",
+        "Maximum number of items in one debug_traceCallMany or debug_traceSequence request (0 = no limit). Config: [limits] rpc_trace_max_items.",
         "not in geth-XDC at the pin",
     ),
     f(
@@ -2155,7 +2171,7 @@ pub const FLAGS: &[Flag] = &[
         N,
         "400",
         "800",
-        "RPC token-bucket burst, in cost units. Config: [limits] rpc_bucket_burst.",
+        "RPC token-bucket burst per client (an --rpc.acl principal, else remote IP; IPv6 by /64) on HTTP and WebSocket, in cost units. A batch that costs more than the burst is admitted from a full bucket and charged in full (the bucket goes into debt); with --rpc.bucket.scope transport it is charged at most the burst. Behind a reverse proxy, or with --http.addr localhost, all clients share one per-client bucket: raise the per-client limit or rate-limit at the proxy. Config: [limits] rpc_bucket_burst.",
         "xone",
     ),
     f(
@@ -2163,7 +2179,31 @@ pub const FLAGS: &[Flag] = &[
         N,
         "200",
         "1000",
-        "RPC token-bucket refill rate, in cost units per second. Config: [limits] rpc_bucket_rate.",
+        "RPC token-bucket refill rate per client (an --rpc.acl principal, else remote IP; IPv6 by /64) on HTTP and WebSocket, in cost units per second (C1 call 5, eth_getLogs 20). Behind a reverse proxy, or with --http.addr localhost, all clients share one per-client bucket: raise the per-client limit or rate-limit at the proxy. Config: [limits] rpc_bucket_rate.",
+        "xone",
+    ),
+    f(
+        "rpc.bucket.global.burst",
+        N,
+        "4000",
+        "8000",
+        "Burst of the one RPC bucket shared by all clients of one transport (the HTTP and WebSocket servers each have their own), in cost units (ignored with --rpc.bucket.scope transport). Config: [limits] rpc_bucket_global_burst.",
+        "xone",
+    ),
+    f(
+        "rpc.bucket.global.rate",
+        N,
+        "2000",
+        "10000",
+        "Refill of the one RPC bucket shared by all clients of one transport (the HTTP and WebSocket servers each have their own), in cost units per second (ignored with --rpc.bucket.scope transport). Config: [limits] rpc_bucket_global_rate.",
+        "xone",
+    ),
+    f(
+        "rpc.bucket.scope",
+        Some("<client|transport>"),
+        "client",
+        "transport",
+        "Where --rpc.bucket.rate and --rpc.bucket.burst bind: client (each client has its own bucket, all clients together are bound by --rpc.bucket.global.*) or transport (one bucket for the whole transport, the rule before v0.2.11). Config: [limits] rpc_bucket_scope.",
         "xone",
     ),
     f(
@@ -2461,6 +2501,8 @@ pub const NON_FLAG_ENV: &[&str] = &[
     "XONE_UNSIGNED",
     "XONE_DOCKER_IMAGE",
     "XONE_DOCKER_PLATFORMS",
+    // ci/release.sh: the commit `engine_getClientVersionV1` reports, read at build time
+    "XONE_GIT_SHA",
 ];
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2648,6 +2690,39 @@ manifest of addresses and digests. No password, no safety record, nothing decryp
             Command::new("verify-export")
                 .about("Check a backup made by `account export` against its manifest.")
                 .arg(Arg::new("dir").value_name("dir").required(true)),
+        )
+        .subcommand(
+            Command::new("ledger-address")
+                // a build without the `ledger` feature refuses it: not in its --help, pages or manual page
+                .hide(!cfg!(feature = "ledger"))
+                .about("Print the address a Ledger (Ethereum app, USB, Linux) derives at a path, and show it on the device. Reads no key, signs nothing. Needs a build with the `ledger` feature.")
+                .arg(
+                    Arg::new("path")
+                        .long("path")
+                        .value_name("path")
+                        .default_value("m/44'/60'/0'/0/0")
+                        .help("BIP-44 derivation path."),
+                ),
+        )
+        .subcommand(
+            Command::new("ledger-sign")
+                // a build without the `ledger` feature refuses it: not in its --help, pages or manual page
+                .hide(!cfg!(feature = "ledger"))
+                .about("Sign an unsigned transaction (legacy or EIP-1559, JSON as eth_signTransaction takes it) on a Ledger and print the raw signed transaction and its hash. Refuses when the recovered signer is not the device address. Sends nothing. Needs a build with the `ledger` feature.")
+                .arg(
+                    Arg::new("tx")
+                        .long("tx")
+                        .value_name("file")
+                        .required(true)
+                        .help("JSON file with the transaction, or - for stdin."),
+                )
+                .arg(
+                    Arg::new("path")
+                        .long("path")
+                        .value_name("path")
+                        .default_value("m/44'/60'/0'/0/0")
+                        .help("BIP-44 derivation path."),
+                ),
         )
         .subcommand(
             Command::new("verify-backup")
@@ -3046,16 +3121,29 @@ fn snapshot() -> Command {
         )
         .subcommand(
             Command::new("manifest")
-                .about("Write a BitTorrent metainfo (.torrent: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. The peer wire protocol is not implemented.")
+                .about("Write a BitTorrent metainfo (.torrent: BEP-3 SHA-1 pieces, BEP-19 url-list web seeds) for a snapshot file, so a node can fetch it piece by piece from plain HTTP hosts. A tracker is not written by this command; a metainfo from another tool may carry one.")
                 .arg(Arg::new("in").long("in").required(true).value_name("file").help("Snapshot file. Its name may hold only ASCII letters, digits, '.', '_' and '-'."))
                 .arg(Arg::new("out").long("out").required(true).value_name("file").help("The .torrent file to write."))
                 .arg(Arg::new("url").long("url").required(true).action(ArgAction::Append).value_name("url").help("Web seed URL of the whole file; a URL ending in / gets the file name appended. Repeat for more seeds."))
                 .arg(Arg::new("piece-len").long("piece-len").value_name("bytes").help("Piece length (default 4194304, at most 67108864).")),
         )
         .subcommand(
+            Command::new("seed")
+                .about("Seed a snapshot file to BitTorrent peers. The file is checked against the piece hashes of the .torrent first and nothing is served on a mismatch. Only handshakes for that info-hash are answered. Requests outside the file or above 16 KiB drop the peer. Upload is limited per peer and in total; only a few peers are unchoked. With --announce-staging the seeder tells the trackers of the .torrent that it has the whole file (event=completed, left=0) and repeats every 30 minutes. Runs until stopped. Off unless this command is run.")
+                .arg(Arg::new("torrent").long("torrent").required(true).value_name("file").help("Metainfo file."))
+                .arg(Arg::new("file").long("file").required(true).value_name("file").help("The snapshot file to serve."))
+                .arg(Arg::new("listen").long("listen").value_name("addr").default_value("0.0.0.0:6881").help("TCP address to listen on."))
+                .arg(Arg::new("max-conns").long("max-conns").value_name("n").default_value("20").help("Peer connections at once."))
+                .arg(Arg::new("unchoke").long("unchoke").value_name("n").default_value("4").help("Peers unchoked at once."))
+                .arg(Arg::new("peer-rate").long("peer-rate").value_name("bytes/s").default_value("4194304").help("Upload limit per peer (0: none)."))
+                .arg(Arg::new("total-rate").long("total-rate").value_name("bytes/s").default_value("16777216").help("Upload limit in total (0: none)."))
+                .arg(Arg::new("announce-staging").long("announce-staging").value_name("dir").help("Announce to the trackers of the .torrent; this directory holds the reply.")),
+        )
+        .subcommand(
             Command::new("fetch")
-                .about("Download a snapshot from the web seeds of a .torrent with HTTP Range requests. Each piece is checked against its SHA-1 before it is written and a bad piece is refused; a rerun resumes. The assembled file is then verified like `snapshot verify`. Nothing is installed.")
+                .about("Download a snapshot from the web seeds of a .torrent with HTTP Range requests and from BitTorrent peers (HTTP tracker announce, BEP-3 peer wire, download only; no upload, no DHT). A missing piece comes from whichever source has it. Each piece is checked against its SHA-1 before it is written; a peer that sends a bad piece is banned and a bad piece is refused; a rerun resumes. The assembled file is then verified like `snapshot verify`. Nothing is installed.")
                 .arg(Arg::new("torrent").long("torrent").required(true).value_name("file|url").help("Metainfo file, or an https:// URL (http:// only on loopback)."))
+                .arg(Arg::new("info-hash").long("info-hash").value_name("hex").help("Pinned info-hash (40 hex digits, from the publisher). A metainfo with another info-hash is refused before anything is downloaded."))
                 .arg(Arg::new("out").long("out").required(true).value_name("file").help("Where the verified snapshot is written."))
                 .arg(Arg::new("pins").long("pins").required(true).value_name("file"))
                 .arg(Arg::new("staging").long("staging").value_name("dir").help("Directory for the temporary copy of the chunks read (default: the system temporary directory)."))
@@ -3441,7 +3529,11 @@ pub fn command() -> Command {
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("history.bodies").long("history.bodies").value_name("n").help("Blocks of bodies to keep; 0 keeps all."))
                         .arg(Arg::new("history.receipts").long("history.receipts").value_name("n").help("Blocks of receipts to keep; 0 keeps all."))
-                        .arg(Arg::new("history.logs").long("history.logs").value_name("n").help("RPC log window; receipts on disk follow --history.receipts.")),
+                        .arg(Arg::new("history.logs").long("history.logs").value_name("n").help("RPC log window; receipts on disk follow --history.receipts."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Built-in Ethereum network of the datadir (default: the network its chain marker records)."))
+                        // test hook: reach the restart-after-header-pruning path on a short chain
+                        .arg(Arg::new("test.headers-below").long("test.headers-below").value_name("n").hide(true)),
                 )
                 .subcommand(
                     Command::new("stage-run")

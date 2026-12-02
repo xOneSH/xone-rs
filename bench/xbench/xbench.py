@@ -25,7 +25,8 @@ TEMPLATES = {
              "--http.port", "{http}", "--port", "{p2p}", "--authrpc.port", "{auth}", "--nodiscover",
              "--maxpeers", "0", "--ipcdisable",
              # xone rate-limits RPC by default (geth/reth do not); lift it for a like-for-like run
-             "--rpc.bucket.burst", "100000000", "--rpc.bucket.rate", "100000000"],
+             "--rpc.bucket.burst", "100000000", "--rpc.bucket.rate", "100000000",
+             "--rpc.bucket.global.burst", "100000000", "--rpc.bucket.global.rate", "100000000"],
     "geth": ["{bin}", "--dev", "--datadir", "{dd}", "--http", "--http.addr", "127.0.0.1",
              "--http.port", "{http}", "--port", "{p2p}", "--authrpc.port", "{auth}", "--nodiscover",
              "--maxpeers", "0", "--ipcdisable"],

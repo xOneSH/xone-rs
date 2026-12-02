@@ -4,8 +4,9 @@
 //!
 //! Block and log filters subscribe to the transport's event hub ([`Hub`]), which the node feeds
 //! with each canonical block and, on a reorg, the removed logs (`removed: true`). Each filter's
-//! buffer is the hub queue, bounded to [`BUFFER`] events: when it is full the hub drops the
-//! filter and the next poll answers an error, never a silent gap. The pending filter compares the
+//! buffer is the hub queue, bounded to [`BUFFER`] events and [`crate::outbox::MAX_QUEUE_BYTES`]
+//! bytes: when either cap is exceeded the hub drops the filter and releases the buffered
+//! messages at once. The next poll answers an error, never a silent gap. The pending filter compares the
 //! pool's content between polls (the node publishes no pending-transaction events): it reports
 //! the transactions that entered since the previous poll and still are in the pool.
 //!
@@ -17,6 +18,7 @@
 use crate::{
     eth::get_logs,
     json::{h256, tx_json},
+    outbox::{Inbox, Outbox, Overflow, MAX_QUEUE_BYTES},
     server::{Cost, Ctx, Registry},
     subscriptions::{Hub, Kind, LogFilter},
     types::{parse_quantity, Params, RpcError, R},
@@ -28,7 +30,7 @@ use std::{
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{self, error::TryRecvError, Receiver};
+use tokio::sync::mpsc::error::TryRecvError;
 
 /// geth `filters.FilterAPI` timeout (`eth/filters/api.go`, `--rpc.filtertimeout` default).
 pub const TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -44,7 +46,7 @@ const MAX_TOPICS: usize = 4;
 
 enum Feed {
     /// The hub subscription id and its queue.
-    Hub { sub: String, rx: Receiver<String> },
+    Hub { sub: String, rx: Inbox },
     /// The pool's transaction hashes at the last poll.
     Pending { seen: BTreeSet<B256>, full_tx: bool },
 }
@@ -124,7 +126,7 @@ impl Filters {
     }
 
     fn subscribe(hub: &Hub, kind: Kind) -> Feed {
-        let (tx, rx) = mpsc::channel(BUFFER);
+        let (tx, rx) = Outbox::channel(BUFFER, MAX_QUEUE_BYTES, Overflow::DrainAndClose);
         let sub = hub.subscribe(FILTER_CONN, kind, tx);
         Feed::Hub { sub, rx }
     }
@@ -162,7 +164,7 @@ impl Filters {
                 if overflow {
                     t.remove(id);
                     return Err(RpcError::server(format!(
-                        "filter buffer overflow: more than {BUFFER} events between polls; install a new filter"
+                        "filter buffer overflow: more than {BUFFER} events or {MAX_QUEUE_BYTES} buffered bytes between polls; install a new filter"
                     )));
                 }
                 items
@@ -255,8 +257,11 @@ fn in_range(log: &Value, from: Option<u64>, to: Option<u64>) -> bool {
     from.is_none_or(|f| n >= f) && to.is_none_or(|t| n <= t)
 }
 
-/// A block bound of the criteria: a number is absolute; a tag is open; `pending` is refused.
-fn bound(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, RpcError> {
+/// A log-filter block bound. A hex quantity is absolute; the tags `latest`,
+/// `earliest`, `safe` and `finalized` are open (the caller supplies the default);
+/// missing and `null` are also open. `pending` and a non-string value are `-32602`.
+/// Shared with `eth_getLogs` and the proof/overlay variants.
+pub(crate) fn bound(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, RpcError> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => match s.as_str() {
