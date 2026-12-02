@@ -349,9 +349,11 @@ pub fn check_keyed_nonce<S: StateRead>(state: &S, f: &FrameTx) -> Result<(), Err
     Ok(())
 }
 
-/// Balance of `a` at the head (low 256 bits), zero when absent.
+/// Balance of `a` at the head, capped at `U256::MAX` for a wide account; zero when absent.
 pub fn balance<S: StateRead>(state: &S, a: Address) -> U256 {
-    state.account(a).map_or(U256::ZERO, |x| x.balance.low())
+    state
+        .account(a)
+        .map_or(U256::ZERO, |x| x.balance.to_u256().unwrap_or(U256::MAX))
 }
 
 #[cfg(test)]

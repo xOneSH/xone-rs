@@ -137,3 +137,63 @@ pub fn check_double_validation(
     }
     Ok(validator)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCH: u64 = 900;
+
+    fn mn(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+
+    /// values computed by hand from geth `getM1M2` (`double_validation.go:162-180`).
+    #[test]
+    fn m2_is_shifted_by_move_m2_only_once_tip_randomize_is_active() {
+        let nodes = [mn(1), mn(2), mn(3)];
+        // number % epoch = 7, m = 3: moveM2 = (7 / 3) % 3 = 2
+        let on = m1_m2(&nodes, &[5, 7, 2], EPOCH + 7, EPOCH, true).unwrap();
+        assert_eq!(on[&mn(1)], nodes[1]); // (5%3 + 2) % 3 = 1
+        assert_eq!(on[&mn(2)], nodes[0]); // (7%3 + 2) % 3 = 0
+        assert_eq!(on[&mn(3)], nodes[1]); // (2%3 + 2) % 3 = 1
+        let off = m1_m2(&nodes, &[5, 7, 2], EPOCH + 7, EPOCH, false).unwrap();
+        assert_eq!(off[&mn(1)], nodes[2]);
+        assert_eq!(off[&mn(2)], nodes[1]);
+        assert_eq!(off[&mn(3)], nodes[2]);
+    }
+
+    #[test]
+    fn fewer_tokens_than_masternodes_is_an_m2_assignment_error() {
+        let nodes = [mn(1), mn(2), mn(3)];
+        assert_eq!(
+            m1_m2(&nodes, &[1, 2], EPOCH + 7, EPOCH, true),
+            Err(HeaderError::M2Assignment)
+        );
+    }
+
+    #[test]
+    fn a_later_duplicate_masternode_overwrites_the_earlier_entry() {
+        let nodes = [mn(1), mn(2), mn(1)];
+        let map = m1_m2(&nodes, &[1, 0, 0], EPOCH + 1, EPOCH, false).unwrap();
+        // first mn(1) gets nodes[1] = mn(2); the later mn(1) gets nodes[0] = mn(1) and wins
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&mn(1)], mn(1));
+        assert_eq!(map[&mn(2)], mn(1));
+    }
+
+    /// Go: `uint64(-1 % 3)` is `2^64 - 1`, `+ moveM2` wraps, then `% 3`.
+    #[test]
+    fn a_negative_token_wraps_as_in_go() {
+        let nodes = [mn(1), mn(2), mn(3)];
+        // (2^64 - 1) % 3 = 0
+        let off = m1_m2(&nodes, &[-1, 0, 0], EPOCH + 7, EPOCH, false).unwrap();
+        assert_eq!(off[&mn(1)], nodes[0]);
+        // (2^64 - 1 + 2) mod 2^64 = 1, 1 % 3 = 1
+        let on = m1_m2(&nodes, &[-1, 0, 0], EPOCH + 7, EPOCH, true).unwrap();
+        assert_eq!(on[&mn(1)], nodes[1]);
+        // -4 % 3 = -1 in Go, the same wrap
+        let on = m1_m2(&nodes, &[-4, 0, 0], EPOCH + 7, EPOCH, true).unwrap();
+        assert_eq!(on[&mn(1)], nodes[1]);
+    }
+}

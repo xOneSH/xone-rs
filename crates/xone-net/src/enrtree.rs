@@ -375,6 +375,8 @@ pub fn lookup_txt_any(
 }
 
 const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Wall-clock budget of one tree walk (up to [`MAX_ENTRIES`] lookups).
+const WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A fresh 16-bit transaction id per query: the per-process random keys of `RandomState`
 /// mixed with a counter and the clock, so a spoofed answer cannot reuse a known constant.
@@ -448,26 +450,44 @@ fn truncated(msg: &[u8]) -> bool {
     msg.len() >= 3 && msg[2] & 0x02 != 0
 }
 
-/// One query over TCP: both messages carry a two-byte length prefix (RFC 1035 4.2.2).
+/// One query over TCP: both messages carry a two-byte length prefix (RFC 1035 4.2.2). `timeout`
+/// bounds the whole exchange, not each read: a server that drips one byte at a time cannot hold it.
 fn tcp_exchange(
     ns: std::net::SocketAddr,
     q: &[u8],
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, TreeError> {
     use std::io::{Read, Write};
+    let deadline = std::time::Instant::now() + timeout;
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(TreeError::Dns)
+    };
     let mut s = std::net::TcpStream::connect_timeout(&ns, timeout).map_err(|_| TreeError::Dns)?;
-    s.set_read_timeout(Some(timeout))
-        .map_err(|_| TreeError::Dns)?;
-    s.set_write_timeout(Some(timeout))
+    s.set_write_timeout(Some(left()?))
         .map_err(|_| TreeError::Dns)?;
     let len = u16::try_from(q.len()).map_err(|_| TreeError::Dns)?;
     let mut framed = len.to_be_bytes().to_vec();
     framed.extend_from_slice(q);
     s.write_all(&framed).map_err(|_| TreeError::Dns)?;
+    let mut read_full = |buf: &mut [u8]| -> Result<(), TreeError> {
+        let mut got = 0;
+        while got < buf.len() {
+            s.set_read_timeout(Some(left()?))
+                .map_err(|_| TreeError::Dns)?;
+            match s.read(&mut buf[got..]) {
+                Ok(0) | Err(_) => return Err(TreeError::Dns),
+                Ok(n) => got += n,
+            }
+        }
+        Ok(())
+    };
     let mut lb = [0u8; 2];
-    s.read_exact(&mut lb).map_err(|_| TreeError::Dns)?;
+    read_full(&mut lb)?;
     let mut msg = vec![0u8; usize::from(u16::from_be_bytes(lb))];
-    s.read_exact(&mut msg).map_err(|_| TreeError::Dns)?;
+    read_full(&mut msg)?;
     if !is_answer(&msg, q) {
         return Err(TreeError::Dns);
     }
@@ -599,7 +619,14 @@ pub fn resolve_url_with(
     accept: impl Fn(Option<crate::eth::StatusForkId>) -> bool,
 ) -> Result<(u64, Vec<Endpoint>), TreeError> {
     let (pinned, domain) = parse_url(url)?;
-    let (seq, enrs) = walk_tree(&domain, &pinned, last_seq, lookup_txt)?;
+    // a slow resolver cannot hold the discovery loop: the whole walk has a wall-clock budget
+    let end = std::time::Instant::now() + WALK_BUDGET;
+    let (seq, enrs) = walk_tree(&domain, &pinned, last_seq, |n| {
+        if std::time::Instant::now() >= end {
+            return Err(TreeError::Dns);
+        }
+        lookup_txt(n)
+    })?;
     let mut out = Vec::new();
     for t in enrs {
         if let Ok((ep, eth)) = enr_parts(&t) {
@@ -812,6 +839,34 @@ mod tests {
 
     /// our ENR carries `eth`, a record with an `eth` list decodes (a byte-string-only
     /// reader refused it), and the filter sees the fork id; a record without `eth` gives `None`.
+    #[test]
+    fn tcp_exchange_has_one_deadline_for_the_whole_answer() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ns = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut q = [0u8; 64];
+            let _ = c.read(&mut q);
+            let _ = c.write_all(&[0, 40]);
+            // one byte every 200 ms: each read is within the timeout, the whole is not
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if c.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        let t = std::time::Instant::now();
+        let r = tcp_exchange(ns, &[1, 2, 3], std::time::Duration::from_millis(600));
+        assert!(r.is_err());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
     #[test]
     fn enr_eth_entry_round_trips_through_the_tree_reader() {
         let addr = "203.0.113.9:30303".parse().unwrap();

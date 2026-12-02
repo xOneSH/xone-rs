@@ -476,6 +476,44 @@ pub trait Store {
     // ---- bootstrap
     /// The plain state after the canonical block `hash`, inside the retained state window.
     fn state_rows(&self, hash: B256) -> Result<StateRows, Missing>;
+    /// Accounts of the state after canonical `hash` at or above `start`, in hashed-key order,
+    /// until `f` returns `false`. A store that can read a key range overrides this and does the
+    /// work of the rows `f` takes; this default copies the whole state first.
+    fn walk_accounts_from(
+        &self,
+        hash: B256,
+        start: B256,
+        f: &mut dyn FnMut(B256, Account) -> bool,
+    ) -> Result<(), Missing> {
+        let mut rows = self.state_rows(hash)?;
+        rows.accounts.sort_unstable_by_key(|(h, _)| *h);
+        for (h, a) in rows.accounts {
+            if h >= start && !f(h, a) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// Non-zero slots of account `ha` in the state after canonical `hash` at or above `start`,
+    /// in hashed-key order, until `f` returns `false`. Same cost note as
+    /// [`Store::walk_accounts_from`].
+    fn walk_slots_from(
+        &self,
+        hash: B256,
+        ha: B256,
+        start: B256,
+        f: &mut dyn FnMut(B256, U256) -> bool,
+    ) -> Result<(), Missing> {
+        let mut rows = self.state_rows(hash)?;
+        rows.storage.retain(|(a, k, _)| *a == ha && *k >= start);
+        rows.storage.sort_unstable_by_key(|(_, k, _)| *k);
+        for (_, k, v) in rows.storage {
+            if !f(k, v) {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// Merkle root of the state after canonical `hash`, without building a `MemFlat`.
     fn state_root_of_block(&self, hash: B256) -> Result<B256, Missing> {
         let mut rows = self.state_rows(hash)?;

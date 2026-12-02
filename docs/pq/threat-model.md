@@ -77,7 +77,7 @@ These are classical properties, observed in code, that constrain any PQ design.
 2. **Votes and timeouts have no explicit tag.** Their separation is the RLP shape (a 2-element list whose first element is a list versus an integer). That works today; it is not a property a new algorithm should inherit.
 3. **M1 and M2 sign the same digest** (T10). Role separation is by assigned address only.
 4. **V1 seal digest excludes `penalties`** by design (F-2026-19621 comment, `xdpos.go:207-220`). The binding is by a hook compare, skipped on the bulk-sync light path per the same comment (as written there; not re-verified).
-5. **The seal and certificate paths differ on low-S.** Certificate verification rejects high-S signatures (`utils.go:86`, `:197-203`); single vote verification and header seal recovery do not check it in the lines read (`utils.go:55-75`, `xdpos.go:268-295`, `engine.go:318-335`), and the block hash includes the signature (`Header.Hash`, `block.go:137`). Whether geth-XDC (libsecp256k1 recovery) accepts a high-S header seal was not tested, and the vectors contain none. This is a question for the exact consensus validation issue, not a PQ finding (Q4).
+5. **The seal and certificate paths differ on low-S.** Certificate verification rejects high-S signatures (`utils.go:86`, `:197-203`); single vote verification and header seal recovery do not check it in the lines read (`utils.go:55-75`, `xdpos.go:268-295`, `engine.go:318-335`), and the block hash includes the signature (`Header.Hash`, `block.go:137`). The pin accepts a high-S header seal (no low-S test in `verifyMsgSignature`, `utils.go:55-81`); canonical XDPoSChain refuses it (`hasLowS`, v2.7.1 `utils.go:234`). xOneRS now refuses it on V2 seals, stricter than the pin (`v2_seal_signer`, upstream ledger). Not a PQ finding (Q4, settled).
 
 `crates/xone-primitives/src/crypto.rs` carries a `Domain` for every use and a stable tag per domain, so a later algorithm can bind them (FIPS 204 allows a context string of at most 255 bytes [S2]). Today's secp256k1 verifier ignores the tag: the signed bytes are unchanged.
 
@@ -117,7 +117,7 @@ Track B is research and proposals. Each item needs a written specification, revi
 - Q1. Address strength: how does a 160-bit hash truncation of the public key fare against quantum search? No primary source is cited here; the PQ standards register and cost lab issue must source it before any statement.
 - Q2. Legacy-balance measurement (section 5).
 - Q3. Unknowns marked in the inventory: T19 (0x88 access control), T20 (foundation wallet custody), T21 (upgradeable contracts), T24 (hardware or external signer use), T42 (release pipeline), T44 (bridges).
-- Q4. High-S acceptance on header seals (section 7, item 5).
+- Q4. Settled: V2 header seals refuse high-S, stricter than the pin and as canonical (section 7, item 5).
 - Q5. Non-PQ observation for the security owner: `contracts/utils.go:278-286` builds the randomize key with `math/rand` seeded from `time.Now().UnixNano()` (not a CSPRNG); no emitter exists at the pin, so this concerns replay of V1 history and any other client that still emits it.
 
 ## 10. Sources (primary; accessed 2026-11-11)

@@ -79,9 +79,16 @@ fn head_and_blocks_come_back() {
     }
     drop(core);
 
-    // a checkpoint that does not parse is skipped, then the replay runs from genesis
-    std::fs::write(dir.join("xone/state/ckpt-00000010.bin"), b"not gzip").unwrap();
+    // with no usable checkpoint left, the start is refused and names the bad file
+    let bad = dir.join("xone/state/ckpt-00000010.bin");
+    std::fs::write(&bad, b"not gzip").unwrap();
     std::fs::remove_file(dir.join("xone/state/ckpt-00000005.bin")).unwrap();
+    let err = open(&dir, Network::Apothem, 0)
+        .err()
+        .expect("start refused");
+    assert!(err.to_string().contains("ckpt-00000010.bin"), "{err}");
+    // once the operator moves it aside, the replay runs from genesis
+    std::fs::rename(&bad, dir.join("bad-ckpt-00000010.bin")).unwrap();
     let core = open(&dir, Network::Apothem, 0).unwrap();
     assert_eq!(core.head(), (N as u64, want));
     // and the node goes on from there: the next stored block is not written twice
@@ -95,6 +102,25 @@ fn head_and_blocks_come_back() {
         N as u64 + 1
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// a start-up replay that stops part way (a crash, a refused import) loses none of the
+/// blocks it unwound: the next start replays them again.
+#[test]
+fn a_replay_that_stops_keeps_the_blocks_above_it() {
+    let dir = scratch("replay-stop");
+    let want = vectors(N)[N].header.hash();
+    drop(fill(&dir, 5)); // checkpoints at 5 and 10, head 12, no clean stop
+    std::fs::remove_file(dir.join("xone/state/ckpt-00000010.bin")).unwrap();
+    // from the checkpoint of block 5: 6, 7 and 8 are replayed, then the replay stops
+    let net = Network::Apothem;
+    let o = xone_node::services::core::Opts {
+        replay_fault: Some(3),
+        ..Default::default()
+    };
+    assert!(Core::open_opts(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 5, o).is_err());
+    let core = open(&dir, net, 5).unwrap();
+    assert_eq!(core.head(), (N as u64, want));
 }
 
 #[test]
@@ -620,4 +646,21 @@ fn a_restart_after_header_pruning_checks_the_genesis_from_the_marker() {
         "{e}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The producer's restart path: `pending.rlp` outlives the import, so a stop between the import
+/// and the send leaves a block that is already the stored head. After the restart, importing it again
+/// must say `Known` with the head unchanged; the producer's `sendable` sends exactly that case.
+#[test]
+fn the_stored_head_imported_again_after_a_restart_is_known() {
+    let dir = scratch("restart-known-head");
+    let want = vectors(N)[N].header.hash();
+    drop(fill(&dir, 0));
+    let core = open(&dir, Network::Apothem, 0).unwrap();
+    let (h, body) = parts(&vectors(N)[N]);
+    let out = core
+        .import(h, body, xone_node::services::core::now())
+        .unwrap();
+    assert_eq!(out, xone_sync::chain::Outcome::Known);
+    assert_eq!(core.head(), (N as u64, want));
 }

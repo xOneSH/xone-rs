@@ -43,3 +43,33 @@ fn empty_requests_round_trip() {
     let body = m.encode();
     assert_eq!(Message::decode(m.code(), &body).unwrap(), m);
 }
+
+/// 2,558 path sets of 4,096 empty paths fit in 10 MiB but would allocate about
+/// 335 MB of `Bytes`. The paths of all sets share one cap of 4,096, so two full sets are already
+/// refused; a request at the cap still decodes.
+#[test]
+fn get_trie_nodes_caps_paths_across_all_sets() {
+    use alloy_primitives::{Bytes, B256};
+    use xone_snap::codec::{CodecError, GetTrieNodes, MAX_REQUEST_ITEMS};
+    let req = |sets: usize, per: usize| {
+        Message::GetTrieNodes(GetTrieNodes {
+            id: 1,
+            root: B256::ZERO,
+            paths: vec![vec![Bytes::new(); per]; sets],
+            bytes: 1 << 20,
+        })
+    };
+    let big = req(2, MAX_REQUEST_ITEMS);
+    let body = big.encode();
+    assert!(matches!(
+        Message::decode(big.code(), &body),
+        Err(CodecError::TooMany { what: "paths", .. })
+    ));
+    let at_cap = req(4, MAX_REQUEST_ITEMS / 4);
+    assert_eq!(
+        Message::decode(at_cap.code(), &at_cap.encode()).unwrap(),
+        at_cap
+    );
+    let over = req(4, MAX_REQUEST_ITEMS / 4 + 1);
+    assert!(Message::decode(over.code(), &over.encode()).is_err());
+}

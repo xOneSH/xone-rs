@@ -587,25 +587,34 @@ fn epoch_info(c: &Ctx, p: &Params) -> R {
     crate::xdc_v3::v1_epoch_info(c, epoch)
 }
 
+/// XDPoSChain `GetEpochNumbersBetween` (`consensus/XDPoS/api.go:743-790`): the ends must exist, be in
+/// order and at most 50,000 blocks apart, and be V2. `begin == end` at a switch block
+/// keeps that block (CertiK XDC-30), where XDPoSChain answers `[]`.
 fn epochs_between(c: &Ctx, p: &Params) -> R {
-    let (Some((b, bh)), Some((e, eh))) = (header_at(c, p, 0)?, header_at(c, p, 1)?) else {
-        return Ok(Value::Null);
+    let Some((b, bh)) = header_at(c, p, 0)? else {
+        let n = p.number_or_latest(0)?;
+        return Err(RpcError::server(format!("illegal begin block number {n}")));
     };
+    let Some((e, eh)) = header_at(c, p, 1)? else {
+        let n = p.number_or_latest(1)?;
+        return Err(RpcError::server(format!("illegal end block number {n}")));
+    };
+    if let Some(m) = epoch_range_error(b.number, e.number) {
+        return Err(RpcError::server(m));
+    }
     if is_v2(c, b.number) {
-        // `maxEpochSpan` 1000 epochs (`api_extended.go:259-266`).
-        let epoch = c.be.chain.spec().xdpos.epoch;
-        if e.number > b.number && e.number - b.number > 1000 * epoch {
-            return Err(RpcError::server(format!(
-                "range spans {} blocks, exceeding the 1000-epoch limit of {} blocks",
-                e.number - b.number,
-                1000 * epoch
-            )));
-        }
         let v = c.be.consensus.epoch_switches_between(bh, eh)?;
-        // CertiK XDC-30: `begin == end` is a valid, possibly empty, range.
         return Ok(Value::Array(v.into_iter().map(Value::from).collect()));
     }
     Err(RpcError::server("not supported in the v1 consensus"))
+}
+
+fn epoch_range_error(begin: u64, end: u64) -> Option<&'static str> {
+    match end.checked_sub(begin) {
+        None => Some("illegal begin and end block number, begin > end"),
+        Some(d) if d > 50_000 => Some("block range over limit of 50,000 blocks"),
+        Some(_) => None,
+    }
 }
 
 /// XinFin master `getHeaderFromApiBlockNum` (`consensus/XDPoS/api.go`): `pending` (-1) is refused
@@ -653,4 +662,29 @@ fn network_information(c: &Ctx, _: &Params) -> R {
         m["v2SwitchBlock"] = json!(v.switch_block);
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod epoch_range_tests {
+    use super::epoch_range_error;
+
+    /// XDPoSChain refuses `begin > end` and a span above 50,000 blocks (the old limit was
+    /// 1000 epochs, 900,000 blocks on mainnet).
+    #[test]
+    fn begin_above_end_and_a_span_above_50000_blocks_are_refused() {
+        assert_eq!(epoch_range_error(5, 5), None);
+        assert_eq!(epoch_range_error(100, 50_100), None);
+        assert_eq!(
+            epoch_range_error(100, 50_101),
+            Some("block range over limit of 50,000 blocks")
+        );
+        assert_eq!(
+            epoch_range_error(90_000_000, 90_800_000),
+            Some("block range over limit of 50,000 blocks")
+        );
+        assert_eq!(
+            epoch_range_error(100, 50),
+            Some("illegal begin and end block number, begin > end")
+        );
+    }
 }

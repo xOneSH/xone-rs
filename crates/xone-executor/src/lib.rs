@@ -1196,6 +1196,13 @@ fn run_block<V: StateRead, E: Env>(
     mut pull: Option<&mut PullFn<'_>>,
     apply_probes: bool,
 ) -> Result<Option<BlockOutcome>, ExecError> {
+    // a simulation request served earlier on this pool thread may have left its precompile moves
+    // or blob price behind (`simulate`, an early `Err` of `simulate_full`); only a simulated block
+    // reads them
+    if !SIMULATING.with(|c| c.get()) {
+        PRECOMPILE_MOVES.with(|c| c.borrow_mut().clear());
+        SIM_BLOB_BASE_FEE.with(|c| c.set(None));
+    }
     let number = header.number;
     let r = rules_at(spec, number, header.timestamp, header.difficulty)?;
     let eip158 = spec.eip158.is_active(number);
@@ -1506,7 +1513,17 @@ fn run_block<V: StateRead, E: Env>(
         || SIM_GAS_FILL.with(|c| c.borrow().is_some())
         || BLOCK_OVERRIDES.with(|c| c.borrow().is_some());
     // a patched dev block runs sequentially: speculation reads the parent view, not the patch
-    if parallel::enabled() && trace.is_none() && !sim_active && dev_fix.is_none() && !dao {
+    // a historical balance patch is applied by the serial loop only
+    let patched = txs
+        .iter()
+        .any(|t| xone_chainspec::historical_balance(number, t.from).is_some());
+    if parallel::enabled()
+        && trace.is_none()
+        && !sim_active
+        && dev_fix.is_none()
+        && !dao
+        && !patched
+    {
         let db = evm.ctx.journaled_state.db_and_state_mut().0;
         if let (Some(b), Some(list)) = (bal.as_mut(), received.as_ref()) {
             // an Amsterdam block with its verified access list; a fallback runs serially
@@ -1534,6 +1551,9 @@ fn run_block<V: StateRead, E: Env>(
                 if let Some(v) = tx_diffs.as_mut() {
                     *v = done.tx_diffs;
                 }
+                outputs = done.outputs;
+                max_used = done.max_used;
+                halts = done.halts;
                 skipped_serial = true;
             }
         } else {
@@ -1555,6 +1575,9 @@ fn run_block<V: StateRead, E: Env>(
                     if let Some(v) = tx_diffs.as_mut() {
                         *v = done.tx_diffs;
                     }
+                    outputs = done.outputs;
+                    max_used = done.max_used;
+                    halts = done.halts;
                     skipped_serial = true;
                 }
                 Ok(None) => {}
@@ -1822,6 +1845,14 @@ fn run_block<V: StateRead, E: Env>(
                             index,
                             error: TxError::Rlp("value or fee wider than 256 bits".into()),
                         });
+                    }
+                    // `applyHistoricalBalanceBypass`, canonical `core/state_processor.go:439`: for
+                    // 60 mainnet blocks the sender's balance is set before its transaction
+                    if let Some(b) = xone_chainspec::historical_balance(number, t.from)
+                        .filter(|_| !r.ethereum_rules)
+                    {
+                        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                        db.override_account(t.from, Some(b), None, None, None, None);
                     }
                     // `gp.SubGas(msg.GasLimit)`, `core/state_transition.go`: the pool must hold the whole limit;
                     // from Amsterdam `CheckGasAmsterdam` (`core/gaspool.go:64-74`): the execution part (the
@@ -3319,6 +3350,30 @@ mod prague_tests {
         execute_unsealed(&spec, &m, &header, Address::ZERO, &body, &parent, &m)
     }
 
+    /// a precompile move and a blob price left on the thread by a simulation do
+    /// not reach the next block this thread imports, and are cleared by it.
+    #[test]
+    fn simulation_leftovers_do_not_reach_a_block_import() {
+        let (cons, _) = zero_blob_tx();
+        let clean = run_blob_body(vec![cons.clone()]).expect("a clean run");
+        set_sim_blob_base_fee(Some(7_000_000_000));
+        set_sim_precompile_moves(vec![(
+            Address::with_last_byte(1),
+            Address::with_last_byte(1),
+        )]);
+        let dirty = run_blob_body(vec![cons]);
+        let left = (
+            SIM_BLOB_BASE_FEE.with(|c| c.get()),
+            PRECOMPILE_MOVES.with(|c| c.borrow().len()),
+        );
+        set_sim_blob_base_fee(None);
+        set_sim_precompile_moves(vec![]);
+        let dirty = dirty.expect("the block runs after a simulation");
+        assert_eq!(clean.diff, dirty.diff);
+        assert_eq!(clean.receipt_encodings, dirty.receipt_encodings);
+        assert_eq!(left, (None, 0));
+    }
+
     /// A type-3 transaction in a block body must be its consensus encoding: the network wrapper
     /// (payload plus blobs, commitments and proofs, here a valid zero-blob sidecar) refuses the
     /// block, as geth `UnmarshalBinary` refuses it, before any decode or KZG work.
@@ -4336,6 +4391,82 @@ mod fee_owner_tests {
             Some(U256::from(10u128.pow(18)) - U256::from(out.gas_used) * U256::from(price)),
             "the capacity pays gas used * token price"
         );
+    }
+
+    /// canonical sets the sender of mainnet block 9,073,579 to 29,410 XDC before its
+    /// transaction (`applyHistoricalBalanceBypass`); an unfunded sender then pays its value.
+    #[test]
+    fn the_historical_balance_patch_funds_its_sender() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let sender = alloy_primitives::address!("5248bfb72fd4f234e062d3e9bb76f08643004fcd");
+        let to = Address::repeat_byte(0xdd);
+        let xdc = U256::from(10u64).pow(U256::from(18));
+        let mem = Mem::default();
+        let raw = Tx {
+            ty: 0,
+            chain_id: Some(50),
+            nonce: 0,
+            gas_price: U256::from(1u64),
+            priority_fee: None,
+            gas: 21_000,
+            to: Some(to),
+            value: xdc,
+            data: Bytes::new(),
+            access_list: vec![],
+            from: sender,
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![],
+            frame: None,
+        }
+        .unsigned_raw();
+        let body = Body {
+            transactions: vec![raw],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let run = |number: u64| {
+            let parent = Header {
+                number: number - 1,
+                gas_limit: 50_000_000,
+                timestamp: 1_500_000_000,
+                ..Header::default()
+            };
+            let header = Header {
+                number,
+                gas_limit: 50_000_000,
+                timestamp: 1_500_000_002,
+                parent_hash: parent.hash(),
+                ..Header::default()
+            };
+            execute_simulated(
+                &spec,
+                &mem,
+                &header,
+                Address::repeat_byte(0xcb),
+                &body,
+                &[sender],
+                &parent,
+                &mem,
+                SimFlags::default(),
+            )
+        };
+        let out = run(9_073_579).expect("the patched sender pays its value");
+        assert!(out.receipts[0].success);
+        let bal = out
+            .diff
+            .accounts
+            .get(&sender)
+            .and_then(|a| a.as_ref())
+            .map(|a| a.balance.clone());
+        assert_eq!(
+            bal,
+            Some(WideBalance::from(
+                U256::from(29_410u64) * xdc - xdc - U256::from(21_000u64)
+            ))
+        );
+        // the block after has no patch: the same unfunded sender cannot pay
+        assert!(run(9_073_580).is_err());
     }
 
     /// Block 85,000,000 of Apothem (625 gwei tier, after `TIPTRC21Fee`). The author's owner in the

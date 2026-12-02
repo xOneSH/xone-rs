@@ -253,10 +253,11 @@ fn known_calldata_is_exactly_the_sign_shape_and_a_gapped_sign_tx_queues() {
 }
 
 #[test]
-fn balance_above_2_to_256_is_judged_by_its_low_256_bits_as_geth_does() {
+fn balance_above_2_to_256_is_judged_by_its_true_value() {
     let a = who(1);
     let mut s = MapState::default();
-    // 2^256 + 5: wide, and BALANCE sees 5.
+    // 2^256 + 5: wide. Block execution charges the true value, so the pool must
+    // not judge it by the low 256 bits, where BALANCE sees 5.
     let wide = xone_primitives::WideBalance::from_be_bytes(&{
         let mut b = vec![1u8];
         b.extend_from_slice(&[0u8; 31]);
@@ -272,13 +273,13 @@ fn balance_above_2_to_256_is_judged_by_its_low_256_bits_as_geth_does() {
         },
     );
     let mut p = pool(&Config::default(), &[]);
-    // cost 200,000 * 625 gwei is far above 5
-    assert_eq!(
-        one(&mut p, &s, &tx(a, 0, who(9), TIER, vec![]))
-            .unwrap_err()
-            .name(),
-        "insufficient funds for gas * price + value"
-    );
+    // cost 200,000 * 625 gwei is far above 5, the low part
+    one(&mut p, &s, &tx(a, 0, who(9), TIER, vec![])).unwrap();
+    one(&mut p, &s, &tx(a, 2, who(9), TIER, vec![])).unwrap();
+    assert_eq!(p.stats(), (1, 1));
+    // the next head keeps the pending and the queued transaction
+    p.reset(&s, NOW, HEAD + 1, 50_000_000).unwrap();
+    assert_eq!(p.stats(), (1, 1));
 }
 
 #[test]
@@ -702,4 +703,70 @@ fn audit_2489_an_included_empty_route_tx_is_not_built_into_the_next_block() {
     p.reset(&s, NOW, HEAD + 1, 50_000_000).unwrap();
     p.drop_included_xdcx(&s, &[t.hash]);
     assert_eq!(build(&p), 0, "the same transaction is built twice");
+}
+
+/// XDC `LimitThresholdNonceInQueue`: a nonce more than 10 above the pending nonce is
+/// refused; Ethereum-rules chains keep the unbounded queue.
+#[test]
+fn a_nonce_more_than_ten_above_the_pending_nonce_is_refused() {
+    let a = who(1);
+    let mut s = rich(&[a]);
+    s.0.insert(a, account(5, U256::from(10u64).pow(U256::from(24)), &[]));
+    let mut p = pool(&Config::default(), &[]);
+    let t15 = tx(a, 15, who(9), TIER + 1, vec![]);
+    assert_eq!(one(&mut p, &s, &t15), Ok(()));
+    assert_eq!(p.status(&t15.hash), Status::Queued);
+    assert_eq!(
+        one(&mut p, &s, &tx(a, 16, who(9), TIER + 1, vec![])),
+        Err(Error::NonceTooHigh { pending: 5, tx: 16 })
+    );
+    // the window moves with the pending nonce
+    one(&mut p, &s, &tx(a, 5, who(9), TIER + 1, vec![])).unwrap();
+    assert_eq!(
+        one(&mut p, &s, &tx(a, 16, who(9), TIER + 1, vec![])),
+        Ok(())
+    );
+
+    let mut eth = Pool::new(
+        eth_spec(),
+        &Config::default(),
+        Authority::candidates([]),
+        60,
+        50_000_000,
+    )
+    .unwrap();
+    let far = typed(who(4), 100, 0, 1_000_000_000, None);
+    assert_eq!(
+        validate::with_state(&mut eth, &rich(&[who(4)]), &far),
+        Ok(())
+    );
+}
+
+/// canonical `runReorg` `dropWhere(gas-limit-cap)`: a head that crosses Osaka drops every
+/// held transaction above the EIP-7825 cap, which admission only checks after the fork.
+#[test]
+fn crossing_osaka_drops_the_transactions_above_the_gas_cap() {
+    let (a, b) = (who(1), who(2));
+    let s = rich(&[a, b]);
+    let mut spec = Network::Apothem.spec();
+    spec.osaka = ForkBlock::At(HEAD + 10);
+    let mut p = Pool::new(
+        spec,
+        &Config::default(),
+        Authority::candidates([]),
+        HEAD,
+        50_000_000,
+    )
+    .unwrap();
+    let mut big = tx(a, 0, who(9), TIER, vec![]);
+    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
+    let small = tx(b, 0, who(9), TIER, vec![]);
+    assert_eq!(one(&mut p, &s, &big), Ok(()));
+    assert_eq!(one(&mut p, &s, &small), Ok(()));
+    p.reset(&s, NOW, HEAD + 9, 50_000_000).unwrap();
+    assert_eq!(p.status(&big.hash), Status::Pending);
+    p.reset(&s, NOW, HEAD + 10, 50_000_000).unwrap();
+    assert_eq!(p.status(&big.hash), Status::Unknown);
+    assert_eq!(p.status(&small.hash), Status::Pending);
+    assert_eq!(p.nonce(&s, a), 0);
 }

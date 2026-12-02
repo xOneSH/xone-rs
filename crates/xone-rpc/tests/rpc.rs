@@ -510,6 +510,7 @@ headers: 101 entries, 8 bytes
         no_code: bool,
         no_storage: bool,
         _incompletes: bool,
+        _cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<AccountPage, RpcError> {
         let header = self
             .header(block)
@@ -543,6 +544,7 @@ headers: 101 entries, 8 bytes
         address: Address,
         start: B256,
         max: usize,
+        _cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<StoragePage, RpcError> {
         let header = self
             .header(block)
@@ -2236,6 +2238,18 @@ fn certik_xdc30_begin_equals_end_is_an_empty_range_not_an_error() {
         )["result"],
         json!([900])
     );
+    // XDPoSChain `GetEpochNumbersBetween` errors (`consensus/XDPoS/api.go:743-790`).
+    for (args, want) in [
+        (
+            json!(["0x40", "0x32"]),
+            "illegal begin and end block number, begin > end",
+        ),
+        (json!(["0x65", "0x66"]), "illegal begin block number 101"),
+        (json!(["0x32", "0x65"]), "illegal end block number 101"),
+    ] {
+        let e = ask(&r, req(1, "XDPoS_getEpochNumbersBetween", args.clone()));
+        assert_eq!(e["error"]["message"], want, "{args}: {e}");
+    }
 }
 
 /// Hacken F-2026-19639: epoch RPCs on a V1 range use the block number, and a range that starts in V1 is
@@ -4936,6 +4950,159 @@ fn proof_and_v2_block_by_hash_answer_like_their_siblings() {
         req(4, "XDPoS_getV2BlockByHash", json!([B256::repeat_byte(9)])),
     );
     assert_eq!(miss["result"]["error"], "block not found");
+}
+
+/// The V2 block RPCs answer the recorded geth-XDC shape (`api_extended.go:119,138`): the fork's
+/// lowercase keys only, none of XDPoSChain's `V2BlockInfo` keys, on a found and on a missing block.
+#[test]
+fn v2_block_info_keeps_the_recorded_lowercase_shape() {
+    let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
+    chain.finalized_at.store(5, Ordering::Relaxed);
+    let be = Backend {
+        chain,
+        state: Arc::new(St),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let r = Rpc::new(be, Limits::default());
+    let pascal = [
+        "Hash",
+        "Round",
+        "Number",
+        "ParentHash",
+        "Committed",
+        "Miner",
+        "Timestamp",
+        "EncodedRLP",
+        "Error",
+    ];
+    let b = ask(&r, req(1, "XDPoS_getV2BlockByNumber", json!(["0x5"])))["result"].clone();
+    assert_eq!(b["hash"], format!("{:#x}", header(5).hash()), "{b}");
+    let h = format!("{:#x}", header(5).hash());
+    let gone_n = ask(&r, req(2, "XDPoS_getV2BlockByNumber", json!(["0x65"])))["result"].clone();
+    let gone_h = ask(
+        &r,
+        req(3, "XDPoS_getV2BlockByHash", json!([B256::repeat_byte(9)])),
+    )["result"]
+        .clone();
+    let by_hash = ask(&r, req(4, "XDPoS_getV2BlockByHash", json!([h])))["result"].clone();
+    assert_eq!(by_hash, b);
+    assert_eq!(gone_n["error"], "block not found", "{gone_n}");
+    assert_eq!(gone_h["error"], "block not found", "{gone_h}");
+    for v in [&b, &gone_n, &gone_h] {
+        for k in pascal {
+            assert!(v.get(k).is_none(), "{k} in {v}");
+        }
+    }
+}
+
+/// `Cons` with its own masternode list.
+struct MnCons(Vec<Address>);
+
+impl ConsensusApi for MnCons {
+    fn snapshot(&self, h: B256) -> Result<Snapshot, RpcError> {
+        Cons.snapshot(h)
+    }
+    fn masternodes(&self, _: B256) -> Result<Vec<Address>, RpcError> {
+        Ok(self.0.clone())
+    }
+    fn round(&self, h: B256) -> Result<u64, RpcError> {
+        Cons.round(h)
+    }
+    fn penalties(&self, h: B256) -> Result<Vec<Address>, RpcError> {
+        Cons.penalties(h)
+    }
+    fn standbynodes(&self, h: B256) -> Result<Vec<Address>, RpcError> {
+        Cons.standbynodes(h)
+    }
+    fn epoch_info(&self, e: u64) -> Result<EpochInfo, RpcError> {
+        Cons.epoch_info(e)
+    }
+    fn epoch_switches_between(&self, b: B256, e: B256) -> Result<Vec<u64>, RpcError> {
+        Cons.epoch_switches_between(b, e)
+    }
+    fn missed_rounds(&self, h: B256) -> Result<MissedRounds, RpcError> {
+        Cons.missed_rounds(h)
+    }
+}
+
+/// Block signers and finality answer as the recorded geth-XDC `rpcOutputBlockSigners` and
+/// `findFinalityOfBlock` (`api_xdc.go:292-378`): the recovered seals of the block itself, the miner
+/// field when no seal recovers; signing transactions in later blocks do not count.
+#[test]
+fn signers_and_finality_follow_the_seals_not_the_signing_transactions() {
+    use alloy_rlp::{Encodable, Header as Rlp};
+    use k256::ecdsa::SigningKey;
+    fn list(items: &[&dyn Encodable]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Rlp {
+            list: true,
+            payload_length: items.iter().map(|i| i.length()).sum(),
+        }
+        .encode(&mut out);
+        items.iter().for_each(|i| i.encode(&mut out));
+        out
+    }
+    let key = |n: u8| SigningKey::from_slice(&keccak256([n])[..]).unwrap();
+    let who = |k: &SigningKey| {
+        Address::from_slice(
+            &keccak256(&k.verifying_key().to_encoded_point(false).as_bytes()[1..])[12..],
+        )
+    };
+    let chain_id = 51u64;
+    let sign = |k: &SigningKey, block: u64| {
+        let to = Address::with_last_byte(0x89);
+        let mut d = vec![0xe3, 0x41, 0xea, 0xa4];
+        d.extend_from_slice(&U256::from(block).to_be_bytes::<32>());
+        d.extend_from_slice(header(block).hash().as_slice());
+        let (n, gp, gas, v0, data) = (0u64, 1u64, 200_000u64, 0u64, Bytes::from(d));
+        let digest = keccak256(list(&[
+            &n, &gp, &gas, &to, &v0, &data, &chain_id, &0u8, &0u8,
+        ]));
+        let (sig, id) = k.sign_prehash_recoverable(digest.as_slice()).unwrap();
+        let sb = sig.to_bytes();
+        let (r, s) = (
+            U256::from_be_slice(&sb[..32]),
+            U256::from_be_slice(&sb[32..]),
+        );
+        let v = chain_id * 2 + 35 + u64::from(id.to_byte());
+        Bytes::from(list(&[&n, &gp, &gas, &to, &v0, &data, &v, &r, &s]))
+    };
+    let (ka, kb, kc, kd) = (key(1), key(2), key(3), key(4));
+    let (a, b, d) = (who(&ka), who(&kb), who(&kd));
+    let mut spec = xone_chainspec::apothem();
+    spec.effective.tip_signing = xone_chainspec::ForkBlock::At(0);
+    let chain = Arc::new(Chain::new(spec, 0));
+    {
+        let mut bodies = chain.tx_bodies.lock().unwrap();
+        // masternodes a, b and d sign blocks 5 and 15 in later blocks; none of it counts
+        bodies.insert(16, vec![sign(&ka, 15), sign(&kc, 15), sign(&kb, 5)]);
+        bodies.insert(45, vec![sign(&kb, 15)]);
+        bodies.insert(46, vec![sign(&kd, 15)]);
+    }
+    let be = Backend {
+        chain,
+        state: Arc::new(St),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(MnCons(vec![b, Address::repeat_byte(1), a, d])),
+    };
+    let r = Rpc::new(be, Limits::default());
+    // header 5 carries no seal: the miner field (the zero address) stands in
+    let miner = format!("{:#x}", header(5).coinbase);
+    let got = ask(&r, req(1, "eth_getBlockSignersByNumber", json!(["0x5"])));
+    assert_eq!(got["result"], json!([miner]), "{got}");
+    let got = ask(&r, req(2, "eth_getBlockSignersByNumber", json!(["0xf"])));
+    assert_eq!(got["result"], json!([miner]), "{got}");
+    // one signer of four masternodes, integer division
+    let fin = ask(&r, req(3, "eth_getBlockFinalityByNumber", json!(["0x5"])));
+    assert_eq!(fin["result"], 25, "{fin}");
+    let byhash = ask(
+        &r,
+        req(4, "eth_getBlockFinalityByHash", json!([header(5).hash()])),
+    );
+    assert_eq!(byhash["result"], 25, "{byhash}");
 }
 
 /// eth_sendRawTransactionSync through the RPC entry point: a refused transaction is the
@@ -7752,6 +7919,42 @@ fn graphql_rejects_queries_deeper_than_geth_max() {
     assert!(v.get("data").is_none(), "{v}");
     assert_eq!(v["errors"][0]["message"], "MaxDepthExceeded");
     assert_eq!(v["errors"][0]["rule"], "MaxDepthExceeded");
+}
+
+/// a GraphQL reply is held to `response_bytes` while it is built, takes a class
+/// permit like a JSON-RPC call, and stops at the deadline in any resolver, not only range loops.
+#[test]
+fn graphql_reply_is_capped_permitted_and_cancellable() {
+    let q = "{blocks(from: 0, to: 100){number hash parent{hash}}}";
+    let v = gql(&rpc(), q);
+    assert!(v.get("errors").is_none(), "{v}");
+    let small = rpc_with(
+        Limits {
+            response_bytes: 2_000,
+            ..Limits::default()
+        },
+        0,
+    );
+    let v = gql(&small, q);
+    assert_eq!(v["errors"][0]["message"], "response too large", "{v}");
+
+    let full = rpc_with(
+        Limits {
+            class_concurrency: [usize::MAX >> 4, 0, 0, 0],
+            ..Limits::default()
+        },
+        0,
+    );
+    let v = gql(&full, "{block{number}}");
+    assert_eq!(v["errors"][0]["message"], "limit exceeded", "{v}");
+
+    let r = rpc();
+    let conn = r.new_conn(8);
+    let body = serde_json::to_vec(&json!({"query": "{block{number hash}}"})).expect("body");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let reply = xone_rpc::graphql::serve_cancel(&r, &conn, body, &cancel);
+    let v: Value = serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json");
+    assert_eq!(v["errors"][0]["message"], "request timed out", "{v}");
 }
 
 /// a batch of 81 C1 calls (405 units) over a 400-unit burst is served, not refused forever.

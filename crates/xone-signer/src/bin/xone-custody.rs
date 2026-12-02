@@ -5,7 +5,7 @@
 //!    | --aws-kms.key-id ID --aws-kms.region R [--aws-kms.endpoint URL] [--aws-kms.credentials-file F]
 //!    | --gcp-kms.key-version projects/../cryptoKeyVersions/N [--gcp-kms.token-file F] [--gcp-kms.endpoint URL]
 //!    | --software-key-file FILE --chain-id N)
-//!   [--tls-cert F --tls-key F --tls-client-ca F]
+//!   [--tls-cert F --tls-key F --tls-client-ca F] [--init-fence]
 //!
 //! Callers are authenticated. The default listener is `unix:<state-dir>/custody.sock`, mode 0600
 //! in a 0700 directory owned by the service user. A plain TCP listener must be loopback and needs
@@ -13,6 +13,10 @@
 //! `--tls-*` files the listener speaks TLS and requires a client certificate signed by the client
 //! CA (mutual TLS); only then may it listen on a non-loopback address, and a token is optional.
 //! Whoever passes this check can get any digest signed: the domain is not part of what is signed.
+//!
+//! The state directory must hold the fence file of the key (`fence-<address>`). It is written
+//! on the first start only when `--init-fence` is given; without the flag a missing file is
+//! refused, since a lost state directory would otherwise restart at fence 0.
 //!
 //! Logs go to stderr, one text line per event at `info` and above (accept errors, the
 //! connection cap, HSM re-logins). No digest, key, PIN or token is ever logged. `--software-key-file` is for tests and development and is refused
@@ -26,7 +30,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use xone_signer::custody::{
-    bind_unix, serve_tls, serve_unix, tls_server_config, Custody, KeyBackend, SoftKey,
+    bind_unix, check_fence_file, serve_tls, serve_unix, tls_server_config, Custody, KeyBackend,
+    SoftKey,
 };
 use xone_signer::token::BearerToken;
 
@@ -118,7 +123,12 @@ fn run() -> Result<(), String> {
     let mut aws: Kms = (None, None, None, None);
     let mut g: Gcp = (None, None, None);
     let mut token_file: Option<PathBuf> = None;
+    let mut init_fence = false;
     while let Some(flag) = a.next() {
+        if flag == "--init-fence" {
+            init_fence = true;
+            continue;
+        }
         let v = a.next().ok_or(format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--listen" => listen = Some(v),
@@ -201,13 +211,19 @@ fn run() -> Result<(), String> {
     if let Some(f) = soft {
         eprintln!("xone-custody: SOFTWARE KEY, tests and development only");
         let k = SoftKey::open(&f, need(chain, "--chain-id")?)?;
-        go(k, state, l, token)
+        go(k, state, l, token, init_fence)
     } else if aws.0.is_some() || aws.1.is_some() {
-        go(kms(aws)?, state, l, token)
+        go(kms(aws)?, state, l, token, init_fence)
     } else if g.0.is_some() || g.1.is_some() {
-        go(gcp(g)?, state, l, token)
+        go(gcp(g)?, state, l, token, init_fence)
     } else {
-        go(hsm(module, slot, label, pin, addr)?, state, l, token)
+        go(
+            hsm(module, slot, label, pin, addr)?,
+            state,
+            l,
+            token,
+            init_fence,
+        )
     }
 }
 
@@ -223,7 +239,9 @@ fn go<B: KeyBackend + 'static>(
     state: PathBuf,
     l: L,
     token: Option<BearerToken>,
+    init_fence: bool,
 ) -> Result<(), String> {
+    check_fence_file(&state, k.address(), init_fence).map_err(|e| e.to_string())?;
     // Opens the state directory (created 0700) before a socket is bound inside it.
     let c = Arc::new(Custody::open_with_token(k, state, token).map_err(|e| e.to_string())?);
     match l {

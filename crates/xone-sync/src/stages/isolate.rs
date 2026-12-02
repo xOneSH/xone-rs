@@ -24,7 +24,7 @@ pub struct Facts {
     pub is_original: bool,
     /// Another process holds the datadir lock.
     pub lock_held: bool,
-    /// `safety/` exists and is not empty: a signer datadir.
+    /// `xone/safety/` holds a file (the base record or an `identities/<addr>` record): a signer datadir.
     pub signer_record: bool,
     /// Checkpoint of every stage, `None` when the stage never ran.
     pub checkpoints: [Option<u64>; 5],
@@ -106,14 +106,18 @@ pub fn check(run: StageRun, f: &Facts) -> Result<(), Refusal> {
 
 /// Lock file and signer-safety facts of `dir` (the datadir root). `checkpoints` come from the store.
 pub fn inspect(dir: &std::path::Path, is_original: bool, checkpoints: [Option<u64>; 5]) -> Facts {
-    let safety = dir.join("safety");
-    let signer_record = safety.is_dir()
-        && std::fs::read_dir(&safety)
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    .any(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+    // The node keeps it at `<datadir>/xone/safety` (`xone_node::services::safety_file::dir`), with
+    // per-identity records of a run-time key swap under `identities/<addr>/`.
+    fn holds_file(d: &std::path::Path) -> bool {
+        std::fs::read_dir(d).is_ok_and(|it| {
+            it.filter_map(|e| e.ok()).any(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => holds_file(&e.path()),
+                Ok(_) => true,
+                Err(_) => true,
             })
-            .unwrap_or(false);
+        })
+    }
+    let signer_record = holds_file(&dir.join("xone").join("safety"));
     let lock_held = match std::fs::OpenOptions::new()
         .create(false)
         .write(true)
@@ -221,6 +225,27 @@ mod tests {
             ),
             Err(Refusal::Signer)
         );
+    }
+
+    #[test]
+    fn inspect_finds_the_safety_record_where_the_node_keeps_it() {
+        let d = std::env::temp_dir().join(format!("xone-isolate-safety-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let safety = d.join("xone").join("safety");
+        std::fs::create_dir_all(&safety).unwrap();
+        assert!(!inspect(&d, false, [None; 5]).signer_record);
+        std::fs::create_dir_all(safety.join("identities").join("0xab")).unwrap();
+        std::fs::write(
+            safety.join("identities").join("0xab").join("safety.rec"),
+            b"r",
+        )
+        .unwrap();
+        assert!(inspect(&d, false, [None; 5]).signer_record);
+        std::fs::remove_dir_all(safety.join("identities")).unwrap();
+        std::fs::write(safety.join("safety.rec"), b"r").unwrap();
+        let f = inspect(&d, false, [None; 5]);
+        assert_eq!(check(RUN, &f), Err(Refusal::Signer));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

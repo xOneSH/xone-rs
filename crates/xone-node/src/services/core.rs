@@ -180,6 +180,10 @@ pub fn group_commit_period(spec: &ChainSpec) -> std::time::Duration {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
+    /// the import gate is closed, or the block is past `--halt.*` or `--synctarget`: nothing
+    /// was written (Engine API SYNCING, never INVALID).
+    #[error("block import is held (import gate closed, halt or sync target)")]
+    Held,
     #[error("{0}")]
     File(#[from] FileError),
     #[error("genesis: {0}")]
@@ -273,6 +277,10 @@ pub struct Opts {
     /// An archive catch-up builds its transaction and log index rows in bulk at the end instead of per block
     /// ([`Core::finish_index`]).
     pub defer_index: bool,
+    /// A crash test: the start-up replay stops with an error after this many blocks, as a crash
+    /// in the replay would. `None` in a node.
+    #[doc(hidden)]
+    pub replay_fault: Option<usize>,
 }
 
 impl Default for Opts {
@@ -296,6 +304,7 @@ impl Default for Opts {
             log_history: 0,
             tx_history: 0,
             defer_index: false,
+            replay_fault: None,
         }
     }
 }
@@ -426,6 +435,10 @@ impl History {
     /// whether block `number` is in the history while its commit is in flight: RPC does not serve it.
     pub fn unpublished(&self, number: u64) -> bool {
         self.unpublished.load(Ordering::Acquire) == number
+    }
+    #[cfg(test)]
+    pub fn mark_unpublished(&self, number: u64) {
+        self.unpublished.store(number, Ordering::Release);
     }
 
     pub fn note_side(&self, header: Header) {
@@ -680,6 +693,11 @@ pub type NodeChain = Chain<NodeStore, NodeExec, NodeCheck>;
 /// unlinked payloads the stash keeps (reth: 2 epochs).
 const ENGINE_UNLINKED_MAX: usize = 64;
 /// Insertion order and the payloads by hash.
+type EngineLimits = (
+    crate::diskguard::ImportGate,
+    Option<B256>,
+    std::sync::Arc<crate::syncstop::Halt>,
+);
 type UnlinkedStash = (VecDeque<B256>, HashMap<B256, (Header, Body)>);
 
 pub struct Core {
@@ -779,9 +797,14 @@ pub struct Core {
     /// Number of the block an Engine API backfill executes toward (0: none); `eth_syncing`
     /// reports it as the highest block.
     engine_target: AtomicU64,
+    /// The import gate (disk guard, `admin_pauseBlockProcessing`), `--synctarget` and
+    /// `--halt.*` the Engine API path obeys as the peer follower does ([`Self::engine_held`]).
+    engine_limits: std::sync::OnceLock<EngineLimits>,
     /// The one shared read view of an in-memory state ([`Self::state_view`]): snap/1 answers and
     /// `eth_getProof` at the same block borrow it instead of each copying the whole state.
     state_view: Mutex<Option<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)>>,
+    /// Held while one state copy for [`Self::state_view`] is built: builds run one at a time.
+    pub(crate) state_view_build: Mutex<()>,
 }
 
 /// What a branch switch changed for the pool (geth `legacypool.go:1736-1816`): the consensus encodings
@@ -1053,15 +1076,16 @@ fn append_disk_tail(
             inner.snaps.insert(n, next);
         }
         if inner.is_gap_block(n) {
-            if let Some(row) = node_store
+            // every imported gap block writes its pool row after the block commit: a kill
+            // between the two leaves none, and the verified replay path must rebuild it, or
+            // every vote and timeout of the next epoch fails with a missing gap snapshot
+            let g = node_store
                 .reader()
                 .row(T::ConsensusSnapshot, n)
                 .map_err(|e| CoreError::Inconsistent(e.to_string()))?
-            {
-                if let Some(g) = super::hist::gap_of_row(n, &row) {
-                    inner.gaps.insert(n, g);
-                }
-            }
+                .and_then(|row| super::hist::gap_of_row(n, &row))
+                .ok_or_else(|| CoreError::Inconsistent(format!("no gap pool row of block {n}")))?;
+            inner.gaps.insert(n, g);
         }
         inner.push(s, BTreeMap::new(), Vec::new(), None, None);
     }
@@ -1088,6 +1112,18 @@ static HIST_ROW_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Runs of at least this many blocks log their history parts.
 const HIST_PARTS_RUN: usize = 8;
 const HIST_PART_NAMES: [&str; 4] = ["state open and derive", "push", "store rows", "publish"];
+
+/// A checkpoint, prune or freeze step after the block is committed and published: a failure is
+/// logged and the next block tries again. The block is in the store, history and head, so the
+/// import succeeded; an `Err` would stop a producer from sending its own sealed block and fail the
+/// peer that supplied it.
+fn after_commit<T>(what: &str, r: Result<T, CoreError>) {
+    if let Err(e) = r {
+        tracing::warn!(
+            "chain: {what} after the block commit failed, retried with a later block: {e}"
+        );
+    }
+}
 
 fn hist_part(i: usize, since: std::time::Instant) {
     let n = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1175,6 +1211,7 @@ impl Core {
             pre_merge_drop,
             log_history,
             tx_history,
+            replay_fault,
         } = o;
         let pre_merge_floor = if pre_merge_drop && spec.ethereum_rules {
             xone_chainspec::merge_block(&spec)
@@ -1266,7 +1303,7 @@ impl Core {
         if loaded.is_some() && !node_store.has_history_tables()? {
             return Err(CoreError::NoHistoryTables);
         }
-        let ck = loaded.as_ref().and_then(|l| {
+        let ck = loaded.as_ref().map(|l| {
             // An intact `--state.disk` Ethereum store already holds its verified state, headers,
             // bodies, and receipts at `l.number` and carries no XDPoS signer/gap snapshots.
             if disk_state
@@ -1283,12 +1320,14 @@ impl Core {
                     .ok()
                     .flatten()
                     .unwrap_or(U256::ZERO);
-                return Some(c);
+                return Ok(Some(c));
             }
-            store::load_ckpt(dir, l.number, |c| {
+            store::find_ckpt(dir, l.number, |c| {
                 c.number >= l.first && node_store.canonical_hash(c.number) == Some(c.hash)
             })
+            .map_err(CoreError::Inconsistent)
         });
+        let ck = ck.transpose()?.flatten();
         let window = window_of(&spec);
         // the window read and the head reopen are the start's longest steps
         let opened = std::time::Instant::now();
@@ -1611,6 +1650,29 @@ impl Core {
                 None => vec![],
             }
         };
+        // A replay that stopped (a crash, a full disk, a refused import) left the blocks above the
+        // store head as stateless rows (below): they extend the replay. Not under Ethereum rules,
+        // where the consensus client sets the head.
+        let mut tail: Vec<(Header, Body)> = vec![];
+        if let Some(l) = loaded.as_ref().filter(|_| !spec.ethereum_rules) {
+            let mut tip = (l.number, l.hash);
+            loop {
+                let mut next: Vec<Block> = node_store
+                    .side_hashes_at(tip.0 + 1)
+                    .into_iter()
+                    .filter(|(_, executed)| !executed)
+                    .filter_map(|(h, _)| node_store.stateless(h))
+                    .filter(|b| b.header.parent_hash == tip.1)
+                    .collect();
+                // a fork among them is left to the sync
+                if next.len() != 1 {
+                    break;
+                }
+                let b = next.remove(0);
+                tip = (b.number(), b.hash());
+                tail.push((b.header, b.body));
+            }
+        }
         // A minimal node holds what its head needs: the head the datadir stopped at, not the
         // checkpoint the store goes back to for the replay (that one is up to a checkpoint interval
         // behind, and needs a longer history than a snapshot of a later pivot holds).
@@ -1619,6 +1681,15 @@ impl Core {
                 .map_err(|e| CoreError::Minimal(e.to_string()))?;
         }
         if !from_head && loaded.as_ref().is_some_and(|l| start < l.number) {
+            // the blocks the unwind deletes stay as stateless rows until each is imported again
+            // (its commit deletes the row): a replay that stops loses none of them
+            for (h, b) in &replay {
+                node_store
+                    .put_stateless(&Block::new(h.clone(), b.clone()))
+                    .map_err(|e| {
+                        CoreError::Inconsistent(format!("stash block {}: {e}", h.number))
+                    })?;
+            }
             node_store.unwind_to(start, Unwound::Drop).map_err(|e| {
                 CoreError::Inconsistent(format!(
                     "no state checkpoint within the last {retention} blocks to replay from: {e}"
@@ -1710,6 +1781,7 @@ impl Core {
             fork: None,
             saving: Mutex::new(None),
             state_view: Mutex::new(None),
+            state_view_build: Mutex::new(()),
             hubs: Mutex::default(),
             evidence,
             branch: Mutex::default(),
@@ -1741,14 +1813,20 @@ impl Core {
             engine_new_payload: Mutex::new(()),
             engine_sync: Mutex::new(None),
             engine_target: AtomicU64::new(0),
+            engine_limits: std::sync::OnceLock::new(),
         };
         eprintln!(
             "xone: start: core built {} ms after the store opened",
             opened.elapsed().as_millis()
         );
         core.evm_replayed = replay.len() as u64;
-        for (header, body) in replay {
+        for (i, (header, body)) in replay.into_iter().enumerate() {
             let number = header.number;
+            if replay_fault == Some(i) {
+                return Err(CoreError::Inconsistent(format!(
+                    "replay fault before block {number}"
+                )));
+            }
             match core.import(header, body, now())? {
                 Outcome::Extended => {}
                 o => {
@@ -1758,12 +1836,6 @@ impl Core {
                 }
             }
         }
-        // the replay re-executes stored blocks: it is not an import by this process
-        core.imported.store(0, std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "xone: start: replay done {} ms after the store opened",
-            opened.elapsed().as_millis()
-        );
         if let Some(l) = loaded {
             if core.chain.head() != (l.number, l.hash) {
                 return Err(CoreError::Inconsistent(format!(
@@ -1774,6 +1846,24 @@ impl Core {
                 )));
             }
         }
+        // the blocks a stopped replay left above the store head; one that does not import ends
+        // the tail and the sync takes over from there
+        for (header, body) in tail {
+            let number = header.number;
+            match core.import(header, body, now()) {
+                Ok(Outcome::Extended) => core.evm_replayed += 1,
+                o => {
+                    eprintln!("xone: start: stashed block {number} not replayed: {o:?}");
+                    break;
+                }
+            }
+        }
+        // the replay re-executes stored blocks: it is not an import by this process
+        core.imported.store(0, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "xone: start: replay done {} ms after the store opened",
+            opened.elapsed().as_millis()
+        );
         Ok(core)
     }
 
@@ -1825,16 +1915,22 @@ impl Core {
     /// The header rules of the node (`NodeCheck`) for `header` on `parent`, with nothing stored and no
     /// double-proposal evidence kept: `--mine.shadow` asks whether the block it built would be accepted.
     pub fn check_header(&self, header: &Header, parent: &Header, now: u64) -> Result<(), String> {
-        let h = self.hist.read();
-        if parent.hash() != h.tip().hash && !h.is_head_sibling(header) {
-            return Err(format!("unknown ancestor {}", parent.number));
+        {
+            let h = self.hist.read();
+            if parent.hash() != h.tip().hash && !h.is_head_sibling(header) {
+                return Err(format!("unknown ancestor {}", parent.number));
+            }
         }
-        let ctx = h
-            .context(header, parent, h.snaps.get(&parent.number))
-            .map_err(|e| e.to_string())?;
-        HeaderVerifier::new(&self.spec)
-            .verify(header, parent, now, &ctx)
+        self.verify_on(header, parent, now)
             .map_err(|e| e.to_string())
+    }
+
+    /// The header rules for `header` on `parent`, a block of the history at or below the tip: its context
+    /// reads only `parent` and the blocks below it, so a branch header is checked before anything is unwound.
+    fn verify_on(&self, header: &Header, parent: &Header, now: u64) -> Result<(), HeaderError> {
+        let h = self.hist.read();
+        let ctx = h.context(header, parent, h.snaps.get(&parent.number))?;
+        HeaderVerifier::new(&self.spec).verify(header, parent, now, &ctx)
     }
 
     /// The side blocks stored since the last call, oldest first.
@@ -1978,12 +2074,12 @@ impl Core {
         self.publish_tip();
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
-            self.checkpoint_in_background()?;
+            after_commit("checkpoint", self.checkpoint_in_background());
         }
         self.imported
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.prune()?;
-        self.freeze_history()?;
+        after_commit("prune", self.prune());
+        after_commit("freeze", self.freeze_history());
         let total = t0.elapsed();
         let gas_used = self.hist.read().tip().header.gas_used;
         self.import_tallies.block(gas_used, total);
@@ -2129,7 +2225,7 @@ impl Core {
             self.finish_timed(h, b, p, own)?;
         }
         if n > 0 {
-            self.housekeeping()?;
+            self.housekeeping();
         }
         if n >= HIST_PARTS_RUN {
             let d = hist_parts();
@@ -2308,7 +2404,7 @@ impl Core {
         self.publish_tip();
         let every = self.ckpt_every.load(Ordering::Relaxed);
         if every != 0 && number.is_multiple_of(every) {
-            self.checkpoint_in_background()?;
+            after_commit("checkpoint", self.checkpoint_in_background());
         }
         hist_part(3, t);
         self.imported
@@ -2319,13 +2415,11 @@ impl Core {
     /// The pruning and freezing that follow a block (or, for a run, its last block): both go up to a
     /// floor, so one call after a run does what a call after each block did, without a store lock, a
     /// directory listing and possibly a commit per block (68 percent of a catch-up import).
-    fn housekeeping(&self) -> Result<(), CoreError> {
+    fn housekeeping(&self) {
         xone_sync::timing::time(xone_sync::timing::Stage::Prune, || {
-            self.prune()?;
-            self.freeze_history()?;
-            Ok(())
-        })
-        .map(|_: ()| ())
+            after_commit("prune", self.prune());
+            after_commit("freeze", self.freeze_history());
+        });
     }
 
     /// Switches to the branch `blocks` (consecutive, the first one's parent is a canonical block of ours): our
@@ -2366,6 +2460,13 @@ impl Core {
             return Err(CoreError::Inconsistent(
                 "Engine API payloads are accepted only under Ethereum rules".into(),
             ));
+        }
+        let extends_head = self.head().1 == header.parent_hash;
+        if self.engine_held(header.number, header.timestamp, extends_head) {
+            // kept for the backfill walk: once the gate reopens a later forkchoice or child
+            // payload finds it here, with no peer to fetch it from
+            self.engine_stash_unlinked(header, body);
+            return Err(CoreError::Held);
         }
         let hash = header.hash();
         let number = header.number;
@@ -2487,6 +2588,39 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner) = Some(hash);
     }
 
+    /// Wires the gate, `--synctarget` and `--halt.*` into the Engine API path. Set once at start.
+    pub fn set_engine_limits(
+        &self,
+        gate: crate::diskguard::ImportGate,
+        stop_at: Option<B256>,
+        halt: std::sync::Arc<crate::syncstop::Halt>,
+    ) {
+        let _ = self.engine_limits.set((gate, stop_at, halt));
+    }
+
+    /// Whether the Engine API may not write a block with this number and header time now: the
+    /// same checks the peer follower makes before an import (`chain.rs` `import`).
+    /// `extends_head`: the block's parent is the canonical head, so a halt refusal means the
+    /// head reached the halt and is remembered (the node then stops, exit 6); any other block is
+    /// refused without that mark.
+    pub fn engine_held(&self, number: u64, time: u64, extends_head: bool) -> bool {
+        self.engine_limits
+            .get()
+            .is_some_and(|(gate, stop_at, halt)| {
+                gate.stopped()
+                    || crate::syncstop::reached(self, *stop_at)
+                    || !(if extends_head {
+                        halt.allows(number, time)
+                    } else {
+                        halt.permits(number, time)
+                    })
+            })
+    }
+
+    fn engine_gate_closed(&self) -> bool {
+        self.engine_limits.get().is_some_and(|(g, ..)| g.stopped())
+    }
+
     pub fn set_engine_target(&self, number: u64) {
         self.engine_target.store(number, Ordering::Relaxed);
     }
@@ -2524,8 +2658,11 @@ impl Core {
                 return Some(b);
             }
         }
-        // a payload held in memory answers too
-        self.chain.record_any(hash).map(|r| r.block.body)
+        // a payload held in memory answers too, and one a held import stashed
+        self.chain
+            .record_any(hash)
+            .map(|r| r.block.body)
+            .or_else(|| self.engine_unlinked(hash).map(|(_, b)| b))
     }
 
     /// Make `hash` the canonical head: unwind, adopt stored payloads, and push history.
@@ -2537,6 +2674,10 @@ impl Core {
         }
         if self.hist.read().tip().hash == hash {
             return Ok(Outcome::Known);
+        }
+        // no unwind and no commit while the gate is closed
+        if self.engine_gate_closed() {
+            return Err(CoreError::Held);
         }
         // the read guard must be gone before `unwind_to` takes the write lock
         let canonical_at = {
@@ -2581,9 +2722,21 @@ impl Core {
             }
             cur = parent;
         };
+        // a branch whose first block is held is not taken: no unwind
+        if branch.last().is_some_and(|(h, _)| {
+            self.engine_held(h.number, h.timestamp, self.head().1 == h.parent_hash)
+        }) {
+            return Err(CoreError::Held);
+        }
         let dropped = self.unwind_to_keep(fork)?;
         let mut last = Outcome::Known;
+        let mut held = false;
         for (hdr, body) in branch.into_iter().rev() {
+            // the branch is committed up to the halt or sync target, as the follower imports
+            if self.engine_held(hdr.number, hdr.timestamp, self.head().1 == hdr.parent_hash) {
+                held = true;
+                break;
+            }
             match self.engine_commit_one(hdr, body, now) {
                 Ok(o) => last = o,
                 Err(e) => {
@@ -2597,6 +2750,9 @@ impl Core {
             // as `adopt`, the pool takes back the transactions only the old blocks held
             self.note_branch(self.engine_delta(fork, &dropped));
             self.engine_keep_unwound(&dropped);
+        }
+        if held {
+            return Err(CoreError::Held);
         }
         Ok(last)
     }
@@ -2691,7 +2847,8 @@ impl Core {
                 touched: Vec::new(),
             });
         self.finish_stashed_history(header, body, p)?;
-        self.housekeeping()
+        self.housekeeping();
+        Ok(())
     }
 
     /// make the stored V2 sibling `hash` of the head the head (a QC formed on it, not on our
@@ -2749,6 +2906,17 @@ impl Core {
             return Err(bad(format!(
                 "the branch does not start on our block {fork}"
             )));
+        }
+        // the first branch header is checked on its parent before our blocks are unwound: a branch that fails
+        // it would otherwise publish `removed` events and reset the pool for nothing
+        let parent = self
+            .hist
+            .read()
+            .by_hash(first.parent_hash)
+            .map(|s| s.header.clone());
+        if let Some(p) = parent.filter(|p| !first.ethereum_layout && p.number < head) {
+            self.verify_on(first, &p, now)
+                .map_err(|e| bad(format!("the branch does not import: {e}")))?;
         }
         let dropped = self.unwind_to(fork)?;
         let mut added = 0;
@@ -3394,8 +3562,10 @@ impl Core {
     /// `root`). One view is kept: a request at the same block borrows it, a request at another
     /// block replaces it (the old copy is dropped before the new one is made), so the state copies
     /// alive at once do not grow with peer or RPC traffic. The copy is built outside the slot lock,
-    /// so builds at different blocks run in parallel; the view is dropped once its block leaves the
-    /// state window ([`Self::release_state_view`]). A node on disk state has no such view
+    /// so the held view stays readable during a build, but under `state_view_build`: calls that
+    /// vary the block build one copy at a time, not one each in parallel, and a call
+    /// queued behind a build at its own block shares that build. The view is dropped once its block
+    /// leaves the state window ([`Self::release_state_view`]). A node on disk state has no such view
     /// (`Store::state_rows` refuses), it reads its tables instead.
     pub fn state_view(
         &self,
@@ -3407,24 +3577,29 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
+        let held = || match slot().as_ref() {
+            Some((h, v)) if *h == hash && v.root() == root => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(v) = held() {
+            return Ok(v);
+        }
+        let _build = self
+            .state_view_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         {
             let mut s = slot();
             match s.as_ref() {
+                // the build this call waited behind was at this block: share it
                 Some((h, v)) if *h == hash && v.root() == root => return Ok(v.clone()),
                 _ => *s = None,
             }
         }
         let rows = self.chain.with_store(|s| s.state_rows(hash))?;
         let view = std::sync::Arc::new(xone_sync::mdbx::rowsnap::RowSnap::new(root, rows));
-        let mut s = slot();
-        match s.as_ref() {
-            // a parallel build at this block was installed first: share it
-            Some((h, v)) if *h == hash && v.root() == root => Ok(v.clone()),
-            _ => {
-                *s = Some((hash, view.clone()));
-                Ok(view)
-            }
-        }
+        *slot() = Some((hash, view.clone()));
+        Ok(view)
     }
 
     /// Drops the shared view once the head has moved its block out of the state window, so an

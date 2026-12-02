@@ -133,6 +133,7 @@
   - [xone db prune](cli/commands/xone-db-prune.md)
   - [xone db re-execute](cli/commands/xone-db-re-execute.md)
   - [xone db reconstruct](cli/commands/xone-db-reconstruct.md)
+  - [xone db recover](cli/commands/xone-db-recover.md)
   - [xone db restore](cli/commands/xone-db-restore.md)
   - [xone db reward-backfill](cli/commands/xone-db-reward-backfill.md)
   - [xone db scrub](cli/commands/xone-db-scrub.md)

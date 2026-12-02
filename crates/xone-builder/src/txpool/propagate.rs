@@ -185,8 +185,10 @@ fn size32(t: &PoolTx) -> u32 {
 
 /// `BroadcastTransactions` plus the per-peer queues: for each new transaction and each peer that does not
 /// know it, either the whole transaction (the chosen peers, small transactions) or its hash. Marks
-/// everything as known to the peer, as `AsyncSend*` does. A peer on [`Wire::Full`] gets no announcement
-/// (`peer.go:380-398`); the hashes are marked known and nothing is sent, as at the pin.
+/// everything as known to the peer, as `AsyncSend*` does. A peer on [`Wire::Full`] has no announcement,
+/// so it gets every transaction whole, of any size: canonical `txBroadcastLoop` sends the rest of the
+/// peers the transaction in full on its second `BroadcastTransactions(txs, false)` call for any peer
+/// below xdc165 (`eth/handler.go:1131-1138`). A blob transaction is marked known and not sent.
 pub fn broadcast(
     peers: &mut [PeerState],
     txs: &[Arc<PoolTx>],
@@ -216,7 +218,7 @@ pub fn broadcast_with(
             if p.known.contains(&t.hash) {
                 continue;
             }
-            let dst = if direct.contains(&p.id) {
+            let dst = if direct.contains(&p.id) || (p.wire == Wire::Full && !blob_carrying(t)) {
                 &mut whole
             } else {
                 &mut ann

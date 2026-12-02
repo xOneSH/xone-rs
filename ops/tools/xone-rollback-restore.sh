@@ -18,7 +18,10 @@ if [ -d "$D/$S" ]; then
   # Signer. The record must be complete and readable, and the node must not hold the lock.
   [ -n "$(ls -A "$D/$S")" ] || die "current safety record is empty"
   [ -z "$(find "$D/$S" ! -readable 2>/dev/null)" ] || die "current safety record has unreadable files"
-  if [ -e "$D/$S/LOCK" ]; then flock -n "$D/$S/LOCK" true || die "the node still holds $D/$S/LOCK; stop it first"; fi
+  # the node takes an exclusive flock on safety.rec itself (FileSafety::open)
+  for l in "$D/$S/safety.rec" "$D/$S/LOCK"; do
+    if [ -e "$l" ]; then flock -n "$l" true || die "the node still holds $l; stop it first"; fi
+  done
   SIGNER=1
 else
   # Follower. A backup that carries a record while the current datadir has none means the record went missing.

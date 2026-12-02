@@ -37,7 +37,7 @@ pub fn dump(c: &Ctx) -> Result<Value, RpcError> {
     loop {
         let page =
             c.be.chain
-                .account_page(head, start, 256, false, false, false)?;
+                .account_page(head, start, 256, false, false, false, c.cancel)?;
         for a in page.accounts {
             let Some(addr) = a.address else { continue };
             if accounts.len() == MAX_ACCOUNTS {

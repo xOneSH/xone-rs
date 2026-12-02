@@ -365,25 +365,59 @@ pub fn latest_ckpt_number(dir: &Path, upto: u64) -> Option<u64> {
 
 /// The newest checkpoint at or below `upto` that `ok` accepts (it is of this chain).
 pub fn load_ckpt(dir: &Path, upto: u64, ok: impl Fn(&Ckpt) -> bool) -> Option<Ckpt> {
-    let mut files: Vec<_> = fs::read_dir(ckpt_dir(dir))
-        .ok()?
+    find_ckpt(dir, upto, ok).ok().flatten()
+}
+
+/// [`load_ckpt`] that says why a file is not used: each file that cannot be read (opened, or of a
+/// version, digest or length the reader refuses) is logged, and with no usable checkpoint the
+/// newest such file is the error. A downgrade, a permission or one damaged file then stops the
+/// start with its name, not with a replay from genesis or a message about retention.
+pub fn find_ckpt(
+    dir: &Path,
+    upto: u64,
+    ok: impl Fn(&Ckpt) -> bool,
+) -> Result<Option<Ckpt>, String> {
+    let cdir = ckpt_dir(dir);
+    let rd = match fs::read_dir(&cdir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", cdir.display())),
+    };
+    let mut files: Vec<_> = rd
         .filter_map(Result::ok)
         .filter_map(|e| {
             let (n, bin) = ckpt_name(&e.file_name().to_string_lossy())?;
-            Some(((n, bin), e.path()))
+            (n <= upto).then(|| ((n, bin), e.path()))
         })
         .collect();
     // newest block first; at one block the binary file before the legacy one
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.iter().find_map(|((_, bin), f)| {
-        let c: Ckpt = if *bin {
-            let file = File::open(f).ok()?;
-            ckpt_bin::read_file(std::io::BufReader::new(file)).ok()?
-        } else {
-            serde_json::from_reader(GzDecoder::new(File::open(f).ok()?)).ok()?
+    let mut unread = None;
+    for ((_, bin), f) in &files {
+        let read = || -> Result<Ckpt, String> {
+            let file = File::open(f).map_err(|e| e.to_string())?;
+            if *bin {
+                Ok(ckpt_bin::read_file(std::io::BufReader::new(file))?)
+            } else {
+                serde_json::from_reader(GzDecoder::new(file)).map_err(|e| e.to_string())
+            }
         };
-        (c.number <= upto && ok(&c)).then_some(c)
-    })
+        match read() {
+            Ok(c) if c.number <= upto && ok(&c) => return Ok(Some(c)),
+            Ok(_) => {}
+            Err(e) => {
+                let why = format!("{}: {e}", f.display());
+                eprintln!("xone-node: state checkpoint not readable, skipped: {why}");
+                unread.get_or_insert(why);
+            }
+        }
+    }
+    match unread {
+        None => Ok(None),
+        Some(why) => Err(format!(
+            "no usable state checkpoint; the newest unreadable one is {why} (move it aside to start without it)"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +597,36 @@ mod tests {
         // the temporary file of an interrupted write is not a checkpoint
         fs::write(ckpt_dir(&dir).join("ckpt.tmp"), b"half").unwrap();
         assert_eq!(load_ckpt(&dir, u64::MAX, |_| true).unwrap().number, 100);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A checkpoint the reader refuses (a newer version after a downgrade) is named when no
+    /// other one is usable, never taken as "no checkpoint".
+    #[test]
+    fn an_unreadable_checkpoint_is_named_when_none_is_usable() {
+        let dir = scratch("unreadable");
+        assert!(matches!(find_ckpt(&dir, u64::MAX, |_| true), Ok(None)));
+        save_ckpt(&dir, &sample(100)).unwrap();
+        save_ckpt(&dir, &sample(200)).unwrap();
+        let p = ckpt_dir(&dir).join("ckpt-00000200.bin");
+        let mut raw = fs::read(&p).unwrap();
+        raw[3] = 0xEE;
+        fs::write(&p, &raw).unwrap();
+        // an older usable file is still taken
+        assert_eq!(
+            find_ckpt(&dir, u64::MAX, |_| true).unwrap().unwrap().number,
+            100
+        );
+        // a file of another chain is skipped without blame; the unreadable one is the error
+        let Err(e) = find_ckpt(&dir, u64::MAX, |c| c.number != 100) else {
+            panic!("an unreadable checkpoint must be the error")
+        };
+        assert!(e.contains("ckpt-00000200.bin"), "{e}");
+        // above `upto` it is not read at all
+        assert!(matches!(
+            find_ckpt(&dir, 150, |c| c.number != 100),
+            Ok(None)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

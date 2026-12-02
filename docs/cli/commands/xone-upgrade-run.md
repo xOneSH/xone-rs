@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0
+Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)
 
 Usage: xone upgrade run [OPTIONS] [args]...
 
@@ -18,10 +18,10 @@ Options:
           [default: xone-data]
 
       --bin <path>
-          Initial xone binary path (default: current executable)
+          xone binary for a first upgrade or no plan (default: current executable); a staged plan with a previousBinary runs that
 
       --auto-rollback
-          Automatically roll back to previousBinary if the upgraded binary exits non-zero
+          Automatically roll back to previousBinary if the upgraded binary exits non-zero (not when a signal killed it)
 
   -h, --help
           Print help

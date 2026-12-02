@@ -550,3 +550,23 @@ fn the_blob_store_keeps_sidecars_on_disk_and_over_a_restart() {
     assert_eq!(again.blobs(&[vh()])[0].as_ref().unwrap().0.len(), 131_072);
     assert_eq!(files(&dir), 1);
 }
+
+/// a pending transaction whose encoding cannot be read (its blob file is gone) is not a
+/// block candidate: the producer indexes candidates by body position, and the body has only the raws.
+#[test]
+fn a_candidate_without_its_encoding_is_not_offered() {
+    let (k, a) = key(8);
+    let p = pool("noraw", a, false);
+    let dir = p.core.dir.join("blobpool");
+    p.set_blob_store(&dir).unwrap();
+    p.add_raws(&[&blob_tx(&k, Some(0), 0)]).remove(0).unwrap();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let (pending, raws) = p.pending_raws(0, false);
+    assert!(pending
+        .values()
+        .flatten()
+        .all(|c| raws.contains_key(&c.tx.hash)));
+    assert!(pending.is_empty());
+}

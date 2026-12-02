@@ -567,6 +567,31 @@ pub struct Endpoint {
     pub rpc_prefix: Option<String>,
 }
 
+impl Endpoint {
+    /// The kind and listen address of entry `i`: the checks `checkconfig` and the RPC
+    /// service share, so a bad entry fails before a start, not after a long sync.
+    pub fn checked(&self, i: usize) -> Result<(&'static str, std::net::SocketAddr), String> {
+        let kind = match self.kind.as_str() {
+            "http" => "http",
+            "ws" => "ws",
+            other => {
+                return Err(format!(
+                    "rpc_endpoints[{i}]: kind {other:?} is not http or ws"
+                ))
+            }
+        };
+        if self.port == 0 {
+            return Err(format!("rpc_endpoints[{i}]: port 0 is not a listener"));
+        }
+        let at = crate::services::rpc::listen_addr(&self.addr, self.port)
+            .map_err(|e| format!("--rpc_endpoints[{i}].addr {e}"))?;
+        // the namespace names, as the listener's registry takes them (installed extensions pass)
+        xone_rpc::policy::registry(&crate::exex::split_namespaces(&self.api).0)
+            .map_err(|e| format!("rpc_endpoints[{i}].api: {e}"))?;
+        Ok((kind, at))
+    }
+}
+
 impl Default for Endpoint {
     fn default() -> Self {
         Self {
@@ -1998,6 +2023,20 @@ impl Config {
                 ));
             }
         }
+        if l.rpc_class_concurrency.contains(&0) {
+            return Err(invalid(
+                "limits.rpc_class_concurrency",
+                &format!("{:?}", l.rpc_class_concurrency),
+                "each class cap must be at least 1",
+            ));
+        }
+        if !l.rpc_tx_fee_cap.is_finite() || l.rpc_tx_fee_cap < 0.0 {
+            return Err(invalid(
+                "limits.rpc_tx_fee_cap",
+                &l.rpc_tx_fee_cap.to_string(),
+                "a fee in ether, 0 or more",
+            ));
+        }
         for (k, v) in [
             ("limits.rpc_body_bytes", l.rpc_body_bytes),
             ("limits.rpc_response_bytes", l.rpc_response_bytes),
@@ -2292,7 +2331,22 @@ impl Config {
         {
             crate::services::rpc::load_authrpc_jwt_secret(p)?;
         }
-        if self.authrpc.ipc && self.ethereum_chain.is_none() {
+        let mut bound = std::collections::HashMap::new();
+        for (i, e) in self.rpc_endpoints.iter().enumerate() {
+            let (_, at) = e.checked(i)?;
+            if let Some(j) = bound.insert(at, i) {
+                return Err(format!(
+                    "rpc_endpoints[{i}]: {at} is also rpc_endpoints[{j}]; one listener per address"
+                ));
+            }
+        }
+        // decided on the chain spec the service runs (genesis plus any --chainspec table): a
+        // custom Ethereum-rules chain has the socket
+        let ethereum_genesis = || {
+            self.override_genesis.is_some()
+                && crate::datadir::resolve(self).is_ok_and(|(_, s, _)| s.ethereum_rules)
+        };
+        if self.authrpc.ipc && self.ethereum_chain.is_none() && !ethereum_genesis() {
             return Err(
                 "--authrpc.ipc is for Ethereum networks (--chain); XDC chains use XDPoS".into(),
             );
@@ -2720,6 +2774,7 @@ impl Config {
             let name = h.split_once(':').map_or("", |(n, _)| n).to_owned();
             *h = format!("{name}: {R}");
         }
+        // a provider key also rides in the query or a long path segment (`/v3/<key>`)
         for u in [
             c.sync.snap_gap_rpc.as_mut(),
             c.sync.snap_beacon.as_mut(),
@@ -2727,16 +2782,34 @@ impl Config {
             c.sync.beacon_light.as_mut(),
             c.sync.light_upstream.as_mut(),
             c.dev.fork.as_mut(),
+            c.rpc_historical.as_mut(),
+            c.rpc_txforward.as_mut(),
+            c.mining.signer_remote.as_mut(),
+            c.metrics_push.url.as_mut(),
+            c.pprof_push.url.as_mut(),
+            c.logging.otlp.as_mut(),
+            c.logging.logs_otlp.as_mut(),
+            c.debug_rpc_consensus_url.as_mut(),
         ]
         .into_iter()
         .flatten()
         {
             let (scheme, rest) = u.split_once("://").unwrap_or(("", u.as_str()));
-            let auth_end = rest.find('/').unwrap_or(rest.len());
-            if let Some(at) = rest[..auth_end].rfind('@') {
-                let sep = if scheme.is_empty() { "" } else { "://" };
-                *u = format!("{scheme}{sep}{R}{}", &rest[at..]);
-            }
+            let sep = if scheme.is_empty() { "" } else { "://" };
+            let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (auth, tail) = rest.split_at(auth_end);
+            let auth = match auth.rfind('@') {
+                Some(at) => format!("{R}{}", &auth[at..]),
+                None => auth.to_owned(),
+            };
+            let (path, query) = tail.split_once(['?', '#']).unwrap_or((tail, ""));
+            let path = path
+                .split('/')
+                .map(|seg| if seg.len() >= 16 { R } else { seg })
+                .collect::<Vec<_>>()
+                .join("/");
+            let query = if query.is_empty() { "" } else { "?<redacted>" };
+            *u = format!("{scheme}{sep}{auth}{path}{query}");
         }
         c
     }
@@ -4050,6 +4123,36 @@ mod tests {
         assert!(t.contains("https://<redacted>@beacon.example"), "{t}");
     }
 
+    /// provider keys in a URL path or query are redacted in every URL setting.
+    #[test]
+    fn redacted_hides_url_keys_in_path_and_query() {
+        let mut c = Config {
+            rpc_historical: Some("https://eth.example/v2/K3yInThePath0123456789".into()),
+            rpc_txforward: Some("https://u:pw0rd@fwd.example/rpc?apikey=qu3ry".into()),
+            ..Config::default()
+        };
+        c.metrics_push.url = Some("http://push.example:9091/m".into());
+        c.logging.otlp = Some("https://otlp.example/v1/traces?token=0tlp".into());
+        c.sync.snap_gap_rpc = Some("https://rpc.example/v3/1nfuraKeyAbcdef0123456789".into());
+        let r = c.redacted();
+        let t = r.to_toml().unwrap();
+        for secret in ["K3yInThePath", "pw0rd", "qu3ry", "0tlp", "1nfuraKey"] {
+            assert!(!t.contains(secret), "{secret} in {t}");
+        }
+        assert_eq!(
+            r.rpc_historical.as_deref(),
+            Some("https://eth.example/v2/<redacted>")
+        );
+        assert_eq!(
+            r.rpc_txforward.as_deref(),
+            Some("https://<redacted>@fwd.example/rpc?<redacted>")
+        );
+        assert_eq!(
+            r.metrics_push.url.as_deref(),
+            Some("http://push.example:9091/m")
+        );
+    }
+
     /// a file value is parsed once into the typed mode; aliases dump as the mode they run,
     /// a bad string names the key, a non-string stays a TOML type error.
     #[test]
@@ -4992,12 +5095,66 @@ disk_stop_pct = 5
             "rpc_bucket_burst = 1000000001",
             "rpc_bucket_global_rate = 1000000001",
             "rpc_bucket_global_burst = 1000000001",
+            // the class caps and the fee cap get the flag checks too
+            "rpc_class_concurrency = [32, 0, 2]",
+            "rpc_tx_fee_cap = nan",
+            "rpc_tx_fee_cap = inf",
+            "rpc_tx_fee_cap = -1.0",
         ] {
             let c = Config::from_toml(&format!("[limits]\n{bad}")).unwrap();
             assert!(c.validate().is_err(), "{bad}");
         }
         let ok = Config::from_toml("[limits]\nrpc_bucket_scope = \"transport\"").unwrap();
         assert!(ok.validate().is_ok());
+    }
+
+    /// `checkconfig` refuses the `rpc_endpoints` a start refuses, and decides
+    /// `--authrpc.ipc` on the genesis, as the service does.
+    #[test]
+    fn checkconfig_refuses_bad_rpc_endpoints() {
+        for bad in [
+            "kind = \"tcp\"\nport = 8600",
+            "kind = \"http\"\nport = 0",
+            "kind = \"ws\"\nport = 8600\naddr = \"example.org\"",
+            "kind = \"http\"\nport = 8600\napi = [\"nosuch\"]",
+            "port = 8600\n[[rpc_endpoints]]\nkind = \"ws\"\nport = 8600",
+        ] {
+            let c = Config::from_toml(&format!("[[rpc_endpoints]]\n{bad}")).unwrap();
+            assert!(c.check_values().is_err(), "{bad}");
+        }
+        let ok = Config::from_toml("[[rpc_endpoints]]\nport = 8600").unwrap();
+        ok.check_values().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("xone-authrpc-ipc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let genesis = dir.join("genesis.json");
+        std::fs::write(
+            &genesis,
+            r#"{"config": {"chainId": 1337, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
+            "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0,
+            "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0, "mergeNetsplitBlock": 0,
+            "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true, "shanghaiTime": 0},
+            "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0", "nonce": "0x0",
+            "baseFeePerGas": "0x3b9aca00",
+            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "coinbase": "0x0000000000000000000000000000000000000000",
+            "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "extraData": "0x", "alloc": {}}"#,
+        )
+        .unwrap();
+        let mut c = Config {
+            datadir: dir.clone(),
+            ..Config::default()
+        };
+        c.authrpc.ipc = true;
+        c.ipc.disabled = true;
+        assert!(
+            c.check_values().is_err(),
+            "an XDC chain has no Engine API socket"
+        );
+        c.override_genesis = Some(genesis);
+        c.check_values().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The schema's defaults are the values dumpconfig prints for an empty config.

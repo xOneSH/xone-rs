@@ -283,7 +283,14 @@ impl Genesis {
                 code: a.code.unwrap_or_default(),
                 storage: storage_of(a.storage)?,
             };
-            alloc.insert(address(&addr)?, account);
+            // Two spellings of one address (`0x`, `xdc`, bare, hex case) are refused: the key
+            // order here is not file order, so no rule could match geth's last-in-file pick.
+            if alloc.insert(address(&addr)?, account).is_some() {
+                return Err(Error::InvalidValue {
+                    field: "alloc",
+                    value: format!("{addr} names an address given twice"),
+                });
+            }
         }
         Ok(Self {
             nonce: quantity_u64("nonce", &raw.nonce)?,

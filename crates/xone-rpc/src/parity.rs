@@ -59,7 +59,7 @@ fn list_storage_keys(c: &Ctx, p: &Params) -> R {
     while u64::try_from(out.len()).is_ok_and(|l| l < count) {
         let page =
             c.be.chain
-                .storage_page(block, u64::MAX, address, start, 256)?;
+                .storage_page(block, u64::MAX, address, start, 256, c.cancel)?;
         for (hashed, key, _) in &page.storage {
             if Some(*hashed) == after || u64::try_from(out.len()).is_ok_and(|l| l >= count) {
                 continue;

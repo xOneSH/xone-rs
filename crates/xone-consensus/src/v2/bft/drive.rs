@@ -46,10 +46,15 @@ pub struct Driven {
     /// `(signer, round, first, second, both votes)`.
     pub equivocations: Vec<Equivocated>,
     pub refused: Vec<(Kind, Refusal)>,
+    /// The round of a signature the quiet window refused (`UnitError::FenceClosed`). Only that signature and
+    /// its message are skipped: the timer and every other effect still run (geth `countdown.Reset` restarts
+    /// the timer whether or not a timeout was sent).
+    pub fenced: Option<u64>,
 }
 
 /// Runs `fx`, the effects of `bft.step`, against the unit. An error is a failed write or a failed signature:
-/// the caller stops (ADR-010 section 6), and nothing after the failure was sent.
+/// the caller stops (ADR-010 section 6), and nothing after the failure was sent. A signature the closed quiet
+/// window refuses is not an error: it is skipped with its message and noted in [`Driven::fenced`].
 pub fn drive<S: Scheme, U: Sealer>(
     bft: &Bft<S>,
     unit: &mut U,
@@ -61,7 +66,11 @@ pub fn drive<S: Scheme, U: Sealer>(
         match e {
             // the unit joins this record into its own and writes it before the signature exists
             Effect::PersistIntent { .. } => {}
-            Effect::Sign(i) => signed = Some((i, unit.sign_joined(i, bft.record())?)),
+            Effect::Sign(i) => match unit.sign_joined(i, bft.record()) {
+                Ok(s) => signed = Some((i, s)),
+                Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
+                Err(e) => return Err(e),
+            },
             Effect::Send(o) => match (o, signed.take()) {
                 (Outbound::Vote { info, gap }, Some((_, s))) => out.votes.push(Vote {
                     proposed_block_info: info,
@@ -74,6 +83,9 @@ pub fn drive<S: Scheme, U: Sealer>(
                     gap_number: gap,
                 }),
                 (Outbound::SyncInfo(s), _) => out.sync_infos.push(s),
+                // the message of the signature the fence refused
+                (Outbound::Vote { .. } | Outbound::Timeout { .. }, None)
+                    if out.fenced.is_some() => {}
                 _ => return Err(UnitError::Sign("a message without its signature".into())),
             },
             Effect::SetTimer { token, after } => out.timer = Some((token, after)),

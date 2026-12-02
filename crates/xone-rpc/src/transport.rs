@@ -493,6 +493,8 @@ async fn graphql_dispatch(
     }
     // off the async worker, under the C3 deadline, like a JSON-RPC call
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // a client that drops the request drops this future: the resolvers stop too
+    let _guard = crate::server::CancelOnDrop(cancel.clone());
     let deadline = st.rpc.limits.deadline[crate::server::Cost::C3.index()];
     let task = tokio::task::spawn_blocking({
         let (rpc, conn, cancel) = (st.rpc.clone(), conn.clone(), cancel.clone());

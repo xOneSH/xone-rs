@@ -74,7 +74,8 @@ args=("${net[@]}" --datadir "$DATADIR" --syncmode "$SYNCMODE" --identity "$NODEN
 [ -z "${METRICS_PORT:-}" ] || args+=(--metrics.port "$METRICS_PORT")
 [ -z "${BOOTNODES:-}" ] || args+=(--bootnodes "$BOOTNODES")
 if [ -n "$ETHSTATS_SECRET" ]; then
-  args+=(--ethstats "$NODENAME:$ETHSTATS_SECRET@$ETHSTATS_HOST")
+  # the environment, not argv: /proc/<pid>/cmdline is readable by every local user, environ is not
+  export XONE_ETHSTATS="$NODENAME:$ETHSTATS_SECRET@$ETHSTATS_HOST"
 else
   echo "run-xone: ETHSTATS_SECRET is not set; starting without --ethstats (node will not show on the stats board)" >&2
 fi

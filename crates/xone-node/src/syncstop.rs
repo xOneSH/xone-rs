@@ -10,7 +10,8 @@
 //! `--halt.block <n>` and `--halt.time <unix>` (Cosmos SDK `halt-height` / `halt-time`, Agave
 //! `--dev-halt-at-slot`): the importer takes no block above `n` and no block whose header time is
 //! at or after the given time ([`Halt::allows`]); the node then stops through the same shutdown
-//! path (exit 0). A restart without the flags continues from there. Not with `--mine`.
+//! path and exits [`HALT_EXIT_CODE`], so `xone upgrade run` can tell a reached halt from any other
+//! clean exit. A restart without the flags continues from there. Not with `--mine`.
 
 use crate::{
     lifecycle::{Service, ServiceError},
@@ -30,6 +31,17 @@ use std::{
 /// A head younger than this is "synced" for `--exitwhensynced` without a target
 /// (`eth/syncer/syncer.go`: `time.Since(timestamp) < 10*time.Minute`).
 pub const RECENT_SECS: u64 = 600;
+
+/// The exit code of a node stopped by `--halt.block` / `--halt.time`: the proof `xone upgrade run`
+/// needs before it switches binaries. Unused by [`crate::NodeError`] (1, 3, 4, 5) and clap (2).
+pub const HALT_EXIT_CODE: u8 = 6;
+
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the stop watcher stopped this process because the halt was reached.
+pub fn halted() -> bool {
+    HALTED.load(Ordering::SeqCst)
+}
 
 /// Whether `target` is a block the node holds on its canonical chain.
 pub fn reached(core: &Core, target: Option<B256>) -> bool {
@@ -60,11 +72,17 @@ impl Halt {
 
     /// Whether a block with this number and header time may be imported. A refusal is remembered.
     pub fn allows(&self, number: u64, time: u64) -> bool {
-        let ok = self.block.is_none_or(|b| number <= b) && self.time.is_none_or(|t| time < t);
+        let ok = self.permits(number, time);
         if !ok {
             self.hit.store(true, Ordering::Relaxed);
         }
         ok
+    }
+
+    /// [`Self::allows`] without remembering a refusal: for a block that does not extend the head,
+    /// whose refusal says nothing about the head reaching the halt.
+    pub fn permits(&self, number: u64, time: u64) -> bool {
+        self.block.is_none_or(|b| number <= b) && self.time.is_none_or(|t| time < t)
     }
 
     /// Whether the node has reached the halt: the head is at or above the halt block, its time is
@@ -180,6 +198,7 @@ impl Service for SyncStop {
                             "halt: reached (head {head}, time {head_time}; --halt.block {:?}, --halt.time {:?}), stopping the node",
                             halt.block, halt.time
                         );
+                        HALTED.store(true, Ordering::SeqCst);
                         finish.request();
                         return;
                     }

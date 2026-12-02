@@ -357,10 +357,12 @@ impl Pool {
         gas_limit: u64,
     ) -> Result<(), Error> {
         self.now = now;
+        let old = (self.head.number, self.head.time);
         self.head = super::Head::new(&self.spec, number, self.head_time, gas_limit)?;
         self.trc21 = super::Trc21Fees::read(&self.spec, state, number);
         self.nonces = Default::default();
         self.forward_events(state);
+        self.sweep_gas_cap(state, old);
         let all = self.queue.addresses();
         let promoted = self.promote_executables(state, &all);
         self.demote_unexecutables(state);
@@ -381,6 +383,30 @@ impl Pool {
         self.flush_events(promoted);
         self.changes_since_reorg = 0;
         Ok(())
+    }
+
+    /// `runReorg` (`legacypool.go:1342-1349`, `dropWhere` "gas-limit-cap"): when the head moves from
+    /// `old` (number, time) across a fork that lowers the per-transaction gas cap (Osaka, EIP-7825),
+    /// every held transaction above the new cap is dropped, pending and queued. Promotion does not
+    /// check the cap, so this runs before it; such a transaction left pending would never be built
+    /// and would hold its sender's pending nonce for ever.
+    fn sweep_gas_cap<S: StateRead>(&mut self, state: &S, (number, time): (u64, u64)) {
+        let Some(cap) = validate::gas_cap(&self.spec, self.head.number, self.head.time)
+            .filter(|&c| validate::gas_cap(&self.spec, number, time).is_none_or(|o| c < o))
+        else {
+            return;
+        };
+        let drop: Vec<B256> = self
+            .all
+            .values()
+            .filter(|t| t.tx.gas > cap)
+            .map(|t| t.hash)
+            .collect();
+        for h in &drop {
+            self.remove_tx(state, *h, false);
+            self.emit(super::lifecycle::Event::Evicted(*h));
+        }
+        self.priced.removed(drop.len(), &self.all);
     }
 
     /// [`Pool::reset`] for a head above the old head on the same branch, given the accounts every block since the
@@ -497,9 +523,12 @@ impl Pool {
                 continue;
             }
             let acct = state.account(a);
-            let (nonce, bal) = acct
-                .as_ref()
-                .map_or((0, Default::default()), |x| (x.nonce, x.balance.low()));
+            let (nonce, bal) = acct.as_ref().map_or((0, Default::default()), |x| {
+                (
+                    x.nonce,
+                    x.balance.to_u256().unwrap_or(alloy_primitives::U256::MAX),
+                )
+            });
             let Some(list) = self.pending.get_mut(&a) else {
                 continue;
             };

@@ -297,6 +297,21 @@ fn blob_txs_fill_the_bundle_up_to_the_fork_schedule_max() {
     assert_eq!(bb.blobs[0].len(), 131_072);
 }
 
+/// on an Ethereum-rules chain (epoch 0) the XDPoS masternode list is an error.
+#[test]
+fn masternodes_on_an_ethereum_chain_is_an_error_not_a_panic() {
+    let st = eth_chain("masternodes", &[], 1);
+    let c = RpcConsensus {
+        core: st.core.clone(),
+        bft_pool: Default::default(),
+    };
+    let head = st.core.head().1;
+    assert_eq!(
+        c.masternodes(head).unwrap_err().message,
+        "not an XDPoS chain"
+    );
+}
+
 /// XDC is unchanged: an XDC-rules chain builds no Engine API payload.
 #[test]
 fn xdc_rules_build_no_engine_payload() {
@@ -1877,8 +1892,6 @@ fn get_proof_reuses_one_shared_state_view() {
         .state_root;
     let slots = [B256::ZERO];
     assert!(core.held_state_view().is_none());
-    let copies = || core.chain.with_store(|s| s.state_copies());
-    let before = copies();
     let p1 = rpc.get_proof(head, a, &slots).unwrap();
     let (h, v1) = core
         .held_state_view()
@@ -1886,15 +1899,12 @@ fn get_proof_reuses_one_shared_state_view() {
     assert_eq!((h, v1.root()), (head, root));
     let p2 = rpc.get_proof(head, a, &slots).unwrap();
     let m = rpc.get_multi_proof(head, &[(a, slots.to_vec())]).unwrap();
-    assert_eq!(
-        copies() - before,
-        1,
-        "three proof calls at one block copy the state once, not once per call"
-    );
+    // A call that built its own copy would replace the held view, so one view surviving all
+    // three calls means the state was copied once, not once per call.
     let (_, v2) = core.held_state_view().unwrap();
     assert!(
         Arc::ptr_eq(&v1, &v2),
-        "every call at the block borrows one view"
+        "three proof calls at one block copy the state once, not once per call"
     );
     assert!(Arc::ptr_eq(&v1, &core.state_view(head, root).unwrap()));
     let rows = core.chain.with_store(|s| s.state_rows(head)).unwrap();
@@ -1951,7 +1961,7 @@ fn the_state_view_is_released_when_its_block_leaves_the_window() {
 }
 
 /// A state copy is built outside the view lock: while one build waits on the store, the held
-/// view can still be read (another block's build is not serialised behind it).
+/// view can still be read (builds at other blocks queue on `state_view_build`, not on this lock).
 #[test]
 fn a_state_view_build_does_not_hold_the_view_lock() {
     let core = eth_chain("view-lock", &[], 6).core.clone();
@@ -1978,4 +1988,280 @@ fn a_state_view_build_does_not_hold_the_view_lock() {
     });
     builder.join().unwrap().unwrap();
     assert!(core.held_state_view().is_some());
+}
+
+/// two blocks on `genesis` from a producer chain, for a follower to import
+fn two_blocks(tag: &str) -> (B256, EngineBuilt, EngineBuilt) {
+    let producer = eth_chain(tag, &[], 6);
+    let genesis = producer.core.head().1;
+    let (_, b1) = engine_build_payload(&producer, genesis, attrs()).unwrap();
+    let h1 = store(&producer, &b1);
+    producer
+        .core
+        .engine_set_canonical(h1, super::super::core::now())
+        .unwrap();
+    let (_, b2) = engine_build_payload(&producer, h1, attrs_at(13)).unwrap();
+    (genesis, b1, b2)
+}
+
+fn follower_rpc(tag: &str, gate: crate::diskguard::ImportGate) -> RpcChain {
+    let st = eth_chain(tag, &[], 6);
+    let core = st.core.clone();
+    RpcChain {
+        core: core.clone(),
+        progress: Arc::new(Progress::default()),
+        peers: xone_net::peers::Peers::new(
+            xone_net::peers::Config::new(tag, core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0,
+        pool: Arc::new(PoolShared::new(core).unwrap()),
+        mining: super::super::producer::MiningCtl::new(None, gate),
+        engine_choice: Mutex::new((None, None)),
+        engine_invalid: Mutex::new(InvalidTips::default()),
+        builder: st,
+    }
+}
+
+/// a closed import gate (disk guard) holds newPayload: SYNCING, nothing written;
+/// once it reopens the same payload imports.
+#[test]
+fn a_closed_gate_holds_new_payload_until_it_reopens() {
+    let (_, b1, _) = two_blocks("gate-np-a");
+    let gate = crate::diskguard::ImportGate::default();
+    let rpc = follower_rpc("gate-np-b", gate.clone());
+    let core = rpc.core.clone();
+    core.set_engine_limits(
+        gate.clone(),
+        None,
+        Arc::new(crate::syncstop::Halt::default()),
+    );
+    let h1 = b1.header.hash();
+    gate.set(true);
+    let err = core
+        .engine_store_new_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .unwrap_err();
+    assert!(matches!(
+        engine_insert_status(&core, b1.header.parent_hash, &err),
+        Ok(EngineStatus::Syncing)
+    ));
+    assert!(!core.engine_has_block(h1), "a held payload was written");
+    gate.set(false);
+    core.engine_store_new_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .unwrap();
+    assert!(core.engine_is_executed(h1));
+}
+
+/// `admin_pauseBlockProcessing` on a CL-driven node: forkchoiceUpdated answers SYNCING
+/// with no payload id and the head stays; after the resume it moves.
+#[test]
+fn an_admin_pause_holds_forkchoice_and_the_backfill() {
+    let (genesis, b1, b2) = two_blocks("pause-fcu-a");
+    let gate = crate::diskguard::ImportGate::default();
+    let rpc = follower_rpc("pause-fcu-b", gate.clone());
+    let core = rpc.core.clone();
+    core.set_engine_limits(gate, None, Arc::new(crate::syncstop::Halt::default()));
+    let h1 = b1.header.hash();
+    core.engine_store_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .unwrap();
+    rpc.mining.set_processing_paused(true);
+    let (status, id) = rpc
+        .forkchoice_status(h1, B256::ZERO, B256::ZERO, Some(attrs_at(13)))
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    assert!(id.is_none());
+    assert_eq!(core.head().1, genesis);
+    // the backfill does not execute while paused
+    let run = vec![(b2.header.clone(), body_of(&b2))];
+    assert_eq!(
+        crate::services::engine_sync::execute_run_for_test(&core, run.clone()),
+        Ok(0)
+    );
+    assert!(!core.engine_has_block(b2.header.hash()));
+    rpc.mining.set_processing_paused(false);
+    let (status, _) = rpc
+        .forkchoice_status(h1, B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { .. }), "{status:?}");
+    assert_eq!(core.head().1, h1);
+    assert_eq!(
+        crate::services::engine_sync::execute_run_for_test(&core, run),
+        Ok(1)
+    );
+    assert_eq!(core.head().1, b2.header.hash());
+}
+
+/// `--halt.block 1` on the Engine API path. Block 2 arriving while block 1 is only a
+/// side payload is refused without marking the halt reached (that mark stops the node, exit 6,
+/// and `xone upgrade run` reads it as "halt reached"); the forkchoice that makes 1 the head
+/// does, with the head at 1.
+#[test]
+fn halt_block_stops_engine_import_at_the_block() {
+    let (genesis, b1, b2) = two_blocks("halt-eng-a");
+    let gate = crate::diskguard::ImportGate::default();
+    let rpc = follower_rpc("halt-eng-b", gate.clone());
+    let core = rpc.core.clone();
+    let halt = Arc::new(crate::syncstop::Halt::new(Some(1), None));
+    core.set_engine_limits(gate, None, halt.clone());
+    core.engine_store_new_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .unwrap();
+    let err = core
+        .engine_store_new_payload(b2.header.clone(), body_of(&b2), super::super::core::now())
+        .unwrap_err();
+    assert!(matches!(
+        engine_insert_status(&core, b1.header.hash(), &err),
+        Ok(EngineStatus::Syncing)
+    ));
+    assert!(!core.engine_has_block(b2.header.hash()));
+    assert_eq!(core.head().1, genesis);
+    assert!(
+        !halt.done(0, 0),
+        "a block past the halt on a side parent stopped the node below the halt"
+    );
+    // forkchoice to 2: 1 is committed, 2 is not (held, stashed), the halt is reached at 1
+    let (status, _) = rpc
+        .forkchoice_status(b2.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    let (status, _) = rpc
+        .forkchoice_status(b1.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Valid { .. }), "{status:?}");
+    assert_eq!(core.head(), (1, b1.header.hash()));
+    assert!(core
+        .engine_store_new_payload(b2.header.clone(), body_of(&b2), super::super::core::now())
+        .is_err());
+    assert!(halt.done(1, b1.header.timestamp));
+    assert!(!core.engine_has_block(b2.header.hash()));
+
+    // block 2 stored before the halt applied: the forkchoice walk commits up to the halt
+    let rpc = follower_rpc("halt-eng-c", crate::diskguard::ImportGate::default());
+    let core = rpc.core.clone();
+    for b in [&b1, &b2] {
+        core.engine_store_payload(b.header.clone(), body_of(b), super::super::core::now())
+            .unwrap();
+    }
+    core.set_engine_limits(
+        Default::default(),
+        None,
+        Arc::new(crate::syncstop::Halt::new(Some(1), None)),
+    );
+    let (status, _) = rpc
+        .forkchoice_status(b2.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    assert_eq!(core.head(), (1, b1.header.hash()));
+}
+
+/// `--halt.time` at block 2's time: block 1 imports, block 2 does not.
+#[test]
+fn halt_time_stops_engine_import_at_the_time() {
+    let (_, b1, b2) = two_blocks("halt-time-a");
+    let rpc = follower_rpc("halt-time-b", Default::default());
+    let core = rpc.core.clone();
+    let halt = Arc::new(crate::syncstop::Halt::new(None, Some(b2.header.timestamp)));
+    core.set_engine_limits(Default::default(), None, halt.clone());
+    core.engine_store_new_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .unwrap();
+    rpc.forkchoice_status(b1.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert_eq!(core.head().1, b1.header.hash());
+    assert!(matches!(
+        core.engine_store_new_payload(b2.header.clone(), body_of(&b2), super::super::core::now()),
+        Err(super::super::core::CoreError::Held)
+    ));
+    assert!(!core.engine_has_block(b2.header.hash()));
+    assert!(halt.done(1, b1.header.timestamp));
+}
+
+/// `--synctarget` = block 1: once 1 is canonical nothing above it imports.
+#[test]
+fn synctarget_stops_engine_import_above_the_target() {
+    let (_, b1, b2) = two_blocks("target-eng-a");
+    let rpc = follower_rpc("target-eng-b", Default::default());
+    let core = rpc.core.clone();
+    core.set_engine_limits(
+        Default::default(),
+        Some(b1.header.hash()),
+        Arc::new(crate::syncstop::Halt::default()),
+    );
+    for b in [&b1, &b2] {
+        core.engine_store_new_payload(b.header.clone(), body_of(b), super::super::core::now())
+            .unwrap();
+    }
+    rpc.forkchoice_status(b1.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert_eq!(core.head().1, b1.header.hash());
+    let (status, _) = rpc
+        .forkchoice_status(b2.header.hash(), B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    assert_eq!(core.head().1, b1.header.hash());
+}
+
+/// a node with no peer (devnet, Hive) recovers a payload held while the gate was
+/// closed: it is stashed, and after the reopen the forkchoice backfill executes it from the
+/// stash, with nothing asked of a peer.
+#[test]
+fn a_held_payload_is_recovered_without_peers_after_the_reopen() {
+    let (_, b1, _) = two_blocks("held-peerless-a");
+    let gate = crate::diskguard::ImportGate::default();
+    let rpc = follower_rpc("held-peerless-b", gate.clone());
+    let core = rpc.core.clone();
+    core.set_engine_limits(
+        gate.clone(),
+        None,
+        Arc::new(crate::syncstop::Halt::default()),
+    );
+    let h1 = b1.header.hash();
+    gate.set(true);
+    assert!(core
+        .engine_store_new_payload(b1.header.clone(), body_of(&b1), super::super::core::now())
+        .is_err());
+    gate.set(false);
+    // the consensus client does not send the payload again, only its forkchoice
+    let (status, _) = rpc
+        .forkchoice_status(h1, B256::ZERO, B256::ZERO, None)
+        .unwrap();
+    assert!(matches!(status, EngineStatus::Syncing), "{status:?}");
+    let mut bf = crate::services::engine_sync::BackfillForTest::new(&core);
+    for _ in 0..50 {
+        if core.engine_has_block(h1) {
+            break;
+        }
+        let _ = bf.step(
+            &core,
+            |_| panic!("asked a peer for headers"),
+            |_| panic!("asked a peer for a body"),
+        );
+    }
+    assert!(core.engine_has_block(h1));
+    assert_eq!(core.head().1, h1);
+}
+
+/// a state copy waits while another is being built, so `eth_getProof` calls that
+/// vary the block build one copy at a time instead of one each in parallel.
+#[test]
+fn state_view_builds_run_one_at_a_time() {
+    let core = eth_chain("view-build", &[], 6).core.clone();
+    let (_, head) = core.head();
+    let root = core
+        .chain
+        .with_store(|s| s.header(head))
+        .unwrap()
+        .state_root;
+    let building = core.state_view_build.lock().unwrap();
+    let c = core.clone();
+    let builder = std::thread::spawn(move || c.state_view(head, root).map(|_| ()));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !builder.is_finished(),
+        "a second build ran beside the first"
+    );
+    drop(building);
+    builder.join().unwrap().unwrap();
+    // a later call at the same block shares the built view and takes no build turn
+    let _building = core.state_view_build.lock().unwrap();
+    let (_, held) = core.held_state_view().unwrap();
+    assert!(Arc::ptr_eq(&held, &core.state_view(head, root).unwrap()));
 }

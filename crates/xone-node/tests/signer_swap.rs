@@ -226,6 +226,86 @@ fn runtime_signer_swap_from_standby_and_back_with_audit_log() {
     let _ = built.node.stop();
 }
 
+/// a swap that fails after the old signer was taken apart puts the old
+/// signer back (before: the node was left without any signer while the RPC said only "error"), the
+/// audit log names only swaps that took effect, and a swap keeps the operator pause.
+#[test]
+fn failed_swap_keeps_the_old_signer_and_a_swap_keeps_the_pause() {
+    let dir = scratch("signer-swap-failed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (g_path, t_path, keystores, pw_file) = setup_v2_network(&dir);
+    let (addr1, ks1) = &keystores[0];
+    let (addr2, ks2) = &keystores[1];
+
+    let node_dir = dir.join("node-failed-swap");
+    let http = free_port();
+    let mut cfg = Config {
+        datadir: node_dir.clone(),
+        override_genesis: Some(g_path),
+        chainspec: Some(t_path),
+        ..Config::default()
+    };
+    cfg.p2p.port = 0;
+    cfg.p2p.no_discover = true;
+    cfg.http.enabled = true;
+    cfg.http.port = http;
+    cfg.http.api = vec!["eth".into()];
+    cfg.ws.enabled = false;
+    cfg.ipc.disabled = false;
+    let (marker, spec, genesis) = datadir::prepare_chain(&cfg).unwrap();
+    let mut built = services::build(&cfg, &marker, spec, &genesis, STAMP).unwrap();
+    built.node.start().unwrap();
+    let ipc = node_dir.join("xone.ipc");
+    wait_ipc(&ipc);
+    let mining = || http_rpc(http, "eth_mining", json!([]))["result"].clone();
+
+    let a = ipc_rpc(
+        &ipc,
+        "xone_setSigner",
+        json!([ks1.to_str().unwrap(), pw_file.to_str().unwrap(), 0]),
+    );
+    assert_eq!(a["result"]["active"], json!(true), "{a}");
+    assert_eq!(mining(), json!(true));
+
+    // the record directory of key 2 cannot be made: the swap fails after key 1 was taken apart
+    let safety = node_dir.join("xone").join("safety");
+    let blocker = safety.join("identities").join(format!("{addr2:#x}"));
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let b = ipc_rpc(
+        &ipc,
+        "xone_setSigner",
+        json!([ks2.to_str().unwrap(), pw_file.to_str().unwrap(), 0]),
+    );
+    let msg = b["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("stays the signer"), "{b}");
+    assert_eq!(mining(), json!(true), "key 1 must still be signing");
+    let log = xone_db::safety::read_signer_swaps(&safety).unwrap();
+    assert_eq!(
+        log.len(),
+        1,
+        "a failed swap is not logged as a swap: {log:?}"
+    );
+    assert_eq!(log[0].to, Some((*addr1).into()));
+
+    // the operator pause survives a swap
+    std::fs::remove_file(&blocker).unwrap();
+    assert_eq!(
+        ipc_rpc(&ipc, "miner_stop", json!([]))["result"],
+        json!(true)
+    );
+    assert_eq!(mining(), json!(false));
+    let c = ipc_rpc(
+        &ipc,
+        "xone_setSigner",
+        json!([ks2.to_str().unwrap(), pw_file.to_str().unwrap(), 0]),
+    );
+    assert_eq!(c["result"]["active"], json!(true), "{c}");
+    assert_eq!(mining(), json!(false), "a swap must not lift miner_stop");
+
+    let _ = built.node.stop();
+}
+
 #[test]
 fn failover_enforces_quiet_window_and_prevents_double_sign() {
     let dir = scratch("signer-swap-failover");

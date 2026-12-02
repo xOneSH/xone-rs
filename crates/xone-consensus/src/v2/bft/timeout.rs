@@ -12,8 +12,8 @@ use crate::v2::{
     syncinfo,
 };
 
-/// A timeout of the current round. Only the current round counts (`timeout.go:101`), and that test
-/// comes before any signature work.
+/// A timeout of the current round or a later one. Only the current round counts (`timeout.go:101`); an
+/// older round is dropped before any signature work.
 pub(super) fn on_timeout<S: Scheme, C: Chain>(
     m: &mut Bft<S>,
     c: &C,
@@ -27,7 +27,14 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
         round = t.round,
     )
     .entered();
-    if t.round != m.round {
+    // geth `VerifyTimeoutMessage` refuses only an older round (`engine.go:795`): a future-round timeout is
+    // verified and relayed to the peers that are ahead, though only the current round is pooled
+    if t.round < m.round {
+        return;
+    }
+    // `timeoutGapMatchesEpoch` sits in `VerifyTimeoutMessage` ahead of the signature check: a timeout with a gap
+    // its round may not carry is not verified, so it is neither relayed nor counted as gossip
+    if !c.timeout_gap_ok(t.round, t.gap_number) {
         return;
     }
     // geth checks the signer against `NextEpochCandidates` of the gap snapshot, and an empty list is an error
@@ -43,11 +50,11 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
         },
         Err(e) => return super::score(from, &e, fx),
     };
-    let (round, gap) = (t.round, t.gap_number);
-    // `timeoutGapMatchesEpoch` in `VerifyTimeoutMessage` and `timeoutHandler`: before the timeout is pooled
-    if !c.timeout_gap_ok(round, gap) {
+    m.verified = true;
+    if t.round != m.round {
         return;
     }
+    let (round, gap) = (t.round, t.gap_number);
     if !m.timeouts.add_by(round, signer, t, |held, new| {
         held.gap_number == new.gap_number
     }) {

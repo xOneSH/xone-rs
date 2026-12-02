@@ -1018,6 +1018,7 @@ where
     };
     let acl = berlin;
     let mut overlay = Overlay::new(view, env);
+    overlay.hash_limit = given.number;
     m.overrides.apply(&mut overlay)?;
     let mut evm = build_evm_inspected(overlay, spec, r, &block, owner, insp);
     // geth `StateOverride.Apply` on the precompile set: an overridden precompile address stops
@@ -1564,8 +1565,29 @@ mod tests {
         else {
             panic!("not a diff")
         };
-        assert_eq!(pre[&STORE].storage[&slot], B256::ZERO);
+        // geth leaves a slot that was zero out of `pre`
+        assert!(pre.contains_key(&STORE) && !pre[&STORE].storage.contains_key(&slot));
         assert_eq!(post[&STORE].storage[&slot], B256::from(U256::from(42u64)));
+    }
+
+    #[test]
+    fn the_prestate_diff_keeps_zero_before_slots_of_a_deleted_account() {
+        let (spec, mut m, h) = setup();
+        let gone = address!("00000000000000000000000000000000000000dd");
+        // SSTORE(0, 42); SELFDESTRUCT(0)
+        m.contract(gone, &[0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0xff]);
+        let cfg = PrestateConfig {
+            diff_mode: true,
+            ..Default::default()
+        };
+        let (res, t) =
+            call_traced(&spec, &m, &h, &m, &msg(gone), TraceKind::Prestate(cfg)).unwrap();
+        assert!(!res.failed());
+        let TxTrace::Prestate { pre, .. } = t else {
+            panic!("not a prestate trace")
+        };
+        // geth skips a deleted account before it prunes the empty slot
+        assert_eq!(pre[&gone].storage.get(&B256::ZERO), Some(&B256::ZERO));
     }
 
     #[test]
@@ -1924,6 +1946,134 @@ mod tests {
         assert!(r.logs[..max].iter().all(|l| l.error.is_none()));
     }
 
+    /// under `blockOverrides.number`, BLOCKHASH of the anchor block or above is zero
+    /// (geth `GetHashFn` keeps the un-overridden header as reference), not a lookup.
+    #[test]
+    fn blockhash_at_or_above_the_anchor_is_zero_under_a_number_override() {
+        let (spec, mut m, h) = setup();
+        let a = Address::with_last_byte(0x79);
+        // MSTORE(0, BLOCKHASH(NUMBER - 1)); RETURN(0, 32)
+        m.contract(
+            a,
+            &[
+                0x43, 0x60, 1, 0x90, 0x03, 0x40, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3,
+            ],
+        );
+        for n in [h.number + 1, h.number + 10] {
+            let mut msg = msg(a);
+            msg.overrides.block.number = Some(n);
+            let r = call(&spec, &m, &h, &m, &msg).unwrap();
+            assert_eq!(r.status, CallStatus::Success, "{r:?}");
+            assert_eq!(r.output, Bytes::from(vec![0u8; 32]));
+        }
+    }
+
+    /// a loop of CALLs that each pass 256 KiB of memory as input stops keeping
+    /// frames at the byte limit, with one frame carrying the error `trace limit`; the
+    /// ERC-7562 tracer, built on the same frames, still gives its tree.
+    #[test]
+    fn the_call_tracers_stop_keeping_frames_at_the_byte_limit() {
+        let (spec, mut m, h) = setup();
+        let a = Address::with_last_byte(0x7a);
+        // MSTORE8(0x3ffff, 1); loop: POP(CALL(GAS, 0xdead, 0, 0, 0x40000, 0, 0))
+        m.contract(
+            a,
+            &[
+                0x60, 1, 0x62, 0x03, 0xff, 0xff, 0x53, 0x5b, 0x60, 0, 0x60, 0, 0x62, 0x04, 0, 0,
+                0x60, 0, 0x60, 0, 0x61, 0xde, 0xad, 0x5a, 0xf1, 0x50, 0x60, 7, 0x56,
+            ],
+        );
+        let msg = CallMsg {
+            gas: 1_000_000,
+            ..msg(a)
+        };
+        let kind = TraceKind::Call {
+            only_top_call: false,
+            with_log: false,
+        };
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+        let TxTrace::Call(root) = t else {
+            panic!("not a call trace")
+        };
+        let kept: usize = root.calls.iter().map(|f| f.input.len()).sum();
+        assert!(kept <= crate::trace::MAX_TRACE_BYTES, "{kept} bytes kept");
+        let last = root.calls.last().unwrap();
+        assert_eq!(last.error.as_deref(), Some("trace limit"));
+        assert!(last.input.is_empty());
+        assert_eq!(root.calls.iter().filter(|f| f.error.is_some()).count(), 1);
+        let kind = TraceKind::Erc7562(Default::default());
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+        let TxTrace::Erc7562(e) = t else {
+            panic!("not an erc7562 trace")
+        };
+        assert_eq!(e.calls.len(), root.calls.len());
+        assert_eq!(
+            e.calls.last().unwrap().call.error.as_deref(),
+            Some("trace limit")
+        );
+    }
+
+    /// the struct logger's `refund` is the transaction's counter (geth
+    /// `StateDB.GetRefund`), so a child frame shows the refund its parent already earned.
+    #[test]
+    fn the_struct_logger_refund_is_the_transactions_counter() {
+        let (spec, mut m, h) = setup();
+        let (a, child) = (Address::with_last_byte(0x7b), Address::with_last_byte(0x7c));
+        m.contract(child, &[0x00]);
+        // SSTORE(0, 1); SSTORE(0, 0); CALL(GAS, child, 0, 0, 0, 0, 0); STOP
+        m.contract(
+            a,
+            &[
+                0x60, 1, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0,
+                0x60, 0, 0x61, 0, 0x7c, 0x5a, 0xf1, 0x00,
+            ],
+        );
+        let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg(a), kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        let at_call = r.logs.iter().find(|l| l.op == 0xf1).unwrap().refund;
+        assert!(at_call > 0);
+        let in_child = r.logs.iter().find(|l| l.depth == 2).unwrap().refund;
+        assert_eq!(in_child, at_call);
+        // back in the parent after the child returned
+        assert_eq!(r.logs.last().unwrap().refund, at_call);
+    }
+
+    /// a deep stack in a loop stops at the byte limit, long before the step limit.
+    #[test]
+    fn the_struct_logger_stops_recording_at_the_byte_limit() {
+        let (spec, mut m, h) = setup();
+        let a = Address::with_last_byte(0x78);
+        // 1000 x PUSH1 0, then JUMPDEST PUSH2 2000 JUMP: about 32 KiB of stack per step
+        let mut code = [0x60, 0].repeat(1000);
+        code.extend_from_slice(&[0x5b, 0x61, 0x07, 0xd0, 0x56]);
+        m.contract(a, &code);
+        let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+        let msg = CallMsg {
+            gas: 60_000,
+            ..msg(a)
+        };
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        let kept: usize = r
+            .logs
+            .iter()
+            .filter_map(|l| l.stack.as_ref())
+            .map(|s| s.len() * 32)
+            .sum();
+        assert!(
+            kept < crate::trace::MAX_TRACE_BYTES + 64 * 1024,
+            "{kept} bytes kept"
+        );
+        let last = r.logs.last().unwrap();
+        assert_eq!(last.error.as_deref(), Some("trace step limit"));
+        assert_eq!(r.logs.iter().filter(|l| l.error.is_some()).count(), 1);
+    }
+
     /// the opcode summary equals a reduction of the struct log, nested and failed calls
     /// included, and stays one entry per opcode however many steps run.
     #[test]
@@ -2107,6 +2257,27 @@ mod tests {
                 .starts_with("insufficient funds for gas * price + value: address 0x"),
             "{e}"
         );
+        // a value alone needs the balance too, as on geth-XDC: the sender keeps its true balance
+        // (`have 0 want 1`), in `eth_call` and in `eth_createAccessList`
+        let valued = CallMsg {
+            value: U256::from(1u64),
+            from: priced.from,
+            ..msg(STORE)
+        };
+        let e = call(&spec, &m, &h, &m, &valued).unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("insufficient funds for gas * price + value: address 0x")
+                && e.to_string().contains("have 0 want 1"),
+            "{e}"
+        );
+        let mut berlin = h.clone();
+        if let xone_chainspec::ForkBlock::At(n) = spec.berlin {
+            berlin.number = n;
+        }
+        let e = create_access_list(&spec, &m, &berlin, &m, &valued, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(e.to_string().contains("insufficient funds"), "{e}");
     }
 
     #[test]

@@ -288,7 +288,7 @@ served yet: the metrics snapshot does not carry those numbers. Any value other t
 
 ## Pausing block processing
 
-With `admin` in the HTTP API list, Nethermind's `admin_pauseBlockProcessing` closes the import gate: sync and block production stop, as they do for a disk guard, and `/readyz` reports `paused` (503). `admin_isBlockProcessingPaused` reads the state, and `admin_resumeBlockProcessing` reopens the gate so the node catches up. A pause does not survive a restart. A disk guard that closes the gate still counts as `degraded`, whether or not a pause is set.
+With `admin` in the HTTP API list, Nethermind's `admin_pauseBlockProcessing` closes the import gate: sync and block production stop, as they do for a disk guard, and so does import through the Engine API (`engine_newPayload` and `engine_forkchoiceUpdated` answer `SYNCING` and write no block; the engine backfill waits), and `/readyz` reports `paused` (503). `admin_isBlockProcessingPaused` reads the state, and `admin_resumeBlockProcessing` reopens the gate so the node catches up. A pause does not survive a restart. A disk guard that closes the gate still counts as `degraded`, whether or not a pause is set.
 
 `admin_verifyTrie(block)` recomputes the block's state root from the flat state and compares it with the header. It answers `Starting.` and writes the result to the node log (`verify trie: block N …: state root … matches`, or `MISMATCH` with both roots). The check holds the store for its whole run, so it starts only while block processing is paused, and only one runs at a time. Resume block processing after the result appears in the log.
 

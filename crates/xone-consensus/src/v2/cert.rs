@@ -96,7 +96,7 @@ pub fn unique_signers_with<S: Scheme + ?Sized>(
 }
 
 /// geth `hasLowS` (`utils.go:86-101`): `s` is at most half the curve order.
-fn low_s(sig: &[u8]) -> bool {
+pub(crate) fn low_s(sig: &[u8]) -> bool {
     use k256::ecdsa::Signature;
     sig.get(..64)
         .and_then(|rs| Signature::from_slice(rs).ok())

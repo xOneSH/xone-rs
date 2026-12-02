@@ -107,6 +107,7 @@ pub(super) fn on_vote<S: Scheme, C: Chain>(
         },
         Err(e) => return super::score(from, &e, fx),
     };
+    m.verified = true;
     let (info, gap) = (v.proposed_block_info.clone(), v.gap_number);
     let held = m.votes.entries(info.round).find(|(a, _)| **a == signer);
     if let Some((_, h)) = held {

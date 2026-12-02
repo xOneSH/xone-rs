@@ -173,7 +173,17 @@ pub fn decrypt(json: &[u8], password: &Password) -> Result<PqSecret, KeystoreErr
     }
     let k = &c.kdfparams;
     // no weaker than the light v3 profile (N = 2^12), no costlier than the standard one
-    if k.dklen != 32 || !k.n.is_power_of_two() || !(1 << 12..=1 << 18).contains(&k.n) {
+    // and the v3 reader's memory cap (128 * r * N) and p bound
+    let mem =
+        k.n.checked_mul(u64::from(k.r))
+            .and_then(|x| x.checked_mul(128));
+    if k.dklen != 32
+        || !k.n.is_power_of_two()
+        || !(1 << 12..=1 << 18).contains(&k.n)
+        || k.r == 0
+        || !(1..=64).contains(&k.p)
+        || mem.is_none_or(|b| b > crate::local_keystore::MAX_SCRYPT_BYTES)
+    {
         return Err(KeystoreError::ResourcePolicy("scrypt parameters"));
     }
     let log_n = u8::try_from(k.n.trailing_zeros()).map_err(|_| KeystoreError::Malformed("n"))?;
@@ -186,7 +196,8 @@ pub fn decrypt(json: &[u8], password: &Password) -> Result<PqSecret, KeystoreErr
         return Err(KeystoreError::Malformed("ciphertext length"));
     }
     let dk = derive(password, &salt, log_n, k.r, k.p)?;
-    if mac(&dk[16..32], &ct, f.algorithm, &public_key).as_slice() != want.as_slice() {
+    let got = mac(&dk[16..32], &ct, f.algorithm, &public_key);
+    if !crate::local_keystore::ct_eq(got.as_slice(), &want) {
         return Err(KeystoreError::WrongPassword);
     }
     let mut secret = Zeroizing::new(ct);
@@ -247,6 +258,24 @@ mod tests {
         let v3 = crate::keystore_dir::encrypt(&key, &pw(), Kdf::Light).unwrap();
         assert!(crate::local_keystore::decrypt(v3.as_bytes(), &pw()).is_ok());
         assert!(decrypt(v3.as_bytes(), &pw()).is_err());
+    }
+
+    /// 128 * r * N past the cap, or a huge p, is refused before scrypt allocates or runs.
+    #[test]
+    fn a_hostile_scrypt_r_or_p_is_refused_before_derivation() {
+        let f = file();
+        assert!(f.contains("\"r\":8") && f.contains("\"p\":6"), "{f}");
+        for bad in [
+            f.replace("\"r\":8", "\"r\":268435456"),
+            f.replace("\"r\":8", "\"r\":0"),
+            f.replace("\"p\":6", "\"p\":1048576"),
+            f.replace("\"p\":6", "\"p\":0"),
+        ] {
+            assert!(matches!(
+                decrypt(bad.as_bytes(), &pw()),
+                Err(KeystoreError::ResourcePolicy(_))
+            ));
+        }
     }
 
     #[test]

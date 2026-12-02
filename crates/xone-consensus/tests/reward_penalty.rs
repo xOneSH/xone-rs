@@ -404,6 +404,30 @@ fn v2_locate_skips_the_switch_plus_one_and_finds_the_second_switch() {
     ));
 }
 
+/// a one-block epoch (switches at 200 and 201) leaves the window `201..=200` empty.
+/// Canonical pays nothing and keeps the block valid; the window must not be refused.
+#[test]
+fn a_one_block_epoch_is_an_empty_reward_window() {
+    let mut s = apothem();
+    s.xdpos.v2.as_mut().unwrap().switch_block = 100;
+    let mut c = Chain::default();
+    c.extend(0, 250, 0, |n| [101, 200, 201, 250].contains(&n), |_| a(1));
+    c.sign(210, a(1), 205);
+    let at = match v2::locate(&s, &c, 250, hash(249, 0)).unwrap() {
+        v2::Location::Found(l) => l,
+        other => panic!("expected a found window, got {other:?}"),
+    };
+    assert_eq!((at.start, at.end, at.switch.1), (201, 200, 200));
+    let blocks = SignTxCounter::new(&c)
+        .collect((hash(249, 0), 249), at.start)
+        .unwrap();
+    let w = RewardWindow::new(at.start, at.end, blocks, vec![a(1)], vec![], vec![]).unwrap();
+    assert_eq!(w.flat_counts(&s, false).total, 0);
+    assert_eq!(w.tier_counts().slots, 0);
+    // A window that ends two or more blocks before its start is still refused.
+    assert!(RewardWindow::new(202, 200, vec![], vec![], vec![], vec![]).is_err());
+}
+
 #[test]
 fn v2_locate_reaches_genesis_as_an_empty_window() {
     let mut s = apothem();

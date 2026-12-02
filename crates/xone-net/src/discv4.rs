@@ -561,22 +561,32 @@ struct Entry {
 /// exception grants no trust: such a node still needs a pong and is only relayed to LAN hosts.
 /// IPv6 uses /48 (an end-site allocation) where geth applies its 24-bit mask to both families.
 pub(crate) fn subnet(ip: IpAddr) -> Option<[u8; 7]> {
+    let ip = ip.to_canonical();
+    if lan(ip) {
+        return None;
+    }
     match ip {
-        IpAddr::V4(a) if a.is_loopback() || a.is_private() || a.is_link_local() => None,
         IpAddr::V4(a) => {
             let o = a.octets();
             Some([4, o[0], o[1], o[2], 0, 0, 0])
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
-                return subnet(IpAddr::V4(v4));
-            }
-            let seg = a.segments();
-            if a.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
-                return None;
-            }
             let o = a.octets();
             Some([6, o[0], o[1], o[2], o[3], o[4], o[5]])
+        }
+    }
+}
+
+/// LAN or loopback (geth `netutil.IsLAN`), for a canonical address (`::ffff:a.b.c.d` as IPv4).
+/// [`subnet`] and [`relay_ok`] share it so they cannot disagree.
+fn lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            a.is_loopback() || a.is_private() || a.is_link_local() || a.octets()[0] == 0
+        }
+        IpAddr::V6(a) => {
+            let s0 = a.segments()[0];
+            a.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
         }
     }
 }
@@ -819,13 +829,31 @@ struct PendingFind {
 
 /// geth `netutil.CheckRelayAddr` (`p2p/netutil/net.go:197-222`) for the cases that matter: a
 /// relayed address is never unspecified or multicast; loopback and private addresses are only
-/// relayed by a host on such a network.
+/// relayed by a host on such a network. Stricter than geth by choice: geth's special4 does not
+/// list 100.64.0.0/10, here a shared-space address is only relayed by a sender in that space or
+/// on the LAN.
 fn relay_ok(sender: IpAddr, addr: IpAddr) -> bool {
-    let lan = |ip: IpAddr| match ip {
-        IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),
-        IpAddr::V6(a) => a.is_loopback() || (a.segments()[0] & 0xfe00) == 0xfc00,
+    let (sender, addr) = (sender.to_canonical(), addr.to_canonical());
+    // special-use IPv4 a node never has (geth `netutil` special4, part): broadcast, 240/4,
+    // 192.0.0.0/24, 198.18.0.0/15
+    let special = match addr {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_broadcast()
+                || o[0] >= 240
+                || o[..3] == [192, 0, 0]
+                || (o[0] == 198 && o[1] & 0xfe == 18)
+        }
+        IpAddr::V6(_) => false,
     };
-    !addr.is_unspecified() && !addr.is_multicast() && (!lan(addr) || lan(sender))
+    // shared address space (100.64.0.0/10, carrier NAT) is reachable only from inside it
+    // A shared-space sender must not relay LAN or loopback addresses, so the two rules stay apart.
+    let cgnat = |ip: IpAddr| matches!(ip, IpAddr::V4(a) if a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64);
+    !addr.is_unspecified()
+        && !addr.is_multicast()
+        && !special
+        && (!lan(addr) || lan(sender))
+        && (!cgnat(addr) || cgnat(sender) || lan(sender))
 }
 
 /// How long a pong's statement of our address counts (geth `p2p/enode` `iptrackWindow`).
@@ -835,32 +863,38 @@ pub const IP_MIN_STATEMENTS: usize = 3;
 
 /// Our external IP as the pongs of other nodes state it (geth `p2p/netutil/iptrack.go`): the
 /// latest statement per reporter within [`IP_WINDOW_MS`]; an IP stated by at least
-/// [`IP_MIN_STATEMENTS`] distinct reporters, the most stated one, is the prediction. Reporters on a
-/// LAN or loopback address do not count for a public address.
+/// [`IP_MIN_STATEMENTS`] distinct reporters, the most stated one, is the prediction. A reporter is
+/// the [`subnet`] of the pong's source address, not its node id: a node id costs nothing, so one
+/// host with many keys is still one reporter. A LAN or loopback reporter is keyed by its own
+/// address and does not count for a public address. A full map drops new reporters (after
+/// pruning expired statements) instead of evicting old ones, so a flood cannot push honest
+/// statements out.
 #[derive(Debug, Default)]
 pub struct IpTracker {
-    statements: HashMap<PeerId, (IpAddr, u64)>,
+    statements: HashMap<Result<[u8; 7], IpAddr>, (IpAddr, u64)>,
 }
 
 impl IpTracker {
-    /// Bounds the map: the oldest statement goes first.
+    /// Bounds the map.
     const MAX: usize = 1_024;
 
-    pub fn add(&mut self, reporter: PeerId, ip: IpAddr, now_ms: u64) {
+    pub fn add(&mut self, reporter: IpAddr, ip: IpAddr, now_ms: u64) {
         if ip.is_unspecified() || ip.is_multicast() {
             return;
         }
-        if self.statements.len() >= Self::MAX && !self.statements.contains_key(&reporter) {
-            if let Some(old) = self
-                .statements
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| *k)
-            {
-                self.statements.remove(&old);
+        let key = subnet(reporter).ok_or(reporter);
+        // a LAN reporter cannot vouch for a public address (geth keeps them apart)
+        if key.is_err() && subnet(ip).is_some() {
+            return;
+        }
+        if self.statements.len() >= Self::MAX && !self.statements.contains_key(&key) {
+            self.statements
+                .retain(|_, (_, t)| now_ms.saturating_sub(*t) < IP_WINDOW_MS);
+            if self.statements.len() >= Self::MAX {
+                return;
             }
         }
-        self.statements.insert(reporter, (ip, now_ms));
+        self.statements.insert(key, (ip, now_ms));
     }
 
     pub fn predict(&mut self, now_ms: u64) -> Option<IpAddr> {
@@ -1222,8 +1256,11 @@ impl Discv4 {
                 );
                 self.meter.v4(crate::disc_meter::OUT, 1);
                 t.send(from, pong);
-                // Bond back unless a current bond proves this endpoint (`v4_udp.go:704-711`).
-                if self.proven(&id, now_ms) != Some(from) {
+                // Bond back unless a current bond proves this endpoint (`v4_udp.go:704-711`) or a
+                // ping to it is already waiting: a replayed Ping must not reflect two packets.
+                if self.proven(&id, now_ms) != Some(from)
+                    && self.pings.get(&id).is_none_or(|p| p.addr != from)
+                {
                     self.ping_with_tcp(now_ms, from, id, ep.tcp, true, t);
                 }
                 Ok(())
@@ -1253,7 +1290,7 @@ impl Discv4 {
                 // a verified pong: its `to` is our address as this node sees it
                 if let Some(ip) = to.ip_addr() {
                     if relay_ok(from.ip(), ip) {
-                        self.ips.add(id, ip, now_ms);
+                        self.ips.add(from.ip(), ip, now_ms);
                     }
                 }
                 Ok(())
@@ -1846,6 +1883,40 @@ mod tests {
         assert!(!relay_ok(wan, lo) && !relay_ok(wan, lan));
         assert!(!relay_ok(wan, IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
         assert!(!relay_ok(wan, IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+        // mapped, link-local and special-use addresses are not public
+        for bad in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "0.1.2.3",
+            "255.255.255.255",
+            "198.18.0.1",
+            "192.0.0.8",
+            "240.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!relay_ok(wan, ip), "{bad}");
+            // a LAN address has no subnet (exempt from diversity limits) and is never relayed
+            if super::lan(ip.to_canonical()) {
+                assert_eq!(subnet(ip), None, "{bad}");
+            }
+        }
+        let cgnat: IpAddr = "100.64.1.2".parse().unwrap();
+        assert!(relay_ok(cgnat, "100.100.0.1".parse().unwrap()));
+        assert!(relay_ok(lan, cgnat));
+        assert!(!relay_ok(cgnat, lo) && !relay_ok(cgnat, lan));
+        assert!(relay_ok(wan, "100.128.0.1".parse().unwrap()));
+        let mapped_wan: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        assert!(relay_ok(wan, mapped_wan));
+        assert_eq!(subnet(mapped_wan), subnet(wan));
+        assert_eq!(subnet("fe80::1".parse().unwrap()), None);
+        assert!(relay_ok(
+            "fe80::2".parse().unwrap(),
+            "fe80::1".parse().unwrap()
+        ));
     }
 
     fn far(i: u32) -> Node {
@@ -1972,6 +2043,29 @@ mod tests {
 
     /// a stream of Pings from new keys fills only the bond-back quota; revalidation and
     /// our own pings still go out, and the dropped bond-backs are counted.
+    #[test]
+    fn replayed_ping_sends_one_bond_back() {
+        let mut d = Discv4::new(key(1), addr(1), 1);
+        let victim = addr(9);
+        let (ping, _) = encode_typed(
+            &key(2),
+            &Packet::Ping {
+                version: 4,
+                from: Endpoint::new(victim, victim.port()),
+                to: Endpoint::new(addr(1), 0),
+                expiration: 1 << 62,
+            },
+            PING_XDC,
+        );
+        let mut out = Vec::new();
+        for _ in 0..1000 {
+            d.handle(NOW, victim, &ping, &mut out).unwrap();
+        }
+        assert_eq!(out.iter().filter(|(_, p)| p[HEAD] == PONG).count(), 1000);
+        // one bond-back ping while it waits, not one per replay
+        assert_eq!(out.len(), 1001);
+    }
+
     #[test]
     fn inbound_pings_cannot_starve_revalidation() {
         let mut d = Discv4::new(key(1), addr(1), 1);
@@ -2165,29 +2259,67 @@ mod tests {
     #[test]
     fn ip_tracker_needs_three_agreeing_reporters_in_the_window() {
         let mut t = IpTracker::default();
+        let rep = |i: u8| IpAddr::V4(Ipv4Addr::new(9, i, 0, 1));
         let ext = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        t.add(PeerId::repeat_byte(1), ext, NOW);
-        t.add(PeerId::repeat_byte(2), ext, NOW);
+        t.add(rep(1), ext, NOW);
+        t.add(rep(2), ext, NOW);
         // the same reporter twice is one statement
-        t.add(PeerId::repeat_byte(2), ext, NOW);
-        t.add(PeerId::repeat_byte(3), other, NOW);
+        t.add(rep(2), ext, NOW);
+        t.add(rep(3), other, NOW);
         assert_eq!(t.predict(NOW), None);
-        t.add(PeerId::repeat_byte(4), ext, NOW);
+        t.add(rep(4), ext, NOW);
         assert_eq!(t.predict(NOW), Some(ext));
         // a reporter that changes its statement moves its vote
-        t.add(PeerId::repeat_byte(4), other, NOW + 1);
+        t.add(rep(4), other, NOW + 1);
         assert_eq!(t.predict(NOW + 1), None);
-        t.add(PeerId::repeat_byte(5), ext, NOW + 1);
+        t.add(rep(5), ext, NOW + 1);
         assert_eq!(t.predict(NOW + 1), Some(ext));
         // statements expire
         assert_eq!(t.predict(NOW + IP_WINDOW_MS), None);
-        t.add(
-            PeerId::repeat_byte(6),
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            NOW,
-        );
-        assert!(!t.statements.contains_key(&PeerId::repeat_byte(6)));
+        t.add(rep(6), IpAddr::V4(Ipv4Addr::UNSPECIFIED), NOW);
+        assert!(!t.statements.contains_key(&subnet(rep(6)).ok_or(rep(6))));
+    }
+
+    #[test]
+    fn ip_tracker_counts_one_reporter_per_subnet() {
+        let honest = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let forged = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+        let mut t = IpTracker::default();
+        for i in 1..=3 {
+            t.add(IpAddr::V4(Ipv4Addr::new(9, i, 0, 1)), honest, NOW);
+        }
+        // one /24 with 1,100 addresses (or node ids) is one reporter and evicts nobody
+        for i in 0..1_100u32 {
+            let o = i.to_be_bytes();
+            t.add(IpAddr::V4(Ipv4Addr::new(5, 5, 5, o[3])), forged, NOW);
+        }
+        assert_eq!(t.predict(NOW), Some(honest));
+        // many /24s are many reporters, but a full map keeps the honest statements
+        for i in 0..1_100u32 {
+            let o = i.to_be_bytes();
+            t.add(IpAddr::V4(Ipv4Addr::new(6, o[2], o[3], 1)), forged, NOW);
+        }
+        assert_eq!(t.statements.len(), IpTracker::MAX);
+        let honest_left = t
+            .statements
+            .values()
+            .filter(|(ip, _)| *ip == honest)
+            .count();
+        assert_eq!(honest_left, 3);
+        // LAN reporters do not count for a public address, but do for a LAN one
+        let mut t = IpTracker::default();
+        let lan = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        for i in 1..=3 {
+            t.add(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), honest, NOW);
+            t.add(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), lan, NOW + 1);
+        }
+        assert_eq!(t.predict(NOW + 1), Some(lan));
+        let mut t = IpTracker::default();
+        for i in 1..=3 {
+            t.add(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), honest, NOW);
+        }
+        assert_eq!(t.predict(NOW), None);
     }
 
     #[test]

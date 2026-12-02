@@ -289,6 +289,45 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for OpCounter {
 /// carries the error `trace step limit`.
 pub const MAX_STRUCT_LOG_STEPS: usize = 1 << 19;
 
+/// The most raw bytes of stack, memory, storage and return data one tracer run keeps (a stack
+/// word counts 32 even when its JSON is shorter). Memory and return data render as at least twice
+/// this in hex, more than the default RPC response limit (20 MiB) allows; without
+/// it a loop under a deep stack, a large memory or many slots held tens of GiB in far fewer steps
+/// than [`MAX_STRUCT_LOG_STEPS`]. ponytail: fixed, not tied to the configured response limit.
+pub const MAX_TRACE_BYTES: usize = 64 << 20;
+
+/// geth `StateDB.GetRefund` (the refund counter of the transaction) from revm's counters, which
+/// are per frame: a child frame starts at zero and its refund joins the parent only on success.
+#[derive(Debug, Default)]
+struct TxRefund {
+    /// The refund of the open parent frames.
+    base: i64,
+    /// `base` and `frame` of each open parent, restored when its child returns.
+    saved: Vec<(i64, i64)>,
+    /// The current frame's counter at its latest step.
+    frame: i64,
+}
+
+impl TxRefund {
+    /// The transaction's counter at a step whose frame counter is `frame`.
+    fn at(&mut self, frame: i64) -> u64 {
+        self.frame = frame;
+        u64::try_from(self.base.saturating_add(frame)).unwrap_or(0)
+    }
+
+    fn enter(&mut self) {
+        self.saved.push((self.base, self.frame));
+        self.base = self.base.saturating_add(self.frame);
+        self.frame = 0;
+    }
+
+    fn exit(&mut self) {
+        if let Some(s) = self.saved.pop() {
+            (self.base, self.frame) = s;
+        }
+    }
+}
+
 /// geth `logger.StructLogger`: a revm inspector that records every step.
 #[derive(Debug, Default)]
 pub struct StructLogger {
@@ -301,6 +340,11 @@ pub struct StructLogger {
     current: Option<Address>,
     /// Opcode and stack length of the latest step, for the text of a stack error.
     last_step: Option<(u8, usize)>,
+    /// Bytes of stack, memory, storage and return data kept so far (see [`MAX_TRACE_BYTES`]).
+    bytes: usize,
+    /// The step or byte limit was reached: nothing more is recorded.
+    full: bool,
+    refund: TxRefund,
 }
 
 impl StructLogger {
@@ -339,6 +383,9 @@ impl StructLogger {
         self.depth = 0;
         self.storage.clear();
         self.current = None;
+        self.bytes = 0;
+        self.full = false;
+        self.refund = TxRefund::default();
         std::mem::take(&mut self.logs)
     }
 }
@@ -349,9 +396,10 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for StructLogger {
         use revm::interpreter::interpreter_types::{
             InputsTr, Jumps, MemoryTr, ReturnData, StackTr,
         };
-        if self.logs.len() >= MAX_STRUCT_LOG_STEPS {
+        if self.full || self.logs.len() >= MAX_STRUCT_LOG_STEPS || self.bytes >= MAX_TRACE_BYTES {
             self.current = None;
-            if self.logs.len() == MAX_STRUCT_LOG_STEPS {
+            if !self.full {
+                self.full = true;
                 self.logs.push(StructLog {
                     depth: self.depth,
                     error: Some("trace step limit".to_owned()),
@@ -407,9 +455,17 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for StructLogger {
                 .enable_return_data
                 .then(|| interp.return_data.buffer().clone()),
             storage,
-            refund: u64::try_from(interp.gas.refunded()).unwrap_or(0),
+            refund: self.refund.at(interp.gas.refunded()),
             ..StructLog::default()
         });
+        if let Some(l) = self.logs.last() {
+            self.bytes = self.bytes.saturating_add(
+                64 + l.stack.as_ref().map_or(0, |s| s.len() * 32)
+                    + l.memory.as_ref().map_or(0, |m| m.len())
+                    + l.return_data.as_ref().map_or(0, |r| r.len())
+                    + l.storage.as_ref().map_or(0, |m| m.len() * 64),
+            );
+        }
         // an SLOAD key, kept until `step_end`
         if let (Some(_), Some(k)) = (self.current, top(0)) {
             if let Some(l) = self.logs.last_mut() {
@@ -439,6 +495,7 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for StructLogger {
             if let (Some(k), Some(v)) = (key, value) {
                 let m = self.storage.entry(a).or_default();
                 m.insert(k, B256::from(v));
+                self.bytes = self.bytes.saturating_add(m.len() * 64);
                 l.storage = Some(m.clone());
             }
         }
@@ -446,22 +503,26 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for StructLogger {
 
     fn call(&mut self, _: &mut CTX, _: &mut CallInputs) -> Option<CallOutcome> {
         self.depth += 1;
+        self.refund.enter();
         None
     }
 
     fn call_end(&mut self, _: &mut CTX, _: &CallInputs, o: &mut CallOutcome) {
         self.fault(o.result.result);
         self.depth = self.depth.saturating_sub(1);
+        self.refund.exit();
     }
 
     fn create(&mut self, _: &mut CTX, _: &mut CreateInputs) -> Option<CreateOutcome> {
         self.depth += 1;
+        self.refund.enter();
         None
     }
 
     fn create_end(&mut self, _: &mut CTX, _: &CreateInputs, o: &mut CreateOutcome) {
         self.fault(o.result.result);
         self.depth = self.depth.saturating_sub(1);
+        self.refund.exit();
     }
 }
 
@@ -543,6 +604,11 @@ pub struct CallTracer {
     /// Opcode and stack length of the latest step, for the text of a stack error or an invalid
     /// opcode (geth names the opcode and the stack depth).
     last_step: Option<(u8, usize)>,
+    /// Bytes of the frames, inputs, outputs and logs kept so far (see [`MAX_TRACE_BYTES`]).
+    bytes: usize,
+    /// The byte limit was reached: a frame with the error `trace limit` marks where, and no later
+    /// frame, log or self-destruct is kept.
+    pub(crate) cut: bool,
 }
 
 impl CallTracer {
@@ -559,14 +625,31 @@ impl CallTracer {
     pub fn finish(&mut self, gas_limit: u64, gas_used: u64) -> Option<Frame> {
         self.stack.clear();
         self.skipped = 0;
+        self.bytes = 0;
+        self.cut = false;
         let mut f = self.done.take()?;
         f.gas = gas_limit;
         f.gas_used = gas_used;
         Some(f)
     }
 
-    fn enter(&mut self, f: Frame) {
-        if self.only_top_call && !self.stack.is_empty() {
+    /// Whether the next frame's input is still kept.
+    fn keeps(&self) -> bool {
+        !self.cut && self.bytes <= MAX_TRACE_BYTES
+    }
+
+    fn enter(&mut self, mut f: Frame) {
+        if self.cut || (self.only_top_call && !self.stack.is_empty()) {
+            self.skipped += 1;
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(256 + f.input.len());
+        // the top frame is always kept
+        if let (false, Some(parent)) = (self.keeps(), self.stack.last_mut()) {
+            f.input = Bytes::new();
+            f.error = Some("trace limit".to_owned());
+            parent.calls.push(f);
+            self.cut = true;
             self.skipped += 1;
             return;
         }
@@ -583,6 +666,7 @@ impl CallTracer {
             return;
         };
         f.gas_used = f.gas.saturating_sub(gas_left);
+        self.bytes = self.bytes.saturating_add(output.len());
         match SuccessOrHalt::<HaltReason>::from(r) {
             SuccessOrHalt::Success(_) => f.output = Some(output.clone()),
             SuccessOrHalt::Revert => {
@@ -648,7 +732,12 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for CallTracer {
             to: Some(inputs.bytecode_address),
             value,
             gas: inputs.gas_limit,
-            input: inputs.input.bytes(context),
+            // a cut trace copies no more call data out of memory
+            input: if self.keeps() {
+                inputs.input.bytes(context)
+            } else {
+                Bytes::new()
+            },
             ..Frame::default()
         });
         None
@@ -686,10 +775,13 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for CallTracer {
     }
 
     fn log(&mut self, _: &mut CTX, log: Log) {
-        if !self.with_log || self.skipped > 0 {
+        if !self.with_log || self.skipped > 0 || self.cut {
             return;
         }
         if let Some(f) = self.stack.last_mut() {
+            self.bytes = self
+                .bytes
+                .saturating_add(64 + log.data.data.len() + 32 * log.data.topics().len());
             f.logs.push(FrameLog {
                 address: log.address,
                 topics: log.data.topics().to_vec(),
@@ -701,7 +793,7 @@ impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for CallTracer {
 
     /// geth `OnEnter(SELFDESTRUCT, contract, beneficiary, nil, 0, balance)` then `OnExit`.
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        if self.only_top_call && !self.stack.is_empty() {
+        if self.cut || (self.only_top_call && !self.stack.is_empty()) {
             return;
         }
         if let Some(f) = self.stack.last_mut() {
@@ -746,7 +838,7 @@ fn before<DB: Database>(db: &mut DB, a: Address) -> Result<PreAccount, DB::Error
 /// earlier value of every touched account and slot; with it, geth `processDiffState`: only the
 /// accounts that changed, `pre` with their earlier values and changed slots, `post` with the
 /// changed fields only (an account the transaction deleted has no `post` entry, one it created no
-/// `pre` entry, and a slot cleared to zero is left out of `post`).
+/// `pre` entry, a slot that was zero is left out of `pre` and a slot cleared to zero out of `post`).
 pub fn prestate<DB: Database>(
     db: &mut DB,
     state: &EvmState,
@@ -765,6 +857,7 @@ pub fn prestate<DB: Database>(
         let mut p = before(db, *a)?;
         let mut q = PreAccount::default();
         let mut changed = false;
+        let deleted = acct.is_selfdestructed() || (acct.is_touched() && acct.is_empty());
         // geth never looks a slot up with `disableStorage`
         for (k, slot) in acct.storage.iter().filter(|_| !cfg.disable_storage) {
             let key = B256::from(*k);
@@ -773,7 +866,11 @@ pub fn prestate<DB: Database>(
                 p.storage.insert(key, B256::from(old));
             } else if old != new {
                 changed = true;
-                p.storage.insert(key, B256::from(old));
+                // geth `processDiffState`: "don't include the empty slot" in `pre`, a pruning it
+                // skips for a deleted account (`continue` on `t.deleted` comes first)
+                if deleted || !old.is_zero() {
+                    p.storage.insert(key, B256::from(old));
+                }
                 if !new.is_zero() {
                     q.storage.insert(key, B256::from(new));
                 }
@@ -783,7 +880,6 @@ pub fn prestate<DB: Database>(
             pre.insert(*a, p);
             continue;
         }
-        let deleted = acct.is_selfdestructed() || (acct.is_touched() && acct.is_empty());
         if deleted && existed {
             pre.insert(*a, p);
             continue;
@@ -859,6 +955,7 @@ struct LiveAttach {
     steps: u64,
     budget: u64,
     deadline: Option<std::time::Instant>,
+    refund: TxRefund,
 }
 
 impl fmt::Debug for TxTracer {
@@ -921,6 +1018,7 @@ impl TxTracer {
             steps: 0,
             budget,
             deadline,
+            refund: TxRefund::default(),
         });
         self
     }
@@ -1050,7 +1148,7 @@ impl TxTracer {
             return;
         };
         log.cost = log.gas.saturating_sub(live::remaining_gas(interp));
-        log.refund = u64::try_from(interp.gas.refunded()).unwrap_or(0);
+        log.refund = l.refund.at(interp.gas.refunded());
         l.last = Some(log.clone());
         let hook = l.hook.clone();
         let mut db = live::db_from_ctx(c);
@@ -1198,7 +1296,8 @@ impl<CTX: ContextTr<Journal: revm::context_interface::JournalTr<State = EvmState
     }
 
     fn call(&mut self, c: &mut CTX, i: &mut CallInputs) -> Option<CallOutcome> {
-        if self.live.is_some() {
+        if let Some(l) = self.live.as_mut() {
+            l.refund.enter();
             let frame = live::enter_call(c, i);
             self.live_enter(frame);
         }
@@ -1223,7 +1322,8 @@ impl<CTX: ContextTr<Journal: revm::context_interface::JournalTr<State = EvmState
     }
 
     fn call_end(&mut self, c: &mut CTX, i: &CallInputs, o: &mut CallOutcome) {
-        if self.live.is_some() {
+        if let Some(l) = self.live.as_mut() {
+            l.refund.exit();
             let r = &o.result;
             let used = i.gas_limit.saturating_sub(r.gas.remaining());
             self.live_exit(c, used, r.output.clone(), r.result);
@@ -1245,7 +1345,8 @@ impl<CTX: ContextTr<Journal: revm::context_interface::JournalTr<State = EvmState
     }
 
     fn create(&mut self, c: &mut CTX, i: &mut CreateInputs) -> Option<CreateOutcome> {
-        if self.live.is_some() {
+        if let Some(l) = self.live.as_mut() {
+            l.refund.enter();
             self.live_enter(live::enter_create(i));
         }
         if let Some(TraceKind::Console) = self.kind {
@@ -1265,7 +1366,8 @@ impl<CTX: ContextTr<Journal: revm::context_interface::JournalTr<State = EvmState
     }
 
     fn create_end(&mut self, c: &mut CTX, i: &CreateInputs, o: &mut CreateOutcome) {
-        if self.live.is_some() {
+        if let Some(l) = self.live.as_mut() {
+            l.refund.exit();
             let r = &o.result;
             let used = i.gas_limit().saturating_sub(r.gas.remaining());
             self.live_exit(c, used, r.output.clone(), r.result);

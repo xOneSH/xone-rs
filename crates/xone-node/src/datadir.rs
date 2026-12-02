@@ -505,8 +505,16 @@ fn init_marker(datadir: &Path, want: Marker, update: bool) -> Result<Marker, Dat
         let tmp = datadir.join(format!("{MARKER}.tmp"));
         let text = serde_json::to_string_pretty(&m)
             .map_err(|e| DatadirError::BadMarker(path.clone(), e.to_string()))?;
-        std::fs::write(&tmp, text + "\n").map_err(io(&tmp))?;
+        // data before the rename and the rename before return: a power loss must leave the
+        // old marker or the new one, never a short file that refuses the start
+        let mut f = std::fs::File::create(&tmp).map_err(io(&tmp))?;
+        std::io::Write::write_all(&mut f, (text + "\n").as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(io(&tmp))?;
         std::fs::rename(&tmp, &path).map_err(io(&path))?;
+        std::fs::File::open(datadir)
+            .and_then(|d| d.sync_all())
+            .map_err(io(datadir))?;
     }
     Ok(want)
 }

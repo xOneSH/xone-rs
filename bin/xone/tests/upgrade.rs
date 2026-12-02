@@ -362,11 +362,11 @@ fn auto_rollback_restores_previous_binary_on_failing_upgrade() {
 
     let prev_marker = dir.join("prev-ran.txt");
     let prev_bin = dir.join("prev-xone.sh");
-    // Prev exits 0 on halt.block (first run), and writes marker + exits 0 on rollback run.
+    // Prev exits 6 (the halt code) on halt.block (first run), and writes marker + exits 0 on rollback run.
     fs::write(
         &prev_bin,
         format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\ncase \"$*\" in *--halt.block*) exit 6;; esac\n",
             prev_marker.display()
         ),
     )
@@ -420,5 +420,67 @@ fn auto_rollback_restores_previous_binary_on_failing_upgrade() {
     let plan: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(plan["status"], json!("rolled_back"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// a SIGTERM to the supervisor reaches the node, which stops below the halt; the plan
+/// stays staged and the supervisor exits 0.
+#[test]
+fn supervisor_forwards_sigterm_and_a_stop_below_the_halt_stays_staged() {
+    let dir = scratch("sigterm");
+    let dd = dir.join("dd");
+    let (ready, got) = (dir.join("ready"), dir.join("got-term"));
+    let node = dir.join("node.sh");
+    fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\ntrap 'echo term > \"{}\"; exit 0' TERM\ntouch \"{}\"\nwhile :; do sleep 0.1; done\n",
+            got.display(),
+            ready.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let staged = dir.join("vnext.sh");
+    fs::write(&staged, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::create_dir_all(dd.join("upgrades")).unwrap();
+    let plan = json!({
+        "status": "staged", "name": "vnext", "haltBlock": 100000,
+        "binary": staged, "sha256": "", "previousBinary": node, "stagedAt": 0
+    });
+    let plan_file = dd.join("upgrades").join("upgrade-plan.json");
+    fs::write(&plan_file, plan.to_string()).unwrap();
+
+    let mut sup = Command::new(xone_bin())
+        .args(["upgrade", "run", "--datadir"])
+        .arg(&dd)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "the node script did not start");
+    let _ = Command::new("kill")
+        .args(["-s", "TERM", "--", &sup.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(st) = sup.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = sup.kill();
+            panic!("supervisor did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    sup.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert!(got.exists(), "SIGTERM did not reach the node: {err}");
+    assert!(status.success(), "{status:?}: {err}");
+    let plan: Value = serde_json::from_slice(&fs::read(&plan_file).unwrap()).unwrap();
+    assert_eq!(plan["status"], json!("staged"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }

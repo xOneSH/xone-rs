@@ -51,9 +51,8 @@ use xone_rpc::{
     },
     types::RpcError,
 };
+use xone_state::OverlayRead;
 use xone_state::StateRead;
-use xone_state::{OverlayRead, StateDiff};
-use xone_sync::store::StateRows;
 use xone_sync::{
     bootstrap::retention::{Class, Missing},
     chain::insert::Outcome,
@@ -363,11 +362,10 @@ impl ChainApi for RpcChain {
         self.core.engine_has_block(hash)
     }
     fn engine_canonical(&self, hash: B256) -> bool {
-        self.core
-            .hist
-            .read()
-            .number_of(hash)
-            .is_some_and(|n| self.core.hist.read().hash_at(n) == Some(hash))
+        // one guard: a second read under the first queues behind a waiting writer (deadlock)
+        let h = self.core.hist.read();
+        h.number_of(hash)
+            .is_some_and(|n| h.hash_at(n) == Some(hash))
     }
     fn engine_payload_body(&self, hash: B256) -> Option<(Vec<Bytes>, Option<Vec<Bytes>>)> {
         self.core
@@ -442,7 +440,13 @@ impl ChainApi for RpcChain {
             let finalized = engine_fin.or_else(|| s.committed().map(|l| l.number));
             let h = self.core.hist.read();
             let tip = h.tip();
-            let head = (tip.header.number, tip.hash);
+            let mut head = (tip.header.number, tip.hash);
+            // as `head()`: a tip whose commit is in flight is not served yet
+            if head.0 > 0 && self.core.hist.unpublished(head.0) {
+                if let Some(below) = h.hash_at(head.0 - 1) {
+                    head = (head.0 - 1, below);
+                }
+            }
             let hashes = match range {
                 Some((f, t)) => {
                     let t = t.min(head.0);
@@ -571,51 +575,55 @@ impl ChainApi for RpcChain {
         no_code: bool,
         no_storage: bool,
         incompletes: bool,
+        cancel: &AtomicBool,
     ) -> Result<AccountPage, RpcError> {
         let header = self
             .header(block)
             .ok_or_else(|| RpcError::server("unknown block"))?;
         self.history(Class::State, header.number)?;
         let max = max.clamp(1, 256);
+        let stop = || cancel.load(Ordering::Relaxed);
         let mut page = self
             .core
             .chain
             .with_store(|s| -> Result<AccountPage, RpcError> {
-                let rows = s
-                    .state_rows(block)
-                    .map_err(|e| RpcError::server(e.to_string()))?;
-                let mut accounts = rows.accounts;
-                accounts.sort_by_key(|(h, _)| *h);
                 let mut out = Vec::new();
                 let mut next = None;
-                for (ha, acc) in accounts {
-                    if ha < start {
-                        continue;
+                let mut failed: Option<RpcError> = None;
+                // the walk starts at `start` and ends with the page: no copy of the state
+                s.walk_accounts_from(block, start, &mut |ha, acc| {
+                    if stop() {
+                        failed = Some(RpcError::server("request cancelled"));
+                        return false;
                     }
                     let address = s
                         .preimage(ha)
                         .and_then(|b| (b.len() == 20).then(|| Address::from_slice(b.as_ref())));
                     if address.is_none() && !incompletes {
-                        continue;
+                        return true;
                     }
                     if out.len() == max {
                         next = Some(ha);
-                        break;
+                        return false;
                     }
                     let mut storage = Vec::new();
                     if !no_storage {
-                        let mut slots: Vec<_> = rows
-                            .storage
-                            .iter()
-                            .filter(|(a, _, _)| *a == ha)
-                            .map(|(_, hs, v)| (*hs, *v))
-                            .collect();
-                        slots.sort_by_key(|(hs, _)| *hs);
-                        for (hs, v) in slots {
+                        let walked = s.walk_slots_from(block, ha, B256::ZERO, &mut |hs, v| {
+                            if stop() {
+                                failed = Some(RpcError::server("request cancelled"));
+                                return false;
+                            }
                             let key = s.preimage(hs).and_then(|b| {
                                 (b.len() == 32).then(|| B256::from_slice(b.as_ref()))
                             });
                             storage.push((hs, key, v));
+                            true
+                        });
+                        if let Err(e) = walked {
+                            failed = Some(RpcError::server(e.to_string()));
+                        }
+                        if failed.is_some() {
+                            return false;
                         }
                     }
                     out.push(DebugAccount {
@@ -625,6 +633,11 @@ impl ChainApi for RpcChain {
                         code: None,
                         storage,
                     });
+                    true
+                })
+                .map_err(|e| RpcError::server(e.to_string()))?;
+                if let Some(e) = failed {
+                    return Err(e);
                 }
                 Ok(AccountPage {
                     root: header.state_root,
@@ -634,6 +647,9 @@ impl ChainApi for RpcChain {
             })?;
         if !no_code {
             for a in &mut page.accounts {
+                if stop() {
+                    return Err(RpcError::server("request cancelled"));
+                }
                 if a.account.code_hash != alloy_primitives::KECCAK256_EMPTY {
                     a.code = self.core.code(a.account.code_hash);
                 }
@@ -648,6 +664,7 @@ impl ChainApi for RpcChain {
         address: Address,
         start: B256,
         max: usize,
+        cancel: &AtomicBool,
     ) -> Result<StoragePage, RpcError> {
         let header = self
             .header(block)
@@ -659,32 +676,30 @@ impl ChainApi for RpcChain {
             .core
             .chain
             .with_store(|s| s.tx_state(header.number).ok().flatten());
+        let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
+        // the diffs of the transactions up to `tx_index`, when the block keeps them; the slots
+        // of the account are then those before the block with these diffs on top
+        let mid = hist.as_ref().filter(|d| idx < d.len()).map(|d| &d[..=idx]);
         self.core.chain.with_store(|s| {
-            let rows = match hist.as_ref() {
-                Some(diffs) => {
-                    let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
-                    if idx < diffs.len() {
-                        let mut rows = s
-                            .state_rows(header.parent_hash)
-                            .map_err(|e| RpcError::server(e.to_string()))?;
-                        apply_tx_hist(&mut rows, &diffs[..=idx]);
-                        rows
-                    } else {
-                        s.state_rows(block)
-                            .map_err(|e| RpcError::server(e.to_string()))?
-                    }
-                }
-                None => s
-                    .state_rows(block)
-                    .map_err(|e| RpcError::server(e.to_string()))?,
+            // before the block when its transaction diffs are laid over it, else after it
+            let base = if mid.is_some() {
+                header.parent_hash
+            } else {
+                block
             };
-            let mut slots: Vec<_> = rows
-                .storage
-                .into_iter()
-                .filter(|(a, hs, _)| *a == ha && *hs >= start)
-                .map(|(_, hs, v)| (hs, v))
-                .collect();
-            slots.sort_by_key(|(hs, _)| *hs);
+            // one more than a page, to know where the next page starts
+            let mut slots = page_slots(mid, ha, start, max + 1, &mut |f| {
+                let mut failed: Option<RpcError> = None;
+                s.walk_slots_from(base, ha, start, &mut |k, v| {
+                    if cancel.load(Ordering::Relaxed) {
+                        failed = Some(RpcError::server("request cancelled"));
+                        return false;
+                    }
+                    f(k, v)
+                })
+                .map_err(|e| RpcError::server(e.to_string()))?;
+                failed.map_or(Ok(()), Err)
+            })?;
             let next = (slots.len() > max).then(|| slots[max].0);
             slots.truncate(max);
             let storage = slots
@@ -1025,7 +1040,7 @@ impl RpcChain {
             return match &e {
                 // a valid head we cannot adopt is never INVALID
                 C::TooDeep(_) => Err(RpcError::new(-38006, "Too deep reorg")),
-                C::Missing(_) => Ok((EngineStatus::Syncing, None)),
+                C::Missing(_) | C::Held => Ok((EngineStatus::Syncing, None)),
                 C::Insert { number, error } if super::core::is_block_verdict(error) => {
                     // latestValidHash: the parent of the block that failed
                     let mut cur = head;
@@ -1251,6 +1266,10 @@ fn engine_insert_status(
     err: &super::core::CoreError,
 ) -> Result<EngineStatus, RpcError> {
     use xone_sync::chain::insert::InsertError;
+    // gate closed, halt or sync target: nothing was written, the block is not judged
+    if matches!(err, super::core::CoreError::Held) {
+        return Ok(EngineStatus::Syncing);
+    }
     if let super::core::CoreError::Insert { error, .. } = err {
         match error {
             InsertError::UnknownParent { number, parent: p } => {
@@ -3372,6 +3391,15 @@ struct RpcNet {
     era_network: &'static str,
 }
 
+/// Clears a job's running flag when the job thread ends, by a panic too.
+struct Release(Arc<AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Runs one history task of its kind on a named thread; `flag` is held while it runs. The result
 /// goes to the node log, as Nethermind's admin era tasks do.
 fn spawn_task(
@@ -3385,15 +3413,15 @@ fn spawn_task(
             "An {kind} job is already running."
         )));
     }
-    let held = flag.clone();
+    let held = Release(flag.clone());
     std::thread::Builder::new()
         .name(thread.into())
         .spawn(move || {
+            let _held = held;
             match f() {
                 Ok(s) => eprintln!("{kind} history: {s}"),
                 Err(e) => eprintln!("{kind} history error: {e}"),
             }
-            held.store(false, Ordering::SeqCst);
         })
         .map(|_| ())
         .map_err(|e| {
@@ -3551,10 +3579,11 @@ impl NetApi for RpcNet {
                 "Unable to start verify trie. Verify trie already running.",
             ));
         }
-        let (core, flag) = (self.core.clone(), self.verifying.clone());
+        let (core, flag) = (self.core.clone(), Release(self.verifying.clone()));
         let spawned = std::thread::Builder::new()
             .name("verify-trie".into())
             .spawn(move || {
+                let _flag = flag;
                 let started = Instant::now();
                 match core.chain.with_store(|s| s.state_root_of_block(hash)) {
                     Ok(r) if r == root => eprintln!(
@@ -3566,7 +3595,6 @@ impl NetApi for RpcNet {
                     ),
                     Err(e) => eprintln!("verify trie: block {number} {hash:#x}: {e:?}"),
                 }
-                flag.store(false, Ordering::SeqCst);
             });
         if let Err(e) = spawned {
             self.verifying.store(false, Ordering::SeqCst);
@@ -4070,7 +4098,9 @@ impl ConsensusApi for RpcConsensus {
                 .with_store(|s| s.consensus_range(T::Rewards, from, to))
                 .map_err(|e| RpcError::server(e.to_string()))
         };
-        if store(0, u64::MAX)?.is_empty() {
+        // `consensus_range(0, 0)` reads row 0 and the first row past it: at most two rows, empty only
+        // when the table is (`(0, u64::MAX)` read the whole table)
+        if store(0, 0)?.is_empty() {
             return Err(RpcError::server(
                 "reward folder not configured; start node with --store-reward to enable reward history",
             ));
@@ -4116,7 +4146,10 @@ impl ConsensusApi for RpcConsensus {
                 .ok_or_else(|| RpcError::server("no epoch switch"))?;
             return Ok(h.switch_masternodes(w));
         }
-        let cp = n - n % self.core.spec.xdpos.epoch;
+        // an Ethereum-rules chain has no epoch (0): an error, not a division by zero
+        let cp = n - n
+            .checked_rem(self.core.spec.xdpos.epoch)
+            .ok_or_else(|| RpcError::server("not an XDPoS chain"))?;
         let s = h
             .header_at(cp)
             .ok_or_else(|| RpcError::server("no checkpoint header"))?;
@@ -4503,6 +4536,24 @@ fn jwt_mode_ok(path: &Path, mode: u32) -> Result<(), String> {
     ))
 }
 
+/// A one-secret text file (token, password) read through one handle, trimmed. Like the JWT
+/// file, a file that the group or other users can read or write is refused on Unix; the error
+/// names `flag`, the path and `chmod 600`, never the content. At most 64 KiB is read.
+pub fn read_secret_text(flag: &str, path: &Path) -> Result<String, String> {
+    let err = |e: std::io::Error| format!("{flag} {}: {}", path.display(), e.kind());
+    let file = std::fs::File::open(path).map_err(err)?;
+    #[cfg(unix)]
+    {
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&file.metadata().map_err(err)?.permissions());
+        jwt_mode_ok(path, mode).map_err(|e| e.replacen("--rpc.jwtsecret", flag, 1))?;
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 64 << 10), &mut text)
+        .map_err(err)?;
+    Ok(text.trim().to_owned())
+}
+
 /// the `extraData` of built Engine API payloads. `--builder.extradata` wins (an explicit
 /// empty value stays empty); under Ethereum rules the default names the client as geth
 /// (`geth/v1.x/linux`) and reth (`reth/v1.x/linux`) do, so block explorers and client-diversity
@@ -4880,6 +4931,17 @@ impl ListenerCtl {
             if on {
                 return Err(RpcError::server(format!("{kind} server already running")));
             }
+            // the shared listener keeps its settings: new ones would be dropped unseen
+            if host.is_some()
+                || port.is_some()
+                || cors_or_origins.is_some()
+                || apis.is_some()
+                || vhosts.is_some()
+            {
+                return Err(RpcError::server(format!(
+                    "{kind} shares its port with the other listener, whose settings it keeps; stop both to start with new settings"
+                )));
+            }
             if kind == "http" {
                 ctl.start_http();
             } else {
@@ -4897,16 +4959,22 @@ impl ListenerCtl {
             }
         }
         let (addr, rpc) = self.build(kind, host, port, cors_or_origins, apis, vhosts)?;
-        {
-            let mut g = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *g = Some(Running {
+        let old = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Running {
                 addr,
                 rpc,
                 task: None,
             });
-        }
+        // A replaced listener's hub stays while one of its connections still holds its `Rpc`, so
+        // its subscriptions keep receiving blocks; once only `core.hubs` holds a hub, it goes.
+        drop(old);
+        self.core
+            .hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|h| Arc::strong_count(h) > 1);
         if self.shared_addr() {
             self.spawn_shared_flags(kind == "http", kind == "ws")
                 .map_err(RpcError::server)?;
@@ -5177,58 +5245,6 @@ impl RpcService {
                 bft_pool,
             }),
         };
-        let mut witness_task = None;
-        if rpc_state.witnesses.is_some() {
-            // each new head's witness is made off the runtime threads, newest head only
-            let st = rpc_state.clone();
-            let be = be.clone();
-            let hubs_core = core.clone();
-            let mut head = core.head.subscribe();
-            witness_task = Some(rt.spawn(async move {
-                while head.changed().await.is_ok() {
-                    let (n, h) = *head.borrow_and_update();
-                    let st = st.clone();
-                    let be = be.clone();
-                    let hubs_core = hubs_core.clone();
-                    let r = tokio::task::spawn_blocking(move || {
-                        st.precompute_witness(n, h)?;
-                        // the `executionWitnesses` stream: the input of the head just made
-                        let hubs = hubs_core
-                            .hubs
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone();
-                        if !hubs.iter().any(|h| h.has_witness_subs()) {
-                            return Ok(());
-                        }
-                        let Some(b) = be.chain.block(h) else {
-                            return Ok(());
-                        };
-                        // a block the input does not cover (before Amsterdam) is not an error
-                        if let Ok(serde_json::Value::String(hex)) =
-                            xone_rpc::stateless_input::build(&be, &b, &AtomicBool::new(false))
-                        {
-                            for hub in &hubs {
-                                hub.publish_witness(n, &hex);
-                            }
-                        }
-                        Ok::<(), RpcError>(())
-                    })
-                    .await;
-                    if let Ok(Err(e)) = r {
-                        eprintln!("rpc: witness of block {n} not precomputed: {}", e.message);
-                    }
-                }
-            }));
-            eprintln!(
-                "rpc: precomputing the execution witness of each new head, keeping the last {} in memory{}",
-                cfg.sync.witness_precompute.max(1),
-                match cfg.sync.witness_keep {
-                    0 => String::new(),
-                    n => format!(" and the last {n} in the datadir"),
-                }
-            );
-        }
         listeners.set_backend(be.clone());
         // `set_backend` closes ListenerCtl ↔ Backend ↔ RpcNet. If this constructor
         // returns Err after that, break the cycle so the datadir lock can be released.
@@ -5309,19 +5325,7 @@ impl RpcService {
         // buckets are its own: a saturated one takes nothing from another
         let mut extra = vec![];
         for (i, e) in cfg.rpc_endpoints.iter().enumerate() {
-            let kind: &'static str = match e.kind.as_str() {
-                "http" => "http",
-                "ws" => "ws",
-                other => {
-                    return Err(format!(
-                        "rpc_endpoints[{i}]: kind {other:?} is not http or ws"
-                    ));
-                }
-            };
-            if e.port == 0 {
-                return Err(format!("rpc_endpoints[{i}]: port 0 is not a listener"));
-            }
-            let at = addr(&format!("rpc_endpoints[{i}].addr"), &e.addr, e.port)?;
+            let (kind, at) = e.checked(i)?;
             let policy = Policy {
                 engine: false,
                 vhosts: if kind == "http" {
@@ -5485,6 +5489,59 @@ impl RpcService {
         listeners.seed(http, ws);
         cycle.1 = false;
         drop(cycle);
+        // spawned after the last fallible step: an Err above leaves no task holding `core`
+        let mut witness_task = None;
+        if rpc_state.witnesses.is_some() {
+            // each new head's witness is made off the runtime threads, newest head only
+            let st = rpc_state.clone();
+            let be = be.clone();
+            let hubs_core = core.clone();
+            let mut head = core.head.subscribe();
+            witness_task = Some(rt.spawn(async move {
+                while head.changed().await.is_ok() {
+                    let (n, h) = *head.borrow_and_update();
+                    let st = st.clone();
+                    let be = be.clone();
+                    let hubs_core = hubs_core.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        st.precompute_witness(n, h)?;
+                        // the `executionWitnesses` stream: the input of the head just made
+                        let hubs = hubs_core
+                            .hubs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if !hubs.iter().any(|h| h.has_witness_subs()) {
+                            return Ok(());
+                        }
+                        let Some(b) = be.chain.block(h) else {
+                            return Ok(());
+                        };
+                        // a block the input does not cover (before Amsterdam) is not an error
+                        if let Ok(serde_json::Value::String(hex)) =
+                            xone_rpc::stateless_input::build(&be, &b, &AtomicBool::new(false))
+                        {
+                            for hub in &hubs {
+                                hub.publish_witness(n, &hex);
+                            }
+                        }
+                        Ok::<(), RpcError>(())
+                    })
+                    .await;
+                    if let Ok(Err(e)) = r {
+                        eprintln!("rpc: witness of block {n} not precomputed: {}", e.message);
+                    }
+                }
+            }));
+            eprintln!(
+                "rpc: precomputing the execution witness of each new head, keeping the last {} in memory{}",
+                cfg.sync.witness_precompute.max(1),
+                match cfg.sync.witness_keep {
+                    0 => String::new(),
+                    n => format!(" and the last {n} in the datadir"),
+                }
+            );
+        }
         Ok(Self {
             rt,
             listeners,
@@ -5692,38 +5749,144 @@ fn parse_ancient_kind(kind: &str) -> Result<xone_db::Segment, RpcError> {
     }
 }
 
-/// Apply incremental per-transaction diffs onto hashed parent rows.
-fn apply_tx_hist(rows: &mut StateRows, diffs: &[StateDiff]) {
-    use alloy_primitives::U256;
-    for d in diffs {
+/// A walk over slots in key order: it calls its callback until the callback returns `false`.
+type SlotWalk<'a> = dyn FnMut(&mut dyn FnMut(B256, U256) -> bool) -> Result<(), RpcError> + 'a;
+
+/// The first `want` non-zero slots of account `ha` at or above `start`, in key order: the slots
+/// `walk` reads from the base state, with the transaction `diffs` (oldest first) laid over them.
+/// `walk` calls its callback in key order until the callback returns `false`.
+fn page_slots(
+    diffs: Option<&[xone_state::StateDiff]>,
+    ha: B256,
+    start: B256,
+    want: usize,
+    walk: &mut SlotWalk<'_>,
+) -> Result<Vec<(B256, U256)>, RpcError> {
+    let mut over: std::collections::BTreeMap<B256, U256> = Default::default();
+    let mut cleared = false;
+    for d in diffs.unwrap_or_default() {
         let h = d.hashed();
-        for a in &h.wiped {
-            rows.storage.retain(|(ha, _, _)| ha != a);
+        if h.wiped.contains(&ha) || matches!(h.accounts.get(&ha), Some(None)) {
+            cleared = true;
+            over.clear();
         }
-        for (ha, acc) in &h.accounts {
-            match acc {
-                None => {
-                    rows.accounts.retain(|(a, _)| a != ha);
-                    rows.storage.retain(|(a, _, _)| a != ha);
-                }
-                Some(acc) => {
-                    if let Some(e) = rows.accounts.iter_mut().find(|(a, _)| a == ha) {
-                        e.1 = acc.clone();
-                    } else {
-                        rows.accounts.push((*ha, acc.clone()));
-                    }
-                }
+        for ((a, hs), v) in &h.storage {
+            if *a == ha {
+                over.insert(*hs, *v);
             }
         }
-        for ((ha, hs), v) in &h.storage {
-            if *v == U256::ZERO {
-                rows.storage.retain(|(a, s, _)| !(a == ha && s == hs));
-            } else if let Some(e) = rows.storage.iter_mut().find(|(a, s, _)| a == ha && s == hs) {
-                e.2 = *v;
-            } else {
-                rows.storage.push((*ha, *hs, *v));
+    }
+    over.retain(|hs, _| *hs >= start);
+    let mut slots: Vec<(B256, U256)> = Vec::new();
+    if !cleared {
+        // each overlay key can hide one base slot, so that many more are read
+        let limit = want + over.len();
+        walk(&mut |k, v| {
+            if !over.contains_key(&k) {
+                slots.push((k, v));
             }
+            slots.len() < limit
+        })?;
+    }
+    slots.extend(over.into_iter().filter(|(_, v)| !v.is_zero()));
+    slots.sort_by_key(|(k, _)| *k);
+    Ok(slots)
+}
+
+#[cfg(test)]
+mod page_slots_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use xone_state::StateDiff;
+
+    fn hs(n: u8) -> B256 {
+        keccak256(B256::with_last_byte(n))
+    }
+
+    /// The base slots 1 to 4, sorted by hashed key, walked from `start` until the callback stops.
+    fn base_walk(
+        start: B256,
+        reads: &std::cell::Cell<usize>,
+    ) -> impl FnMut(&mut dyn FnMut(B256, U256) -> bool) -> Result<(), RpcError> + '_ {
+        let mut base: Vec<(B256, U256)> = (1..=4u8).map(|n| (hs(n), U256::from(n))).collect();
+        base.sort_by_key(|(k, _)| *k);
+        move |f| {
+            for (k, v) in base.iter().filter(|(k, _)| *k >= start) {
+                reads.set(reads.get() + 1);
+                if !f(*k, *v) {
+                    break;
+                }
+            }
+            Ok(())
         }
+    }
+
+    fn sorted(mut v: Vec<(B256, U256)>) -> Vec<(B256, U256)> {
+        v.sort_by_key(|(k, _)| *k);
+        v
+    }
+
+    fn diff(a: Address, slots: &[(u8, u64)], wiped: bool) -> StateDiff {
+        let mut d = StateDiff::default();
+        for (n, v) in slots {
+            d.storage
+                .insert((a, B256::with_last_byte(*n)), U256::from(*v));
+        }
+        if wiped {
+            d.wiped.insert(a);
+        }
+        d
+    }
+
+    #[test]
+    fn a_page_reads_only_what_it_returns_and_lays_the_transaction_diffs_over_the_base() {
+        let a = Address::repeat_byte(0x42);
+        let ha = keccak256(a);
+        let reads = std::cell::Cell::new(0);
+
+        // no diffs: the first three of four slots, three reads plus none beyond the want
+        let got = page_slots(None, ha, B256::ZERO, 3, &mut base_walk(B256::ZERO, &reads)).unwrap();
+        let mut all: Vec<_> = (1..=4u8).map(|n| (hs(n), U256::from(n))).collect();
+        all = sorted(all);
+        assert_eq!(got, all[..3].to_vec());
+        assert_eq!(reads.get(), 3, "the walk stops at the page");
+
+        // slot 2 cleared, slot 5 added, slot 1 changed
+        let d = [diff(a, &[(2, 0), (5, 5), (1, 10)], false)];
+        let got = page_slots(
+            Some(&d),
+            ha,
+            B256::ZERO,
+            10,
+            &mut base_walk(B256::ZERO, &reads),
+        )
+        .unwrap();
+        let want = sorted(vec![
+            (hs(1), U256::from(10u64)),
+            (hs(3), U256::from(3u64)),
+            (hs(4), U256::from(4u64)),
+            (hs(5), U256::from(5u64)),
+        ]);
+        assert_eq!(got, want);
+
+        // a wipe drops the base, and slots written after it stay
+        let d = [diff(a, &[(1, 7)], false), diff(a, &[(6, 6)], true)];
+        let got = page_slots(
+            Some(&d),
+            ha,
+            B256::ZERO,
+            10,
+            &mut base_walk(B256::ZERO, &reads),
+        )
+        .unwrap();
+        assert_eq!(got, vec![(hs(6), U256::from(6u64))]);
+
+        // another account's diff changes nothing, and `start` is honoured
+        let other = [diff(Address::repeat_byte(0x43), &[(1, 99)], false)];
+        let start = all[2].0;
+        let got = page_slots(Some(&other), ha, start, 10, &mut base_walk(start, &reads)).unwrap();
+        assert_eq!(got, all[2..].to_vec());
     }
 }
 
@@ -5800,6 +5963,12 @@ mod head_tests {
         assert_eq!(number, 1);
         assert_eq!(rpc.hash_by_number(number), Some(hash));
         assert_ne!(core.head(), (number, hash));
+        // while the tip's commit is in flight `chain_view` agrees with `head()`
+        core.hist.mark_unpublished(1);
+        assert_eq!(rpc.head().0, 0);
+        assert_eq!(rpc.chain_view(None).head, rpc.head());
+        assert!(rpc.chain_view(Some((1, 1))).hashes.is_empty());
+        core.hist.mark_unpublished(u64::MAX);
         assert!(rpc.syncing().is_none());
         drop(rpc);
         drop(core);
@@ -6057,6 +6226,28 @@ mod jwt_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// snapshot-serve and Influx token files get the same 0600 rule as the JWT.
+    #[cfg(unix)]
+    #[test]
+    fn a_wide_secret_text_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xone-hunt027-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, "s3cret-token\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_text("--snapshot.serve-token-file", &path).expect_err("0644");
+        assert!(err.contains("--snapshot.serve-token-file"), "{err}");
+        assert!(
+            err.contains("chmod 600") && !err.contains("s3cret"),
+            "{err}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_text("x", &path).unwrap(), "s3cret-token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn authrpc_secret_is_created_under_ethereum_rules() {
         let dir = std::env::temp_dir().join(format!("xone-jwt-{}", std::process::id()));
@@ -6096,6 +6287,203 @@ mod jwt_tests {
 /// `begin == end` the answer is that block if it is a switch, else nothing, CertiK XDC-30).
 fn numbers_between(switches: impl Iterator<Item = u64>, begin: u64, end: u64) -> Vec<u64> {
     switches.filter(|n| (begin..=end).contains(n)).collect()
+}
+
+#[cfg(test)]
+mod service_new_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::services::producer::{BftPool, GasTargets, MiningCtl};
+    use xone_chainspec::Network;
+
+    struct Harness {
+        core: Arc<Core>,
+        dir: std::path::PathBuf,
+        _keep: (tokio::runtime::Runtime, super::super::net::NetService),
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// An `RpcService` over a fresh Apothem datadir; `before` is the `core` count just before `new`.
+    fn service(
+        tag: &str,
+        edit: impl FnOnce(&mut Config),
+    ) -> (Harness, usize, Result<RpcService, String>) {
+        let net = Network::Apothem;
+        let dir = std::env::temp_dir().join(format!("xone-node-rpc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let mut cfg = Config {
+            datadir: dir.clone(),
+            ..Config::default()
+        };
+        cfg.p2p.no_discover = true;
+        cfg.ipc.disabled = true;
+        edit(&mut cfg);
+        let key = secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let pc = xone_net::peers::Config::new("rpc-new-test", core.spec.chain_id, core.genesis);
+        let (peers, _events) = xone_net::peers::Peers::new(pc.clone(), key);
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let net_svc = super::super::net::NetService::new(&cfg, runtime(), peers, key, &pc).unwrap();
+        let rt = runtime();
+        let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
+        let before = Arc::strong_count(&core);
+        let r = RpcService::new(
+            &cfg,
+            rt.handle().clone(),
+            core.clone(),
+            Arc::new(Progress::default()),
+            pool,
+            net_svc.handle(),
+            None,
+            Arc::new(Default::default()),
+            GasTargets::new(60_000_000, None),
+            MiningCtl::new(None, Default::default()),
+            BftPool::new(),
+            None,
+        );
+        (
+            Harness {
+                core,
+                dir,
+                _keep: (rt, net_svc),
+            },
+            before,
+            r,
+        )
+    }
+
+    /// an `RpcService::new` that fails leaves no witness task holding `core`.
+    #[test]
+    fn failed_rpc_service_new_releases_the_core() {
+        let (h, before, r) = service("new-fails", |cfg| {
+            cfg.sync.witness_precompute = 2;
+            // fails after the witness cache is made: an unknown namespace is a startup error
+            cfg.http.enabled = true;
+            cfg.http.api = vec!["nosuch".into()];
+        });
+        assert!(r.is_err());
+        // the pool made for `new` was dropped with it
+        assert!(Arc::strong_count(&h.core) < before);
+        assert_eq!(Arc::strong_count(&h.core), 1);
+    }
+
+    /// stop and start cycles do not grow `core.hubs`, and new settings on a
+    /// shared HTTP+WS port are refused instead of dropped.
+    #[test]
+    fn stop_start_http_keeps_core_hubs_and_refuses_shared_port_settings() {
+        let (h, _, r) = service("stop-start", |cfg| {
+            cfg.http.enabled = true;
+            cfg.http.port = 0;
+        });
+        let svc = r.unwrap();
+        svc.listeners.start_seeded().unwrap();
+        let hubs = || h.core.hubs.lock().unwrap().len();
+        let n = hubs();
+        let cycle = || {
+            assert!(svc.listeners.stop_kind("http"));
+            assert!(svc
+                .listeners
+                .start_kind("http", None, None, None, None, None)
+                .unwrap());
+        };
+        // a live connection of the first listener holds its `Rpc`
+        let live = svc
+            .listeners
+            .http
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rpc
+            .clone();
+        for _ in 0..3 {
+            cycle();
+        }
+        // so its subscriptions still get blocks
+        assert!(h
+            .core
+            .hubs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|x| Arc::ptr_eq(x, &live.hub)));
+        drop(live);
+        // with no connection left, the replaced hubs go (an aborted accept loop drops its `Rpc`
+        // shortly after the abort)
+        let mut settled = false;
+        for _ in 0..100 {
+            cycle();
+            if hubs() == n {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(settled, "core.hubs stays at {} (expected {n})", hubs());
+        svc.listeners.release();
+        drop(svc);
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (_h, _, r) = service("shared", |cfg| {
+            cfg.http.enabled = true;
+            cfg.ws.enabled = true;
+            cfg.http.port = port;
+            cfg.ws.port = port;
+        });
+        let svc = r.unwrap();
+        svc.listeners.start_seeded().unwrap();
+        assert!(svc.listeners.stop_kind("http"));
+        let narrowed = svc
+            .listeners
+            .start_kind("http", None, None, None, Some("eth".into()), None);
+        assert!(narrowed.is_err(), "{narrowed:?}");
+        assert!(svc
+            .listeners
+            .start_kind("http", None, None, None, None, None)
+            .unwrap());
+        svc.listeners.release();
+    }
+}
+
+#[cfg(test)]
+mod task_flag_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// a history task that panics still frees its kind for the next call.
+    #[test]
+    fn a_panicking_history_task_releases_its_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        spawn_task(&flag, "x", "panicking-task", || panic!("boom")).unwrap();
+        let started = Instant::now();
+        while flag.load(Ordering::SeqCst) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "flag still held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        spawn_task(&flag, "x", "next-task", || Ok(String::new())).unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -227,14 +227,8 @@ pub fn list(dir: &Path) -> Result<Vec<Account>, KeystoreError> {
         let Some(a) = v.get("address").and_then(|a| a.as_str()) else {
             continue;
         };
-        let a = a.strip_prefix("0x").unwrap_or(a);
-        if let Ok(b) = hex::decode(a) {
-            if b.len() == 20 {
-                out.push(Account {
-                    address: Address::from_slice(&b),
-                    path,
-                });
-            }
+        if let Some(address) = crate::local_keystore::address_field(a) {
+            out.push(Account { address, path });
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -339,6 +333,28 @@ mod tests {
         assert!(parse_hex_key(format!("{k}x").as_bytes()).is_err());
         assert!(parse_hex_key("zz".repeat(32).as_bytes()).is_err());
         assert!(parse_hex_key("00".repeat(32).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn an_xdc_prefixed_address_file_is_listed_and_not_stored_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = Password::new(b"pw".to_vec());
+        let (key, _) = generate().unwrap();
+        let acct = store(dir.path(), &key, &pw, Kdf::Light).unwrap();
+        let text = fs::read_to_string(&acct.path).unwrap();
+        let hex_addr = hex::encode(acct.address);
+        let text = text.replace(&hex_addr, &format!("xdc{hex_addr}"));
+        assert!(text.contains("\"xdc"));
+        fs::write(&acct.path, text).unwrap();
+        assert_eq!(list(dir.path()).unwrap(), vec![acct.clone()]);
+        assert!(matches!(
+            store(dir.path(), &key, &pw, Kdf::Light),
+            Err(KeystoreError::AccountExists(a)) if a == acct.address
+        ));
+        assert_eq!(
+            update(dir.path(), acct.address, &pw, &pw, Kdf::Light).unwrap(),
+            acct
+        );
     }
 
     #[test]

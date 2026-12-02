@@ -73,7 +73,6 @@ impl FileSafety {
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir).map_err(|_| StoreError::Io)?;
         let path = dir.join("safety.rec");
-        let fresh = !path.exists();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -82,7 +81,9 @@ impl FileSafety {
             .open(&path)
             .map_err(|_| StoreError::Io)?;
         file.try_lock().map_err(|_| StoreError::Io)?;
-        if fresh {
+        // new from its length, not its name: a stop between the create and the `set_len` leaves an
+        // empty file that never held a record, and the next start sizes it
+        if file.metadata().map_err(|_| StoreError::Io)?.len() == 0 {
             // the file and its directory entry are durable before the first record relies on them
             file.set_len(2 * SLOT as u64).map_err(|_| StoreError::Io)?;
             file.sync_all().map_err(|_| StoreError::Io)?;
@@ -95,9 +96,10 @@ impl FileSafety {
 
     /// Like [`FileSafety::open`], but a missing `safety.rec` is `StoreError::Missing` when the producer
     /// has a history (`history`): only a first start, with no history, may create the file (ADR-010
-    /// section 4, PLAN SK08).
+    /// section 4, PLAN SK08). An empty file counts as missing then.
     pub fn open_checked(dir: &Path, history: bool) -> Result<Self, StoreError> {
-        if history && !dir.join("safety.rec").exists() {
+        let empty = std::fs::metadata(dir.join("safety.rec")).map_or(true, |m| m.len() == 0);
+        if history && empty {
             return Err(StoreError::Missing);
         }
         Self::open(dir)
@@ -166,6 +168,35 @@ mod tests {
         let d = std::env::temp_dir().join(format!("xone-safety-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// A stop between the create and the `set_len` of the first start leaves an empty file: it is
+    /// new, not corrupt. With a history it counts as missing; a short file that is
+    /// not empty stays corrupt.
+    #[test]
+    fn an_empty_safety_file_is_new_and_a_short_one_corrupt() {
+        let d = dir("empty");
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(d.join("safety.rec"), []).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            FileSafety::open_checked(&d, true).err(),
+            Some(StoreError::Missing)
+        );
+        let mut s = FileSafety::open_checked(&d, false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.load(), Ok(None));
+        s.persist_intent(b"i1", b"r1")
+            .unwrap_or_else(|e| panic!("{e}"));
+        drop(s);
+        let mut s = FileSafety::open(&d).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            s.load().map(|l| l.map(|l| l.record)),
+            Ok(Some(b"r1".to_vec()))
+        );
+        drop(s);
+        std::fs::write(d.join("safety.rec"), [0u8; 100]).unwrap_or_else(|e| panic!("{e}"));
+        let mut s = FileSafety::open(&d).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.load(), Err(StoreError::Corrupt));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

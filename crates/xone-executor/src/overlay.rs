@@ -45,6 +45,9 @@ pub struct Overlay<'a, S, E> {
     /// had at the first read (geth `getStateObject` and `GetCommittedState` record each access,
     /// `core/state/statedb.go:632-636`, `state_object.go:186-190`).
     rec: RefCell<Option<Reads>>,
+    /// BLOCKHASH of this number or above is zero (geth `GetHashFn` with the un-overridden header
+    /// as reference, under `blockOverrides.number`).
+    pub(crate) hash_limit: u64,
 }
 
 /// What one transaction read, with the value before it ran.
@@ -64,6 +67,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             wiped: BTreeSet::new(),
             codes: BTreeMap::new(),
             rec: RefCell::new(None),
+            hash_limit: u64::MAX,
         }
     }
 
@@ -78,6 +82,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             wiped: self.wiped.clone(),
             codes: self.codes.clone(),
             rec: RefCell::new(None),
+            hash_limit: self.hash_limit,
         }
     }
 
@@ -469,6 +474,9 @@ impl<S: StateRead, E: Env> Database for Overlay<'_, S, E> {
     }
 
     fn block_hash(&mut self, n: u64) -> Result<B256, OverlayError> {
+        if n >= self.hash_limit {
+            return Ok(B256::ZERO);
+        }
         self.env.hash_of(n).ok_or(OverlayError::MissingHash(n))
     }
 }

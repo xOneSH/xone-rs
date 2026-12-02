@@ -96,10 +96,15 @@ pub fn sign(token: &str, body: &[u8]) -> String {
 
 pub fn check_signature(token: &str, m: &ServeManifest) -> Result<(), ServeError> {
     let got = sign(token, &canonical(m));
-    if got != m.signature {
+    if !ct_eq(got.as_bytes(), m.signature.as_bytes()) {
         return Err(ServeError::BadSignature);
     }
     Ok(())
+}
+
+/// Equality whose time does not depend on where the inputs differ (only on their lengths).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 /// SHA-256 hex and keccak-256 of a file.
@@ -394,10 +399,11 @@ fn authorized(req: &str, token: &str) -> bool {
         };
         if k.eq_ignore_ascii_case("authorization") {
             let v = v.trim();
-            return v == token
-                || v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-                    .is_some_and(|t| t == token);
+            let t = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .unwrap_or(v);
+            return ct_eq(t.as_bytes(), token.as_bytes());
         }
     }
     false
@@ -661,6 +667,30 @@ fn read_manifest_reply(r: &mut impl Read) -> Result<Vec<u8>, ServeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the bearer token and the manifest HMAC go through `ct_eq`, never `==`.
+    #[test]
+    fn token_and_hmac_compares_are_constant_time() {
+        let src = include_str!("snapshot_serve.rs");
+        let body = |f: &str| {
+            let i = src.find(f).unwrap();
+            &src[i..i + src[i..].find("\n}\n").unwrap()]
+        };
+        for f in ["fn authorized(", "pub fn check_signature("] {
+            let b = body(f);
+            assert!(b.contains("ct_eq("), "{f}");
+            assert!(
+                !b.contains("== token") && !b.contains("!= m.signature"),
+                "{f}"
+            );
+        }
+        let req = |a: &str| format!("GET /manifest HTTP/1.1\r\nAuthorization: {a}\r\n\r\n");
+        assert!(authorized(&req("Bearer s3cret"), "s3cret"));
+        assert!(authorized(&req("s3cret"), "s3cret"));
+        assert!(!authorized(&req("Bearer s3creX"), "s3cret"));
+        assert!(!authorized(&req("Bearer s3cre"), "s3cret"));
+        assert!(!authorized("GET / HTTP/1.1\r\n\r\n", "s3cret"));
+    }
 
     /// the manifest reply read stops above MAX_MANIFEST_REPLY bytes.
     #[test]

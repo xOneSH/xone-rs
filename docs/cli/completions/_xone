@@ -22,8 +22,8 @@ _xone() {
 '--syncmode=[Blockchain sync mode. full executes from genesis. snap, on an empty datadir, downloads the state at a pivot over snap/1 with every range proven, from any snap/1 peer (geth-XDC included; the store is keyed by hash, no preimages are needed), installs it as an anchored datadir and executes from pivot+1 (spec/snap/pivot.md); on a datadir that holds a chain it continues that chain. fast is an alias of snap, as in geth-XDC. light follows verified headers and QCs from --light.checkpoint, serves a bounded RPC view, and never produces blocks (docs/ops/light.md). beam is accepted for old configs and runs full sync.]:full|snap|fast|light:_default' \
 '--synctarget=[Hash of the block to full sync to\: nothing above it is imported, and the node then stops following (forces --syncmode full; not with --mine).]:<hash>:_default' \
 '--exitwhensynced=[Stop the node (exit 0) once synced\: with --synctarget once the target is held, otherwise once the head is less than 10 minutes old. Not with --mine.]:: :_default' \
-'--halt.block=[Import no block above this height, then stop the node (exit 0); a restart without the flag continues. Not with --mine. Config\: \[sync\] halt_block.]:<n>:_default' \
-'--halt.time=[Import no block whose header time is at or after this unix time, then stop the node (exit 0). Not with --mine. Config\: \[sync\] halt_time.]:<unix>:_default' \
+'--halt.block=[Import no block above this height, then stop the node (exit 6); a restart without the flag continues. Not with --mine. Config\: \[sync\] halt_block.]:<n>:_default' \
+'--halt.time=[Import no block whose header time is at or after this unix time, then stop the node (exit 6). Not with --mine. Config\: \[sync\] halt_time.]:<unix>:_default' \
 '--snap.pins=[Pins file for --syncmode snap (\`<number> <0x hash>\` per line)\: the pivot'\''s epoch-switch header (or the pivot) must be in it. Required on XDC mainnet, where the start is refused without it. On other XDC networks an unset pin takes the switch header from the connected peers, with a warning.]:<path>:_default' \
 '--snap.gap-rpc=[For --syncmode snap from geth-XDC peers\: any archive RPC that serves eth_getProof. The 0x88 state of the gap blocks below the pivot is read from it (geth serves snap/1 only for recent state); every account and slot proof is verified against the header'\''s state root, so the RPC is not trusted. Unset and no xOne peer\: the start fails with a typed error naming both.]:<path>:_default' \
 '--snap.beacon=[For --syncmode snap under --chain (Ethereum)\: the beacon API URL of this node'\''s own consensus client. The pivot is its finalized execution block; the downloaded state is checked against that header'\''s state root. Required for snap sync on an Ethereum chain.]:<path>:_default' \
@@ -1306,6 +1306,13 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(recover)
+_arguments "${_arguments_options[@]}" : \
+'--datadir=[]:dir:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (compact-code)
 _arguments "${_arguments_options[@]}" : \
 '--datadir=[]:dir:_default' \
@@ -1676,6 +1683,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verify-copy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(recover)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -2547,8 +2558,8 @@ _arguments "${_arguments_options[@]}" : \
 (run)
 _arguments "${_arguments_options[@]}" : \
 '--datadir=[Node datadir]:dir:_default' \
-'--bin=[Initial xone binary path (default\: current executable)]:path:_default' \
-'--auto-rollback[Automatically roll back to previousBinary if the upgraded binary exits non-zero]' \
+'--bin=[xone binary for a first upgrade or no plan (default\: current executable); a staged plan with a previousBinary runs that]:path:_default' \
+'--auto-rollback[Automatically roll back to previousBinary if the upgraded binary exits non-zero (not when a signal killed it)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::args -- Arguments passed to the supervised xone process:_default' \
@@ -3074,6 +3085,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verify-copy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(recover)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3842,6 +3857,7 @@ _xone__subcmd__db_commands() {
 'backup:Send a chain-data copy made by \`db copy\` to an object store through the commands of an adapter file (put, get, optional list; \$FILE and \$NAME in the environment). Files go in sha256-named parts, stored once, so a rerun resumes; MANIFEST.json goes last. No cloud SDK is linked; samples are in ops/backup-adapters/.' \
 'restore:Rebuild a copy from an object store through an adapter file\: each part is checked against its sha256 before it is written, then the copy is checked as by verify-copy. A changed byte stops the restore.' \
 'verify-copy:Verify a physical chain-data copy\: read <datadir>/xone/COPY.manifest and check every listed file'\''s length and keccak256 digest. Exit 1 if the copy is incomplete or altered.' \
+'recover:Finish MDBX recovery after an unclean stop (kill -9, crash, full disk) of a node that commits without fsync, so the read-only db commands open chain.mdbx again. Opens chain.mdbx read-write with the node'\''s default geometry (its maximum raised to fit a larger file) and closes it\: no sync, no network, no replay. Takes the datadir lock, so the node must not be running. Refuses when less than one growth step (64 MiB) is free\: free some space first.' \
 'compact-code:Rewrite large Bytecodes rows as bounded compressed records. Legacy and raw rows still read. The node must not be running.' \
 'analyze-code:Write or refresh persisted jumpdest analysis for every Bytecodes row, so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.' \
 'unwind:Roll a stopped node'\''s chain head back to block N. Uses the same unwind as a peer reorg (Core\:\:unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.' \
@@ -3942,6 +3958,7 @@ _xone__subcmd__db__subcmd__help_commands() {
 'backup:Send a chain-data copy made by \`db copy\` to an object store through the commands of an adapter file (put, get, optional list; \$FILE and \$NAME in the environment). Files go in sha256-named parts, stored once, so a rerun resumes; MANIFEST.json goes last. No cloud SDK is linked; samples are in ops/backup-adapters/.' \
 'restore:Rebuild a copy from an object store through an adapter file\: each part is checked against its sha256 before it is written, then the copy is checked as by verify-copy. A changed byte stops the restore.' \
 'verify-copy:Verify a physical chain-data copy\: read <datadir>/xone/COPY.manifest and check every listed file'\''s length and keccak256 digest. Exit 1 if the copy is incomplete or altered.' \
+'recover:Finish MDBX recovery after an unclean stop (kill -9, crash, full disk) of a node that commits without fsync, so the read-only db commands open chain.mdbx again. Opens chain.mdbx read-write with the node'\''s default geometry (its maximum raised to fit a larger file) and closes it\: no sync, no network, no replay. Takes the datadir lock, so the node must not be running. Refuses when less than one growth step (64 MiB) is free\: free some space first.' \
 'compact-code:Rewrite large Bytecodes rows as bounded compressed records. Legacy and raw rows still read. The node must not be running.' \
 'analyze-code:Write or refresh persisted jumpdest analysis for every Bytecodes row, so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.' \
 'unwind:Roll a stopped node'\''s chain head back to block N. Uses the same unwind as a peer reorg (Core\:\:unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.' \
@@ -4094,6 +4111,11 @@ _xone__subcmd__db__subcmd__help__subcmd__re-execute_commands() {
 _xone__subcmd__db__subcmd__help__subcmd__reconstruct_commands() {
     local commands; commands=()
     _describe -t commands 'xone db help reconstruct commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__db__subcmd__help__subcmd__recover_commands] )) ||
+_xone__subcmd__db__subcmd__help__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone db help recover commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__db__subcmd__help__subcmd__restore_commands] )) ||
 _xone__subcmd__db__subcmd__help__subcmd__restore_commands() {
@@ -4276,6 +4298,11 @@ _xone__subcmd__db__subcmd__re-execute_commands() {
 _xone__subcmd__db__subcmd__reconstruct_commands() {
     local commands; commands=()
     _describe -t commands 'xone db reconstruct commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__db__subcmd__recover_commands] )) ||
+_xone__subcmd__db__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone db recover commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__db__subcmd__restore_commands] )) ||
 _xone__subcmd__db__subcmd__restore_commands() {
@@ -4786,6 +4813,7 @@ _xone__subcmd__help__subcmd__db_commands() {
 'backup:Send a chain-data copy made by \`db copy\` to an object store through the commands of an adapter file (put, get, optional list; \$FILE and \$NAME in the environment). Files go in sha256-named parts, stored once, so a rerun resumes; MANIFEST.json goes last. No cloud SDK is linked; samples are in ops/backup-adapters/.' \
 'restore:Rebuild a copy from an object store through an adapter file\: each part is checked against its sha256 before it is written, then the copy is checked as by verify-copy. A changed byte stops the restore.' \
 'verify-copy:Verify a physical chain-data copy\: read <datadir>/xone/COPY.manifest and check every listed file'\''s length and keccak256 digest. Exit 1 if the copy is incomplete or altered.' \
+'recover:Finish MDBX recovery after an unclean stop (kill -9, crash, full disk) of a node that commits without fsync, so the read-only db commands open chain.mdbx again. Opens chain.mdbx read-write with the node'\''s default geometry (its maximum raised to fit a larger file) and closes it\: no sync, no network, no replay. Takes the datadir lock, so the node must not be running. Refuses when less than one growth step (64 MiB) is free\: free some space first.' \
 'compact-code:Rewrite large Bytecodes rows as bounded compressed records. Legacy and raw rows still read. The node must not be running.' \
 'analyze-code:Write or refresh persisted jumpdest analysis for every Bytecodes row, so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.' \
 'unwind:Roll a stopped node'\''s chain head back to block N. Uses the same unwind as a peer reorg (Core\:\:unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.' \
@@ -4932,6 +4960,11 @@ _xone__subcmd__help__subcmd__db__subcmd__re-execute_commands() {
 _xone__subcmd__help__subcmd__db__subcmd__reconstruct_commands() {
     local commands; commands=()
     _describe -t commands 'xone help db reconstruct commands' commands "$@"
+}
+(( $+functions[_xone__subcmd__help__subcmd__db__subcmd__recover_commands] )) ||
+_xone__subcmd__help__subcmd__db__subcmd__recover_commands() {
+    local commands; commands=()
+    _describe -t commands 'xone help db recover commands' commands "$@"
 }
 (( $+functions[_xone__subcmd__help__subcmd__db__subcmd__restore_commands] )) ||
 _xone__subcmd__help__subcmd__db__subcmd__restore_commands() {
@@ -5392,7 +5425,7 @@ _xone__subcmd__help__subcmd__upgrade_commands() {
 'prepare:Verify a release signature and checksum and stage the binary under <datadir>/upgrades/<name>/' \
 'status:Print the staged or active upgrade plan' \
 'rollback:Roll back the upgrade plan to the previous binary without touching xone/safety/' \
-'run:Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0' \
+'run:Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)' \
     )
     _describe -t commands 'xone help upgrade commands' commands "$@"
 }
@@ -5979,7 +6012,7 @@ _xone__subcmd__upgrade_commands() {
 'prepare:Verify a release signature and checksum and stage the binary under <datadir>/upgrades/<name>/' \
 'status:Print the staged or active upgrade plan' \
 'rollback:Roll back the upgrade plan to the previous binary without touching xone/safety/' \
-'run:Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0' \
+'run:Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'xone upgrade commands' commands "$@"
@@ -5990,7 +6023,7 @@ _xone__subcmd__upgrade__subcmd__help_commands() {
 'prepare:Verify a release signature and checksum and stage the binary under <datadir>/upgrades/<name>/' \
 'status:Print the staged or active upgrade plan' \
 'rollback:Roll back the upgrade plan to the previous binary without touching xone/safety/' \
-'run:Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0' \
+'run:Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'xone upgrade help commands' commands "$@"

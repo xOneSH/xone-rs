@@ -35,9 +35,11 @@ xone --network net2040 --datadir $DATA/xone-net2040/data \
      --bootnodes enode://0337f630...a9@192.0.2.11:35071 --port 30303 \
      --http --http.addr 0.0.0.0 --http.port 8545 --http.api eth,net,web3,XDPoS \
      --ws --ws.addr 0.0.0.0 --ws.port 8546 --identity xone-rs-net2040-follow \
-     --metrics --metrics.addr 127.0.0.1 --metrics.port 6060 \
-     --ethstats "$XONE_ETHSTATS"
+     --metrics --metrics.addr 127.0.0.1 --metrics.port 6060
 ```
+
+The ethstats URL comes from `XONE_ETHSTATS` in the environment, which xone reads as `--ethstats`;
+it is not put on the command line, where `ps` would show the secret to every local user.
 
 To replace the binary: copy the new build to `xone.new`, `mv` it over `xone`, then `pkill -TERM -f
 '^$DATA/xone-net2040/xone '`. The stop writes a state checkpoint and syncs the segments; the loop starts

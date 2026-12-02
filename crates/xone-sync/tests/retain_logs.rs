@@ -165,3 +165,21 @@ fn without_a_list_nothing_is_kept() {
     k.full_from = 9;
     assert!(k.allow_logs(1, 12, &[a], 0).is_err());
 }
+
+/// a row the risen window floor of its address no longer keeps is deleted, and a
+/// row of an address kept for the whole range stays.
+#[test]
+fn a_risen_window_floor_deletes_the_rows_it_passed() {
+    let (a, b) = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb));
+    let mut s = chain_with_logs(&fresh("rise"), a, b);
+    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(8))]);
+    s.prune_parts(1, 1, 9).unwrap();
+    assert!(row(&s, 8, 1), "B is kept at 8 while its floor is 8");
+    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(10))]);
+    s.prune_parts(1, 1, 12).unwrap();
+    assert!(!row(&s, 8, 1), "B's floor passed 8");
+    assert!(row(&s, 10, 1), "B is kept at 10, its new floor");
+    for n in 1..=11 {
+        assert!(row(&s, n, 0), "A is kept at {n}");
+    }
+}

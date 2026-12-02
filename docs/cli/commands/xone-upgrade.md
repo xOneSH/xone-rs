@@ -11,7 +11,7 @@ Commands:
   prepare   Verify a release signature and checksum and stage the binary under <datadir>/upgrades/<name>/
   status    Print the staged or active upgrade plan
   rollback  Roll back the upgrade plan to the previous binary without touching xone/safety/
-  run       Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0
+  run       Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)
   help      Print this message or the help of the given subcommand(s)
 
 Options:

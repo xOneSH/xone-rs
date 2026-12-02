@@ -168,4 +168,8 @@ xone signer clear-identity [--datadir D | --ipcpath P] [--json]
 * `xone_setSigner` and `xone_clearSigner` are exposed over local IPC only; HTTP and WebSocket calls are refused.
 * Runtime identity changes are refused on mainnet (chain 50) unless `--dev` is active.
 * Before switching to a new key, the producer enforces the ADR-010 quiet window against recent BFT votes, timeouts, and headers observed for that address, and opens its `safety.rec` state before signing.
-* Every swap (`from`, `to`, `timestamp`, `reason`) is appended to `<datadir>/xone/safety/signer-swaps.log` with `sync_all`.
+* Every swap that took effect (`from`, `to`, `timestamp`, `reason`) is appended to `<datadir>/xone/safety/signer-swaps.log` with `sync_all`.
+* A key swapped in while the base record holds another key keeps its record under `<datadir>/xone/safety/identities/<addr>/`; a restart with that key uses it. A key the log names whose record is gone is refused (`safety record missing`), as boot refuses a lost base record.
+* A `signer-swaps.log` written before this rule also names swap attempts that failed: it was written before the swap. A key named only by such an attempt has no record, so its first swap is refused with `safety record missing`. If you know that key never signed on this node, move the old log aside (`signer-swaps.log.pre-upgrade`) and swap again.
+* The base record and an `identities/<addr>` record that hold the same key (left by an older version after the base record was removed) are refused at boot and on a swap: either can be the newer one. Keep the one with the higher rounds (the boot line `safety record at round N` with only that record in place) and move the other away.
+* A swap that fails after the old key was taken down puts the old key back with its quiet-window state; the error says so. A swap keeps a `miner_stop` pause: call `miner_start` to resume.

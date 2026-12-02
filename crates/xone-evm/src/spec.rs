@@ -42,6 +42,10 @@ pub struct XdcRules {
     /// STATICCALL touches the callee (zero-value transfer): from the Istanbul rules on XDC, always
     /// under Ethereum rules.
     pub static_call_touch: bool,
+    /// A STATICCALL frame is read-only: on XDC only from `TIPXDCXCancellationFee` (canonical
+    /// `core/vm/evm.go` `StaticCall`, `readOnly := IsTIPXDCXCancellationFee`) when that row is set,
+    /// always when it is absent (XDC-Subnet), always under Ethereum.
+    pub static_call_read_only: bool,
     /// MODEXP is priced by EIP-2565.
     pub modexp_eip2565: bool,
     /// The XDCx precompiles 0x1e, 0x28, 0x29 and 0x2a exist.
@@ -137,6 +141,12 @@ pub fn rules_at(
             16
         },
         static_call_touch: spec.is_istanbul(n),
+        // writable only below a set row: a nil row (official XDC-Subnet genesis, whose client has
+        // the fork at 0) and the geth-XDC pin both keep STATICCALL read-only
+        static_call_read_only: !matches!(
+            spec.effective.tip_xdcx_cancellation_fee,
+            ForkBlock::At(f) if n < f
+        ),
         modexp_eip2565: (bundle && spec.berlin.is_active(n)) || spec.cancun.is_active(n),
         xdcx_precompiles: xdcx,
         prevrandao_is_number_hash: london,
@@ -196,6 +206,7 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
         // upstream geth `StaticCall` touches the callee unconditionally (`AddBalance(addr, 0)`),
         // so EIP-161 deletes an empty callee from Byzantium on; only geth-XDC waits for Istanbul.
         static_call_touch: true,
+        static_call_read_only: true,
         modexp_eip2565: spec.berlin.is_active(n),
         xdcx_precompiles: false,
         prevrandao_is_number_hash: false,

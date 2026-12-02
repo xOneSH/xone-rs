@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::Receiver,
         Arc,
     },
@@ -35,7 +35,7 @@ use alloy_primitives::{Address, Bytes, B256};
 use alloy_rlp::{Decodable, Encodable};
 use xone_builder::{
     producer::{
-        build::{assemble, select_counted, Commit, Params, Roots, Skipped},
+        build::{assemble, select_counted, Cand, Commit, Params, Roots, Skipped},
         gaslimit, schedule, seal_v1, seal_v2, signtx, timing,
     },
     txpool::{special::Authority, PoolTx},
@@ -53,9 +53,9 @@ use xone_consensus::{
         bft::{drive::drive, Bft, Chain, Config as BftConfig, EpochFacts, Event, HeaderFacts},
         cert::{timeout_digest, vote_digest, Scheme, Secp},
         epoch_switch, gap_snapshot,
-        safety::Kind,
+        safety::{Fence, Kind},
     },
-    verify::{Body, Context},
+    verify::{Body, Context, SizeBudget},
 };
 use xone_db::Durability;
 use xone_executor::{execute_unsealed, BlockOutcome, ExecError};
@@ -163,17 +163,73 @@ pub struct SignerSwapOutcome {
     pub quiet_window: u32,
 }
 
+/// A key loaded for a swap: the signer, its remote client and whether that answered.
+type Loaded = (ProdSigner, Option<HttpRemoteSigner>, bool);
+
+/// A signer command waits in the queue; the producer takes it, or the caller withdraws it after
+/// [`SWAP_REPLY_WAIT`]. Only one of the two wins, so a reply of "withdrawn" means it never runs.
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
+/// How long a signer command waits in the queue before the caller withdraws it.
+const SWAP_REPLY_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(15)
+};
+
+/// The producer takes a queued command; `false` when the caller withdrew it.
+fn take_cmd(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(QUEUED, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
 pub(crate) enum SignerCmd {
     Set {
-        source: String,
-        password_or_file: Option<String>,
+        /// Loaded by the caller (keystore decrypt, remote signer probes), never on the producer
+        /// thread: a slow remote signer cannot stall votes and seals.
+        loaded: Box<Loaded>,
         /// `--handover` of `signer set-identity`: the first wait in seconds.
         handover: Option<u64>,
         reply: std::sync::mpsc::SyncSender<Result<SignerSwapOutcome, String>>,
+        state: Arc<AtomicU8>,
     },
     Clear {
         reply: std::sync::mpsc::SyncSender<Result<SignerSwapOutcome, String>>,
+        state: Arc<AtomicU8>,
     },
+}
+
+/// What loading a run-time signer needs from the config.
+#[derive(Clone, Default)]
+pub(crate) struct SignerLoad {
+    remote_timeout_ms: u64,
+    remote_retries: u32,
+    tls: xone_signer::remote::TlsOptions,
+}
+
+impl SignerLoad {
+    fn of(cfg: &Config) -> Self {
+        Self {
+            remote_timeout_ms: cfg.mining.signer_timeout_ms.unwrap_or(2000),
+            remote_retries: cfg
+                .mining
+                .signer_retries
+                .unwrap_or(2)
+                .try_into()
+                .unwrap_or(u32::MAX),
+            tls: xone_signer::remote::TlsOptions {
+                ca_path: cfg.mining.signer_tls_ca.clone(),
+                cert_path: cfg.mining.signer_tls_cert.clone(),
+                key_path: cfg.mining.signer_tls_key.clone(),
+                key_password_path: cfg.mining.signer_tls_key_password.clone(),
+                allow_http: cfg.mining.signer_allow_http,
+                token_path: cfg.mining.signer_token_file.clone(),
+            },
+        }
+    }
 }
 
 /// Operator pause and runtime signer control for block production.
@@ -190,7 +246,7 @@ pub struct MiningCtl {
     /// The safety unit is still able to sign.
     signer_ok: AtomicBool,
     gate: crate::diskguard::ImportGate,
-    cmd_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<SignerCmd>>>,
+    cmd_tx: std::sync::Mutex<Option<(std::sync::mpsc::Sender<SignerCmd>, SignerLoad)>>,
 }
 
 impl MiningCtl {
@@ -209,8 +265,41 @@ impl MiningCtl {
         })
     }
 
-    pub(crate) fn attach_cmd_tx(&self, tx: std::sync::mpsc::Sender<SignerCmd>) {
-        *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    pub(crate) fn attach_cmd_tx(&self, tx: std::sync::mpsc::Sender<SignerCmd>, load: SignerLoad) {
+        *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, load));
+    }
+
+    fn cmd_tx(&self) -> Result<(std::sync::mpsc::Sender<SignerCmd>, SignerLoad), String> {
+        self.cmd_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                "producer runtime signer control is not available on this node".to_owned()
+            })
+    }
+
+    /// The real outcome of a queued command. One the producer has not taken within
+    /// [`SWAP_REPLY_WAIT`] is withdrawn and never runs; one it took is waited for.
+    fn wait_reply(
+        rx: &std::sync::mpsc::Receiver<Result<SignerSwapOutcome, String>>,
+        state: &AtomicU8,
+    ) -> Result<SignerSwapOutcome, String> {
+        let stopped = |_| "producer service stopped".to_owned();
+        match rx.recv_timeout(SWAP_REPLY_WAIT) {
+            Ok(r) => r,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(stopped(())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if state
+                    .compare_exchange(QUEUED, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    Err("timed out waiting for the producer; the command was withdrawn and not applied".to_owned())
+                } else {
+                    rx.recv().map_err(|_| stopped(()))?
+                }
+            }
+        }
     }
 
     pub(crate) fn set_active_signer(
@@ -219,9 +308,8 @@ impl MiningCtl {
         fence_open: bool,
         signer_ok: bool,
     ) {
+        // the operator pause (`miner_stop`) is kept: a swap or clear never resumes production
         *self.signer.lock().unwrap_or_else(|e| e.into_inner()) = addr;
-        self.paused
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.fence_open
             .store(fence_open, std::sync::atomic::Ordering::SeqCst);
         self.doppelganger
@@ -237,41 +325,31 @@ impl MiningCtl {
         password_or_file: Option<String>,
         handover: Option<u64>,
     ) -> Result<SignerSwapOutcome, String> {
-        let tx = self
-            .cmd_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                "producer runtime signer control is not available on this node".to_owned()
-            })?;
+        let (tx, load) = self.cmd_tx()?;
+        let loaded = load_runtime_signer(&source, password_or_file.as_deref(), &load)?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(QUEUED));
         tx.send(SignerCmd::Set {
-            source,
-            password_or_file,
+            loaded: Box::new(loaded),
             handover,
             reply,
+            state: state.clone(),
         })
         .map_err(|_| "producer service stopped".to_owned())?;
-        rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| "timed out waiting for producer to switch signer".to_owned())?
+        Self::wait_reply(&rx, &state)
     }
 
     /// Clear the active signing identity and drop to follower mode without restart.
     pub fn clear_signer(&self) -> Result<SignerSwapOutcome, String> {
-        let tx = self
-            .cmd_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                "producer runtime signer control is not available on this node".to_owned()
-            })?;
+        let (tx, _) = self.cmd_tx()?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        tx.send(SignerCmd::Clear { reply })
-            .map_err(|_| "producer service stopped".to_owned())?;
-        rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| "timed out waiting for producer to clear signer".to_owned())?
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        tx.send(SignerCmd::Clear {
+            reply,
+            state: state.clone(),
+        })
+        .map_err(|_| "producer service stopped".to_owned())?;
+        Self::wait_reply(&rx, &state)
     }
 
     /// `admin_pauseBlockProcessing` / `admin_resumeBlockProcessing`: the import gate's
@@ -536,6 +614,12 @@ pub fn plan(cfg: &Config, spec: &ChainSpec) -> Result<Plan, ProducerError> {
         if has_local {
             return Err(ProducerError::RemoteAndKeystore);
         }
+        // the config check cannot see a chain id that comes from --override.genesis; the spec can
+        if cfg.mining.signer_allow_http && matches!(chain_id, 1 | 50) {
+            return Err(ProducerError::BadRemote(format!(
+                "--signer.allow-http is refused on chain id {chain_id}: use https:// or a loopback http:// URL"
+            )));
+        }
         let address = cfg
             .mining
             .signer_address
@@ -790,12 +874,23 @@ impl Chain for HistChain<'_> {
             }
         }
     }
+    // geth `verifyTC` loads the gap snapshot by gap number. A round that opens an epoch signs the gap of a
+    // switch block that does not exist yet, so without a known switch the epoch's first
+    // number (`gap + spec gap`) stands in for it; `pool` maps it back to the same gap or the V1 list.
     fn candidates(&self, gap: u64) -> Option<Arc<[Address]>> {
         let spec = &self.0.spec;
-        let w = self.0.switches.iter().rev().find(|w| {
+        let number = match self.0.switches.iter().rev().find(|w| {
             gap_snapshot::gap_number(w.number, spec.xdpos.epoch, spec.xdpos.gap).ok() == Some(gap)
-        })?;
-        self.0.pool(w.number).ok().map(|s| s.candidates.into())
+        }) {
+            Some(w) => w.number,
+            // only a real gap number: `pool` rounds any other number down to a neighbouring gap's list, and geth
+            // `getSnapshot(gapNumber, true)` has no snapshot for it
+            None if gap > 0 => gap.checked_add(spec.xdpos.gap).filter(|n| {
+                gap_snapshot::gap_number(*n, spec.xdpos.epoch, spec.xdpos.gap).ok() == Some(gap)
+            })?,
+            None => return None,
+        };
+        self.0.pool(number).ok().map(|s| s.candidates.into())
     }
     // geth `timeoutGapMatchesEpoch` with the relaxation of `e866aeb3`: the epoch switch `getTCEpochInfo` finds for
     // `round` (the one `epoch_of_round` reads), its gap, or the gap of head + 1 for a round past that epoch.
@@ -886,10 +981,14 @@ struct Worker {
     last_signed_head: Option<u64>,
     /// The parent a block was attempted on (V1), or the round and parent (V2).
     attempted: Option<(u64, B256)>,
-    fed: HashSet<B256>,
+    /// The V1 slot (parent number, head) whose build last failed before the seal, and when ([`v1_retry_held`]).
+    v1_failed: Option<(u64, B256, Instant)>,
+    /// The blocks proposed to the BFT machine, and the blocks a sign transaction was sent for, each with its
+    /// number: both keep the last [`SEEN_WINDOW`] blocks below the head only.
+    fed: HashMap<B256, u64>,
     /// V2 blocks stored beside the head (a sibling of the head): the machine reads their headers and votes on them.
     side: HashMap<B256, Header>,
-    signed_for: HashSet<B256>,
+    signed_for: HashMap<B256, u64>,
     timer: Option<(u64, Instant)>,
     mine_period: u64,
     dead: bool,
@@ -907,6 +1006,9 @@ struct Worker {
     last_skip: Option<std::mem::Discriminant<schedule::Skip>>,
     /// The last round a timeout was said for (geth resends one every timeout period).
     timeout_said: u64,
+    /// Our last vote: sent again with the timeout of its round, so a peer whose own queue was full when it
+    /// first went out still gets it.
+    own_vote: Option<xone_primitives::Vote>,
     /// Shared with NodeStats.
     tallies: std::sync::Arc<Tallies>,
     /// A V2 round this node was scheduled to propose and has not sealed yet.
@@ -955,9 +1057,6 @@ struct SwapEnv {
     quiet_override: Option<u64>,
     /// `--miner.handover`: the default first wait of a runtime swap.
     handover: Option<u64>,
-    remote_timeout_ms: u64,
-    remote_retries: u32,
-    tls: xone_signer::remote::TlsOptions,
     cmd_rx: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<SignerCmd>>>,
     recent_sights: Arc<std::sync::Mutex<HashMap<Address, Instant>>>,
     /// `--mine.shadow`: a runtime signer switch would open the real safety record, so it is refused.
@@ -1001,6 +1100,63 @@ enum PendingPlan {
     Send { sibling: bool, v2_vote: bool },
 }
 
+/// The blocks `fed` and `signed_for` remember below the head. A block further back is not
+/// proposed or signed again unless a reorg brings back that same block, deeper than any XDPoS reorg.
+const SEEN_WINDOW: u64 = 64;
+/// The peers `tags` numbers at most. A number comes back in the machine's `ScorePeer`, which `bft_event` maps
+/// back to a peer to report it. Starting again from 0 does not point a score at the wrong peer
+/// only because the machine scores the message it is handling, right after `peer_tag` numbered its sender, and
+/// keeps no tag: a change that defers or stores scores must stop clearing here.
+const PEER_TAGS: usize = 1024;
+
+fn forget_below(seen: &mut HashMap<B256, u64>, head: u64) {
+    seen.retain(|_, n| n.saturating_add(SEEN_WINDOW) >= head);
+}
+
+/// A small number per peer for the machine's `ScorePeer`; peer ids are free to mint, so the map is capped.
+fn peer_tag(tags: &mut HashMap<PeerId, u64>, from: PeerId) -> u64 {
+    if tags.len() >= PEER_TAGS && !tags.contains_key(&from) {
+        tags.clear();
+    }
+    let next = u64::try_from(tags.len()).unwrap_or(u64::MAX);
+    *tags.entry(from).or_insert(next)
+}
+
+/// A V1 slot is not tried again on the same head once its block was built, once the unit signed a block at
+/// its height (a second one would be refused, and a missing M2 co-signature does not come later), or when the
+/// error depends on the parent only (`permanent`: the difficulty or the checkpoint lists, the same on every
+/// tick). Any other failure before the signature (gate closed during the fill, a state read error) is retried,
+/// as V2 does: before, the slot was marked first and a solo producer stalled on that head.
+fn v1_slot_spent(built: bool, permanent: bool, sealed_up_to: u64, number: u64) -> bool {
+    built || permanent || sealed_up_to >= number
+}
+
+/// The wait before a V1 build that failed before the seal is tried again on the same head. Each try may
+/// execute the block several times (`fill`), so a retry on every 50 ms tick spins the CPU.
+const V1_RETRY: Duration = Duration::from_secs(1);
+
+/// True while the last failed V1 build was on this slot and [`V1_RETRY`] has not passed.
+fn v1_retry_held(last: Option<(u64, B256, Instant)>, n: u64, head: B256, now: Instant) -> bool {
+    last.is_some_and(|(m, h, at)| {
+        (m, h) == (n, head) && now.saturating_duration_since(at) < V1_RETRY
+    })
+}
+
+/// [`select_counted`] with the block size budget: a transaction whose bytes no longer fit is not taken
+/// (geth `txFitsSize`, `miner/worker.go:112-114,662`; the Engine API build does the same, `rpc.rs` `engine_fill`).
+fn select_sized(
+    pending: BTreeMap<Address, Vec<Cand>>,
+    p: &Params,
+    raws: &HashMap<B256, Bytes>,
+    mut budget: SizeBudget,
+    mut commit: impl FnMut(&PoolTx) -> Commit,
+) -> (Vec<Arc<PoolTx>>, Skipped) {
+    select_counted(pending, p, |t| match raws.get(&t.hash) {
+        Some(raw) if !budget.take(raw) => Commit::Invalid,
+        _ => commit(t),
+    })
+}
+
 /// The block either extends the head, or is a same-height sibling on the head's parent (the highest-QC block
 /// when the head has no QC). A block above the V2 switch is a V2 proposal whichever of the two it is; at or
 /// below the switch it is a V1 block and the BFT machine is not asked about it.
@@ -1020,6 +1176,17 @@ fn pending_plan(
         }
     } else {
         PendingPlan::Drop
+    }
+}
+
+/// Whether a sealed block goes to the peers after its import: the head extended or adopted, a side
+/// block, or the block that already is the head. That last one was imported before a stop that came
+/// before the send (`pending.rlp` is removed only after it), and only our disk holds it.
+fn sendable(out: &Outcome, hash: B256, head: B256) -> bool {
+    match out {
+        Outcome::Extended | Outcome::Adopted { .. } | Outcome::Side => true,
+        Outcome::Known => hash == head,
+        Outcome::Stateless => false,
     }
 }
 
@@ -1111,6 +1278,29 @@ fn fence_clock_line(
         FenceClock::Restarted => "restarted: our key was seen signing elsewhere".to_string(),
     };
     format!("fence clock {why}, {left} s of the quiet window left (ADR-010)")
+}
+
+/// The V1 seal of `h`: the digest the unit signs as `Kind::SealV1` (the seal hash) and the signature,
+/// the last 65 bytes of `extra_data`.
+fn v1_seal(h: &Header) -> Option<(B256, &[u8])> {
+    let at = h.extra_data.len().checked_sub(65)?;
+    Some((h.seal_hash(), &h.extra_data[at..]))
+}
+
+/// The signature a head carries, as the sighting check takes it: a V2 proposal (ADR-010 section 8.3) or a
+/// V1 seal. Our key in it, when this process did not sign it, is another process on the key.
+fn head_sighting(spec: &ChainSpec, header: &Header) -> Option<(Kind, u64, B256, Address)> {
+    let switch = spec.xdpos.v2.as_ref().map_or(u64::MAX, |v| v.switch_block);
+    if header.number > switch {
+        let f = header.extra_fields_v2().ok()?;
+        let digest = spec.v2_sig_hash(header);
+        let a = Secp.recover(&digest, &header.validator).ok()?;
+        Some((Kind::Propose, f.round, digest, a))
+    } else {
+        let (digest, sig) = v1_seal(header)?;
+        let a = Secp.recover(&digest, sig).ok()?;
+        Some((Kind::SealV1, header.number, digest, a))
+    }
 }
 
 /// What the ADR-010 fence counts as heard gossip at a head of number `head`. A V2 vote or timeout
@@ -1561,9 +1751,9 @@ impl Worker {
     /// voting rule (`vote.go:404-446`), not by the head. Ours are fed when they are sealed.
     fn vote_siblings(&mut self) {
         for (h, _) in self.core.take_siblings() {
-            let hash = h.hash();
+            let (hash, number) = (h.hash(), h.number);
             self.side.insert(hash, h);
-            if self.fed.insert(hash) {
+            if self.fed.insert(hash, number).is_none() {
                 self.bft_event(Event::Proposal(hash));
             }
         }
@@ -1608,7 +1798,12 @@ impl Worker {
         let head_round = header.extra_fields_v2().ok().map(|f| f.round).unwrap_or(0);
         self.bft_pool
             .observe(miner, "header", head_round, "canonicalHeader");
-        if number > self.switch_block() && self.fed.insert(hash) && miner != self.me {
+        forget_below(&mut self.fed, number);
+        forget_below(&mut self.signed_for, number);
+        if number > self.switch_block()
+            && self.fed.insert(hash, number).is_none()
+            && miner != self.me
+        {
             self.bft_event(Event::Proposal(hash));
         }
         // the pool admits the special transactions of the head's candidates, not only ours
@@ -1626,16 +1821,8 @@ impl Worker {
             self.sign_tx_for(n, h);
         }
         self.sign_tx_for(number, hash);
-        // a V2 head sealed by our key that this process did not propose (ADR-010 section 8.3)
-        if number > self.switch_block() {
-            if let Ok(f) = header.extra_fields_v2() {
-                self.sight(
-                    Kind::Propose,
-                    f.round,
-                    self.spec.v2_sig_hash(&header),
-                    &header.validator,
-                );
-            }
+        if let Some((kind, round, digest, a)) = head_sighting(&self.spec, &header) {
+            self.sight(kind, round, digest, a);
         }
         self.kick_warm(hash);
     }
@@ -1666,7 +1853,8 @@ impl Worker {
     /// the node is penalised (it is a candidate then, which is the gate).
     fn sign_tx_for(&mut self, number: u64, hash: B256) {
         // a sign transaction goes to the pool and to every peer: not in a shadow run
-        if self.shadow.is_some() || !self.signed_for.insert(hash) || self.stopped() {
+        if self.shadow.is_some() || self.signed_for.insert(hash, number).is_some() || self.stopped()
+        {
             return;
         }
         let candidate = self.candidates(&self.core.hist.read()).contains(&self.me);
@@ -1768,7 +1956,9 @@ impl Worker {
         let (head, parent_creator, ctx, snap_signers, parent) = {
             let h = self.core.hist.read();
             let tip = h.tip();
-            if self.attempted == Some((n, tip.hash)) {
+            if self.attempted == Some((n, tip.hash))
+                || v1_retry_held(self.v1_failed, n, tip.hash, Instant::now())
+            {
                 return;
             }
             let Some(snap) = h.snaps.get(&n) else { return };
@@ -1836,39 +2026,46 @@ impl Worker {
             }
             return;
         }
-        self.attempted = Some((n, head));
-        match self.v1_build(
-            &parent,
-            parent_creator,
-            &ctx.parent_masternodes,
-            &snap_signers,
-            slot,
+        // the difficulty and the checkpoint lists depend on the parent only: an error there is the same on
+        // every tick, so it spends the slot
+        let list = &ctx.parent_masternodes;
+        let fixed = turn::difficulty(list, n, (n > 0).then_some(parent_creator), me)
+            .map_err(|e| e.to_string())
+            .and_then(|d| {
+                let number = n + 1;
+                let checkpoint = (number.is_multiple_of(epoch) && number >= epoch)
+                    .then(|| self.v1_checkpoint(number, list, &snap_signers))
+                    .transpose()?;
+                Ok((d, checkpoint))
+            });
+        let permanent = fixed.is_err();
+        let built = fixed.and_then(|(d, c)| self.v1_build(&parent, list.len(), d, c));
+        if v1_slot_spent(
+            built.is_ok(),
+            permanent,
+            self.unit.signed_up_to(Kind::SealV1),
+            n + 1,
         ) {
-            Ok(()) => {}
-            Err(e) => say(format!("block {} not produced: {e}", n + 1)),
+            self.attempted = Some((n, head));
+        }
+        if let Err(e) = built {
+            // one line per slot, not one per retry
+            let again = matches!(self.v1_failed, Some((m, h, _)) if (m, h) == (n, head));
+            self.v1_failed = Some((n, head, Instant::now()));
+            if !again {
+                say(format!("block {} not produced: {e}", n + 1));
+            }
         }
     }
 
     fn v1_build(
         &mut self,
         parent: &Header,
-        parent_creator: Address,
-        list: &[Address],
-        signers: &[Address],
-        slot: schedule::V1Slot,
+        masternodes: usize,
+        difficulty: i64,
+        checkpoint: Option<seal_v1::Checkpoint>,
     ) -> Result<(), String> {
         let number = parent.number + 1;
-        let epoch = self.spec.xdpos.epoch;
-        let difficulty = turn::difficulty(
-            list,
-            parent.number,
-            (parent.number > 0).then_some(parent_creator),
-            self.me,
-        )
-        .map_err(|e| e.to_string())?;
-        let checkpoint = (number.is_multiple_of(epoch) && number >= epoch)
-            .then(|| self.v1_checkpoint(number, list, signers))
-            .transpose()?;
         let time = timing::v1_block_time(parent.timestamp, self.spec.xdpos.period, self.clock());
         let h = seal_v1::prepare(&seal_v1::Prepare {
             parent,
@@ -1885,7 +2082,6 @@ impl Worker {
             checkpoint,
             vanity: &[],
         });
-        let masternodes = list.len();
         let (body, out) = self.fill(parent, &h, self.me)?;
         let h = assemble(h, &Roots::from(&out));
         // a difficulty-1 block waits a random part of the wiggle before it is sent (`Seal`)
@@ -1898,7 +2094,6 @@ impl Worker {
             masternodes,
             u64::from_le_bytes(j),
         );
-        let _ = slot;
         self.write_pending(&h, &body)?;
         self.seal_and_send_after(h, body, delay)
     }
@@ -2113,8 +2308,10 @@ impl Worker {
 
     /// geth's worker does not mint before the node is synced (`miner/xdpos_worker.go:383-387`). Here: a peer is
     /// connected, the chain service has seen a peer serve nothing above our head at least once since the start
-    /// (its caught-up proof), and no peer announced a block above our head. A block sealed without that reaches
-    /// no one, or lands beside a chain the network has already extended.
+    /// (its caught-up proof), and no peer served linked headers above our head that we have not imported yet.
+    /// A block sealed without that reaches no one, or lands beside a chain the network has already extended.
+    /// A bare announcement (NewBlockHashes, NewBlock, BlockRangeUpdate, a vote) does not count: any peer can
+    /// send one, and geth's worker stops only while its downloader is actually syncing (`miner/miner.go`).
     fn synced(&mut self) -> Result<(), &'static str> {
         if self.solo {
             return Ok(()); // `--dev`: the only validator of a chain made at start; there is no one to wait for
@@ -2126,8 +2323,8 @@ impl Worker {
         if !self.caught_up {
             return Err("not synced: no peer has confirmed our head since the start");
         }
-        if self.progress.highest.load(Ordering::Relaxed) > self.core.head().0 {
-            return Err("not synced: a peer announced a block above our head");
+        if self.progress.ahead_of(self.core.head().0) {
+            return Err("not synced: a peer served headers above our head");
         }
         Ok(())
     }
@@ -2329,6 +2526,11 @@ impl Worker {
             priority: self.pool.priority_senders(),
         };
         let stop = self.stop.clone();
+        // geth `txFitsSize` (`miner/worker.go:112-114`): the body stays below the size cap the
+        // verifier enforces, or our own import refuses the block after its round is signed
+        let withdrawals = self.spec.amsterdam.is_active(number).then_some(&[][..]);
+        let budget = SizeBudget::new(h, withdrawals)
+            .ok_or("the header leaves no room in the block size budget")?;
         // the first selection charges each transaction its declared gas. Once the body has
         // executed, the receipts give what each transaction really used; the selection is made
         // again charging that (declared gas for the ones not yet executed), which fills the room
@@ -2346,7 +2548,7 @@ impl Worker {
                 }
             }
             let t0 = Instant::now();
-            let (v, skipped) = select_counted(pending, &p, |t| {
+            let (v, skipped) = select_sized(pending, &p, &raws, budget.clone(), |t| {
                 if stop.load(Ordering::Relaxed) {
                     Commit::Invalid
                 } else {
@@ -2506,10 +2708,10 @@ impl Worker {
         if self.stopped() {
             return Err("stopped".into());
         }
-        let hash = sealed.hash();
+        let (hash, number) = (sealed.hash(), sealed.number);
         self.import_and_send(sealed, body)?;
         if v2_vote {
-            self.fed.insert(hash);
+            self.fed.insert(hash, number);
             self.bft_event(Event::Proposal(hash));
         }
         Ok(())
@@ -2615,7 +2817,7 @@ impl Worker {
         if v2_vote {
             // the machine reads the header from `side` for the vote; it is taken out again at once
             self.side.insert(hash, sealed);
-            self.fed.insert(hash);
+            self.fed.insert(hash, number);
             self.bft_event(Event::Proposal(hash));
             self.side.remove(&hash);
         }
@@ -2635,7 +2837,13 @@ impl Worker {
             .core
             .import(h.clone(), body.clone(), self.clock())
             .map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(self.dir.join("pending.rlp"));
+        // `pending.rlp` stays until the block is sent: a stop between the import and the send
+        // leaves it, and the restart sends the stored head (`sendable`)
+        let pending = self.dir.join("pending.rlp");
+        if !sendable(&out, hash, self.core.head().1) {
+            let _ = std::fs::remove_file(&pending);
+            return Err(format!("not adopted: {out:?}"));
+        }
         // A same-height sibling of an uncertified head is stored as a side block (geth
         // keepsV2Head). That is success: the block is sealed, broadcast, and voted. The
         // canonical head stays until a child of the sibling arrives and reorgs.
@@ -2663,7 +2871,11 @@ impl Worker {
                     d.produced_at(ts, now());
                 }
             }
-            other => return Err(format!("not adopted: {other:?}")),
+            // the head already (imported before a stop, sent now); `sendable` refused the rest
+            Outcome::Known | Outcome::Stateless => {
+                self.last_head = hash;
+                self.peers.set_head(hash, td);
+            }
         }
         let msg = Message::NewBlock(Box::new(NewBlock {
             block: Block {
@@ -2679,6 +2891,7 @@ impl Worker {
         for p in self.peers.peer_ids() {
             let _ = self.peers.send(&p, msg.clone());
         }
+        let _ = std::fs::remove_file(&pending);
         let import_ms = t.elapsed().as_millis();
         let fill = self.last_fill.take().unwrap_or_default();
         self.tallies.built(&fill.metrics(self.seal_ms, import_ms));
@@ -2708,10 +2921,10 @@ impl Worker {
     }
 
     /// The BFT messages of the peers, in arrival order: verified and handled by the machine, then relayed
-    /// to the other peers when the machine found nothing wrong with them (geth `Bfter.Vote`, `Timeout`,
+    /// to the other peers when the machine verified them and found nothing wrong (geth `Bfter.Vote`, `Timeout`,
     /// `SyncInfo`: verify, `tryForward`, handle; `eth/bft/handler.go:187-229`).
     fn inbound(&mut self) {
-        while let Ok((from, msg)) = self.bft_in.try_recv() {
+        for (from, msg) in inbound_batch(&self.bft_in) {
             if self.stopped() {
                 continue;
             }
@@ -2719,8 +2932,7 @@ impl Worker {
             if !self.bft.initialized() {
                 continue; // before the V2 switch, or not seeded yet: geth's engine is not ready either
             }
-            let next = u64::try_from(self.tags.len()).unwrap_or(u64::MAX);
-            let tag = *self.tags.entry(from).or_insert(next);
+            let tag = peer_tag(&mut self.tags, from);
             let ev = match &msg {
                 BftMessage::Vote(v) => {
                     let r = v.proposed_block_info.round;
@@ -2775,33 +2987,32 @@ impl Worker {
     }
 
     /// ADR-010 section 8.3: a vote or a timeout of our key from the network.
+    /// The signer is recovered once for the pool status, the recent sightings and the record.
     fn sight_msg(&mut self, msg: &BftMessage) {
-        match msg {
+        let (kind, what, round, digest, sig) = match msg {
             BftMessage::Vote(v) => {
                 let info = &v.proposed_block_info;
                 let digest = vote_digest(info, v.gap_number);
-                if let Ok(a) = Secp.recover(&digest, &v.signature) {
-                    self.bft_pool.observe(a, "vote", info.round, "bftGossip");
-                    record_recent_sight(&self.swap.recent_sights, a);
-                }
-                self.sight(Kind::Vote, info.round, digest, &v.signature);
+                (Kind::Vote, "vote", info.round, digest, &v.signature)
             }
             BftMessage::Timeout(t) => {
                 let digest = timeout_digest(t.round, t.gap_number);
-                if let Ok(a) = Secp.recover(&digest, &t.signature) {
-                    self.bft_pool.observe(a, "timeout", t.round, "bftGossip");
-                    record_recent_sight(&self.swap.recent_sights, a);
-                }
-                self.sight(Kind::Timeout, t.round, digest, &t.signature);
+                (Kind::Timeout, "timeout", t.round, digest, &t.signature)
             }
-            BftMessage::SyncInfo(_) => {}
-        }
+            BftMessage::SyncInfo(_) => return,
+        };
+        let Ok(a) = Secp.recover(&digest, sig) else {
+            return;
+        };
+        self.bft_pool.observe(a, what, round, "bftGossip");
+        record_recent_sight(&self.swap.recent_sights, a);
+        self.sight(kind, round, digest, a);
     }
 
-    /// A signature that recovers to our key and that the record does not explain (another process on
-    /// the key, or a stale record) raises the record and restarts the quiet window.
-    fn sight(&mut self, kind: Kind, round: u64, digest: B256, sig: &[u8]) {
-        if Secp.recover(&digest, sig).ok() != Some(self.me) {
+    /// A signature of our key (`signer`) that the record does not explain (another process on the key, or
+    /// a stale record) raises the record and restarts the quiet window.
+    fn sight(&mut self, kind: Kind, round: u64, digest: B256, signer: Address) {
+        if signer != self.me {
             return;
         }
         match self.unit.sight(kind, round, digest) {
@@ -2819,19 +3030,25 @@ impl Worker {
         }
     }
 
-    /// One event and everything it causes. False when the machine scored a peer for it.
+    /// One event and everything it causes. True when the machine checked the message's signatures and
+    /// scored no peer for it: only then is a peer's message valid gossip and relayed (geth relays what
+    /// `verifyVote` and its siblings call verified). A message the machine ignored was never checked.
     fn bft_event(&mut self, ev: Event) -> bool {
         let mut clean = true;
+        let mut first = true;
         let mut q = VecDeque::from([ev]);
         while let Some(ev) = q.pop_front() {
             if self.stopped() {
-                return clean;
+                return false;
             }
             let dur = self.durability();
             let fx = {
                 let h = self.core.hist.read();
                 self.bft.step(&HistChain(&h, &self.side), dur, ev)
             };
+            if std::mem::take(&mut first) {
+                clean = self.bft.verified();
+            }
             let t = Instant::now();
             let driven = drive(&self.bft, &mut self.unit, fx);
             if t.elapsed() > Duration::from_millis(500) {
@@ -2842,28 +3059,33 @@ impl Worker {
             }
             let d = match driven {
                 Ok(d) => d,
-                // the quiet window (ADR-010) refuses every signature for a while after a start: that is a
-                // skip, not a fault; stopping here left a fresh Apothem producer dead from its first vote
-                // one line per round, so a fenced leader turn is not silent
-                Err(xone_consensus::unit::UnitError::FenceClosed) => {
-                    let round = self.bft.round();
-                    if self.fence_said != round {
-                        self.fence_said = round;
-                        say(format!(
-                            "fence closed: a signature of round {round} was refused, {} s of the quiet window left (ADR-010)",
-                            self.unit.fence_mut().left()
-                        ));
-                    }
-                    continue;
-                }
                 Err(e) => {
                     say(format!("stopping: {e}"));
                     self.dead = true;
                     return clean;
                 }
             };
+            // the quiet window (ADR-010) refuses every signature for a while after a start: that is a skip,
+            // not a fault, and `drive` keeps the rest of the step (the round timer above all).
+            // One line per round, so a fenced leader turn is not silent.
+            if let Some(round) = d.fenced {
+                if self.fence_said != round {
+                    self.fence_said = round;
+                    say(format!(
+                        "fence closed: a signature of round {round} was refused, {} s of the quiet window left (ADR-010)",
+                        self.unit.fence_mut().left()
+                    ));
+                }
+            }
             if !d.scores.is_empty() {
                 clean = false;
+            }
+            // the machine found the message invalid (bad signature, not a masternode, oversized): score the
+            // sender, so a flood of junk ends its session instead of costing a recovery each
+            for (tag, off) in &d.scores {
+                if let Some((id, _)) = self.tags.iter().find(|(_, t)| *t == tag) {
+                    self.peers.report(id, net_offence(*off));
+                }
             }
             for l in &d.commits {
                 say(format!("committed block {} round {}", l.number, l.round));
@@ -2896,6 +3118,7 @@ impl Worker {
                     crate::observe::metrics::sign_shadow("vote_signed", 1);
                 } else {
                     self.peers.broadcast_bft(&BftMessage::Vote(v.clone()));
+                    self.own_vote = Some(v.clone());
                 }
                 q.push_back(Event::Vote(v, None));
             }
@@ -2950,6 +3173,14 @@ impl Worker {
                 }
                 if self.shadow.is_none() {
                     self.peers.broadcast_bft(&BftMessage::Timeout(t.clone()));
+                    // a peer that already has the vote is skipped by the gossip filter
+                    if let Some(v) = self
+                        .own_vote
+                        .as_ref()
+                        .filter(|v| v.proposed_block_info.round == t.round)
+                    {
+                        self.peers.broadcast_bft(&BftMessage::Vote(v.clone()));
+                    }
                 }
                 q.push_back(Event::Timeout(t, None));
             }
@@ -2960,6 +3191,27 @@ impl Worker {
             }
         }
         clean
+    }
+}
+
+/// BFT messages one tick takes from the channel. A tick is at least `TICK` (50 ms), so this is about 5000
+/// a second, far above what a committee sends, while a flood can no longer hold the seal turn and the timers
+/// behind a drain of the whole channel; the rest waits for the next tick.
+const INBOUND_PER_TICK: usize = 256;
+
+fn inbound_batch<T>(rx: &Receiver<T>) -> Vec<T> {
+    rx.try_iter().take(INBOUND_PER_TICK).collect()
+}
+
+/// The wire offence of a machine's `ScorePeer`. An invalid message counts as `Malformed`
+/// (10 points, ten in a short window end the session), not `Invalid` (25): a signer outside the committee
+/// or a wrong gap can also come from an honest relay while this node's epoch view lags at a switch, and
+/// that must not ban the peer; a junk flood still ends the session within its first dozen messages.
+/// ponytail: one weight for every `Invalid`; split the machine's offence by cause if the lag case is ever seen.
+fn net_offence(o: xone_consensus::v2::bft::Offence) -> xone_primitives::limits::Offence {
+    match o {
+        xone_consensus::v2::bft::Offence::Invalid => xone_primitives::limits::Offence::Malformed,
+        xone_consensus::v2::bft::Offence::Oversized => xone_primitives::limits::Offence::Oversized,
     }
 }
 
@@ -3021,15 +3273,8 @@ fn effective_quiet(spec: &ChainSpec, quiet_override: Option<u64>, solo: bool) ->
 fn load_runtime_signer(
     source: &str,
     password_or_file: Option<&str>,
-    swap: &SwapEnv,
-) -> Result<
-    (
-        ProdSigner,
-        Option<xone_signer::remote::HttpRemoteSigner>,
-        bool,
-    ),
-    String,
-> {
+    swap: &SignerLoad,
+) -> Result<Loaded, String> {
     if source.starts_with("http://")
         || source.starts_with("https://")
         || source.starts_with("unix:")
@@ -3138,14 +3383,79 @@ fn check_recent_sighting(
     Ok(())
 }
 
+/// A file in the producer directory that says a safety record was opened for it. `pending.rlp` is
+/// removed after every import and `syncinfo.rlp` is V2 only, so without it a V1-only producer left an
+/// empty directory and a lost record was silently made again at zero.
+const OPENED_MARKER: &str = "safety-opened";
+
+/// The producer directory shows that a safety record was used: a lost record is then refused.
+fn producer_history(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Where a key swapped in at run time keeps its record when the base record is another key's.
+fn identity_dir(safety_dir: &Path, who: Address) -> PathBuf {
+    safety_dir.join("identities").join(format!("{who:#x}"))
+}
+
+/// The identity of the record in `dir`, `None` when there is none or it does not decode.
+fn record_identity(dir: &Path) -> Result<Option<Address>, String> {
+    if std::fs::metadata(dir.join("safety.rec")).map_or(true, |m| m.len() == 0) {
+        return Ok(None);
+    }
+    let mut store = FileSafety::open(dir).map_err(|e| format!("safety store: {e}"))?;
+    match xone_db::safety::SafetyStore::load(&mut store) {
+        Ok(Some(l)) => Ok(xone_consensus::v2::safety::SafetyRecord::decode(&l.record)
+            .ok()
+            .map(|r| r.identity)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(format!("safety store: {e}")),
+    }
+}
+
+/// The directory of the record `who` signs with: its `identities/<addr>` one when that exists, else the base.
+/// Both holding a record of `who` (left by a datadir of before ) is refused: either can be
+/// the newer one, and signing from the older one could sign a round twice.
+fn record_dir(safety_dir: &Path, who: Address) -> Result<PathBuf, String> {
+    let id = identity_dir(safety_dir, who);
+    if !id.join("safety.rec").exists() {
+        return Ok(safety_dir.to_path_buf());
+    }
+    if record_identity(safety_dir)? == Some(who) {
+        return Err(format!(
+            "safety store: {} and {} both hold a record of {who}; keep the one with the higher rounds and move the other away (docs/ops/keys.md)",
+            safety_dir.join("safety.rec").display(),
+            id.join("safety.rec").display()
+        ));
+    }
+    Ok(id)
+}
+
+/// `signer-swaps.log` shows an earlier swap that made `who` the signer (the log has only swaps
+/// that took effect): its record existed, so a missing one was lost.
+fn swapped_in_before(safety_dir: &Path, who: Address) -> Result<bool, String> {
+    let want: [u8; 20] = who.into();
+    xone_db::safety::read_signer_swaps(safety_dir)
+        .map(|log| log.iter().any(|e| e.to == Some(want)))
+        .map_err(|e| format!("signer-swaps.log: {e}"))
+}
+
+/// The safety unit of `signer` for a run-time swap. The record of a key swapped in earlier is under
+/// `identities/<addr>`; the base record is used when it is this key's or when there is none. A record
+/// that existed before and is gone is `StoreError::Missing`, as at boot (PLAN SK08): the base one when
+/// the producer directory shows a history (`history`), an identity one when the swap log shows the key.
 fn open_safety_for_identity(
     datadir: &Path,
     signer: ProdSigner,
     quiet: u32,
+    history: bool,
 ) -> Result<Unit, String> {
     let base_dir = super::safety_file::dir(datadir);
-    let rec_path = base_dir.join("safety.rec");
-    if rec_path.exists() {
+    let id_dir = identity_dir(&base_dir, signer.address());
+    let store = if record_dir(&base_dir, signer.address())? == id_dir {
+        // checked as the other branches are: an identity record cut to 0 bytes is lost, not new
+        FileSafety::open_checked(&id_dir, swapped_in_before(&base_dir, signer.address())?)
+    } else if base_dir.join("safety.rec").exists() {
         let mut store =
             FileSafety::open_checked(&base_dir, true).map_err(|e| format!("safety store: {e}"))?;
         let matches_base = match xone_db::safety::SafetyStore::load(&mut store) {
@@ -3155,19 +3465,64 @@ fn open_safety_for_identity(
             Err(e) => return Err(format!("safety store: {e}")),
         };
         if matches_base {
-            return SafetyUnit::open_or_init(store, signer, quiet)
-                .map_err(|e| format!("safety unit: {e}"));
+            Ok(store)
+        } else {
+            drop(store);
+            FileSafety::open_checked(&id_dir, swapped_in_before(&base_dir, signer.address())?)
         }
-        drop(store);
-        let id_dir = base_dir
-            .join("identities")
-            .join(format!("{:#x}", signer.address()));
-        let id_store = FileSafety::open(&id_dir).map_err(|e| format!("safety store: {e}"))?;
-        return SafetyUnit::open_or_init(id_store, signer, quiet)
-            .map_err(|e| format!("safety unit: {e}"));
+    } else {
+        FileSafety::open_checked(&base_dir, history)
     }
-    let store = FileSafety::open(&base_dir).map_err(|e| format!("safety store: {e}"))?;
+    .map_err(|e| format!("safety store: {e}"))?;
     SafetyUnit::open_or_init(store, signer, quiet).map_err(|e| format!("safety unit: {e}"))
+}
+
+/// The producer directory and the safety unit of a run-time swap to `signer`; the marker that a record
+/// was opened is left in the producer directory.
+fn open_swap_unit(
+    datadir: &Path,
+    signer: ProdSigner,
+    quiet: u32,
+) -> Result<(PathBuf, Unit), String> {
+    let dir = datadir.join("xone").join("producer");
+    let history = producer_history(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let unit = open_safety_for_identity(datadir, signer, quiet, history)?;
+    std::fs::write(dir.join(OPENED_MARKER), b"").map_err(|e| e.to_string())?;
+    Ok((dir, unit))
+}
+
+/// The producer directory and the safety unit of `signer` at boot: the record of a key swapped in
+/// earlier is its `identities/<addr>` one, and the marker that a record was opened is
+/// left in the producer directory, so a lost record is refused at the next start.
+fn open_boot_unit(
+    datadir: &Path,
+    shadow: bool,
+    signer: ProdSigner,
+    quiet: u32,
+) -> Result<(PathBuf, Unit), String> {
+    // `--mine.shadow` keeps its own record and files: a shadow run never touches the real safety record,
+    // so a later real seal is not blocked by it, and it cannot be fenced or replayed by it
+    let dir = datadir.join("xone").join(if shadow {
+        "producer-shadow"
+    } else {
+        "producer"
+    });
+    let safety_dir = if shadow {
+        datadir.join("xone").join("safety-shadow")
+    } else {
+        record_dir(&super::safety_file::dir(datadir), signer.address())?
+    };
+    // a producer that has run left a file here (`safety-opened`, `pending.rlp`, `syncinfo.rlp`):
+    // its safety record must still be there
+    let history = producer_history(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let store =
+        FileSafety::open_checked(&safety_dir, history).map_err(|e| format!("safety store: {e}"))?;
+    let unit =
+        SafetyUnit::open_or_init(store, signer, quiet).map_err(|e| format!("safety unit: {e}"))?;
+    std::fs::write(dir.join(OPENED_MARKER), b"").map_err(|e| e.to_string())?;
+    Ok((dir, unit))
 }
 
 impl StandbyState {
@@ -3195,17 +3550,17 @@ impl StandbyState {
         remote_up: bool,
         quiet: u32,
         first: Option<u32>,
+        fence: Option<Fence>,
     ) -> Result<Box<Worker>, (Box<StandbyState>, String)> {
         let me = signer.address();
-        let dir = self.swap.datadir.join("xone").join("producer");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return Err((Box::new(self), e.to_string()));
-        }
-        let mut unit = match open_safety_for_identity(&self.swap.datadir, signer, quiet) {
-            Ok(u) => u,
+        let (dir, mut unit) = match open_swap_unit(&self.swap.datadir, signer, quiet) {
+            Ok(v) => v,
             Err(e) => return Err((Box::new(self), e)),
         };
-        if let Some(first) = first {
+        if let Some(f) = fence {
+            // the same key coming back after a failed swap keeps the window it had
+            *unit.fence_mut() = f;
+        } else if let Some(first) = first {
             unit.fence_mut().set_handover(first);
             say(handover_warning(first, quiet));
         }
@@ -3261,9 +3616,10 @@ impl StandbyState {
             budget_said: 0,
             last_signed_head: None,
             attempted: None,
-            fed: HashSet::new(),
+            v1_failed: None,
+            fed: HashMap::new(),
             side: HashMap::new(),
-            signed_for: HashSet::new(),
+            signed_for: HashMap::new(),
             timer: None,
             mine_period: self.mine_period,
             dead: false,
@@ -3275,6 +3631,7 @@ impl StandbyState {
             stale_said: 0,
             last_skip: None,
             timeout_said: 0,
+            own_vote: None,
             tallies: self.tallies,
             eligible_open: None,
             progress: self.progress,
@@ -3299,11 +3656,27 @@ impl StandbyState {
     }
 }
 
+/// The key of a worker taken apart for a swap, kept so a failed swap can put it back.
+struct OldSigner {
+    signer: ProdSigner,
+    remote: Option<HttpRemoteSigner>,
+    remote_up: bool,
+    fence: Fence,
+}
+
 impl Worker {
-    fn into_standby(self) -> Box<StandbyState> {
+    fn into_standby(self) -> (Box<StandbyState>, OldSigner) {
         self.pool.set_authority(Authority::Syncing);
         self.mining.set_active_signer(None, false, false);
-        Box::new(StandbyState {
+        let mut unit = self.unit;
+        let old = OldSigner {
+            fence: *unit.fence_mut(),
+            // the store closes here: its lock is free for the next identity
+            signer: unit.into_backend(),
+            remote: self.remote,
+            remote_up: self.remote_up,
+        };
+        let standby = Box::new(StandbyState {
             core: self.core,
             pool: self.pool,
             peers: self.peers,
@@ -3323,7 +3696,8 @@ impl Worker {
             mine_period: self.mine_period,
             last_head: self.last_head,
             swap: self.swap,
-        })
+        });
+        (standby, old)
     }
 }
 
@@ -3346,7 +3720,11 @@ impl Runner {
             };
             let Some(cmd) = cmd else { break };
             match cmd {
-                SignerCmd::Clear { reply } => {
+                SignerCmd::Clear { reply, state } => {
+                    if !take_cmd(&state) {
+                        say("signer clear withdrawn: the caller timed out before the producer took it");
+                        continue;
+                    }
                     let (old, quiet, datadir) = match &self {
                         Self::Standby(s) => (
                             None,
@@ -3378,7 +3756,7 @@ impl Runner {
                         Self::Standby(s) => Self::Standby(s),
                         Self::Active(w) => {
                             say(format!("runtime signer cleared (was {})", w.me));
-                            Self::Standby(w.into_standby())
+                            Self::Standby(w.into_standby().0)
                         }
                     };
                     let _ = reply.send(Ok(SignerSwapOutcome {
@@ -3389,11 +3767,16 @@ impl Runner {
                     }));
                 }
                 SignerCmd::Set {
-                    source,
-                    password_or_file,
+                    loaded,
                     handover,
                     reply,
+                    state,
                 } => {
+                    if !take_cmd(&state) {
+                        say("signer swap withdrawn: the caller timed out before the producer took it");
+                        continue;
+                    }
+                    let (signer, remote, remote_up) = *loaded;
                     let (spec, solo, swap_env, core, old, active_quiet_rem) = match &mut self {
                         Self::Standby(s) => (
                             s.spec.clone(),
@@ -3435,17 +3818,6 @@ impl Runner {
                         )));
                         continue;
                     }
-                    let (signer, remote, remote_up) = match load_runtime_signer(
-                        &source,
-                        password_or_file.as_deref(),
-                        &swap_env,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
                     let new_addr = signer.address();
                     if let Err(e) = check_recent_sighting(
                         &core,
@@ -3456,33 +3828,41 @@ impl Runner {
                         let _ = reply.send(Err(e));
                         continue;
                     }
-                    let now_s = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    let ev = xone_db::safety::SignerSwapEvent {
-                        timestamp: now_s,
-                        from: old.map(|a| a.into()),
-                        to: Some(new_addr.into()),
-                        reason: "xone_setSigner".into(),
+                    // The old worker goes first (its store lock is released), but its key is kept:
+                    // a swap that fails from here puts it back, so a failed swap never leaves a
+                    // signing node without a signer.
+                    let (standby, kept) = match self {
+                        Self::Standby(s) => (s, None),
+                        Self::Active(w) => {
+                            let (s, k) = w.into_standby();
+                            (s, Some(k))
+                        }
                     };
-                    if let Err(e) = xone_db::safety::record_signer_swap(
-                        &super::safety_file::dir(&swap_env.datadir),
-                        &ev,
-                    ) {
-                        let _ = reply.send(Err(format!("safety audit log failed: {e}")));
-                        continue;
-                    }
-                    // Drop the previous active Worker (releasing its FileSafety lock) before opening the new one.
-                    let standby = match self {
-                        Self::Standby(s) => s,
-                        Self::Active(w) => w.into_standby(),
-                    };
-                    match standby.into_active(signer, remote, remote_up, quiet, first) {
+                    match standby.into_active(signer, remote, remote_up, quiet, first, None) {
                         Ok(mut w) => {
                             if old.is_none() {
                                 w.recover();
                             }
                             self = Self::Active(w);
+                            // written once the swap took effect: the log names only keys that became
+                            // the signer, which the missing-record check of a later swap relies on
+                            let now_s = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let ev = xone_db::safety::SignerSwapEvent {
+                                timestamp: now_s,
+                                from: old.map(|a| a.into()),
+                                to: Some(new_addr.into()),
+                                reason: "xone_setSigner".into(),
+                            };
+                            if let Err(e) = xone_db::safety::record_signer_swap(
+                                &super::safety_file::dir(&swap_env.datadir),
+                                &ev,
+                            ) {
+                                say(format!(
+                                    "signer swap to {new_addr} took effect, but the safety audit log failed: {e}"
+                                ));
+                            }
                             let _ = reply.send(Ok(SignerSwapOutcome {
                                 active: true,
                                 signer: Some(new_addr),
@@ -3491,8 +3871,31 @@ impl Runner {
                             }));
                         }
                         Err((s, e)) => {
-                            self = Self::Standby(s);
-                            let _ = reply.send(Err(e));
+                            let (back, msg) = match (kept, old) {
+                                (Some(k), Some(was)) => match s.into_active(
+                                    k.signer,
+                                    k.remote,
+                                    k.remote_up,
+                                    quiet,
+                                    None,
+                                    Some(k.fence),
+                                ) {
+                                    Ok(w) => (
+                                        Self::Active(w),
+                                        format!("{e}; {was} stays the signer"),
+                                    ),
+                                    Err((s, e2)) => (
+                                        Self::Standby(s),
+                                        format!(
+                                            "{e}; {was} could not be put back ({e2}): the node has no signer"
+                                        ),
+                                    ),
+                                },
+                                _ => (Self::Standby(s), e),
+                            };
+                            say(format!("signer swap to {new_addr} failed: {msg}"));
+                            self = back;
+                            let _ = reply.send(Err(msg));
                         }
                     }
                 }
@@ -3607,27 +4010,11 @@ impl ProducerService {
         let solo = cfg.dev.enabled && spec.chain_id == crate::dev::CHAIN_ID;
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        mining.attach_cmd_tx(cmd_tx);
-        let tls = xone_signer::remote::TlsOptions {
-            ca_path: cfg.mining.signer_tls_ca.clone(),
-            cert_path: cfg.mining.signer_tls_cert.clone(),
-            key_path: cfg.mining.signer_tls_key.clone(),
-            key_password_path: cfg.mining.signer_tls_key_password.clone(),
-            allow_http: cfg.mining.signer_allow_http,
-            token_path: cfg.mining.signer_token_file.clone(),
-        };
+        mining.attach_cmd_tx(cmd_tx, SignerLoad::of(cfg));
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
             quiet_override: cfg.mining.quiet_window,
             handover: cfg.mining.handover,
-            remote_timeout_ms: cfg.mining.signer_timeout_ms.unwrap_or(2000),
-            remote_retries: cfg
-                .mining
-                .signer_retries
-                .unwrap_or(2)
-                .try_into()
-                .unwrap_or(u32::MAX),
-            tls,
             cmd_rx: Arc::new(std::sync::Mutex::new(cmd_rx)),
             recent_sights: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shadow: false,
@@ -3678,24 +4065,7 @@ impl ProducerService {
         bft_pool: Arc<BftPool>,
     ) -> Result<Self, String> {
         let me = signer.address();
-        // `--mine.shadow` keeps its own record and files: a shadow run never touches the real safety record,
-        // so a later real seal is not blocked by it, and it cannot be fenced or replayed by it
         let shadow = cfg.mining.shadow;
-        let dir = cfg.datadir.join("xone").join(if shadow {
-            "producer-shadow"
-        } else {
-            "producer"
-        });
-        let safety_dir = if shadow {
-            cfg.datadir.join("xone").join("safety-shadow")
-        } else {
-            super::safety_file::dir(&cfg.datadir)
-        };
-        // a producer that has run left `pending.rlp` or `syncinfo.rlp`: its safety record must still be there
-        let history = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some());
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let store = FileSafety::open_checked(&safety_dir, history)
-            .map_err(|e| format!("safety store: {e}"))?;
         // ADR-010 section 8 on every chain: a private chain can have a second signer on the key too
         // (a copied datadir, a failover), so no chain runs with an inactive fence
         // `--dev` only (`crate::dev::prepare` sets it; `services::build_dev` refuses other chains)
@@ -3744,8 +4114,7 @@ impl ProducerService {
             }
         };
         let quiet = u32::try_from(quiet).unwrap_or(u32::MAX);
-        let mut unit = SafetyUnit::open_or_init(store, signer, quiet)
-            .map_err(|e| format!("safety unit: {e}"))?;
+        let (dir, mut unit) = open_boot_unit(&cfg.datadir, shadow, signer, quiet)?;
         if let Some(first) = handover_first(cfg.mining.handover, quiet) {
             unit.fence_mut().set_handover(first);
             say(handover_warning(first, quiet));
@@ -3774,27 +4143,11 @@ impl ProducerService {
             unit.record().signed[2].round
         ));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        mining.attach_cmd_tx(cmd_tx);
-        let tls = xone_signer::remote::TlsOptions {
-            ca_path: cfg.mining.signer_tls_ca.clone(),
-            cert_path: cfg.mining.signer_tls_cert.clone(),
-            key_path: cfg.mining.signer_tls_key.clone(),
-            key_password_path: cfg.mining.signer_tls_key_password.clone(),
-            allow_http: cfg.mining.signer_allow_http,
-            token_path: cfg.mining.signer_token_file.clone(),
-        };
+        mining.attach_cmd_tx(cmd_tx, SignerLoad::of(cfg));
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
             quiet_override: cfg.mining.quiet_window,
             handover: cfg.mining.handover,
-            remote_timeout_ms: cfg.mining.signer_timeout_ms.unwrap_or(2000),
-            remote_retries: cfg
-                .mining
-                .signer_retries
-                .unwrap_or(2)
-                .try_into()
-                .unwrap_or(u32::MAX),
-            tls,
             cmd_rx: Arc::new(std::sync::Mutex::new(cmd_rx)),
             recent_sights: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shadow,
@@ -3823,9 +4176,10 @@ impl ProducerService {
                 budget_said: 0,
                 last_signed_head: None,
                 attempted: None,
-                fed: HashSet::new(),
+                v1_failed: None,
+                fed: HashMap::new(),
                 side: HashMap::new(),
-                signed_for: HashSet::new(),
+                signed_for: HashMap::new(),
                 timer: None,
                 mine_period: 2,
                 dead: false,
@@ -3837,6 +4191,7 @@ impl ProducerService {
                 stale_said: 0,
                 last_skip: None,
                 timeout_said: 0,
+                own_vote: None,
                 tallies: std::sync::Arc::new(Tallies::default()),
                 eligible_open: None,
                 progress,
@@ -4032,6 +4387,52 @@ mod mining_ctl_tests {
         c.report(true, false, true);
         assert_eq!(c.start(), Ok(true));
         assert!(c.signing());
+    }
+
+    /// a command the producer did not take in time is withdrawn and never runs; one it
+    /// took is answered with its real outcome, also after the wait.
+    #[test]
+    fn a_command_not_taken_in_time_is_withdrawn() {
+        let c = ctl(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.attach_cmd_tx(tx, SignerLoad::default());
+        let e = c.clear_signer().unwrap_err();
+        assert!(e.contains("withdrawn"), "{e}");
+        let Ok(SignerCmd::Clear { state, .. }) = rx.try_recv() else {
+            panic!("a clear command was queued")
+        };
+        assert!(!take_cmd(&state), "a withdrawn command is not run");
+
+        let worker = std::thread::spawn(move || {
+            let Ok(SignerCmd::Clear { reply, state }) = rx.recv() else {
+                panic!("a clear command was queued")
+            };
+            assert!(take_cmd(&state));
+            std::thread::sleep(SWAP_REPLY_WAIT * 2);
+            let out = SignerSwapOutcome {
+                active: false,
+                signer: None,
+                previous_signer: None,
+                quiet_window: 0,
+            };
+            reply.send(Ok(out)).unwrap();
+            rx
+        });
+        assert!(
+            !c.clear_signer().unwrap().active,
+            "the real outcome, after the wait"
+        );
+        let rx = worker.join().unwrap();
+
+        // the key is loaded by the caller: a bad keystore fails before anything reaches the producer
+        let e = c
+            .set_signer("/nonexistent/keystore".into(), Some("pw".into()), None)
+            .unwrap_err();
+        assert!(e.contains("keystore"), "{e}");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was queued for the producer"
+        );
     }
 
     #[test]
@@ -4267,6 +4668,47 @@ mod late_epoch_gap_tests {
         // once the late switch is known the round is in its epoch: its gap, not the older one
         assert!(c.timeout_gap_ok(LATE_ROUND, NEW_GAP));
         assert!(!c.timeout_gap_ok(LATE_ROUND, OLD_GAP));
+    }
+
+    /// the candidates of the gap an epoch-opening timeout signs resolve from the gap pool
+    /// before the new switch block exists (they were None, so the timeout was dropped and no TC formed).
+    #[test]
+    fn candidates_of_the_new_gap_resolve_before_the_switch_block() {
+        let mut hist = hist();
+        let pool = vec![Address::repeat_byte(0xa1), Address::repeat_byte(0xa2)];
+        hist.gaps.insert(
+            NEW_GAP,
+            gap_snapshot::SnapshotV2 {
+                number: NEW_GAP,
+                candidates: pool.clone(),
+            },
+        );
+        let empty = HashMap::new();
+        let c = HistChain(&hist, &empty);
+        assert_eq!(c.candidates(NEW_GAP).as_deref(), Some(&pool[..]));
+        // a gap with no pool stays unknown
+        assert_eq!(c.candidates(NEW_GAP + 900), None);
+        // a number that is not a gap number does not borrow the pool of the gap below it
+        assert_eq!(c.candidates(NEW_GAP + 5), None);
+    }
+}
+
+#[cfg(test)]
+mod inbound_budget_tests {
+    use super::*;
+
+    /// one tick takes at most `INBOUND_PER_TICK` messages; the rest stays for the next tick.
+    #[test]
+    fn one_tick_takes_a_bounded_batch_of_bft_messages() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+        for i in 0..4096u32 {
+            tx.send(i).unwrap();
+        }
+        let first = inbound_batch(&rx);
+        assert_eq!(first.len(), INBOUND_PER_TICK);
+        assert_eq!(first[0], 0);
+        assert_eq!(inbound_batch(&rx)[0], 256);
+        assert_eq!(rx.try_iter().count(), 4096 - 2 * INBOUND_PER_TICK);
     }
 }
 
@@ -4594,6 +5036,24 @@ mod pending_plan_tests {
         );
     }
 
+    /// A block imported before a stop that came before its send is the head at the restart: it is
+    /// sent, not refused as known. Another known block, or one without state, is not.
+    #[test]
+    fn the_pending_block_that_already_is_the_head_is_sent() {
+        let other = B256::repeat_byte(0xcc);
+        assert!(sendable(&Outcome::Known, HEAD, HEAD));
+        assert!(!sendable(&Outcome::Known, other, HEAD));
+        assert!(!sendable(&Outcome::Stateless, HEAD, HEAD));
+        assert!(sendable(&Outcome::Side, other, HEAD));
+        assert!(sendable(&Outcome::Extended, other, HEAD));
+        // the restart's plan for that block: a same-height sibling of the head's parent, so it is
+        // sealed again (the same signature) and reaches `sendable`
+        assert_eq!(
+            plan(&pending(SWITCH + 5, PARENT), SWITCH + 5),
+            send(true, true)
+        );
+    }
+
     /// A block the chain went past, or on another parent, is dropped whatever the version.
     #[test]
     fn a_pending_block_off_the_head_is_dropped() {
@@ -4604,5 +5064,345 @@ mod pending_plan_tests {
         assert_eq!(plan(&pending(tip - 1, PARENT), tip), PendingPlan::Drop);
         assert_eq!(plan(&pending(tip + 2, HEAD), tip), PendingPlan::Drop);
         assert_eq!(plan(&pending(tip, HEAD), tip), PendingPlan::Drop);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    use alloy_primitives::U256;
+
+    fn big_tx(i: u8, len: usize) -> (Arc<PoolTx>, Bytes) {
+        let from = Address::repeat_byte(i);
+        let tx = PoolTx {
+            hash: B256::repeat_byte(i),
+            size: u64::try_from(len).unwrap(),
+            tx: xone_executor::tx::Tx {
+                ty: 0,
+                chain_id: Some(51),
+                nonce: 0,
+                gas_price: U256::from(13_000_000_000u64),
+                priority_fee: None,
+                gas: 1_000_000,
+                to: Some(Address::repeat_byte(0xee)),
+                value: U256::ZERO,
+                data: Bytes::new(),
+                access_list: vec![],
+                from,
+                blob_fee_cap: None,
+                blob_hashes: vec![],
+                authorizations: vec![],
+                frame: None,
+            },
+        };
+        // a legacy encoding is an RLP list: its first byte is at least 0xc0 and its length is its size
+        let mut raw = vec![0u8; len];
+        raw[0] = 0xf9;
+        (Arc::new(tx), Bytes::from(raw))
+    }
+
+    /// 80 transactions of 120 KiB under a 420M gas limit. Before, `fill` took them all
+    /// (9.4 MiB), sealed the block, and its own import refused it as oversized, burning the round.
+    #[test]
+    fn fill_stops_below_the_block_size_cap() {
+        let (mut pending, mut raws) = (BTreeMap::new(), HashMap::new());
+        for i in 1..=80u8 {
+            let (t, raw) = big_tx(i, 120 * 1024);
+            raws.insert(t.hash, raw);
+            pending.insert(
+                t.from(),
+                vec![Cand {
+                    tx: t,
+                    seen: u64::from(i),
+                }],
+            );
+        }
+        let p = Params {
+            number: 1,
+            gas_limit: 420_000_000,
+            soft_gas_cap: 0,
+            base_fee: None,
+            max_sign_txs: 256,
+            fifo: false,
+            priority: Default::default(),
+        };
+        let h = Header::default();
+        let budget = SizeBudget::new(&h, None).unwrap();
+        let (txs, _) = select_sized(pending, &p, &raws, budget, |t| Commit::Used(t.tx.gas));
+        assert!(!txs.is_empty() && txs.len() < 80, "{} taken", txs.len());
+        let size: usize = txs.iter().map(|t| raws[&t.hash].len()).sum();
+        // the verifier's cap (EIP-7934, `body.rs` `MAX_BLOCK_SIZE`) less geth's 1 MB buffer
+        assert!(
+            size <= 8_388_608 - 1_000_000,
+            "transactions of {size} bytes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v1_slot_tests {
+    use super::*;
+
+    /// a build that failed before the seal leaves the slot open for the next tick.
+    #[test]
+    fn v1_slot_is_retried_after_a_failure_before_the_seal() {
+        assert!(
+            !v1_slot_spent(false, false, 41, 42),
+            "nothing signed at 42: retry"
+        );
+        assert!(
+            v1_slot_spent(false, false, 42, 42),
+            "signed at 42, then failed: done"
+        );
+        assert!(v1_slot_spent(true, false, 42, 42));
+    }
+
+    /// A parent-only error (checkpoint lists, difficulty) spends the slot; any other failure is retried no
+    /// sooner than V1_RETRY on the same head, and at once on a new head.
+    #[test]
+    fn v1_failure_is_not_retried_on_every_tick() {
+        assert!(
+            v1_slot_spent(false, true, 41, 42),
+            "M2 not wired: the same on every tick"
+        );
+        let (head, t0) = (B256::repeat_byte(1), Instant::now());
+        let last = Some((41, head, t0));
+        assert!(v1_retry_held(
+            last,
+            41,
+            head,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!v1_retry_held(last, 41, head, t0 + V1_RETRY));
+        assert!(!v1_retry_held(last, 42, B256::repeat_byte(2), t0));
+        assert!(!v1_retry_held(None, 41, head, t0));
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    /// `fed` and `signed_for` keep a window below the head, `tags` a capped number of peers.
+    /// Before, all three only grew (a head every 2 s, a fresh peer id per BFT message).
+    #[test]
+    fn producer_collections_stay_bounded() {
+        let mut seen = HashMap::new();
+        for n in 1..=200_000u64 {
+            forget_below(&mut seen, n);
+            seen.insert(B256::from(alloy_primitives::U256::from(n)), n);
+        }
+        assert_eq!(seen.len(), usize::try_from(SEEN_WINDOW).unwrap() + 1);
+        let mut tags = HashMap::new();
+        let first = PeerId::repeat_byte(1);
+        let t = peer_tag(&mut tags, first);
+        assert_eq!(
+            peer_tag(&mut tags, first),
+            t,
+            "a known peer keeps its number"
+        );
+        for i in 0..100_000u32 {
+            let mut id = [0u8; 64];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            peer_tag(&mut tags, PeerId::from(id));
+        }
+        assert!(tags.len() <= PEER_TAGS);
+    }
+}
+
+#[cfg(test)]
+mod identity_record_tests {
+    use super::*;
+
+    fn key(seed: &str) -> ProdSigner {
+        ProdSigner::Local(LocalSigner::from_dev_seed(seed).unwrap())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xone-idrec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn swapped_in(datadir: &Path, who: Address) {
+        let ev = xone_db::safety::SignerSwapEvent {
+            timestamp: 1,
+            from: None,
+            to: Some(who.into()),
+            reason: "xone_setSigner".into(),
+        };
+        xone_db::safety::record_signer_swap(&super::super::safety_file::dir(datadir), &ev).unwrap();
+    }
+
+    /// a run-time swap to a key whose record was lost is refused, as boot
+    /// refuses it; before, the record was made again at round 0.
+    #[test]
+    fn a_lost_record_is_refused_on_the_swap_path() {
+        let d = scratch("lost");
+        let (a, b) = (key("a"), key("b"));
+        let (aa, ba) = (a.address(), b.address());
+        drop(open_safety_for_identity(&d, a, 0, false).unwrap());
+        drop(open_safety_for_identity(&d, b, 0, false).unwrap());
+        swapped_in(&d, ba);
+        let base = super::super::safety_file::dir(&d);
+        let id = identity_dir(&base, ba);
+        assert!(id.join("safety.rec").exists());
+        std::fs::remove_file(id.join("safety.rec")).unwrap();
+        let e = open_safety_for_identity(&d, key("b"), 0, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("missing"), "{e}");
+        // the same record cut to 0 bytes is lost too, not a new record at round 0
+        std::fs::write(id.join("safety.rec"), b"").unwrap();
+        let e = open_safety_for_identity(&d, key("b"), 0, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("missing"), "{e}");
+        // the base record lost while the producer directory shows a history
+        std::fs::remove_file(base.join("safety.rec")).unwrap();
+        let e = open_safety_for_identity(&d, key("a"), 0, true)
+            .err()
+            .unwrap();
+        assert!(e.contains("missing"), "{e}");
+        // a first use of a key is still allowed
+        let u = open_safety_for_identity(&d, key("a"), 0, false).unwrap();
+        assert_eq!(u.record().identity, aa);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a V1 head sealed by our key in another process is a sighting the unit takes:
+    /// the slot rises and this process refuses another block at that height.
+    #[test]
+    fn a_v1_seal_of_our_key_elsewhere_is_sighted() {
+        use xone_consensus::v2::safety::Intent;
+        let (d1, d2) = (scratch("v1-other"), scratch("v1-ours"));
+        let mut other =
+            SafetyUnit::open_or_init(FileSafety::open(&d1).unwrap(), key("k"), 0).unwrap();
+        let mut ours =
+            SafetyUnit::open_or_init(FileSafety::open(&d2).unwrap(), key("k"), 0).unwrap();
+        let mut h = Header {
+            number: 7,
+            extra_data: vec![0u8; 32 + 65].into(),
+            ..Header::default()
+        };
+        let digest = h.seal_hash();
+        let sig = other.sign(Intent::new(Kind::SealV1, 7, digest)).unwrap();
+        let mut extra = h.extra_data.to_vec();
+        extra[32..].copy_from_slice(&sig.bytes);
+        h.extra_data = extra.into();
+        let (dg, s) = v1_seal(&h).unwrap();
+        assert_eq!(Secp.recover(&dg, s).ok(), Some(ours.address()));
+        assert!(ours.sight(Kind::SealV1, 7, dg).unwrap());
+        assert!(ours
+            .sign(Intent::new(Kind::SealV1, 7, B256::repeat_byte(1)))
+            .is_err());
+        let _ = (std::fs::remove_dir_all(&d1), std::fs::remove_dir_all(&d2));
+    }
+
+    /// A base record and an `identities/<addr>` record of the same key (a datadir of before )
+    /// are refused at boot and on a swap: neither is known to be the newer one.
+    #[test]
+    fn two_records_of_one_key_are_refused() {
+        let d = scratch("twice");
+        let (a, b) = (key("a"), key("b"));
+        let ba = b.address();
+        drop(open_safety_for_identity(&d, a, 0, false).unwrap());
+        drop(open_safety_for_identity(&d, b, 0, false).unwrap());
+        let base = super::super::safety_file::dir(&d);
+        // the old code: the base record removed, then key b made a new base record beside its own
+        std::fs::remove_file(base.join("safety.rec")).unwrap();
+        drop(SafetyUnit::open_or_init(FileSafety::open(&base).unwrap(), key("b"), 0).unwrap());
+        let e = record_dir(&base, ba).unwrap_err();
+        assert!(e.contains("both hold a record"), "{e}");
+        let e = open_safety_for_identity(&d, key("b"), 0, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("both hold a record"), "{e}");
+        // key a has only the base record of another key: not affected
+        assert_eq!(record_dir(&base, key("a").address()).unwrap(), base);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `on_head` takes a V1 head through `head_sighting`, which names the seal of our key.
+    #[test]
+    fn a_v1_head_is_a_seal_sighting() {
+        use xone_consensus::v2::safety::Intent;
+        let d = scratch("v1-head");
+        let mut other =
+            SafetyUnit::open_or_init(FileSafety::open(&d).unwrap(), key("k"), 0).unwrap();
+        let mut h = Header {
+            number: 7,
+            extra_data: vec![0u8; 32 + 65].into(),
+            ..Header::default()
+        };
+        let digest = h.seal_hash();
+        let sig = other.sign(Intent::new(Kind::SealV1, 7, digest)).unwrap();
+        let mut extra = h.extra_data.to_vec();
+        extra[32..].copy_from_slice(&sig.bytes);
+        h.extra_data = extra.into();
+        let got = head_sighting(&xone_chainspec::apothem(), &h);
+        assert_eq!(got, Some((Kind::SealV1, 7, digest, other.address())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a producer that opened a record at boot or on a swap leaves the marker, so a lost
+    /// record is refused at the next open, also on a V1-only chain where no other file is left.
+    #[test]
+    fn a_lost_record_after_any_open_is_refused() {
+        let base_of = |d: &Path| super::super::safety_file::dir(d).join("safety.rec");
+        let d = scratch("marker-boot");
+        drop(open_boot_unit(&d, false, key("a"), 0).unwrap());
+        std::fs::remove_file(base_of(&d)).unwrap();
+        let e = open_boot_unit(&d, false, key("a"), 0).err().unwrap();
+        assert!(e.contains("missing"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+
+        let d = scratch("marker-swap");
+        drop(open_swap_unit(&d, key("a"), 0).unwrap());
+        std::fs::remove_file(base_of(&d)).unwrap();
+        let e = open_swap_unit(&d, key("a"), 0).err().unwrap();
+        assert!(e.contains("missing"), "{e}");
+        let e = open_boot_unit(&d, false, key("a"), 0).err().unwrap();
+        assert!(e.contains("missing"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a boot with a key swapped in earlier goes on from its `identities/<addr>` record.
+    #[test]
+    fn boot_with_a_swapped_in_key_uses_its_record() {
+        use xone_consensus::v2::safety::Intent;
+        let d = scratch("boot-id");
+        drop(open_boot_unit(&d, false, key("a"), 0).unwrap());
+        let (_, mut u) = open_swap_unit(&d, key("b"), 0).unwrap();
+        u.sign(Intent::new(Kind::SealV1, 9, B256::repeat_byte(2)))
+            .unwrap();
+        drop(u);
+        let (_, u) = open_boot_unit(&d, false, key("b"), 0).unwrap();
+        assert_eq!(u.signed_up_to(Kind::SealV1), 9);
+        drop(u);
+        let base = super::super::safety_file::dir(&d);
+        assert_eq!(record_identity(&base).unwrap(), Some(key("a").address()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// the record of a key swapped in at run time is the one used again for that key,
+    /// at boot (`record_dir`) and on a later swap, also when the base record is gone.
+    #[test]
+    fn the_identity_record_is_found_again() {
+        let d = scratch("again");
+        let (a, b) = (key("a"), key("b"));
+        let ba = b.address();
+        drop(open_safety_for_identity(&d, a, 0, false).unwrap());
+        drop(open_safety_for_identity(&d, b, 0, false).unwrap());
+        let base = super::super::safety_file::dir(&d);
+        assert_eq!(record_dir(&base, ba).unwrap(), identity_dir(&base, ba));
+        assert_eq!(record_dir(&base, key("a").address()).unwrap(), base);
+        std::fs::remove_file(base.join("safety.rec")).unwrap();
+        drop(open_safety_for_identity(&d, key("b"), 0, false).unwrap());
+        assert!(
+            !base.join("safety.rec").exists(),
+            "key b must not start a zero base record beside its own"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

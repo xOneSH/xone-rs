@@ -63,6 +63,10 @@ struct SpecTx {
     gas: u64,
     success: bool,
     logs: Vec<alloy_primitives::Log>,
+    /// Return data, halt text and gas spent before refunds, as the serial loop records them.
+    output: Bytes,
+    halt: Option<String>,
+    max_used: u64,
     /// The fee credit held back from the block author, applied in block order.
     fee: Option<(Address, U256)>,
 }
@@ -114,6 +118,9 @@ pub(crate) struct Done {
     pub receipts: Vec<Receipt>,
     pub used: u64,
     pub tx_diffs: Vec<xone_state::StateDiff>,
+    pub outputs: Vec<Bytes>,
+    pub max_used: Vec<u64>,
+    pub halts: Vec<Option<String>>,
 }
 
 enum Req {
@@ -308,7 +315,18 @@ fn work<R: StateRead + Env>(
 ) {
     for (i, t) in part.iter().enumerate() {
         let index = start + i;
-        match speculate(spec, v, v, r, block, owner, eip158, t, index) {
+        match speculate(
+            spec,
+            v,
+            v,
+            v.wide_balances(),
+            r,
+            block,
+            owner,
+            eip158,
+            t,
+            index,
+        ) {
             Ok(st) => {
                 if out_tx.send((index, st)).is_err() {
                     return;
@@ -340,6 +358,19 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
     overlay: &mut Overlay<'_, V, E>,
 ) -> Result<Option<Done>, ExecError> {
     if !eligible(spec, header, txs, r, parent_view) {
+        return Ok(None);
+    }
+    // block-start writes (TIPSigning wipe, XDC Prague pre-execution, EIP-8253, EIP-4788 and
+    // EIP-2935 system calls) are in `overlay`, not in the parent view the workers read. They count
+    // as written before transaction 0, so a transaction that read one is re-run on top of them.
+    let start = overlay.peek_diff();
+    // code installed before the first transaction is only in the overlay; keep that block serial
+    if start.accounts.iter().any(|(a, x)| {
+        x.as_ref().is_some_and(|x| {
+            x.code_hash != alloy_primitives::KECCAK256_EMPTY
+                && parent_view.account(*a).map(|p| p.code_hash) != Some(x.code_hash)
+        })
+    }) {
         return Ok(None);
     }
 
@@ -414,15 +445,28 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
     }
 
     let mut writes = WriteSet::new();
+    writes.accounts.extend(start.accounts.keys().copied());
+    writes.slots.extend(start.storage.keys().copied());
+    writes.wiped.extend(start.wiped.iter().copied());
+    writes.wiped.extend(
+        start
+            .accounts
+            .iter()
+            .filter(|(_, x)| x.is_none())
+            .map(|(a, _)| *a),
+    );
     let mut committed: Vec<StateDiff> = Vec::new();
     // the caller's overlay is the live EVM state, and `Ok(None)` makes the caller run the
     // serial loop on it from transaction 0. Nothing is written to it until every transaction has
     // been validated; the re-speculation reads `committed`, not the overlay.
     let mut codes: Vec<BTreeMap<B256, Bytes>> = Vec::new();
     let mut receipts = Vec::with_capacity(n);
+    let mut outputs = Vec::with_capacity(n);
+    let mut max_used = Vec::with_capacity(n);
+    let mut halts = Vec::with_capacity(n);
     let mut used = 0u64;
     let mut retries = 0usize;
-    let mut latest: BTreeMap<Address, Option<Account>> = BTreeMap::new();
+    let mut latest: BTreeMap<Address, Option<Account>> = start.accounts.clone();
     for (index, t) in txs.iter().enumerate() {
         check_denylist(spec, header.number, index, t.from, t.to)?;
         if t.gas > header.gas_limit.saturating_sub(used) {
@@ -437,11 +481,18 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
             if retries > RETRY_BUDGET {
                 return Ok(None);
             }
+            // the block-start writes, then the committed transactions
+            let diffs: Vec<StateDiff> = std::iter::once(start.clone())
+                .chain(committed.iter().cloned())
+                .collect();
+            let wide_now = committed_wide(&wide, &diffs);
             let base = OverlayRead {
                 base: parent_view,
-                diffs: committed.clone(),
+                diffs,
             };
-            st = speculate(spec, &base, env, r, block, owner, eip158, t, index)?;
+            st = speculate(
+                spec, &base, env, wide_now, r, block, owner, eip158, t, index,
+            )?;
         }
         if !credit_fee(&mut st, &latest, parent_view, eip158) {
             return Ok(None);
@@ -455,6 +506,9 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
             st.gas,
             st.logs.clone(),
         ));
+        outputs.push(std::mem::take(&mut st.output));
+        max_used.push(st.max_used);
+        halts.push(st.halt.take());
         writes.absorb(&st);
         committed.push(st.diff);
         codes.push(st.codes);
@@ -466,6 +520,9 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
         receipts,
         used,
         tx_diffs: committed,
+        outputs,
+        max_used,
+        halts,
     }))
 }
 
@@ -479,7 +536,14 @@ fn eligible<V: StateRead>(
     if txs.len() < 2 {
         return false;
     }
-    if spec.amsterdam.is_active(header.number) {
+    // a timestamp-activated Amsterdam (`amsterdamTime`) too: without its verified list the
+    // block has no two-dimensional gas or access list here
+    if spec.is_amsterdam_at(header.number, header.timestamp) {
+        return false;
+    }
+    // a pre-Byzantium receipt carries the state root after its transaction, which only the
+    // serial loop computes
+    if !spec.byzantium.is_active(header.number) {
         return false;
     }
     // a sender with two transactions fails its later nonce on the parent state, and a
@@ -525,6 +589,23 @@ fn plain_evm<V: StateRead>(spec: &ChainSpec, txs: &[Tx], r: &XdcRules, parent_vi
     true
 }
 
+/// The wide accounts as the committed transactions left them: the parent's list, then each
+/// committed write (a re-speculation must not see the parent's true balance of an account an
+/// earlier transaction changed).
+fn committed_wide(
+    parent: &[(Address, WideBalance)],
+    committed: &[StateDiff],
+) -> Vec<(Address, WideBalance)> {
+    let mut side: BTreeMap<Address, WideBalance> = parent.iter().cloned().collect();
+    for (a, acct) in committed.iter().flat_map(|d| &d.accounts) {
+        match acct {
+            Some(x) if x.balance.is_wide() => side.insert(*a, x.balance.clone()),
+            _ => side.remove(a),
+        };
+    }
+    side.into_iter().collect()
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the chain spec, the parent view, the block and its execution context; a struct would be a redesign of block execution"
@@ -533,6 +614,7 @@ fn speculate<V: StateRead, E: Env>(
     spec: &ChainSpec,
     parent_view: &V,
     env: &E,
+    wide: Vec<(Address, WideBalance)>,
     r: &XdcRules,
     block: &XdcBlock,
     owner: Option<Address>,
@@ -544,7 +626,7 @@ fn speculate<V: StateRead, E: Env>(
     overlay.record();
     let tracer = super::TxTracer::new(None);
     let mut evm = build_evm_inspected(overlay, spec, r.clone(), block, owner, tracer);
-    for (a, w) in env.wide_balances() {
+    for (a, w) in wide {
         evm.ctx.journaled_state.side.insert(a, w);
     }
     evm.ctx.chain.token_fee = None;
@@ -555,11 +637,20 @@ fn speculate<V: StateRead, E: Env>(
         EVMError::Database(e) => ExecError::State(e),
         other => evm_error(index, other),
     })?;
-    let (gas, success, logs) = match result {
-        ExecutionResult::Success { gas, logs, .. } => (gas.tx_gas_used(), true, logs),
-        ExecutionResult::Revert { gas, .. } => (gas.tx_gas_used(), false, vec![]),
-        ExecutionResult::Halt { gas, .. } => (gas.tx_gas_used(), false, vec![]),
+    let (split, success, logs, output, halt) = match result {
+        ExecutionResult::Success {
+            gas, logs, output, ..
+        } => (gas, true, logs, output.into_data(), None),
+        ExecutionResult::Revert { gas, output, .. } => (gas, false, vec![], output, None),
+        ExecutionResult::Halt { gas, reason, .. } => (
+            gas,
+            false,
+            vec![],
+            Bytes::new(),
+            Some(crate::call::halt_text(&reason)),
+        ),
     };
+    let gas = split.tx_gas_used();
     let fee = evm.ctx.chain.fee_out.take();
     let state = evm.ctx.journaled_state.finalize();
     let true_balances: BTreeMap<Address, WideBalance> = state
@@ -591,6 +682,9 @@ fn speculate<V: StateRead, E: Env>(
         gas,
         success,
         logs,
+        output,
+        halt,
+        max_used: split.total_gas_spent(),
         fee,
     })
 }
@@ -784,6 +878,9 @@ struct BalTx {
     state: u64,
     success: bool,
     logs: Vec<alloy_primitives::Log>,
+    output: Bytes,
+    halt: Option<String>,
+    max_used: u64,
     diff: StateDiff,
     codes: BTreeMap<B256, Bytes>,
     bal: Bal,
@@ -816,10 +913,18 @@ fn bal_tx(
         EVMError::Database(e) => ExecError::State(e),
         other => evm_error(index, other),
     })?;
-    let (split, success, logs) = match result {
-        ExecutionResult::Success { gas, logs, .. } => (gas, true, logs),
-        ExecutionResult::Revert { gas, .. } => (gas, false, vec![]),
-        ExecutionResult::Halt { gas, .. } => (gas, false, vec![]),
+    let (split, success, logs, output, halt) = match result {
+        ExecutionResult::Success {
+            gas, logs, output, ..
+        } => (gas, true, logs, output.into_data(), None),
+        ExecutionResult::Revert { gas, output, .. } => (gas, false, vec![], output, None),
+        ExecutionResult::Halt { gas, reason, .. } => (
+            gas,
+            false,
+            vec![],
+            Bytes::new(),
+            Some(crate::call::halt_text(&reason)),
+        ),
     };
     let state = evm.ctx.journaled_state.finalize();
     let true_balances: BTreeMap<Address, WideBalance> = state
@@ -843,6 +948,9 @@ fn bal_tx(
         state: split.block_state_gas_used(),
         success,
         logs,
+        output,
+        halt,
+        max_used: split.total_gas_spent(),
         diff,
         codes,
         bal,
@@ -858,6 +966,9 @@ pub(crate) struct BalDone {
     pub state: u64,
     pub tx_diffs: Vec<StateDiff>,
     pub bals: Vec<Bal>,
+    pub outputs: Vec<Bytes>,
+    pub max_used: Vec<u64>,
+    pub halts: Vec<Option<String>>,
 }
 
 /// an Amsterdam block whose verified list is `list`. Every transaction runs at once on the
@@ -972,6 +1083,9 @@ pub(crate) fn try_run_bal<V: StateRead, E: Env>(
         state: 0,
         tx_diffs: Vec::with_capacity(n),
         bals: Vec::with_capacity(n),
+        outputs: Vec::with_capacity(n),
+        max_used: Vec::with_capacity(n),
+        halts: Vec::with_capacity(n),
     };
     let mut ready = Vec::with_capacity(n);
     for ((index, t), x) in txs.iter().enumerate().zip(runs) {
@@ -989,6 +1103,9 @@ pub(crate) fn try_run_bal<V: StateRead, E: Env>(
         done.state += x.state;
         done.receipts
             .push(Receipt::new(t.ty, x.success, done.used, x.gas, x.logs));
+        done.outputs.push(x.output);
+        done.max_used.push(x.max_used);
+        done.halts.push(x.halt);
         done.bals.push(x.bal);
         ready.push((x.diff, x.codes));
     }
@@ -1016,6 +1133,9 @@ mod tests {
             gas: 0,
             success: true,
             logs: vec![],
+            output: Bytes::new(),
+            halt: None,
+            max_used: 0,
             fee: None,
         }
     }
@@ -1051,6 +1171,7 @@ mod tests {
         caller: Option<std::thread::ThreadId>,
         codes: BTreeMap<B256, Bytes>,
         slots: BTreeMap<(Address, B256), U256>,
+        wide: Vec<(Address, WideBalance)>,
     }
 
     /// Parent-state reads made off the caller thread (set under `FLAG`).
@@ -1096,7 +1217,7 @@ mod tests {
             None
         }
         fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
+            self.wide.clone()
         }
         fn code(&self, h: B256) -> Option<Bytes> {
             self.codes.get(&h).cloned()
@@ -1119,16 +1240,20 @@ mod tests {
         shared: bool,
         sync: bool,
     ) -> Result<crate::BlockOutcome, ExecError> {
-        run_transfers_from(n, parallel, shared, sync, false)
+        run_transfers_from(n, parallel, shared, sync, false, &[], None)
     }
 
     /// [`run_transfers`]; with `one_sender` every transaction comes from one sender, nonces 0..n.
+    /// Recipient `i` (distinct recipients only) runs `codes[i]` when there is one.
+    /// `wide` is the true balance of recipient `0xa0`, held in the wide-balance list.
     fn run_transfers_from(
         n: u8,
         parallel: bool,
         shared: bool,
         sync: bool,
         one_sender: bool,
+        codes: &[&'static [u8]],
+        wide: Option<WideBalance>,
     ) -> Result<crate::BlockOutcome, ExecError> {
         let spec = xone_chainspec::EthereumNetwork::Mainnet
             .spec()
@@ -1140,6 +1265,30 @@ mod tests {
             caller: Some(std::thread::current().id()),
             ..Mem::default()
         };
+        for (i, c) in codes.iter().enumerate() {
+            let code = Bytes::from_static(c);
+            let h = alloy_primitives::keccak256(&code);
+            mem.codes.insert(h, code);
+            mem.accounts.insert(
+                Address::with_last_byte(0xa0 + u8::try_from(i).expect("few codes")),
+                Account {
+                    nonce: 1,
+                    code_hash: h,
+                    ..Account::default()
+                },
+            );
+        }
+        if let Some(w) = wide {
+            let a = Address::with_last_byte(0xa0);
+            mem.accounts.insert(
+                a,
+                Account {
+                    balance: w.clone(),
+                    ..Account::default()
+                },
+            );
+            mem.wide.push((a, w));
+        }
         let mut raws = Vec::new();
         let mut senders = Vec::new();
         for i in 0..n {
@@ -1157,7 +1306,7 @@ mod tests {
                 nonce: if one_sender { u64::from(i) } else { 0 },
                 gas_price: U256::from(1_000_000_000u64),
                 priority_fee: None,
-                gas: 21_000,
+                gas: if codes.is_empty() { 21_000 } else { 100_000 },
                 to: Some(Address::with_last_byte(if shared {
                     0xa0
                 } else {
@@ -1270,10 +1419,60 @@ mod tests {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
         // nonces 1.. land in later chunks and speculate on the parent nonce 0; that must
         // fall back to serial, not reject the block
-        let serial = run_transfers_from(32, false, false, false, true).expect("serial");
-        let parallel = run_transfers_from(32, true, false, false, true).expect("parallel");
+        let serial = run_transfers_from(32, false, false, false, true, &[], None).expect("serial");
+        let parallel =
+            run_transfers_from(32, true, false, false, true, &[], None).expect("parallel");
         same(&serial, &parallel);
         assert_eq!(serial.receipts.len(), 32);
+    }
+
+    /// `eth_simulateV1` reads the return data, the halt text and the gas spent
+    /// before refunds of each call from the outcome; the parallel path must fill them too.
+    #[test]
+    fn parallel_path_keeps_outputs_halts_and_max_used() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // `PUSH1 0x2a PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`, and `INVALID`
+        const RET: &[u8] = &[0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        const HALT: &[u8] = &[0xfe];
+        let serial = run_transfers_from(3, false, false, false, false, &[RET, HALT, RET], None)
+            .expect("serial");
+        let parallel = run_transfers_from(3, true, false, false, false, &[RET, HALT, RET], None)
+            .expect("parallel");
+        same(&serial, &parallel);
+        assert_eq!(
+            serial.outputs[0],
+            Bytes::from(U256::from(0x2a).to_be_bytes_vec())
+        );
+        assert!(serial.halts[1].is_some());
+        assert_eq!(serial.outputs, parallel.outputs);
+        assert_eq!(serial.halts, parallel.halts);
+        assert_eq!(serial.max_used, parallel.max_used);
+    }
+
+    #[test]
+    fn a_re_speculation_reads_the_committed_wide_balance() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        // 4 transfers to one wide recipient (2^256 + 5); each later one conflicts
+        // and is re-speculated on the committed state, which must not reuse the parent's true value.
+        let mut b = vec![1u8];
+        b.extend_from_slice(&[0u8; 31]);
+        b.push(5);
+        let w = WideBalance::from_be_bytes(&b);
+        assert!(w.is_wide());
+        let serial =
+            run_transfers_from(4, false, true, false, false, &[], Some(w.clone())).unwrap();
+        let parallel =
+            run_transfers_from(4, true, true, false, false, &[], Some(w.clone())).unwrap();
+        same(&serial, &parallel);
+        let got = serial.diff.accounts[&Address::with_last_byte(0xa0)]
+            .clone()
+            .unwrap()
+            .balance;
+        assert_eq!(
+            got,
+            w.checked_add(U256::from(1000 + 1001 + 1002 + 1003))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1478,6 +1677,73 @@ mod tests {
         let out = run_amsterdam(&b, &b.2, false);
         let c = Address::repeat_byte(0xc7);
         assert_eq!(out.diff.storage[&(c, B256::ZERO)], U256::from(29u64));
+    }
+
+    /// Amsterdam by timestamp (`amsterdamTime`), no list offered: the block runs
+    /// serially, with its gas and list hash, not the pre-Amsterdam parallel path.
+    #[test]
+    fn timestamp_amsterdam_without_a_list_runs_serially() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = amsterdam_block(Shape::Independent, 6);
+        b.0.amsterdam = xone_chainspec::ForkBlock::Never;
+        let forks = &mut b
+            .0
+            .eip7910
+            .as_mut()
+            .expect("sepolia has time forks")
+            .time_forks;
+        forks.retain(|(_, n)| n != "amsterdam");
+        forks.push((0, "amsterdam".to_owned()));
+        assert!(b.0.is_amsterdam_at(b.2.number, b.2.timestamp));
+        let serial = run_amsterdam(&b, &b.2, false);
+        assert!(serial.gas_used > 0);
+        let par = run_amsterdam(&b, &b.2, true);
+        same(&serial, &par);
+        assert_eq!(serial.bal_hash, par.bal_hash);
+    }
+
+    /// a block-start write (here the EIP-8253 nonce bump of the Bogota fork block)
+    /// is seen by the transactions of the parallel path: a transfer to a bumped account keeps
+    /// its nonce one, as the serial loop does.
+    #[test]
+    fn block_start_writes_are_seen_by_the_parallel_path() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = amsterdam_block(Shape::Independent, 4);
+        b.0.amsterdam = xone_chainspec::ForkBlock::Never;
+        let bumped = who(1000);
+        b.0.zero_nonce_storage_accounts = vec![bumped];
+        let at = b.2.timestamp;
+        let forks = &mut b
+            .0
+            .eip7910
+            .as_mut()
+            .expect("sepolia has time forks")
+            .time_forks;
+        forks.retain(|(_, n)| n != "bogota");
+        forks.push((at, "bogota".to_owned()));
+        assert!(b.0.is_bogota_fork_block(b.3.timestamp, at));
+        assert!(!b.0.is_amsterdam_at(b.2.number, at));
+        let serial = run_amsterdam(&b, &b.2, false);
+        assert_eq!(
+            serial.diff.accounts[&bumped].as_ref().map(|a| a.nonce),
+            Some(1)
+        );
+        let par = run_amsterdam(&b, &b.2, true);
+        same(&serial, &par);
+    }
+
+    /// a pre-Byzantium block runs serially, so its receipts carry the intermediate
+    /// state root as the serial loop writes it.
+    #[test]
+    fn pre_byzantium_block_keeps_its_receipt_roots() {
+        let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = amsterdam_block(Shape::Independent, 4);
+        b.0.amsterdam = xone_chainspec::ForkBlock::Never;
+        b.0.byzantium = xone_chainspec::ForkBlock::At(b.2.number + 1);
+        let serial = run_amsterdam(&b, &b.2, false);
+        assert!(serial.receipts.iter().all(|r| r.post_state.is_some()));
+        let par = run_amsterdam(&b, &b.2, true);
+        same(&serial, &par);
     }
 
     /// a list that hashes to the header but is not what the block does (a changed balance,

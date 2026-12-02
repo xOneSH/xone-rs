@@ -455,9 +455,15 @@ fn account_range(c: &Ctx, p: &Params) -> R {
     let no_code = p.bool_or(3, false)?;
     let no_storage = p.bool_or(4, false)?;
     let incompletes = p.bool_or(5, false)?;
-    let page =
-        c.be.chain
-            .account_page(block, start, max, no_code, no_storage, incompletes)?;
+    let page = c.be.chain.account_page(
+        block,
+        start,
+        max,
+        no_code,
+        no_storage,
+        incompletes,
+        c.cancel,
+    )?;
     Ok(account_page_json(&page, no_code, no_storage))
 }
 
@@ -466,7 +472,7 @@ fn dump_block(c: &Ctx, p: &Params) -> R {
     let block = hash_of(c, p.block_ref(0)?)?;
     let page =
         c.be.chain
-            .account_page(block, B256::ZERO, STATE_PAGE, false, false, true)?;
+            .account_page(block, B256::ZERO, STATE_PAGE, false, false, true, c.cancel)?;
     Ok(account_page_json(&page, false, false))
 }
 
@@ -591,7 +597,7 @@ fn storage_range_at(c: &Ctx, p: &Params) -> R {
     let max = page_size(p, 4)?;
     let page =
         c.be.chain
-            .storage_page(block, tx_index, address, start, max)?;
+            .storage_page(block, tx_index, address, start, max, c.cancel)?;
     let mut storage = Map::new();
     for (hs, key, v) in &page.storage {
         let mut e = Map::new();

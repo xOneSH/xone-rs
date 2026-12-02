@@ -526,6 +526,35 @@ async fn trusted_peer_takes_a_slot_from_an_ordinary_peer() {
     assert_eq!(next_msg(&mut rx).await.0, peer_id(&key(10)));
 }
 
+/// the app reports the sender of BFT messages it found invalid. A few are tolerated, a run
+/// of them ends the session and bans the node id, as a wire offence does.
+#[tokio::test]
+async fn invalid_bft_messages_reported_by_the_app_end_the_session() {
+    use xone_primitives::limits::Offence;
+    let (node, mut rx) = Peers::new(cfg(), key(1));
+    let id = peer_id(&key(30));
+    let mut f = join(&node, key(30)).await;
+    for _ in 0..9 {
+        assert!(!node.report(&id, Offence::Malformed));
+    }
+    assert_eq!(node.peer_count(), 1);
+    let mut ended = false;
+    for _ in 0..3 {
+        ended |= node.report(&id, Offence::Malformed);
+    }
+    assert!(ended);
+    assert_eq!(
+        f.until_disconnect().await,
+        DisconnectReason::SubprotocolError
+    );
+    expect_disconnected(&mut rx, id).await;
+    let (r, _) = join_with(&node, key(30), both(), 64 * 1024, |v| status(v, NET)).await;
+    assert!(
+        matches!(r, Err(NetError::Rejected(DisconnectReason::UselessPeer))),
+        "{r:?}"
+    );
+}
+
 #[tokio::test]
 async fn per_peer_queues_are_bounded() {
     // the app never reads events (capacity 1), so requests pile up in the peer's own queue
@@ -1396,4 +1425,110 @@ async fn own_bft_survives_a_full_outbound_queue() {
         n += 1;
     }
     assert!(n <= 3, "vote written after {n} queued frames");
+}
+
+#[tokio::test]
+async fn silent_inbound_sockets_do_not_take_dial_handshake_permits() {
+    let mut c = cfg();
+    c.max_handshakes = 1;
+    c.handshake_timeout = Duration::from_millis(300);
+    let (node, _rx) = Peers::new(c, key(1));
+    let node = std::sync::Arc::new(node);
+    // a silent inbound socket holds the one inbound permit
+    let (a, _silent) = duplex(1024);
+    let n = node.clone();
+    let held = tokio::spawn(async move { n.attach(a, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (b, _b) = duplex(1024);
+    assert!(matches!(
+        node.attach(b, None).await,
+        Err(NetError::Rejected(DisconnectReason::TooManyPeers))
+    ));
+    // our own dial still gets a permit: it runs its handshake (and times out on the silent pipe)
+    let (d, _d) = duplex(1024);
+    assert!(matches!(
+        node.attach(d, Some(peer_id(&key(2)))).await,
+        Err(NetError::Timeout("handshake"))
+    ));
+    assert!(held.await.unwrap().is_err());
+}
+
+/// a stale outbound peer does not give its slot to an inbound candidate when the inbound
+/// share is full: the dial share stays.
+#[tokio::test(start_paused = true)]
+async fn a_stale_outbound_peer_is_not_evicted_for_an_inbound_one() {
+    let mut c = eth_cfg();
+    c.max_peers = 3;
+    c.dial_ratio = 3; // at most 2 ordinary inbound
+    c.stale_after = Duration::from_secs(5);
+    let (node, _rx) = Peers::new(c, key(1));
+    let fork = eth_cfg().fork_schedule.id(genesis(), 0, 0);
+    let st = |latest| move |v| status69_at(v, latest, fork);
+    let caps = || vec![Cap::eth(69)];
+    let (r, _a) = join_with(&node, key(2), caps(), 64 * 1024, st(1_000)).await;
+    r.unwrap();
+    let (r, _b) = join_with(&node, key(3), caps(), 64 * 1024, st(1_000)).await;
+    r.unwrap();
+    // one outbound peer, far behind
+    let (a, b) = duplex(64 * 1024);
+    let hello = LocalHello {
+        name: "fake".into(),
+        caps: caps(),
+    };
+    let fake = async {
+        let mut conn = Conn::accept(b, key(5), &hello).await?;
+        let v = conn.eth_version;
+        conn.send(codes::STATUS, &st(5)(v)).await?;
+        let (code, _) = conn.recv().await?;
+        assert_eq!(code, codes::STATUS);
+        Ok::<_, NetError>(conn)
+    };
+    let (r, _out) = tokio::join!(node.attach(a, Some(peer_id(&key(5)))), fake);
+    r.unwrap();
+    node.set_head_view(1_000, 0);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let (r, _c) = join_with(&node, key(4), caps(), 64 * 1024, st(1_000)).await;
+    assert!(
+        matches!(r, Err(NetError::Rejected(DisconnectReason::TooManyPeers))),
+        "{r:?}"
+    );
+    assert!(node.peer_ids().contains(&peer_id(&key(5))));
+}
+
+/// an own BFT message that finds the peer's own queue full is not marked as seen by that
+/// peer, so a later send of the same message (the vote resent on the round timer) reaches it.
+#[tokio::test]
+async fn an_own_message_refused_by_a_full_queue_is_sent_again() {
+    let (node, _rx) = Peers::new(cfg(), key(1));
+    let (r, f) = join_with(&node, key(2), both(), 1024, |v| status(v, NET)).await;
+    r.unwrap();
+    let mut f = f.unwrap();
+    // no await in this loop, so the session drains nothing and the own queue fills
+    let mut queued = 0;
+    let lost = (1..100u64)
+        .map(vote)
+        .find(|v| {
+            let sent = node.broadcast_bft(v);
+            queued += sent;
+            sent == 0
+        })
+        .expect("the own queue never filled");
+    let want = (codes::VOTE, lost.encode_body());
+    // drain what was queued, then the same message goes out again
+    let mut drained = 0;
+    while drained < queued {
+        let got = timeout(T, f.recv())
+            .await
+            .expect("queue not drained")
+            .unwrap();
+        assert_ne!(got, want, "the refused message was written");
+        drained += usize::from(got.0 == codes::VOTE);
+    }
+    assert_eq!(node.broadcast_bft(&lost), 1, "the peer stays marked");
+    loop {
+        let got = timeout(T, f.recv()).await.expect("never resent").unwrap();
+        if got == want {
+            break;
+        }
+    }
 }

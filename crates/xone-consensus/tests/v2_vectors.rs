@@ -596,6 +596,36 @@ fn the_commit_walk_follows_hashes_across_a_side_branch() {
     assert_eq!(side, None);
 }
 
+/// A conflicting block at the committed height, certified by a later 3-chain, commits again: geth
+/// compares the number with `Cmp(..) == 1` (`engine.go:1129`), so only a higher number blocks it.
+#[test]
+fn a_same_height_conflicting_commit_is_committed() {
+    let h = |n: u8| keccak256([n]);
+    let l = |number, round, hash, parent| Link {
+        number,
+        round,
+        hash,
+        parent,
+    };
+    let chain = Chain(
+        [
+            l(10, 8, h(110), h(9)),
+            l(11, 9, h(111), h(110)),
+            l(12, 10, h(112), h(111)),
+        ]
+        .into_iter()
+        .map(|x| (x.hash, x))
+        .collect(),
+    );
+    let highest = l(10, 5, h(10), h(9));
+    let got = commit::commit_blocks(&chain, 3, Some(&highest), &l(12, 10, h(112), h(111))).unwrap();
+    assert_eq!(got.map(|x| x.hash), Some(h(110)));
+    // a higher committed number still blocks it
+    let above = l(11, 5, h(11), h(10));
+    let got = commit::commit_blocks(&chain, 3, Some(&above), &l(12, 10, h(112), h(111))).unwrap();
+    assert_eq!(got, None);
+}
+
 // ---------------------------------------------------------------- mid-epoch masternode addition
 
 #[derive(Deserialize)]

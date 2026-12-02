@@ -26,7 +26,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -216,7 +216,7 @@ impl<B: KeyBackend> Custody<B> {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        let fence_path = dir.join(format!("fence-{}", hex::encode(backend.address())));
+        let fence_path = fence_file(&dir, backend.address());
         let highest: u64 = match fs::read_to_string(&fence_path) {
             Ok(s) => s.trim().parse().map_err(|_| {
                 std::io::Error::new(
@@ -248,19 +248,7 @@ impl<B: KeyBackend> Custody<B> {
 
     /// Persist `n` (file, then directory) so a restart cannot lower the fence.
     fn persist(&self, n: u64) -> std::io::Result<()> {
-        let tmp = self.fence_path.with_extension("tmp");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(n.to_string().as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, &self.fence_path)?;
-        match self.fence_path.parent() {
-            Some(d) => File::open(d)?.sync_all(),
-            None => Ok(()),
-        }
+        write_fence(&self.fence_path, n)
     }
 
     /// Authenticate, then route one request. `/upcheck` needs no token.
@@ -345,6 +333,62 @@ impl<B: KeyBackend> Custody<B> {
             Err(_) => (500, err("backend_failed")),
         }
     }
+}
+
+/// Write `n` to `path` through a fresh 0600 temp file (a stale temp or a planted symlink there
+/// is removed first, and `create_new` never follows one), fsync it, rename it over `path` and
+/// fsync the directory.
+fn write_fence(path: &Path, n: u64) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(n.to_string().as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)?;
+    match path.parent() {
+        Some(d) => File::open(d)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Path of the fence file for `address` in `state_dir`.
+pub fn fence_file(state_dir: &Path, address: Address) -> PathBuf {
+    state_dir.join(format!("fence-{}", hex::encode(address)))
+}
+
+/// Startup check for the fence state of `address` in `state_dir` (created 0700). A missing
+/// fence file is a first start or a lost state directory, and the two look the same: a lost
+/// one would restart at fence 0 and let an old holder sign again. So it is refused unless
+/// `init` (`--init-fence`) is set; then the file is written with fence 0 and the start is
+/// logged. An existing file is left as it is.
+pub fn check_fence_file(state_dir: &Path, address: Address, init: bool) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)?;
+    let path = fence_file(state_dir, address);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(());
+    }
+    if !init {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no fence file {}: if this is the first start of this key, pass --init-fence; if the state directory was lost, restore it (starting at fence 0 lets an old node sign again)",
+                path.display()
+            ),
+        ));
+    }
+    write_fence(&path, 0)?;
+    tracing::info!(file = %path.display(), "custody: fence file initialised at 0 (first start)");
+    Ok(())
 }
 
 fn err(code: &str) -> String {
@@ -895,6 +939,36 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("ahead of this clock"), "{e}");
+    }
+
+    /// the fence file is 0600 in a 0700 dir, a planted temp symlink is not followed, and a
+    /// missing fence file (lost state dir) is refused unless the first start is explicit.
+    #[test]
+    fn fence_file_is_private_ignores_a_planted_symlink_and_a_missing_one_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let addr = LocalSigner::from_dev_seed("sec-adv").unwrap().address();
+        let e = check_fence_file(&dir, addr, false).unwrap_err();
+        assert!(e.to_string().contains("--init-fence"), "{e}");
+        check_fence_file(&dir, addr, true).unwrap();
+        check_fence_file(&dir, addr, false).unwrap();
+        let f = fence_file(&dir, addr);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "0");
+        let victim = root.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, f.with_extension("tmp")).unwrap();
+        let c = custody(&dir, None);
+        let (st, _) = c.handle(
+            "POST",
+            "/v1/sign",
+            body(Domain::VoteV2, B256::ZERO, NOW).as_bytes(),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&f).unwrap(), NOW.to_string());
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&f), 0o600);
     }
 
     /// C-6 (Security adversarial case): a Content-Length near usize::MAX is refused, not a panic.

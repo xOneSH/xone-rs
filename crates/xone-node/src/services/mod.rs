@@ -64,10 +64,14 @@ pub fn to_wire(tx: &Bytes) -> Raw {
 }
 
 /// The consensus encoding of a wire item: a list is a legacy transaction, a string holds a typed one.
+/// A string around a list (a legacy item wrapped) is not unwrapped: geth's `decodeTyped` refuses it
+/// (`ErrTxTypeNotSupported`), so the item stays as received and every later check refuses it too.
 pub fn from_wire(r: &Raw) -> Bytes {
     let mut b = &r.0[..];
     match alloy_rlp::Header::decode(&mut b) {
-        Ok(h) if !h.list => r.0.slice(r.0.len() - b.len()..),
+        Ok(h) if !h.list && b.first().is_some_and(|t| *t < 0xc0) => {
+            r.0.slice(r.0.len() - b.len()..)
+        }
         _ => r.0.clone(),
     }
 }
@@ -494,6 +498,7 @@ fn build_with(
                 log_history: cfg.sync.log_history,
                 tx_history: cfg.sync.tx_history,
                 defer_index: true,
+                replay_fault: None,
             },
         )
     };
@@ -879,6 +884,8 @@ fn build_with(
     // the producer's BFT machine reads the votes, timeouts and SyncInfos the follower receives
     let (bft_tx, bft_rx) = std::sync::mpsc::sync_channel(chain::BFT_QUEUE);
     let gate = crate::diskguard::ImportGate::default();
+    // the Engine API path (newPayload, forkchoiceUpdated, backfill) obeys them too
+    core.set_engine_limits(gate.clone(), stop_at, halt.clone());
     let wants = chain::BlockWants::default();
     mark("pool");
     let chain_svc = chain::ChainService::new(
@@ -1134,7 +1141,7 @@ fn build_with(
         let token = match cfg.rpc_state_token.as_deref().filter(|s| !s.is_empty()) {
             Some(t) => t.to_owned(),
             None => {
-                let t = statesvc::generate_token();
+                let t = statesvc::generate_token()?;
                 let path = cfg.datadir.join("rpc-state.token");
                 statesvc::write_token_file(&path, &t)?;
                 eprintln!("rpc: wrote state-service token to {}", path.display());
@@ -1167,10 +1174,7 @@ fn build_with(
             .snapshot_serve_token_file
             .as_ref()
             .ok_or("snapshot.serve needs --snapshot.serve-token-file")?;
-        let token = std::fs::read_to_string(token_path)
-            .map_err(|e| format!("--snapshot.serve-token-file: {e}"))?
-            .trim()
-            .to_owned();
+        let token = rpc::read_secret_text("--snapshot.serve-token-file", token_path)?;
         if token.is_empty() {
             return Err("--snapshot.serve-token-file is empty".into());
         }
@@ -1457,6 +1461,37 @@ fn identity(
 mod tests {
     use super::identity;
     use crate::observe::ethstats::hello;
+
+    /// `build` hands the import gate and `--halt.*` to the Engine API path. Without the
+    /// wiring the engine checks read nothing and a block past `--halt.block` was not held.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn build_wires_the_halt_into_the_engine_path() {
+        let dir = std::env::temp_dir().join(format!("xone-engine-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::Config::default();
+        cfg.set("apothem", "true").unwrap();
+        cfg.set("halt.block", "5").unwrap();
+        cfg.datadir = dir.clone();
+        cfg.p2p.port = 0;
+        cfg.p2p.no_discover = true;
+        cfg.http.enabled = false;
+        cfg.ws.enabled = false;
+        cfg.ipc.disabled = true;
+        let (marker, spec, genesis) = crate::datadir::prepare_chain(&cfg).unwrap();
+        let built = super::build(
+            &cfg,
+            &marker,
+            spec,
+            &genesis,
+            "xone/v0.0.0-test/linux-x86_64/rustc1",
+        )
+        .unwrap();
+        assert!(!built.core.engine_held(5, 0, false));
+        assert!(built.core.engine_held(6, 0, false));
+        drop(built);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The ethstats `node` and `client` are the build stamp, byte for byte.
     #[test]

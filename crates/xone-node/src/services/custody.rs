@@ -60,6 +60,14 @@ pub fn fetch_mask(custody: &CustodyBitmap, roll: u8, extra: u64) -> CustodyBitma
 pub const PRUNE_AFTER: Duration = Duration::from_secs(24);
 /// Transactions whose cells are held at most (the oldest go first).
 pub const MAX_HELD: usize = 4096;
+/// Cell bytes held at most, the oldest transactions go first (4096 transactions of six
+/// blobs in all 128 columns are 6 GiB). The default of `--blobpool.datacap`.
+/// ponytail: a constant, tie it to `--blobpool.datacap` if an operator needs to raise it.
+pub const MAX_HELD_BYTES: usize = 1 << 30;
+
+fn cell_bytes(cells: &[Bytes]) -> usize {
+    cells.iter().map(|c| c.len()).sum()
+}
 
 fn has(m: &CustodyBitmap, i: usize) -> bool {
     m[i / 8] & (1 << (i % 8)) != 0
@@ -96,6 +104,8 @@ impl<P> HeldTx<P> {
 pub struct Held<P> {
     txs: HashMap<B256, HeldTx<P>>,
     order: VecDeque<B256>,
+    /// The cell bytes in `txs`.
+    bytes: usize,
     /// The custody set last acted on.
     custody: CustodyBitmap,
     /// Columns dropped from custody, and when they may be pruned.
@@ -107,6 +117,7 @@ impl<P> Default for Held<P> {
         Self {
             txs: HashMap::new(),
             order: VecDeque::new(),
+            bytes: 0,
             custody: CUSTODY_BITMAP_ALL,
             shrunk: Vec::new(),
         }
@@ -154,15 +165,20 @@ impl<P: Copy + Eq + std::hash::Hash> Held<P> {
                     };
                     cells[i].clone()
                 })
-                .collect();
-            t.cols.insert(*c as u8, per_blob);
+                .collect::<Vec<_>>();
+            self.bytes += cell_bytes(&per_blob);
+            if let Some(old) = t.cols.insert(*c as u8, per_blob) {
+                self.bytes -= cell_bytes(&old);
+            }
         }
         if !t.peers.contains(&peer) {
             t.peers.push(peer);
         }
-        while self.order.len() > MAX_HELD {
+        while self.order.len() > MAX_HELD || (self.bytes > MAX_HELD_BYTES && self.order.len() > 1) {
             if let Some(old) = self.order.pop_front() {
-                self.txs.remove(&old);
+                if let Some(t) = self.txs.remove(&old) {
+                    self.bytes -= t.cols.values().map(|v| cell_bytes(v)).sum::<usize>();
+                }
             }
         }
     }
@@ -179,7 +195,8 @@ impl<P: Copy + Eq + std::hash::Hash> Held<P> {
 
     /// Forget `hash` (it left the pool or was included).
     pub fn remove(&mut self, hash: &B256) {
-        if self.txs.remove(hash).is_some() {
+        if let Some(t) = self.txs.remove(hash) {
+            self.bytes -= t.cols.values().map(|v| cell_bytes(v)).sum::<usize>();
             self.order.retain(|h| h != hash);
         }
     }
@@ -237,18 +254,20 @@ impl<P: Copy + Eq + std::hash::Hash> Held<P> {
             .map(|(_, d)| and_not(d, &self.custody))
             .collect();
         self.shrunk.retain(|(at, _)| *at > now);
-        let mut n = 0;
+        let (mut n, mut freed) = (0, 0);
         for d in due {
             for t in self.txs.values_mut() {
                 t.cols.retain(|c, v| {
                     let drop = has(&d, *c as usize);
                     if drop {
                         n += v.len();
+                        freed += cell_bytes(v);
                     }
                     !drop
                 });
             }
         }
+        self.bytes -= freed;
         self.txs.retain(|_, t| !t.cols.is_empty());
         let txs = &self.txs;
         self.order.retain(|h| txs.contains_key(h));
@@ -543,6 +562,34 @@ mod tests {
 
     fn cell(b: usize, c: usize) -> Bytes {
         Bytes::from(vec![b as u8, c as u8])
+    }
+
+    /// held cells are bounded by bytes, not only by count: six blobs in all 128 columns
+    /// (1.5 MiB a transaction) keep at most `MAX_HELD_BYTES`, the oldest go first, and the count
+    /// stays exact through a replaced column and a removal.
+    #[test]
+    fn held_cells_are_bounded_by_bytes() {
+        let mut h: Held<u8> = Held::default();
+        let cells: Vec<Bytes> = (0..6 * 128).map(|_| Bytes::from(vec![0u8; 2048])).collect();
+        let per_tx = 6 * 128 * 2048;
+        let n = MAX_HELD_BYTES / per_tx + 10;
+        for i in 0..n {
+            let hash = B256::from(alloy_primitives::U256::from(i));
+            h.record(hash, 1, &CUSTODY_BITMAP_ALL, 6, &cells, false);
+        }
+        assert!(h.bytes <= MAX_HELD_BYTES, "{} bytes held", h.bytes);
+        assert_eq!(h.bytes, h.txs.len() * per_tx);
+        assert!(h.mask(&B256::ZERO).is_none(), "the oldest went first");
+        let last = B256::from(alloy_primitives::U256::from(n - 1));
+        assert!(h.mask(&last).is_some());
+        h.record(last, 2, &CUSTODY_BITMAP_ALL, 6, &cells, false);
+        assert_eq!(
+            h.bytes,
+            h.txs.len() * per_tx,
+            "a column delivered again is counted once"
+        );
+        h.remove(&last);
+        assert_eq!(h.bytes, h.txs.len() * per_tx);
     }
 
     #[test]

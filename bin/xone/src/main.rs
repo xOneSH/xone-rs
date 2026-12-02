@@ -646,6 +646,10 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
         )
     };
     match node.run_with(&shutdown, ready) {
+        Ok(()) if xone_node::syncstop::halted() => {
+            note(cfg, "stopped at the halt");
+            ExitCode::from(xone_node::syncstop::HALT_EXIT_CODE)
+        }
         Ok(()) => {
             note(cfg, "stopped");
             ExitCode::SUCCESS

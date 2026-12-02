@@ -156,7 +156,7 @@ xone snapshot serve \
   --pins pins.txt
 ```
 
-Or start a node with `--snapshot.serve 127.0.0.1:9780` and the matching `--snapshot.serve-*` flags. The server speaks HTTP on a loopback address and expects TLS in front for a public bind. Clients send `Authorization: Bearer <token>`.
+Or start a node with `--snapshot.serve 127.0.0.1:9780` and the matching `--snapshot.serve-*` flags. The server speaks HTTP on a loopback address and expects TLS in front for a public bind. Clients send `Authorization: Bearer <token>`. The token file must be mode 0600 (`chmod 600 token`); a file other users can read is refused.
 
 - `GET /manifest` returns the signed manifest (chain id, anchor, state root, SHA-256 and keccak checksums, pins, HMAC).
 - `GET /snapshot` returns the file, with `Range` for resume. Concurrent downloads above `--snapshot.serve-max` (default 2) receive `429`.

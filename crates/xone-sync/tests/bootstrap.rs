@@ -1020,6 +1020,22 @@ fn gaps(plan: &xone_sync::bootstrap::Plan) -> Vec<u64> {
     plan.of(Class::GapSnapshot).map(|n| n.first).collect()
 }
 
+/// a pivot just above the V2 switch lists no gap block at or below the switch (its
+/// pool is the V1 list), so the snap sync does not stop on a V1 gap need.
+#[test]
+fn audit_xor_hunt_352_a_pivot_near_the_switch_plans_no_v1_gap() {
+    for net in [Network::Apothem, Network::Mainnet] {
+        let spec = net.spec();
+        let sw = spec.xdpos.v2.as_ref().unwrap().switch_block;
+        for p in [sw + 1, sw + 100, sw + 1000, sw + 2700, sw + 5000] {
+            let g = gaps(&plan_at(&spec, p).unwrap());
+            assert!(g.iter().all(|n| *n > sw), "{net:?} pivot {p}: {g:?}");
+        }
+        // far above the switch the gap pools are still planned
+        assert!(!gaps(&plan_at(&spec, sw + 5000).unwrap()).is_empty());
+    }
+}
+
 #[test]
 fn plan_at_the_upgrade_lists_the_first_post_pivot_reward_inputs() {
     let spec = Network::Apothem.spec();

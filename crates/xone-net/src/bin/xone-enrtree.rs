@@ -74,10 +74,7 @@ fn gen_key(path: Option<&Path>) -> Result<(), String> {
     let text = format!("{hex}\n");
     match path {
         Some(p) => {
-            if p.exists() {
-                return Err(format!("{} already exists", p.display()));
-            }
-            fs::write(p, text).map_err(|e| format!("writing {}: {e}", p.display()))?;
+            write_key(p, &text)?;
             eprintln!("wrote key to {}", p.display());
         }
         None => io::stdout()
@@ -168,8 +165,38 @@ fn write_file(path: &Path, text: String) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
+/// A new owner-only (0600) file; an existing path, a symlink included, is refused.
+fn write_key(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = fs::File::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mode = f
+        .metadata()
+        .map_err(|e| format!("reading {}: {e}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{} has mode {:o}: users other than its owner can read or write it; run chmod 600 on it",
+            path.display(),
+            mode & 0o7777
+        ));
+    }
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
     let hex: String = raw
         .trim()
         .strip_prefix("0x")
@@ -206,4 +233,36 @@ fn read_lines(path: &Path, prefix: &str) -> Result<Vec<String>, String> {
         out.push(line.to_owned());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// the key file is new, 0600 and never written through a symlink; a wider
+    /// key file is refused on read.
+    #[test]
+    fn key_file_is_owner_only_and_never_follows_a_symlink() {
+        let d = std::env::temp_dir().join(format!("xone-enrtree-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let k = d.join("tree.key");
+        let hex = format!("{}\n", "11".repeat(32));
+        write_key(&k, &hex).unwrap();
+        assert_eq!(
+            fs::metadata(&k).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(read_key(&k).unwrap(), [0x11; 32]);
+        assert!(write_key(&k, &hex).is_err());
+        let target = d.join("victim");
+        let link = d.join("link.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_key(&link, &hex).is_err());
+        assert!(!target.exists());
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_key(&k).unwrap_err().contains("chmod 600"));
+        let _ = fs::remove_dir_all(&d);
+    }
 }

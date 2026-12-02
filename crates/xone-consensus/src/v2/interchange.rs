@@ -213,7 +213,27 @@ pub fn import(
     }
 }
 
+/// Highest round, block number or seq a document may carry: 2^48 is millions of years of
+/// 2-second rounds, so only a typo or an altered file reaches it. A round near `u64::MAX` would
+/// refuse every later vote and timeout, and a seq there would wrap.
+pub const MAX_WATERMARK: u64 = 1 << 48;
+
 fn record_from_entry(e: &Entry) -> Result<SafetyRecord, Error> {
+    let lists = [
+        &e.signed_votes,
+        &e.signed_timeouts,
+        &e.signed_proposals,
+        &e.signed_seals_v1,
+    ];
+    let qcs = e.lock_qc.iter().chain([&e.highest_qc]);
+    if [e.highest_voted_round, e.highest_tc, e.seq]
+        .into_iter()
+        .chain(lists.iter().flat_map(|l| l.iter().map(|s| s.round)))
+        .chain(qcs.flat_map(|q| [q.round, q.number]))
+        .any(|v| v > MAX_WATERMARK)
+    {
+        return Err(Error::Malformed("watermark out of range"));
+    }
     let mut rec = SafetyRecord::new(e.identity);
     rec.highest_voted_round = e.highest_voted_round;
     rec.signed[0] = slot_of(&e.signed_votes, "vote")?;
@@ -269,17 +289,11 @@ fn reject_lower(have: &SafetyRecord, incoming: &SafetyRecord) -> Result<(), Erro
     chk("timeout", incoming.signed[1].round, have.signed[1].round)?;
     chk("proposal", incoming.signed[2].round, have.signed[2].round)?;
     chk("seal-v1", incoming.signed[3].round, have.signed[3].round)?;
-    chk("highest_tc", incoming.highest_tc, have.highest_tc)?;
-    chk(
-        "highest_qc",
-        incoming.highest_qc.round,
-        have.highest_qc.round,
-    )?;
-    let have_lock = have.lock_qc.map_or(0, |q| q.round);
-    let in_lock = incoming.lock_qc.map_or(0, |q| q.round);
-    chk("lock_qc", in_lock, have_lock)?;
+    // highest_tc, highest_qc and lock_qc are observations of the network, not signatures: a
+    // lower one is not stale history, and `raised` keeps the higher of each.
     same_root("vote", incoming.signed[0], have.signed[0])?;
-    same_root("timeout", incoming.signed[1], have.signed[1])?;
+    // no timeout check: a same-round timeout is signed again when the gap changes
+    // (`safety::decide`), so a second digest there is not a conflict; `raised` keeps the newer
     same_root("proposal", incoming.signed[2], have.signed[2])?;
     same_root("seal-v1", incoming.signed[3], have.signed[3])?;
     same_qc("highest_qc", incoming.highest_qc, have.highest_qc)?;
@@ -312,6 +326,9 @@ fn same_qc(field: &'static str, incoming: BlockRef, have: BlockRef) -> Result<()
     Ok(())
 }
 
+/// Index of the timeout slot in `SafetyRecord::signed`.
+const TIMEOUT: usize = 1;
+
 /// Adopt any strictly higher watermarks. The local seq advances when the record changes.
 fn raised(have: &SafetyRecord, incoming: SafetyRecord) -> SafetyRecord {
     let mut out = have.clone();
@@ -321,7 +338,11 @@ fn raised(have: &SafetyRecord, incoming: SafetyRecord) -> SafetyRecord {
         changed = true;
     }
     for i in 0..4 {
-        if incoming.signed[i].round > out.signed[i].round {
+        let newer_timeout = i == TIMEOUT
+            && incoming.signed[i].round == out.signed[i].round
+            && incoming.signed[i].digest != out.signed[i].digest
+            && incoming.seq > have.seq;
+        if incoming.signed[i].round > out.signed[i].round || newer_timeout {
             out.signed[i] = incoming.signed[i];
             changed = true;
         }
@@ -449,6 +470,81 @@ mod tests {
         assert_eq!(got.signed[1].round, 5, "other slots stay");
         assert_eq!(got.seq, have.seq + 1);
         assert_eq!(got.identity, have.identity);
+    }
+
+    #[test]
+    fn lower_observations_do_not_veto_higher_signing_history() {
+        let mut have = rec();
+        have.highest_tc = 100;
+        have.highest_qc.round = 50;
+        have.lock_qc = Some(have.highest_qc);
+        let mut doc_rec = rec();
+        doc_rec.highest_tc = 5;
+        doc_rec.highest_voted_round = 9;
+        doc_rec.signed[0] = Slot {
+            round: 9,
+            digest: B256::from([9; 32]),
+        };
+        let doc = export(genesis(), &doc_rec);
+        let got = import(genesis(), Some(&have), &doc, None).expect("observations are merged");
+        assert_eq!(got.signed[0].round, 9);
+        assert_eq!(got.highest_voted_round, 9);
+        assert_eq!(got.highest_tc, 100, "the higher observation stays");
+        assert_eq!(got.highest_qc, have.highest_qc);
+        assert_eq!(got.lock_qc, have.lock_qc);
+    }
+
+    #[test]
+    fn a_same_round_timeout_with_a_new_digest_is_merged() {
+        let have = rec();
+        let mut doc_rec = have.clone();
+        doc_rec.signed[1].digest = B256::from([7; 32]);
+        doc_rec.seq = have.seq + 5;
+        let doc = export(genesis(), &doc_rec);
+        let got = import(genesis(), Some(&have), &doc, None).expect("re-signed timeout");
+        assert_eq!(
+            got.signed[1], doc_rec.signed[1],
+            "the newer record's digest"
+        );
+        assert_eq!(got.seq, have.seq + 1);
+        // an older record's digest does not replace the local one
+        doc_rec.seq = have.seq - 1;
+        let doc = export(genesis(), &doc_rec);
+        let got = import(genesis(), Some(&have), &doc, None).expect("older digest");
+        assert_eq!(got.signed[1], have.signed[1]);
+        // votes keep the conflict
+        doc_rec.signed[0].digest = B256::from([7; 32]);
+        let doc = export(genesis(), &doc_rec);
+        assert!(matches!(
+            import(genesis(), Some(&have), &doc, None),
+            Err(Error::ConflictingRoot { field: "vote", .. })
+        ));
+    }
+
+    #[test]
+    fn out_of_range_watermarks_are_rejected() {
+        let ok = export(genesis(), &rec());
+        let set: [fn(&mut Entry); 5] = [
+            |e| e.highest_voted_round = u64::MAX,
+            |e| e.signed_timeouts[0].round = MAX_WATERMARK + 1,
+            |e| e.highest_tc = u64::MAX,
+            |e| e.highest_qc.number = u64::MAX,
+            |e| e.seq = u64::MAX,
+        ];
+        for f in set {
+            let mut doc = ok.clone();
+            f(&mut doc.data[0]);
+            assert_eq!(
+                import(genesis(), None, &doc, None),
+                Err(Error::Malformed("watermark out of range"))
+            );
+        }
+        let mut doc = ok;
+        doc.data[0].highest_voted_round = MAX_WATERMARK;
+        assert!(
+            import(genesis(), None, &doc, None).is_ok(),
+            "the bound itself is allowed"
+        );
     }
 
     #[test]

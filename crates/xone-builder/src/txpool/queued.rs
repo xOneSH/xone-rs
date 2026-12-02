@@ -176,9 +176,12 @@ impl Queue {
                 continue;
             };
             let acct = state.account(*a);
-            let (nonce, bal) = acct
-                .as_ref()
-                .map_or((0, Default::default()), |x| (x.nonce, x.balance.low()));
+            let (nonce, bal) = acct.as_ref().map_or((0, Default::default()), |x| {
+                (
+                    x.nonce,
+                    x.balance.to_u256().unwrap_or(alloy_primitives::U256::MAX),
+                )
+            });
             dropped.extend(l.forward(nonce).iter().map(|t| t.hash));
             let (drops, _) = l.filter(bal, gas_limit, trc21);
             dropped.extend(drops.iter().map(|t| t.hash));

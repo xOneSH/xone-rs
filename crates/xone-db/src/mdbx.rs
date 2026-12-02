@@ -230,6 +230,11 @@ impl MdbxError {
     pub fn busy() -> Self {
         Self(libmdbx::Error::Busy)
     }
+
+    /// The map reached its maximum size.
+    pub fn map_full() -> Self {
+        Self(libmdbx::Error::MapFull)
+    }
 }
 
 /// What an operator does about a full map.
@@ -240,6 +245,9 @@ fn capacity_hint(e: &libmdbx::Error) -> &'static str {
         }
         libmdbx::Error::ReadersFull => {
             " (every MDBX reader slot is held: long or leaked read transactions; see Env::readers and the `mdbx: long reader` log lines, then retry)"
+        }
+        libmdbx::Error::WannaRecovery => {
+            " (the database was not closed cleanly; run `xone db recover --datadir <datadir>` with the node stopped and some free disk space, then retry)"
         }
         _ => "",
     }
@@ -962,6 +970,20 @@ impl Env {
     }
 }
 
+/// Opens the existing environment at `path` read-write with the geometry `g` and closes it
+/// (`xone db recover`): MDBX finishes the recovery a read-only open refuses after an unclean stop
+/// of a `SafeNoSync` store (`MDBX_WANNA_RECOVERY`). No table is created and no transaction runs.
+/// Pass the geometry the node opens with: MDBX's own defaults are RAM-derived and would shrink the
+/// file and change its maximum. The caller holds the datadir lock.
+pub fn recover(path: &Path, g: Geometry) -> R<()> {
+    let db = Database::<WriteMap>::open_with_options(
+        path,
+        options(SyncMode::Durable, g, ReadAhead::Auto),
+    )?;
+    db.sync(true)?;
+    Ok(())
+}
+
 /// Copies every table of the environment at `src` into a new environment at `dst`, omitting
 /// free pages (`xone db compact`). The node must not be using `dst`.
 pub fn compact(src: &Path, dst: &Path) -> R<u64> {
@@ -990,12 +1012,18 @@ pub fn compact_from(rd: &Rd<'_>, dst: &Path) -> R<u64> {
 
 fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R<(u64, u64)> {
     let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
-    // the copy keeps the layout of TrieNodes: an older database may hold legacy keys
-    let dst = if rd.trie_nodes_dup()? {
-        Env::open(dst, &names)?
-    } else {
-        Env::open_unique_trie_nodes(dst, &names)?
+    // the copy keeps the page size of the source (`--db.page-size` refuses another one at the
+    // next start) and may grow at least as large as the source's map, so a database above the
+    // 1 TiB default fits; the next open of the node sets its own maximum and step again
+    let db = rd.tx.db();
+    let g = Geometry {
+        max_size: DEFAULT_MAX_SIZE.max(db.info()?.map_size()),
+        page_size: Some(db.stat()?.page_size() as usize),
+        ..Geometry::default()
     };
+    // the copy keeps the layout of TrieNodes: an older database may hold legacy keys
+    let trie_dup = rd.trie_nodes_dup()?;
+    let dst = Env::open_layout(dst, &names, true, g, ReadAhead::Auto, trie_dup)?;
     let mut written = 0u64;
     let mut since_commit = 0u64;
     let mut commits = 0u64;
@@ -2637,6 +2665,39 @@ mod page_size_tests {
         .unwrap_err();
         assert!(e.contains("16384") && e.contains("4096"), "{e}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The copy keeps the source's page size, so a start with the same `--db.page-size` opens
+    /// it again.
+    #[test]
+    fn compact_keeps_the_page_size_of_the_source() {
+        let d = tmp("compact-geometry");
+        let src = d.join("src");
+        let g = Geometry {
+            max_size: 64 << 20,
+            growth_step: 1 << 20,
+            page_size: Some(16384),
+        };
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        {
+            let env = Env::open_geometry(&src, &names, true, g).unwrap();
+            let w = env.write().unwrap();
+            w.put(T::Meta, b"gen", &[1]).unwrap();
+            w.commit().unwrap();
+        }
+        let dst = d.join("dst");
+        assert_eq!(compact(&src, &dst).unwrap(), 1);
+        let dst2 = d.join("dst2");
+        {
+            let env = Env::open_read_only(&src).unwrap();
+            compact_from(&env.read().unwrap(), &dst2).unwrap();
+        }
+        for p in [&dst, &dst2] {
+            assert_eq!(g.check_existing(p), Ok(()));
+            let env = Env::open_read_only(p).unwrap();
+            assert_eq!(env.page_size().unwrap(), 16384);
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// compact copies every row into a fresh environment; inspect and get see the same keys.

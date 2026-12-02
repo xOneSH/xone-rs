@@ -331,6 +331,9 @@ _xone() {
             xone__subcmd__db,reconstruct)
                 cmd="xone__subcmd__db__subcmd__reconstruct"
                 ;;
+            xone__subcmd__db,recover)
+                cmd="xone__subcmd__db__subcmd__recover"
+                ;;
             xone__subcmd__db,restore)
                 cmd="xone__subcmd__db__subcmd__restore"
                 ;;
@@ -432,6 +435,9 @@ _xone() {
                 ;;
             xone__subcmd__db__subcmd__help,reconstruct)
                 cmd="xone__subcmd__db__subcmd__help__subcmd__reconstruct"
+                ;;
+            xone__subcmd__db__subcmd__help,recover)
+                cmd="xone__subcmd__db__subcmd__help__subcmd__recover"
                 ;;
             xone__subcmd__db__subcmd__help,restore)
                 cmd="xone__subcmd__db__subcmd__help__subcmd__restore"
@@ -852,6 +858,9 @@ _xone() {
                 ;;
             xone__subcmd__help__subcmd__db,reconstruct)
                 cmd="xone__subcmd__help__subcmd__db__subcmd__reconstruct"
+                ;;
+            xone__subcmd__help__subcmd__db,recover)
+                cmd="xone__subcmd__help__subcmd__db__subcmd__recover"
                 ;;
             xone__subcmd__help__subcmd__db,restore)
                 cmd="xone__subcmd__help__subcmd__db__subcmd__restore"
@@ -3364,7 +3373,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db)
-            opts="-h --help stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff help"
+            opts="-h --help stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy recover compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3706,7 +3715,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db__subcmd__help)
-            opts="stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff help"
+            opts="stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy recover compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4056,6 +4065,20 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db__subcmd__help__subcmd__reconstruct)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__db__subcmd__help__subcmd__recover)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4657,6 +4680,24 @@ _xone() {
                     return 0
                     ;;
                 --batch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__db__subcmd__recover)
+            opts="-h --datadir --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --datadir)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -6108,7 +6149,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__db)
-            opts="stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff"
+            opts="stats metadata dump bloat segments inspect checksum get compact-history compact copy backup restore verify-copy recover compact-code analyze-code unwind reconstruct prune stage-run ots-index scrub re-execute reward-backfill shadow-replay verify-state orphans usage preimages inspect-trie trie-stored changes diff"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6444,6 +6485,20 @@ _xone() {
             return 0
             ;;
         xone__subcmd__help__subcmd__db__subcmd__reconstruct)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        xone__subcmd__help__subcmd__db__subcmd__recover)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

@@ -16,14 +16,15 @@ use std::time::Instant;
 use alloy_primitives::{Address, Bytes, B256};
 use bft_common::{keys, row, v2, Key, TestChain};
 use xone_chainspec::V2Config;
+use xone_consensus::unit::UnitError;
 use xone_consensus::v2::{
-    bft::{Bft, Config, Effect, Event, Offence, Outbound, VOTE_LOOKAHEAD},
+    bft::{drive::drive, Bft, Config, Effect, Event, Offence, Outbound, VOTE_LOOKAHEAD},
     cert::{vote_digest, Scheme, Secp},
     safety::{Intent, Kind, Refusal, SafetyRecord},
     Error,
 };
 use xone_db::Durability;
-use xone_primitives::{BlockInfo, Timeout, TimeoutCert, Vote};
+use xone_primitives::{BlockInfo, SyncInfo, Timeout, TimeoutCert, Vote};
 
 const D: Durability = Durability::Durable;
 
@@ -1465,4 +1466,107 @@ fn first_timer_uses_config_of_the_init_round() {
         _ => None,
     });
     assert_eq!(after, Some(std::time::Duration::from_secs(60)));
+}
+
+/// A unit whose quiet window is closed: every signature is refused.
+struct Fenced(Address);
+
+impl xone_consensus::unit::Sealer for Fenced {
+    fn address(&self) -> Address {
+        self.0
+    }
+    fn signed_up_to(&self, _: Kind) -> u64 {
+        0
+    }
+    fn sign(&mut self, _: Intent) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::FenceClosed)
+    }
+    fn cosign_v1(&mut self, _: u64, _: B256) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::FenceClosed)
+    }
+    fn sign_tx(&mut self, _: &B256) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::FenceClosed)
+    }
+}
+
+/// a timer that fires inside the closed quiet window sends no timeout, but the next timer is
+/// still armed (geth `countdown.Reset`); the refused step was dropped whole and the node never timed out again.
+#[test]
+fn a_closed_fence_refuses_the_timeout_but_keeps_the_next_timer() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    let tok = timer(&step(&mut m, &n, Event::Synced));
+    let fx = step(&mut m, &n, Event::Timer(tok));
+    let mut unit = Fenced(n.keys[0].address());
+    let d = drive(&m, &mut unit, fx).expect("a closed fence is a skip, not a fault");
+    assert!(d.timeouts.is_empty(), "nothing was signed: {d:?}");
+    assert_eq!(d.fenced, Some(1));
+    let (tok2, _) = d.timer.expect("the next timer is armed");
+    assert_ne!(tok2, tok);
+}
+
+/// a message the machine ignores before any signature work (another round, a junk signature)
+/// is not verified, so the driver neither relays it nor counts it as gossip for the quiet window; a signed
+/// timeout of the round is.
+#[test]
+fn only_a_message_whose_signature_was_checked_is_verified() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    assert_eq!(m.round(), 1);
+    let junk = Timeout {
+        round: 0,
+        signature: Bytes::from(vec![0x42; 65]),
+        gap_number: 0,
+    };
+    assert!(step(&mut m, &n, Event::Timeout(junk, Some(1))).is_empty());
+    assert!(
+        !m.verified(),
+        "a timeout of an older round was never checked"
+    );
+    step(&mut m, &n, Event::Timeout(n.timeout(1, 1), Some(1)));
+    assert!(m.verified());
+    let not_newer = SyncInfo {
+        highest_quorum_cert: m.highest_qc().clone(),
+        highest_timeout_cert: m.highest_tc().clone(),
+    };
+    step(&mut m, &n, Event::SyncInfo(not_newer, Some(1)));
+    assert!(
+        !m.verified(),
+        "a SyncInfo that is not newer was never checked"
+    );
+}
+
+/// A signed timeout of the round whose gap the round may not carry is not verified: geth checks
+/// `timeoutGapMatchesEpoch` inside `VerifyTimeoutMessage`, ahead of the signature, so it is never relayed.
+#[test]
+fn a_timeout_with_a_wrong_gap_is_not_verified() {
+    let mut n = net(4);
+    n.chain.timeout_gaps = Some(vec![n.chain.gap + 1]);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    step(&mut m, &n, Event::Timeout(n.timeout(1, 1), Some(1)));
+    assert!(
+        !m.verified(),
+        "a timeout with a gap the round may not carry"
+    );
+}
+
+/// geth `VerifyTimeoutMessage` refuses only an older round: a signed timeout of a later round is verified,
+/// so it is relayed to the peers that are ahead, but it is not pooled and does not move the round.
+#[test]
+fn a_signed_timeout_of_a_later_round_is_verified_but_not_pooled() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    assert_eq!(m.round(), 1);
+    for who in 1..4 {
+        step(&mut m, &n, Event::Timeout(n.timeout(who, 5), Some(1)));
+        assert!(m.verified(), "a later-round timeout is relayed");
+    }
+    assert_eq!(
+        m.round(),
+        1,
+        "a quorum of later-round timeouts is not pooled"
+    );
 }

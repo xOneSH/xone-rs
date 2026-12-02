@@ -224,6 +224,16 @@ fn serve_one(mut s: TcpStream, rpc: &str, stop: &AtomicBool, hosts: &HostPolicy)
         return;
     }
     let (method, path, body) = (req.method, req.path, req.body);
+    // a cross-site simple POST (form, text/plain) never reaches the allow-list
+    if path == "/rpc" && !crate::endpoints::content_type_is_json(&req.head) {
+        reply(
+            &mut s,
+            "415 Unsupported Media Type",
+            "text/plain",
+            "use Content-Type: application/json\n",
+        );
+        return;
+    }
     match (method.as_str(), path.as_str()) {
         ("GET", "/" | "/index.html") => reply(&mut s, "200 OK", "text/html; charset=utf-8", PAGE),
         ("POST", "/rpc") => match check(&body) {
@@ -415,7 +425,7 @@ mod tests {
         assert!(page.starts_with("HTTP/1.1 200") && !page.contains("Access-Control"));
         let b = r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}"#;
         let w = req(&format!(
-            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{b}",
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
             b.len()
         ));
         assert!(w.starts_with("HTTP/1.1 403"), "{w}");
@@ -581,7 +591,7 @@ mod tests {
         let b = r#"{"jsonrpc":"2.0","id":1,"method":"admin_peers","params":[]}"#;
         let post = |hdrs: &str| {
             req(&format!(
-                "POST /rpc HTTP/1.1\r\n{hdrs}Content-Length: {}\r\n\r\n{b}",
+                "POST /rpc HTTP/1.1\r\n{hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
                 b.len()
             ))
         };
@@ -632,6 +642,47 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 200"), "{origin:?}: {r}");
         }
         let r = req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        ui.stop();
+    }
+
+    /// `POST /rpc` needs `Content-Type: application/json`, so a cross-site
+    /// simple POST cannot trigger the allow-listed calls.
+    #[test]
+    fn rpc_post_needs_json_content_type() {
+        let mut ui = Ui::new("127.0.0.1".into(), 0, fake_rpc());
+        ui.start().unwrap();
+        let addr = ui.bound.unwrap().to_string();
+        let b = r#"{"jsonrpc":"2.0","id":1,"method":"admin_peers","params":[]}"#;
+        let post = |ct: &str| {
+            let mut c = TcpStream::connect(&addr).unwrap();
+            let ct = if ct.is_empty() {
+                String::new()
+            } else {
+                format!("Content-Type: {ct}\r\n")
+            };
+            c.write_all(
+                format!(
+                    "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n{ct}Content-Length: {}\r\n\r\n{b}",
+                    b.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut o = String::new();
+            let _ = c.read_to_string(&mut o);
+            o
+        };
+        for ct in [
+            "",
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+        ] {
+            let r = post(ct);
+            assert!(r.starts_with("HTTP/1.1 415"), "{ct:?}: {r}");
+        }
+        let r = post("application/json");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         ui.stop();
     }

@@ -32,6 +32,7 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT; b="$w/bundle"; mkdir "$b"
 redact() {
   sed -E \
     -e 's#(--ethstats[= ]+[^: ]+:)[^@ ]+@#\1<redacted>@#g' \
+    -e 's#([A-Za-z0-9_-]+:)[^@/ ]+@([A-Za-z0-9.-]+:[0-9]+)#\1<redacted>@\2#g' \
     -e 's#((Authorization|authorization): *(Bearer|Basic) +)[^ "]+#\1<redacted>#g' \
     -e 's#(Bearer +)[A-Za-z0-9._~+/=-]+#\1<redacted>#g' \
     -e 's#((password|passwd|secret|token|mnemonic|seed)[A-Za-z_]*"? *[=:] *"?)[^ ,"&]+#\1<redacted>#gI' \
@@ -46,7 +47,7 @@ grab doctor.txt "$XONE_BIN" doctor "${dda[@]}"
 grab checkconfig.txt "$XONE_BIN" checkconfig "${dda[@]}"
 grab dumpconfig.toml "$XONE_BIN" dumpconfig "${dda[@]}"
 if [ -n "$inst" ]; then
-  [ ! -r "$env_file" ] || grep -viE '^[A-Z_]*(SECRET|PASSWORD|TOKEN|KEY|MNEMONIC|SEED)[A-Z_]*=' "$env_file" | redact > "$b/instance.env"
+  [ ! -r "$env_file" ] || grep -viE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SECRET|PASSWORD|TOKEN|KEY|MNEMONIC|SEED|ETHSTATS)[A-Z0-9_]*=' "$env_file" | redact > "$b/instance.env"
   grab logs.txt "$here/xone-logs.sh" "$inst" --since 1h --tail 5000
 fi
 grab exposure.txt "$here/xone-exposure.sh"

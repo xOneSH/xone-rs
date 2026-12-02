@@ -149,3 +149,24 @@ fn audit_xdc26_an_event_is_published_after_the_chain_shows_what_it_announces() {
         assert_eq!(s.canonical, Some(b.header.hash()));
     }
 }
+
+/// a block is committed and published before its checkpoint, prune and freeze
+/// steps; a failure there is logged and retried, not returned, or a producer would never send
+/// its own stored block.
+#[test]
+fn a_failed_checkpoint_after_the_commit_does_not_fail_the_import() {
+    let net = Network::Apothem;
+    let dir = scratch("ckpt-after-commit");
+    let core = Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap();
+    core.set_trie_flush_interval(2).unwrap();
+    // a directory where the checkpoint writer creates its temporary file: every save fails
+    std::fs::create_dir_all(core.dir.join("state").join("ckpt.tmp")).unwrap();
+    let blocks = vectors(7);
+    for b in &blocks[1..=6] {
+        let (h, body) = parts(b);
+        let n = h.number;
+        core.import(h, body, now())
+            .unwrap_or_else(|e| panic!("block {n}: {e}"));
+    }
+    assert_eq!(core.head(), (6, blocks[6].header.hash()));
+}

@@ -3343,7 +3343,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "net-spike"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "pq-lab"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "fips203",
@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "wide-balance-spike"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6241,7 +6241,7 @@ dependencies = [
 
 [[package]]
 name = "xone"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6274,7 +6274,7 @@ dependencies = [
 
 [[package]]
 name = "xone-builder"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6295,7 +6295,7 @@ dependencies = [
 
 [[package]]
 name = "xone-chainspec"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6308,7 +6308,7 @@ dependencies = [
 
 [[package]]
 name = "xone-consensus"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "aes 0.8.4",
  "alloy-primitives",
@@ -6329,7 +6329,7 @@ dependencies = [
 
 [[package]]
 name = "xone-db"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "libmdbx",
@@ -6342,7 +6342,7 @@ dependencies = [
 
 [[package]]
 name = "xone-evm"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6360,7 +6360,7 @@ dependencies = [
 
 [[package]]
 name = "xone-executor"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6379,7 +6379,7 @@ dependencies = [
 
 [[package]]
 name = "xone-fault"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6399,7 +6399,7 @@ dependencies = [
 
 [[package]]
 name = "xone-harness"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6418,7 +6418,7 @@ dependencies = [
 
 [[package]]
 name = "xone-negative-gen"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6431,7 +6431,7 @@ dependencies = [
 
 [[package]]
 name = "xone-net"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6451,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "xone-node"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6499,7 +6499,7 @@ dependencies = [
 
 [[package]]
 name = "xone-primitives"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6515,7 +6515,7 @@ dependencies = [
 
 [[package]]
 name = "xone-rpc"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6552,7 +6552,7 @@ dependencies = [
 
 [[package]]
 name = "xone-rpc-client"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "rustls",
@@ -6566,7 +6566,7 @@ dependencies = [
 
 [[package]]
 name = "xone-rpc-parity"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6583,7 +6583,7 @@ dependencies = [
 
 [[package]]
 name = "xone-signer"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "aes 0.8.4",
  "alloy-primitives",
@@ -6610,7 +6610,7 @@ dependencies = [
 
 [[package]]
 name = "xone-sim"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "xone-chainspec",
@@ -6621,7 +6621,7 @@ dependencies = [
 
 [[package]]
 name = "xone-snap"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6636,7 +6636,7 @@ dependencies = [
 
 [[package]]
 name = "xone-snap-conformance"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "reth-network-peers",
@@ -6652,7 +6652,7 @@ dependencies = [
 
 [[package]]
 name = "xone-state"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6667,7 +6667,7 @@ dependencies = [
 
 [[package]]
 name = "xone-sweep"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6684,7 +6684,7 @@ dependencies = [
 
 [[package]]
 name = "xone-sync"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6711,7 +6711,7 @@ dependencies = [
 
 [[package]]
 name = "xone-sync-live"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -6727,7 +6727,7 @@ dependencies = [
 
 [[package]]
 name = "xone-xdcx-precompiles"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "k256 0.13.4",

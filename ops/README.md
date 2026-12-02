@@ -47,6 +47,8 @@ ETHSTATS_SECRET=<from the fleet secret store>
 each with a deadline, and exits within `limits.stop_timeout_ms` (5 s). More SIGTERMs during
 the stop do nothing. Exit code 0 is a clean stop, 3 means a service did not stop in time
 (the name is on stderr), 1 is a start-up error (for example a datadir made for another chain).
+SIGHUP does not stop the node: it is logged and ignored, and with `--permissions.nodes` it
+reloads the allowlist. A dropped SSH session or a logrotate `postrotate` HUP is therefore safe.
 
 ## Datadir and chain
 

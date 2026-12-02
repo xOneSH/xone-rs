@@ -385,7 +385,11 @@ pub trait ChainApi: Send + Sync {
         ))
     }
     /// One page of the flat state after `block`, hashed-key order (`debug_accountRange`,
-    /// `debug_dumpBlock`). `max` is capped by the caller.
+    /// `debug_dumpBlock`). `max` is capped by the caller; `cancel` is checked between rows.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a page request carries the start key, the size, three output flags and the cancel flag"
+    )]
     fn account_page(
         &self,
         _block: B256,
@@ -394,13 +398,14 @@ pub trait ChainApi: Send + Sync {
         _no_code: bool,
         _no_storage: bool,
         _incompletes: bool,
+        _cancel: &AtomicBool,
     ) -> Result<AccountPage, RpcError> {
         Err(RpcError::server(
             "debug_accountRange is not served by this backend",
         ))
     }
     /// Storage of `address` after `block` (post-block state; mid-tx is a later slice), hashed
-    /// slot order (`debug_storageRangeAt`).
+    /// slot order (`debug_storageRangeAt`). `cancel` is checked between rows.
     fn storage_page(
         &self,
         _block: B256,
@@ -408,6 +413,7 @@ pub trait ChainApi: Send + Sync {
         _address: Address,
         _start: B256,
         _max: usize,
+        _cancel: &AtomicBool,
     ) -> Result<StoragePage, RpcError> {
         Err(RpcError::server(
             "debug_storageRangeAt is not served by this backend",

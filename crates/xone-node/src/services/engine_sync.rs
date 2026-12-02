@@ -659,6 +659,16 @@ fn prepare_step(
         if missing.is_empty() {
             ensure_path(core, j, journal);
             return match execute_ready(core, j, journal) {
+                // held (gate closed, halt, sync target): wait instead of spinning
+                Ok(0)
+                    if j.path
+                        .as_ref()
+                        .and_then(|(_, p)| p.front())
+                        .and_then(|h| j.header(*h, journal).ok())
+                        .is_some_and(|h| core.engine_held(h.number, h.timestamp, false)) =>
+                {
+                    StepPlan::Done(Step::Idle)
+                }
                 Ok(_) => StepPlan::Done(Step::Again),
                 Err(e) => StepPlan::Done(Step::Err(e)),
             };
@@ -683,7 +693,8 @@ fn prepare_step(
 
     // Still missing a header on the walk: request reverse headers from the tip walk, else the cursor.
     if let Some(t) = j.tip {
-        if core.engine_has_block(t) || j.headers.contains_key(&t) {
+        // the journal index too: a resumed job or `spill` leaves journaled links out of the map
+        if core.engine_has_block(t) || j.parent_of(t, journal).is_some() {
             j.tip = None;
             return StepPlan::Done(Step::Again);
         }
@@ -956,6 +967,11 @@ fn ensure_path(core: &Core, job: &mut Job, journal: &Journal) {
         Some((old, mut run)) => {
             if extend_path(&mut run, old, target, |h| job.parent_of(h, journal), limit) {
                 Some((target, run))
+            } else if job.tip.is_some() {
+                // the new head is still linking down: keep executing the old run, extend it
+                // once the link is made instead of rebuilding the whole run from the index
+                job.path = Some((old, run));
+                return;
             } else {
                 None
             }
@@ -1001,13 +1017,6 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
         // "header not found".
         let serial = core.engine_new_payload_lock();
         if !core.engine_has_block(hash) {
-            let (body, fetched) = if let Some(b) = job.bodies.remove(&hash) {
-                (b, true)
-            } else if let Some(b) = core.engine_body(hash) {
-                (b, false)
-            } else {
-                break;
-            };
             let header = job.header(hash, journal)?;
             // A child of the head imports canonically: the next block executes on a committed
             // state. Stored as a side payload, a run of thousands of blocks would execute each on
@@ -1017,17 +1026,42 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
             // or of newPayload): make it canonical first, so this block extends the head. The
             // parent is an ancestor of the target, the chain the consensus client asked for.
             if core.head().1 != header.parent_hash && core.engine_has_block(header.parent_hash) {
-                if let Err(e) = core.engine_set_canonical(header.parent_hash, now) {
-                    job.path = None;
-                    return Err(format!("execute {hash}: canonical parent: {e}"));
+                match core.engine_set_canonical(header.parent_hash, now) {
+                    // gate closed, halt or sync target: the run waits, the walk goes on
+                    Err(super::core::CoreError::Held) => break,
+                    Err(e) => {
+                        job.path = None;
+                        return Err(format!("execute {hash}: canonical parent: {e}"));
+                    }
+                    Ok(_) => {}
                 }
             }
+            // gate closed, halt or sync target: the run waits, the walk goes on. The halt is
+            // marked reached only for a block on the head.
+            if core.engine_held(
+                header.number,
+                header.timestamp,
+                core.head().1 == header.parent_hash,
+            ) {
+                break;
+            }
+            let (body, fetched) = if let Some(b) = job.bodies.remove(&hash) {
+                (b, true)
+            } else if let Some(b) = core.engine_body(hash) {
+                (b, false)
+            } else {
+                break;
+            };
             let parent = header.parent_hash;
             let r = if core.head().1 == header.parent_hash {
                 core.import(header, body, now).map(|_| ())
             } else {
                 core.engine_store_payload(header, body, now).map(|_| ())
             };
+            // the gate closed after the check above: the stored body (stash) is taken again
+            if matches!(r, Err(super::core::CoreError::Held)) {
+                break;
+            }
             if let Err(e) = r {
                 // the run past a refused block cannot be executed: walk it again
                 // the refused block and every block of the run above it are INVALID, with the
@@ -1579,6 +1613,175 @@ mod tests {
         assert_eq!(j.header(a.hash(), &journal).unwrap().hash(), a.hash());
         assert_eq!(j.header(b.hash(), &journal).unwrap().hash(), b.hash());
         assert!(j.header(genesis, &journal).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Hoodi core, a 20-header walk journaled above its genesis, and the next head above it.
+    fn walked(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        Core,
+        Journal,
+        HashMap<B256, Header>,
+        Header,
+    ) {
+        let net = xone_chainspec::EthereumNetwork::Hoodi;
+        let dir =
+            std::env::temp_dir().join(format!("xone-engine-sync-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::open(
+            net.spec().unwrap(),
+            &net.genesis().unwrap(),
+            &dir.join("xone"),
+            0,
+        )
+        .unwrap();
+        let mut prev = core.head().1;
+        let mut chain = HashMap::new();
+        let mut newest_first = Vec::new();
+        for i in 1..=20u64 {
+            let h = hdr(i, prev, i);
+            prev = h.hash();
+            chain.insert(prev, h.clone());
+            newest_first.insert(0, h);
+        }
+        let mut journal = Journal::new(&dir);
+        journal.start(prev).unwrap();
+        journal.append(&newest_first).unwrap();
+        let head = hdr(21, prev, 21);
+        chain.insert(head.hash(), head.clone());
+        (dir, core, journal, chain, head)
+    }
+
+    /// Steps the job, answering each header request with the one header asked for, until the
+    /// first body request. Returns the trace: `H` per header request, `B` for the body request.
+    fn until_bodies(
+        core: &Core,
+        job: &mut Option<Job>,
+        journal: &mut Journal,
+        chain: &HashMap<B256, Header>,
+    ) -> String {
+        let mut trace = String::new();
+        for _ in 0..200 {
+            match prepare_step(core, job, journal, None) {
+                StepPlan::FetchBodies(_) => return trace + "B",
+                StepPlan::FetchHeaders(o) => {
+                    trace.push('H');
+                    let h = chain.get(&o).cloned().into_iter().collect();
+                    record_headers(core, job.as_mut().unwrap(), journal, o, h, false).unwrap();
+                }
+                StepPlan::Done(_) => {}
+            }
+        }
+        panic!("no body request after {trace}");
+    }
+
+    /// after a restart the journaled walk is not in the in-RAM map; a new head whose
+    /// parent is the journaled target links to it instead of walking every header again.
+    #[test]
+    fn a_new_head_after_a_restart_links_to_the_journaled_walk() {
+        let (dir, core, mut journal, chain, head) = walked("restart-tip");
+        let mut job = resume(&core, &mut journal);
+        assert!(job.is_some());
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        core.engine_request_backfill(head.hash());
+        let before = journal.index_len();
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "HB");
+        assert_eq!(journal.index_len(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// the same link when `spill` evicted the previous target from the in-RAM map.
+    #[test]
+    fn a_new_head_links_to_a_spilled_target() {
+        let (dir, core, mut journal, chain, head) = walked("spill-tip");
+        let r = journal.load().unwrap();
+        let mut j = Job::new(r.target);
+        j.keep_journaled(r.headers);
+        let mut job = Some(j);
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        core.engine_request_backfill(head.hash());
+        assert!(matches!(
+            prepare_step(&core, &mut job, &mut journal, None),
+            StepPlan::FetchHeaders(o) if o == head.hash()
+        ));
+        let j = job.as_mut().unwrap();
+        // `spill` evicts the old target once it is past the run front it keeps (a run longer
+        // than BODY_BATCH * 4); this short run keeps it there, so evict it by hand
+        j.spill(0);
+        assert!(j.headers.remove(&head.parent_hash).is_some());
+        record_headers(
+            &core,
+            j,
+            &mut journal,
+            head.hash(),
+            vec![head.clone()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a new head links down, the run to the previous target is kept and then extended,
+    /// not dropped and rebuilt from the whole index on every slot.
+    #[test]
+    fn a_new_head_keeps_the_run_while_it_links() {
+        let (dir, core, mut journal, chain, head) = walked("keep-run");
+        let mut job = resume(&core, &mut journal);
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        let old = head.parent_hash;
+        core.engine_request_backfill(head.hash());
+        assert!(matches!(
+            prepare_step(&core, &mut job, &mut journal, None),
+            StepPlan::FetchHeaders(o) if o == head.hash()
+        ));
+        let (t, run) = job
+            .as_ref()
+            .unwrap()
+            .path
+            .clone()
+            .expect("run kept while linking");
+        assert_eq!((t, run.len()), (old, 20));
+        let j = job.as_mut().unwrap();
+        record_headers(
+            &core,
+            j,
+            &mut journal,
+            head.hash(),
+            vec![head.clone()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        let (t, run) = job.as_ref().unwrap().path.clone().unwrap();
+        assert_eq!(
+            (t, run.len(), run.back()),
+            (head.hash(), 21, Some(&head.hash()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new head on a sibling of the previous target meets the journaled walk below it: the
+    /// run is rebuilt to the new head and leaves the old target out.
+    #[test]
+    fn a_sibling_head_links_below_the_journaled_target() {
+        let (dir, core, mut journal, mut chain, head) = walked("sibling");
+        let mut job = resume(&core, &mut journal);
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+        let old = head.parent_hash;
+        let sib = hdr(20, chain[&old].parent_hash, 99);
+        chain.insert(sib.hash(), sib.clone());
+        core.engine_request_backfill(sib.hash());
+        assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "HB");
+        let (t, run) = job.as_ref().unwrap().path.clone().unwrap();
+        assert_eq!(
+            (t, run.len(), run.back()),
+            (sib.hash(), 20, Some(&sib.hash()))
+        );
+        assert!(!run.contains(&old));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -227,7 +227,7 @@ impl SafetyRecord {
                 changed = true;
             }
         }
-        self.seq += u64::from(changed);
+        self.seq = self.seq.saturating_add(u64::from(changed));
         changed
     }
 
@@ -236,7 +236,7 @@ impl SafetyRecord {
         let changed = round > self.highest_tc;
         if changed {
             self.highest_tc = round;
-            self.seq += 1;
+            self.seq = self.seq.saturating_add(1);
         }
         changed
     }
@@ -254,7 +254,7 @@ impl SafetyRecord {
             if kind == Kind::Vote {
                 self.highest_voted_round = self.highest_voted_round.max(round);
             }
-            self.seq += 1;
+            self.seq = self.seq.saturating_add(1);
         }
         true
     }
@@ -300,7 +300,7 @@ impl SafetyRecord {
         j.seq = if j == *self {
             self.seq
         } else {
-            self.seq.max(o.seq) + 1
+            self.seq.max(o.seq).saturating_add(1)
         };
         j
     }
@@ -391,7 +391,7 @@ pub fn decide(
             // round changes `gapNumber` and therefore the digest. Votes, proposals
             // and V1 seals still refuse a second digest.
             let mut next = rec.clone();
-            next.seq += 1;
+            next.seq = next.seq.saturating_add(1);
             next.signed[i.kind.idx()] = Slot {
                 round: i.round,
                 digest: i.digest,
@@ -452,7 +452,7 @@ pub fn decide(
         _ => {}
     }
     let mut next = rec.clone();
-    next.seq += 1;
+    next.seq = next.seq.saturating_add(1);
     next.signed[i.kind.idx()] = Slot {
         round: i.round,
         digest: i.digest,
@@ -1044,6 +1044,18 @@ mod tests {
         assert_eq!((r.signed[2].round, r.signed[3].round), (1, 2700));
         let r = ok(&r, Intent::vote(1, d(4), 0, true));
         assert_eq!(r.highest_voted_round, 1);
+    }
+
+    #[test]
+    fn seq_saturates_instead_of_wrapping() {
+        let mut a = rec();
+        a.seq = u64::MAX;
+        let mut o = rec();
+        o.highest_tc = 9;
+        assert_eq!(a.join(&o).seq, u64::MAX);
+        assert!(a.observe_tc(9));
+        assert_eq!(a.seq, u64::MAX);
+        assert_eq!(ok(&a, Intent::new(Kind::Timeout, 10, d(2))).seq, u64::MAX);
     }
 
     #[test]

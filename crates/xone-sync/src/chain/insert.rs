@@ -117,6 +117,12 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     /// caller's clock in seconds.
     pub fn insert(&self, block: Block, now: u64) -> Result<Outcome, InsertError> {
         self.known_invalid(&block)?;
+        // geth `skipBlock`: a canonical block is known before its header is checked again, as the
+        // check wants a parent at the tip (the producer's restart sends the stored head)
+        let (number, hash) = (block.number(), block.hash());
+        if number <= self.rd().head().0 && self.rd().canonical_hash(number) == Some(hash) {
+            return Ok(Outcome::Known);
+        }
         self.check_required(&block.header)?;
         let parent = self
             .reader()

@@ -725,7 +725,10 @@ fn key_mode(method: &str) -> Keys {
         "eth_getRewardByHash"
         | "eth_getStorageValues"
         | "XDPoS_getSigningTxCountByEpoch"
-        | "XDPoS_getRewardByAccount" => Keys::Lower,
+        | "XDPoS_getRewardByAccount"
+        // `PublicApiSnapshot` `signers` and `tally` (`utils/types.go:46-53`)
+        | "XDPoS_getSnapshot"
+        | "XDPoS_getSnapshotAtHash" => Keys::Lower,
         // prestate and diff tracers: `map[common.Address]*account`
         m if m.starts_with("debug_trace") => Keys::Lower,
         _ => Keys::Keep,
@@ -754,10 +757,19 @@ pub fn xdc_prefix_result(method: &str, v: &mut Value) {
         | "eth_getBlockSignersByHash"
         | "eth_getBlockSignersByNumber"
         | "XDPoS_getSigners"
-        | "XDPoS_getSignersAtHash" => "address",
+        | "XDPoS_getSignersAtHash"
+        | "XDPoS_getMasternodes"
+        | "XDPoS_getCandidates" => "address",
         _ => "",
     };
     xdc_prefix(v, key, key_mode(method));
+    // `PublicApiSnapshot.Recents` is `map[uint64]common.Address`: the values are addresses under number keys
+    if method.starts_with("XDPoS_getSnapshot") {
+        if let Some(Value::Object(r)) = v.get_mut("recents") {
+            r.values_mut()
+                .for_each(|x| xdc_prefix(x, "address", Keys::Keep));
+        }
+    }
 }
 
 fn xdc_prefix(v: &mut Value, key: &str, keys: Keys) {
@@ -805,6 +817,30 @@ mod xdc_prefix_tests {
 
     const A: &str = "0x00000000000000000000000000000000000000ab";
     const H: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    /// the bare lists of `getMasternodes` / `getCandidates` and every address of a
+    /// snapshot (`signers` and `tally` keys, `recents` values, vote fields) take the prefix.
+    #[test]
+    fn masternodes_candidates_and_snapshot_take_the_prefix() {
+        let x = A.replacen("0x", "xdc", 1);
+        for m in ["XDPoS_getMasternodes", "XDPoS_getCandidates"] {
+            let mut v = json!([A]);
+            xdc_prefix_result(m, &mut v);
+            assert_eq!(v, json!([x]), "{m}");
+        }
+        for m in ["XDPoS_getSnapshot", "XDPoS_getSnapshotAtHash"] {
+            let mut v = json!({"number": 1, "hash": H, "signers": {A: {}}, "recents": {"7": A},
+                "votes": [{"signer": A, "block": 1, "address": A, "authorize": true}],
+                "tally": {A: {"authorize": true, "votes": 1}}});
+            xdc_prefix_result(m, &mut v);
+            assert_eq!(v["signers"], json!({x.clone(): {}}), "{m}");
+            assert_eq!(v["recents"]["7"], x, "{m}");
+            assert_eq!(v["votes"][0]["signer"], x, "{m}");
+            assert_eq!(v["votes"][0]["address"], x, "{m}");
+            assert_eq!(v["tally"][&x]["votes"], 1, "{m}");
+            assert_eq!(v["hash"], H, "{m}");
+        }
+    }
 
     #[test]
     fn rewrites_addresses_only() {

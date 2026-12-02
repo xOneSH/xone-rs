@@ -207,6 +207,9 @@ pub struct Bft<S: Scheme = Secp> {
     pub(super) forensics: Forensics,
     /// `(round, signer)` pairs already reported as double votes, pruned with the vote pool.
     pub(super) equivocated: std::collections::BTreeSet<(u64, Address)>,
+    /// The message of the last step passed its signature check (geth `verifyVote`, `VerifyTimeoutMessage`,
+    /// `VerifySyncInfoMessage` returned `verified`). An ignored message is not verified.
+    pub(super) verified: bool,
 }
 
 struct Links<'a, C>(&'a C);
@@ -284,6 +287,7 @@ impl<S: Scheme> Bft<S> {
             stash: BTreeMap::new(),
             forensics: Forensics::default(),
             equivocated: Default::default(),
+            verified: false,
         })
     }
 
@@ -305,6 +309,12 @@ impl<S: Scheme> Bft<S> {
     pub fn initialized(&self) -> bool {
         self.init
     }
+    /// Whether the vote, timeout or SyncInfo of the last step had its signatures checked and passed. Only such
+    /// a message counts as valid gossip and is relayed: one the machine ignored (another round, an unknown
+    /// gap, not newer) was never checked.
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
     /// The votes the machine holds for `round`, by signer (for a node's diagnostics).
     pub fn votes_at(&self, round: u64) -> impl Iterator<Item = (&Address, &Vote)> {
         self.votes.entries(round)
@@ -319,6 +329,7 @@ impl<S: Scheme> Bft<S> {
     pub fn step<C: Chain>(&mut self, c: &C, dur: Durability, ev: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         self.dur = dur;
+        self.verified = false;
         if !self.init && !self.try_init(c, &mut fx) {
             return fx;
         }

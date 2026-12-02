@@ -48,7 +48,7 @@ datadir, ports p2p 30323, http 8555, ws 8556, metrics 6063.
 
 ```
 # run.sh: xone --network net2040 --datadir ./data --bootnodes <archive node B enode>,<geth archive enode> --port 30323
-#   --http ... --identity xone-rs-net2040-snap-follow --metrics ... --syncmode snap --gcmode full [--ethstats "$XONE_ETHSTATS"]
+#   --http ... --identity xone-rs-net2040-snap-follow --metrics ... --syncmode snap --gcmode full [XONE_ETHSTATS in the environment]
 ```
 
 The snap source is `xone-rs-net2040-archive-b` (192.0.2.13, enode `462cba59…c996@192.0.2.13:30626`) on the

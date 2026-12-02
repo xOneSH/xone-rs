@@ -58,6 +58,18 @@ class Rollback(unittest.TestCase):
         self.assertEqual((self.d / "xone/safety/record").read_text(), "round-9")
         self.assertFalse(Path(str(self.d) + ".failed").exists())
 
+    def test_running_node_lock_on_safety_rec_stops(self):
+        # the node flocks safety.rec (FileSafety::open); no LOCK file exists
+        import fcntl
+        (self.d / "xone/safety").mkdir(parents=True)
+        with open(self.d / "xone/safety/safety.rec", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = run(self.d, self.b)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("still holds", r.stderr)
+        self.assertFalse(Path(str(self.d) + ".failed").exists())
+        self.assertEqual(run(self.d, self.b).returncode, 0)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     def test_unreadable_record_stops(self):
         self.signer()

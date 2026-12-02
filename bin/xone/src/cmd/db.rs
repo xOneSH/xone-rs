@@ -1270,6 +1270,76 @@ fn compact_code_run(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
+/// `xone db recover --datadir <dir>`: let MDBX finish its recovery after an unclean stop, so the
+/// read-only commands open chain.mdbx again. Takes the datadir lock; no sync, no replay.
+fn recover_cmd(s: &ArgMatches) -> ExitCode {
+    match recover_run(s) {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("db recover: {e}")),
+    }
+}
+
+fn recover_run(s: &ArgMatches) -> Result<String, String> {
+    let store = store_path(s);
+    let src = store.join("chain.mdbx");
+    if !src.join("mdbx.dat").exists() {
+        return Err(format!("{}: no chain database", src.display()));
+    }
+    let len = std::fs::metadata(src.join("mdbx.dat"))
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .len();
+    let g = recover_geometry(len);
+    // the RW open and the lock files need writable space: on a full filesystem MDBX dies of SIGBUS
+    let (_, free) = xone_node::diskguard::space(&store)
+        .map_err(|e| format!("{}: reading free space: {e}", store.display()))?;
+    let need = u64::try_from(g.growth_step).unwrap_or(u64::MAX);
+    if free < need {
+        return Err(format!(
+            "{}: {free} bytes free, recover needs at least {need}: free some space first",
+            store.display()
+        ));
+    }
+    let _lock = xone_db::segments::OsDir::open(&store).map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::WouldBlock {
+            " (is the node running? recover needs the node stopped)"
+        } else {
+            ""
+        };
+        format!("{}: {e}{hint}", store.display())
+    })?;
+    mdbx::recover(&src, g).map_err(|e| format!("{}: {e}", src.display()))?;
+    let env = open_ro(&store)?;
+    let rd = env.read().map_err(|e| e.to_string())?;
+    let head = rd
+        .get(T::Meta, xone_db::MANIFEST_KEY)
+        .map_err(|e| e.to_string())?
+        .and_then(|b| xone_db::Manifest::decode(&b).ok())
+        .map_or_else(
+            || "no manifest".to_string(),
+            |m| format!("head {} {}", m.head_number, m.head_hash),
+        );
+    Ok(format!(
+        "{}: recovered to the last commit MDBX kept ({head})",
+        src.display()
+    ))
+}
+
+/// The geometry `db recover` opens with: the node's default, with the maximum raised to fit a
+/// larger `mdbx.dat` (rounded up to the growth step). A non-default `--db.max-size` or
+/// `--db.growth-step` is re-applied by the node on its next start.
+fn recover_geometry(dat_len: u64) -> mdbx::Geometry {
+    let g = mdbx::Geometry::default();
+    let step = u64::try_from(g.growth_step).unwrap_or(u64::MAX);
+    let fit = usize::try_from(dat_len.div_ceil(step).saturating_mul(step)).unwrap_or(usize::MAX);
+    mdbx::Geometry {
+        max_size: g.max_size.max(fit),
+        ..g
+    }
+}
+
 /// `xone db compact --datadir <dir>`: rewrite chain.mdbx without free pages. Takes the datadir lock.
 fn compact_cmd(s: &ArgMatches) -> ExitCode {
     match compact_run(s) {
@@ -2296,6 +2366,9 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     if let Some(("verify-copy", s)) = m.subcommand() {
         return verify_copy_cmd(s);
     }
+    if let Some(("recover", s)) = m.subcommand() {
+        return recover_cmd(s);
+    }
     if let Some(("compact-code", s)) = m.subcommand() {
         return compact_code_cmd(s);
     }
@@ -2845,6 +2918,20 @@ fn scrub_datadir(s: &ArgMatches) -> Result<(String, bool), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recover_geometry_fits_a_datadir_over_the_default_maximum() {
+        use xone_db::mdbx::{DEFAULT_GROWTH_STEP, DEFAULT_MAX_SIZE};
+        assert_eq!(super::recover_geometry(1 << 20).max_size, DEFAULT_MAX_SIZE);
+        let big = (DEFAULT_MAX_SIZE as u64) * 3 + 1;
+        let g = super::recover_geometry(big);
+        assert_eq!(
+            g.max_size as u64,
+            (DEFAULT_MAX_SIZE as u64) * 3 + DEFAULT_GROWTH_STEP as u64
+        );
+        assert_eq!(g.growth_step, DEFAULT_GROWTH_STEP);
+        g.validate().unwrap();
+    }
+
     use super::*;
 
     /// `db scrub --limit` refuses a non-number, as every other `--limit` does; it used

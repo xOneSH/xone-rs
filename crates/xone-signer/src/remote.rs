@@ -1102,6 +1102,20 @@ fn interpret(
             "response digest does not match the request".into(),
         ));
     }
+    // Canonical XDPoS refuses a high-S vote, timeout or seal (`hasLowS`, engine_v2/utils.go),
+    // so a reply must be the 65-byte `r || s || v` form a local signer gives: v in {0, 1}, low S.
+    let low_s = rsp.signature.len() == 65
+        && rsp.signature[64] <= 1
+        && secp256k1::ecdsa::Signature::from_compact(&rsp.signature[..64]).is_ok_and(|mut c| {
+            let raw = c.serialize_compact();
+            c.normalize_s();
+            c.serialize_compact() == raw
+        });
+    if !low_s {
+        return Err(Refusal::Protocol(
+            "signature is not 65 bytes with v in {0, 1} and low S".into(),
+        ));
+    }
     let sig = Signature {
         algorithm,
         bytes: rsp.signature,
@@ -1282,6 +1296,43 @@ mod tests {
         let got = client.sign(&request).unwrap();
         assert_eq!(got, sig);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn a_high_s_short_or_bad_v_reply_is_refused() {
+        let local = LocalSigner::generate().unwrap();
+        let want = local.address();
+        let (request, sig) = req(&local, 3);
+        let ok = |b: &[u8]| {
+            let s = Signature {
+                algorithm: AlgorithmId::Secp256k1Keccak,
+                bytes: b.to_vec().into(),
+            };
+            let body = ok_body(&request, &s);
+            interpret(
+                200,
+                &body,
+                &request,
+                AlgorithmId::Secp256k1Keccak,
+                Some(want),
+            )
+        };
+        assert_eq!(ok(&sig.bytes).unwrap(), sig);
+        // the high-S twin (r, N - s, v ^ 1) recovers the same address
+        let c = secp256k1::ecdsa::Signature::from_compact(&sig.bytes[..64]).unwrap();
+        let n = alloy_primitives::U256::from_be_bytes(secp256k1::constants::CURVE_ORDER);
+        let s = alloy_primitives::U256::from_be_slice(&c.serialize_compact()[32..]);
+        let mut twin = sig.bytes.to_vec();
+        twin[32..64].copy_from_slice(&(n - s).to_be_bytes::<32>());
+        twin[64] ^= 1;
+        assert!(matches!(ok(&twin), Err(Refusal::Protocol(_))), "high S");
+        let mut bad_v = sig.bytes.to_vec();
+        bad_v[64] += 27;
+        assert!(matches!(ok(&bad_v), Err(Refusal::Protocol(_))), "v 27/28");
+        assert!(
+            matches!(ok(&sig.bytes[..64]), Err(Refusal::Protocol(_))),
+            "64 bytes"
+        );
     }
 
     #[test]

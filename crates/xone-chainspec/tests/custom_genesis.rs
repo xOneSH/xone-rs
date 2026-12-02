@@ -266,6 +266,23 @@ fn short_alloc_storage_is_left_padded() {
     assert!(xone_chainspec::Genesis::from_json(&twice.to_string()).is_err());
 }
 
+/// One address in two spellings is refused, not merged by key sort order.
+#[test]
+fn alloc_address_given_twice_is_refused() {
+    let hex = "00000000000000000000000000000000000000aa";
+    for other in [
+        format!("xdc{hex}"),
+        hex.to_string(),
+        format!("0x{}", hex.to_uppercase()),
+    ] {
+        let mut g = net2040();
+        g["alloc"][format!("0x{hex}")] = serde_json::json!({"balance": "0x1"});
+        g["alloc"][other.as_str()] = serde_json::json!({"balance": "0x2"});
+        let err = xone_chainspec::Genesis::from_json(&g.to_string()).unwrap_err();
+        assert!(err.to_string().contains("given twice"), "{other}: {err}");
+    }
+}
+
 /// `config.xoneRules` names the rule set and wins over the shape of the file; without it the
 /// shape decides exactly as before.
 #[test]

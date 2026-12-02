@@ -239,9 +239,12 @@ impl Erc7562 {
         Some(out)
     }
 
+    /// A frame after the call tracer's cut has no extras (its index points past `all`).
     fn enter(&mut self) {
         self.open.push(self.all.len());
-        self.all.push(Extra::default());
+        if !self.call.cut {
+            self.all.push(Extra::default());
+        }
     }
 
     fn exit(&mut self, r: InstructionResult) {
@@ -382,7 +385,9 @@ impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInt
 
     /// geth `OnEnter(SELFDESTRUCT, …)` then `OnExit`: a frame with nothing in it.
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        self.all.push(Extra::default());
+        if !self.call.cut {
+            self.all.push(Extra::default());
+        }
         Inspector::<CTX, EthInterpreter>::selfdestruct(&mut self.call, contract, target, value);
     }
 }

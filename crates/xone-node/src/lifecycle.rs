@@ -37,6 +37,7 @@ pub enum NodeError {
 }
 
 impl NodeError {
+    /// Code 6 is taken by [`crate::syncstop::HALT_EXIT_CODE`].
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::StartFailed { .. } => 1,
@@ -63,15 +64,22 @@ impl Shutdown {
 
     /// SIGTERM and SIGINT request a stop. The handlers stay installed, so a second
     /// signal during the stop does not kill the process or start another stop.
+    /// SIGHUP (a closed terminal, `kill -HUP`, a logrotate hook) is caught and logged so its
+    /// default action does not end the node without the bounded stop; with
+    /// `--permissions.nodes` the net service also reloads the allowlist on it.
     pub fn install_signals(&self) -> std::io::Result<()> {
-        use signal_hook::consts::{SIGINT, SIGTERM};
-        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
         let me = self.clone();
         thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
-                for _ in signals.forever() {
-                    me.request();
+                for sig in signals.forever() {
+                    if sig == SIGHUP {
+                        eprintln!("node: SIGHUP received; not stopping (send SIGTERM to stop)");
+                    } else {
+                        me.request();
+                    }
                 }
             })
             .map(|_| ())
@@ -314,6 +322,21 @@ impl Node {
             (Some(cause), _) => Err(cause),
             (None, stopped) => stopped,
         }
+    }
+}
+
+#[cfg(test)]
+mod sighup_tests {
+    use super::Shutdown;
+
+    /// SIGHUP neither kills the process (its default action) nor starts a stop.
+    #[test]
+    fn sighup_is_caught_and_does_not_stop() {
+        let s = Shutdown::default();
+        s.install_signals().unwrap();
+        signal_hook::low_level::raise(signal_hook::consts::SIGHUP).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!s.is_requested());
     }
 }
 

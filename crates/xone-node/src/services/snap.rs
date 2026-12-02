@@ -146,11 +146,17 @@ impl SnapServer {
         })
     }
 
-    /// Block hash used to open a snap view for `root`. A storage-trie root is
-    /// served from the tip, where the account that owns it lives.
-    fn view_hash_of(&self, root: B256) -> Option<B256> {
+    /// Block hash used to open a snap view for the root of `msg`. A storage-trie root of
+    /// `GetTrieNodes` is served from the tip, where the account that owns it lives. An account or
+    /// storage range for a root outside the window has no view: it is answered empty without
+    /// a state copy.
+    fn view_hash_of(&self, msg: &Message) -> Option<B256> {
+        let root = root_of(msg)?;
         if let Some((_, hash)) = self.block_of(root) {
             return Some(hash);
+        }
+        if !matches!(msg, Message::GetTrieNodes(_)) {
+            return None;
         }
         let h = self.core.hist.read();
         let x = h.header_at(h.tip_number())?;
@@ -259,10 +265,9 @@ impl SnapServer {
                         body: body.into(),
                     });
                 }
-                let root = root_of(&msg);
                 // the state copy of an in-memory view is part of the work the request costs
                 let t0 = Instant::now();
-                let reply = match root.and_then(|r| self.view_hash_of(r)) {
+                let reply = match self.view_hash_of(&msg) {
                     Some(hash) => {
                         let core = self.core.clone();
                         let msg = msg.clone();
@@ -518,6 +523,34 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// an account range for a root that no block of the window has is answered
+    /// empty. (The state-copy counter is `#[cfg(test)]` inside xone-sync, so this crate
+    /// cannot read it.)
+    #[test]
+    fn audit_xor_hunt_334_an_unknown_root_copies_no_state() {
+        use xone_snap::codec::GetAccountRange;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut s, d) = server("unknown-root");
+        let req = Message::GetAccountRange(GetAccountRange {
+            id: 3,
+            root: B256::repeat_byte(0xab),
+            origin: B256::ZERO,
+            limit: B256::repeat_byte(0xff),
+            bytes: 1 << 20,
+        });
+        match rt.block_on(s.answer(B512::repeat_byte(4), Sub::Snap, req.code(), &req.encode())) {
+            Some(Eth::Sub { code, body, .. }) => match Message::decode(code, &body).unwrap() {
+                Message::AccountRange(a) => assert!(a.accounts.is_empty() && a.proof.is_empty()),
+                m => panic!("{m:?}"),
+            },
+            other => panic!("no snap answer: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// snap/1 requests at one block of an in-memory state share one read view: three account
     /// range requests copy the whole state once, and every answer is the same.
     #[test]
@@ -543,9 +576,9 @@ mod budget_tests {
             limit: B256::repeat_byte(0xff),
             bytes: 1 << 20,
         });
-        let copies = |s: &SnapServer| s.core.chain.with_store(|st| st.state_copies());
-        let before = copies(&s);
+        assert!(s.core.held_state_view().is_none());
         let mut answers = Vec::new();
+        let mut first_view = None;
         for _ in 0..3 {
             match rt.block_on(s.answer(peer, Sub::Snap, req.code(), &req.encode())) {
                 Some(Eth::Sub { code, body, .. }) => match Message::decode(code, &body).unwrap() {
@@ -554,14 +587,22 @@ mod budget_tests {
                 },
                 other => panic!("no snap answer: {other:?}"),
             }
+            let (h, view) = s
+                .core
+                .held_state_view()
+                .expect("a served request keeps the view of its block");
+            assert_eq!((h, view.root()), (head, root));
+            // A request that built its own copy would replace the held view.
+            match &first_view {
+                None => first_view = Some(view),
+                Some(v) => assert!(
+                    std::sync::Arc::ptr_eq(v, &view),
+                    "three requests at one block copy the state once, not once per request"
+                ),
+            }
         }
         assert!(answers[0] > 0, "the genesis state is served");
         assert!(answers.iter().all(|n| *n == answers[0]));
-        assert_eq!(
-            copies(&s) - before,
-            1,
-            "three requests at one block copy the state once, not once per request"
-        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

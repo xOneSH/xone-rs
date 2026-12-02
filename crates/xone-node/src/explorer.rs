@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::lifecycle::{Service, ServiceError};
@@ -127,9 +127,24 @@ pub(crate) fn resolve_rpc(hint: &str) -> String {
 fn serve_one(mut s: TcpStream, rpc: &str) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
-    let Some((method, path, body)) = read_http(&mut s, 2 * 1024 * 1024) else {
+    let Some(req) = read_request(&mut s, 2 * 1024 * 1024) else {
         return;
     };
+    // DNS rebinding: only a local Host header is served
+    if !crate::endpoints::host_header_is_local(&req.head) {
+        reply(&mut s, "403 Forbidden", "text/plain", "invalid host\n");
+        return;
+    }
+    let (method, path, body) = (req.method, req.path, req.body);
+    if method == "POST" && !crate::endpoints::content_type_is_json(&req.head) {
+        reply(
+            &mut s,
+            "415 Unsupported Media Type",
+            "text/plain",
+            "use Content-Type: application/json\n",
+        );
+        return;
+    }
     match (method.as_str(), path.as_str()) {
         ("GET", "/" | "/index.html") => reply(&mut s, "200 OK", "text/html; charset=utf-8", PAGE),
         ("GET", "/capabilities") => reply(
@@ -190,6 +205,7 @@ pub(crate) fn proxy(s: &mut TcpStream, rpc: &str, body: &[u8]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read_http(s: &mut TcpStream, max: usize) -> Option<(String, String, Vec<u8>)> {
     read_request(s, max).map(|r| (r.method, r.path, r.body))
 }
@@ -203,11 +219,19 @@ pub(crate) struct Request {
     pub head: String,
 }
 
+/// Whole-request budget: the socket read timeout bounds each `read`, this bounds them all, so
+/// a client sending one byte just under the read timeout cannot hold a connection slot.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
 pub(crate) fn read_request(s: &mut TcpStream, max: usize) -> Option<Request> {
+    read_request_until(s, max, Instant::now() + REQUEST_DEADLINE)
+}
+
+fn read_request_until(s: &mut TcpStream, max: usize, deadline: Instant) -> Option<Request> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
-        if buf.len() > max {
+        if buf.len() > max || Instant::now() > deadline {
             return None;
         }
         match s.read(&mut tmp) {
@@ -239,6 +263,9 @@ pub(crate) fn read_request(s: &mut TcpStream, max: usize) -> Option<Request> {
             }
             let mut body = buf[i + 4..].to_vec();
             while body.len() < len {
+                if Instant::now() > deadline {
+                    return None;
+                }
                 match s.read(&mut tmp) {
                     Ok(0) => break,
                     Ok(n) => body.extend_from_slice(&tmp[..n]),
@@ -336,6 +363,66 @@ mod tests {
         for s in uns {
             assert!(!OTS_SUPPORTED.contains(&s.as_str().unwrap()));
         }
+    }
+
+    /// a foreign Host or a non-JSON POST never reaches the RPC proxy.
+    #[test]
+    fn rpc_proxy_refuses_foreign_host_and_simple_content_type() {
+        let ask = |req: &str| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            let th = thread::spawn(move || serve_one(l.accept().unwrap().0, ""));
+            let mut c = TcpStream::connect(at).unwrap();
+            c.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            th.join().unwrap();
+            out
+        };
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"anvil_reset","params":[]}"#;
+        let post = |host: &str, ct: &str| {
+            format!(
+                "POST /rpc HTTP/1.1\r\nHost: {host}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        assert!(ask(&post("evil.example", "application/json")).starts_with("HTTP/1.1 403"));
+        assert!(ask(&post("127.0.0.1:3000", "text/plain")).starts_with("HTTP/1.1 415"));
+        // passes both checks; the proxy then answers that no RPC is bound
+        assert!(ask(&post("127.0.0.1:3000", "application/json")).starts_with("HTTP/1.1 502"));
+        assert!(ask("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n").starts_with("HTTP/1.1 403"));
+    }
+
+    /// a client trickling bytes is cut off at the request deadline, not held
+    /// for as long as each byte beats the per-read timeout.
+    #[test]
+    fn trickled_request_hits_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let tr = thread::spawn(move || {
+            let mut c = TcpStream::connect(at).unwrap();
+            for b in b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: "
+                .iter()
+                .cycle()
+            {
+                if d.load(Ordering::SeqCst) || c.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut s = l.accept().unwrap().0;
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let t = Instant::now();
+        let r = read_request_until(&mut s, 64 * 1024, t + Duration::from_millis(300));
+        let took = t.elapsed();
+        done.store(true, Ordering::SeqCst);
+        drop(s);
+        tr.join().unwrap();
+        assert!(r.is_none());
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

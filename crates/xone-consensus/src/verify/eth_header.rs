@@ -22,14 +22,22 @@ const MAX_EXTRA_DATA: usize = 32;
 /// geth `params.MaxGasLimit`: `0x7fffffffffffffff`.
 const MAX_GAS_LIMIT: u64 = 0x7fff_ffff_ffff_ffff;
 
+// Each fork includes the ones before it, whichever rows the spec sets.
+fn prague_on(spec: &ChainSpec, n: u64, t: u64) -> bool {
+    spec.is_prague_at(n, t) || spec.is_osaka_at(n, t) || spec.is_amsterdam_at(n, t)
+}
+
+fn cancun_on(spec: &ChainSpec, n: u64, t: u64) -> bool {
+    prague_on(spec, n, t) || spec.is_cancun_at(n, t)
+}
+
 /// The optional header fields each fork adds: `withdrawalsRoot` from Shanghai,
 /// `parentBeaconBlockRoot` from Cancun and `requestsHash` from Prague; a header has a field
 /// exactly when its fork is active (geth `verifyHeader`, execution-specs `Header` per fork).
 fn fork_fields(spec: &ChainSpec, h: &Header) -> Result<(), HeaderError> {
     let (n, t) = (h.number, h.timestamp);
-    // each fork includes the ones before it, whichever rows the spec sets
-    let prague = spec.is_prague_at(n, t) || spec.is_osaka_at(n, t) || spec.is_amsterdam_at(n, t);
-    let cancun = prague || spec.is_cancun_at(n, t);
+    let prague = prague_on(spec, n, t);
+    let cancun = cancun_on(spec, n, t);
     let shanghai = cancun || spec.is_shanghai_at(n, t);
     match (shanghai, h.withdrawals_hash.is_some()) {
         (false, true) => return Err(HeaderError::WithdrawalsBeforeShanghai),
@@ -55,7 +63,7 @@ fn blob_params(spec: &ChainSpec, n: u64, time: u64) -> (u64, u64, u64) {
     {
         return (s.target, s.max, s.base_fee_update_fraction);
     }
-    if spec.is_prague_at(n, time) || spec.is_osaka_at(n, time) {
+    if prague_on(spec, n, time) {
         (6, 9, 5_007_716)
     } else {
         (3, 6, 3_338_477)
@@ -341,8 +349,9 @@ pub fn validate_header(spec: &ChainSpec, h: &Header, parent: &Header) -> Result<
     if spec.is_amsterdam_at(n, h.timestamp) != h.slot_number.is_some() {
         return Err(HeaderError::SlotNumberField);
     }
+    // the blob fields cascade like `fork_fields`
     match (
-        spec.is_cancun_at(n, h.timestamp),
+        cancun_on(spec, n, h.timestamp),
         h.excess_blob_gas,
         h.blob_gas_used,
     ) {
@@ -526,6 +535,41 @@ mod tests {
             validate_header(&s, &h, &p),
             Err(HeaderError::WithdrawalsBeforeShanghai)
         );
+    }
+
+    /// a spec with Prague but no Cancun row still demands the blob fields, as
+    /// `fork_fields` demands the Cancun beacon root.
+    #[test]
+    fn blob_fields_cascade_from_a_later_fork() {
+        let mut s = spec();
+        s.cancun = xone_chainspec::ForkBlock::Never;
+        if let Some(i) = s.eip7910.as_mut() {
+            i.time_forks.retain(|(_, name)| name != "cancun");
+        }
+        assert!(!s.is_cancun_at(101, child().timestamp));
+        assert_eq!(validate_header(&s, &child(), &parent()), Ok(()));
+        let mut stripped = child();
+        (stripped.blob_gas_used, stripped.excess_blob_gas) = (None, None);
+        assert_eq!(
+            validate_header(&s, &stripped, &parent()),
+            Err(HeaderError::BlobFields)
+        );
+    }
+
+    /// With no `blobSchedule` row, a spec that names only Amsterdam still gets the Prague blob
+    /// parameters (the same cascade applied to `blob_params`).
+    #[test]
+    fn blob_params_cascade_from_amsterdam() {
+        let mut s = spec();
+        s.eip7910 = None;
+        (s.prague, s.osaka) = (
+            xone_chainspec::ForkBlock::Never,
+            xone_chainspec::ForkBlock::Never,
+        );
+        s.amsterdam = xone_chainspec::ForkBlock::Never;
+        assert_eq!(blob_params(&s, 1, 0), (3, 6, 3_338_477));
+        s.amsterdam = xone_chainspec::ForkBlock::At(0);
+        assert_eq!(blob_params(&s, 1, 0), (6, 9, 5_007_716));
     }
 
     #[test]

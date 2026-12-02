@@ -746,15 +746,16 @@ impl PoolShared {
         *self.gossip.lock().unwrap_or_else(PoisonError::into_inner) = Some(g);
     }
 
-    /// The sending peer already holds these hashes; do not bounce them back.
-    pub fn gossip_known(&self, peer: &xone_net::rlpx::PeerId, hashes: &[B256]) {
+    /// The sending peer already holds these hashes; do not bounce them back. `delivered`: it sent the
+    /// transactions, not only an announcement ([`super::txgossip::TxGossip::note_known`]).
+    pub fn gossip_known(&self, peer: &xone_net::rlpx::PeerId, hashes: &[B256], delivered: bool) {
         if let Some(g) = self
             .gossip
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
-            g.note_known(peer, hashes);
+            g.note_known(peer, hashes, delivered);
         }
     }
 
@@ -1276,10 +1277,22 @@ impl PoolShared {
     /// [`Self::add_raws`] for local submissions: their hashes stay out of gossip with
     /// `--txpool.nolocalgossip`.
     pub(super) fn add_local_raws(&self, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
-        if let Some(g) = self.gossip_handle() {
-            g.keep_private(raws.iter().map(|r| consensus_hash(r)));
-        }
-        self.add_raws(raws)
+        let Some(g) = self.gossip_handle() else {
+            return self.add_raws(raws);
+        };
+        // private before admission, which may already gossip; refusals are forgotten again
+        let hashes: Vec<B256> = raws.iter().map(|r| consensus_hash(r)).collect();
+        g.keep_private(hashes.iter().copied());
+        let out = self.add_raws(raws);
+        let known = TxError::AlreadyKnown.to_string();
+        g.forget_private(
+            hashes
+                .iter()
+                .zip(&out)
+                .filter(|(_, r)| r.as_ref().is_err_and(|e| *e != known))
+                .map(|(h, _)| *h),
+        );
+        out
     }
 
     pub fn raws_of(&self, who: Address) -> Vec<Bytes> {
@@ -1312,28 +1325,28 @@ impl PoolShared {
                 0
             }
         };
+        // the encodings of the candidates only. Queued transactions are not copied, and a held `Bytes`
+        // cannot change under its hash (a replacement inserts a new entry). A candidate whose encoding
+        // cannot be read (a blob file gone) is no candidate, nor are its sender's later nonces: every
+        // candidate has its raw, so a body index is a candidate index.
+        let mut raws = HashMap::new();
         let p: BTreeMap<Address, Vec<Cand>> = g
             .pool
             .pending(None, base_fee, None)
             .into_iter()
-            .map(|(a, v)| {
-                (
-                    a,
-                    v.into_iter()
-                        .map(|tx| Cand {
+            .filter_map(|(a, v)| {
+                let v: Vec<Cand> = v
+                    .into_iter()
+                    .map_while(|tx| {
+                        raws.insert(tx.hash, g.raws.get(&tx.hash)?);
+                        Some(Cand {
                             seen: seen(&tx),
                             tx,
                         })
-                        .collect(),
-                )
+                    })
+                    .collect();
+                (!v.is_empty()).then_some((a, v))
             })
-            .collect();
-        // the encodings of the candidates only. Queued transactions are not copied, and a held `Bytes`
-        // cannot change under its hash (a replacement inserts a new entry).
-        let raws = p
-            .values()
-            .flatten()
-            .filter_map(|c: &Cand| g.raws.get(&c.tx.hash).map(|r| (c.tx.hash, r.clone())))
             .collect();
         (p, raws)
     }

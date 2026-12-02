@@ -108,6 +108,8 @@ pub enum HeaderError {
     NoValidatorSignatureV2,
     #[error("validator signature has length {0}, want 65")]
     ValidatorSignatureLength(usize),
+    #[error("validator signature has a high s value")]
+    ValidatorSignatureHighS,
     #[error("invalid gas limit: have {have}, parent {parent}")]
     InvalidGasLimit { have: u64, parent: u64 },
     #[error("gas limit {0} is below the minimum")]

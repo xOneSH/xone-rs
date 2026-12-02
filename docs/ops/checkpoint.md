@@ -20,6 +20,6 @@ xone snapshot checkpoint \
 - A checkpoint is accepted only when it matches `--checkpoint`, or when at least `--quorum` providers (default: a majority of the allowlist) advertise the same signed anchor and state root.
 - `--discover` is off by default. Extra provider URLs advertised by the allowlist are ignored unless it is set, and those URLs still have to be HTTPS (or loopback HTTP).
 - A health response (`200` without a signed XSS1 manifest) cannot select a checkpoint, even if every provider is up.
-- When `--token-file` is set, each manifest's HMAC-SHA256 is checked with that token. An unsigned body is not a checkpoint.
+- When `--token-file` is set, each manifest's HMAC-SHA256 is checked with that token. An unsigned body is not a checkpoint. The file must be mode 0600.
 
 The command prints the selected provider, anchor, state root and snapshot URL as JSON. It does not import the snapshot by itself.

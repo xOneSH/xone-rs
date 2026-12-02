@@ -251,6 +251,8 @@ pub enum Error {
     GasPriceTooLow { tip: u128, min: u128 },
     #[error("nonce too low: next nonce {next}, tx nonce {tx}")]
     NonceTooLow { next: u64, tx: u64 },
+    #[error("nonce too high: pending nonce {pending}, tx nonce {tx}")]
+    NonceTooHigh { pending: u64, tx: u64 },
     #[error("insufficient funds for gas * price + value")]
     InsufficientFunds,
     #[error("transaction gas price under xdc tier minimum")]

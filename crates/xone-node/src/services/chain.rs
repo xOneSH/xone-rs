@@ -111,6 +111,12 @@ fn bodies_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Body>) -> 
     out
 }
 
+/// The hashes of a request that an answer can serve: the first [`MAX_SERVE`]. A job copies only these, not
+/// the whole decoded list of up to about 317,000 hashes of a 10 MiB message.
+fn served(hashes: &[B256]) -> Vec<B256> {
+    hashes[..hashes.len().min(MAX_SERVE)].to_vec()
+}
+
 /// geth `ServiceGetReceiptsQueryXDPOS2` (`eth/protocols/eth/handlers.go:350-373`), the same rules as
 /// [`bodies_answer`] for the receipts of each block.
 /// Known pooled transactions in request order. Unknown hashes are omitted (geth
@@ -303,11 +309,21 @@ type CellProofs = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 pub struct Progress {
     pub start: AtomicU64,
     pub highest: AtomicU64,
+    /// The highest block number backed by headers, not by an announcement ([`Mark::proven`]): the
+    /// producer's "behind" gate. `highest` also carries per-peer claims, which any peer can send.
+    pub proven: AtomicU64,
     /// An empty continuation from the best peer was seen at the current head.
     pub confirmed: AtomicBool,
     /// Unix seconds of the last block a peer sent (a `NewBlock` or a non-empty bodies
     /// answer); 0 before the first.
     pub last_peer_block: AtomicU64,
+}
+
+impl Progress {
+    /// The producer's "behind" gate: headers, not announcements, show a block above `head` (148).
+    pub fn ahead_of(&self, head: u64) -> bool {
+        self.proven.load(Ordering::Relaxed) > head
+    }
 }
 
 /// how far ahead of our head a single peer's uncorroborated announcement may raise
@@ -319,9 +335,9 @@ const MAX_AHEAD: u64 = 1_000_000;
 /// catchup from low/mid heights without letting sybil peers report `u64::MAX`).
 const MAX_CORROBORATED_AHEAD: u64 = 500_000_000;
 
-/// the source of [`Progress::highest`]. Numbers proven by headers we hold or linked
-/// (`verified`) only grow; a number a peer only announced (NewBlockHashes, NewBlock, BlockRangeUpdate,
-/// a vote) is tracked per peer and dropped when the peer leaves or is set aside.
+/// the source of [`Progress::highest`]. Numbers proven by headers we hold (`verified`) only grow;
+/// the top of a linked run a peer served (`linked`) and a number a peer only announced (NewBlockHashes, NewBlock, BlockRangeUpdate,
+/// a vote) are tracked per peer and dropped when the peer leaves or is set aside.
 /// - Any single peer's uncorroborated claim is bounded to `head + MAX_AHEAD`.
 /// - When at least two connected peers independently announce tips above `head + MAX_AHEAD`, the
 ///   second-highest claim (bounded by `head + MAX_CORROBORATED_AHEAD`) is honoured so long catchups
@@ -332,6 +348,9 @@ struct Mark {
     verified: u64,
     claims: HashMap<PeerId, u64>,
     corroborated_claims: HashMap<PeerId, u64>,
+    /// per peer, the top of a linked header run it served and we have not imported yet. Linkage is not a
+    /// seal check, so the number leaves with its peer like a claim, but it counts in [`Mark::proven`].
+    linked: HashMap<PeerId, u64>,
 }
 
 impl Mark {
@@ -349,13 +368,19 @@ impl Mark {
         *rc = (*rc).max(corr);
     }
 
+    fn linked(&mut self, peer: PeerId, n: u64) {
+        let l = self.linked.entry(peer).or_default();
+        *l = (*l).max(n);
+    }
+
     fn drop_claim(&mut self, peer: &PeerId) {
         self.claims.remove(peer);
         self.corroborated_claims.remove(peer);
+        self.linked.remove(peer);
     }
 
     fn value(&self) -> u64 {
-        let base = self.claims.values().copied().fold(self.verified, u64::max);
+        let base = self.claims.values().copied().fold(self.proven(), u64::max);
         let mut top1 = 0u64;
         let mut top2 = 0u64;
         for &v in self.corroborated_claims.values() {
@@ -367,6 +392,11 @@ impl Mark {
             }
         }
         base.max(top2)
+    }
+
+    /// [`Mark::value`] without the announced claims: a number no peer can raise by sending a message.
+    fn proven(&self) -> u64 {
+        self.linked.values().copied().fold(self.verified, u64::max)
     }
 }
 
@@ -448,8 +478,9 @@ enum Stage {
     Headers(B256),
     /// Full-sync bodies starting at this index of [`BodyBatch`].
     Bodies(usize),
-    /// Headers from our committed block, asked of a peer that does not know our head.
-    Fork,
+    /// Headers from our committed block, asked of a peer that does not know our head; the pages joined so far
+    /// (the next page starts with the last of them).
+    Fork(Vec<Header>),
     /// The bodies of a peer's branch that leaves our chain above the committed block.
     Branch(Vec<Header>),
     /// The body of a sibling of our head, asked of the peer that voted for it.
@@ -496,6 +527,17 @@ fn branch_start(
     Ok(at)
 }
 
+/// Whether a `Stage::Fork` answer that names no branch is only lag. Our own chain echoed back (the peer has not
+/// imported our newest block yet, or holds a sibling of our head at its height) is not an offence (geth does
+/// not drop a peer for a head it lacks): the peer is only rested, so `best()` polls another peer first
+/// instead of asking the same one forever. Anything else is a ban.
+fn fork_lag(why: &str) -> bool {
+    matches!(
+        why,
+        "no branch: every header is ours" | "the branch does not end above our head"
+    )
+}
+
 struct Inflight {
     peer: PeerId,
     id: u64,
@@ -515,10 +557,14 @@ struct BodyBatch {
     next: usize,
     /// Non-overlapping ranges currently asked of a peer: `[start, end)`.
     reserved: HashMap<PeerId, (usize, usize)>,
+    /// The peer that sent the headers: only it vouched for them (the seals are checked at import).
+    supplier: PeerId,
+    /// Empty bodies answers since the last filled slot.
+    empty: usize,
 }
 
 impl BodyBatch {
-    fn new(headers: Vec<Header>) -> Self {
+    fn new(headers: Vec<Header>, supplier: PeerId) -> Self {
         let n = headers.len();
         Self {
             headers,
@@ -526,6 +572,8 @@ impl BodyBatch {
             from: vec![None; n],
             next: 0,
             reserved: HashMap::new(),
+            supplier,
+            empty: 0,
         }
     }
 
@@ -535,6 +583,11 @@ impl BodyBatch {
 
     fn reserved_at(&self, i: usize) -> bool {
         self.reserved.values().any(|&(a, b)| i >= a && i < b)
+    }
+
+    /// Whether an unfilled, unreserved slot is left.
+    fn has_run(&self) -> bool {
+        (self.next..self.headers.len()).any(|i| self.got[i].is_none() && !self.reserved_at(i))
     }
 
     /// The next unfilled, unreserved run, up to `n` headers.
@@ -607,9 +660,9 @@ struct Server {
     core: Arc<Core>,
     peers: Peers,
     pool: Arc<PoolShared>,
-    /// Body, receipts and pooled-transaction answers in work at once ([`SERVING`]).
+    /// Header, body, receipts and pooled-transaction answers in work at once ([`SERVING`]).
     serving: Arc<Semaphore>,
-    /// Admitted body, receipts and pooled-transaction jobs, in work or waiting for `serving`.
+    /// Admitted header, body, receipts and pooled-transaction jobs, in work or waiting for `serving`.
     jobs: ServeJobs,
     /// `--p2p.maxupload`: bodies and receipts count against it.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
@@ -650,7 +703,7 @@ impl ServeJobs {
 }
 
 impl Server {
-    /// Answers a header, body or receipts request of a peer. Headers come from the history at once.
+    /// Answers a header, body or receipts request of a peer. Every answer is built on the serving pool.
     /// Bodies and receipts of old blocks are read from the segment files, which for 20,000-tx blocks is
     /// long: that read runs on a blocking thread of its own, and nothing of the follower is awaited, so
     /// a request waits neither for an import in progress nor for the import lock ([`Core::records`],
@@ -658,21 +711,24 @@ impl Server {
     fn serve(&mut self, peer: &PeerId, msg: &Message) {
         let reply = match msg {
             Message::GetBlockHeaders { id, query } => {
-                let h = self.core.hist.read();
-                // A hash origin answers that exact header: a hash this node does not hold
-                // on its canonical chain (a side branch, or an index entry left by a reorg) gets
-                // an empty answer instead of the canonical block at the same height.
-                let start = match query.origin {
-                    Origin::Number(n) => Some(n),
-                    Origin::Hash(x) => h.header_by_hash(x).map(|hd| hd.number),
-                };
-                let out = headers_answer(start, query.amount, query.skip, query.reverse, |n| {
-                    h.header_at(n).map(|s| s.into_owned())
+                // Up to 192 store reads under the history lock: on the serving pool, not on the
+                // peer-events task that also carries the BFT messages.
+                let (id, query) = (*id, query.clone());
+                return self.serve_blocking(*peer, move |core| {
+                    let h = core.hist.read();
+                    // A hash origin answers that exact header: a hash this node does not hold
+                    // on its canonical chain (a side branch, or an index entry left by a reorg) gets
+                    // an empty answer instead of the canonical block at the same height.
+                    let start = match query.origin {
+                        Origin::Number(n) => Some(n),
+                        Origin::Hash(x) => h.header_by_hash(x).map(|hd| hd.number),
+                    };
+                    let headers =
+                        headers_answer(start, query.amount, query.skip, query.reverse, |n| {
+                            h.header_at(n).map(|s| s.into_owned())
+                        });
+                    Message::BlockHeaders { id, headers }
                 });
-                Message::BlockHeaders {
-                    id: *id,
-                    headers: out,
-                }
             }
             Message::GetBlockBodies { id, .. } | Message::GetReceipts { id, .. }
                 if !super::upload_budget::allows(self.budget.as_deref()) =>
@@ -692,7 +748,7 @@ impl Server {
                 }
             }
             Message::GetBlockBodies { id, hashes } => {
-                let (id, hashes, budget) = (*id, hashes.clone(), self.budget.clone());
+                let (id, hashes, budget) = (*id, served(hashes), self.budget.clone());
                 return self.serve_blocking(*peer, move |core| {
                     let bodies = bodies_answer(&hashes, |h| core.body(core.number_of(h)?, h));
                     super::upload_budget::charge(
@@ -707,7 +763,7 @@ impl Server {
                 first_index,
                 hashes,
             } => {
-                let (id, first_index, hashes) = (*id, *first_index, hashes.clone());
+                let (id, first_index, hashes) = (*id, *first_index, served(hashes));
                 let budget = self.budget.clone();
                 return self.serve_blocking(*peer, move |core| {
                     let (per_block, last_incomplete) = receipts_answer(&hashes, first_index, |h| {
@@ -725,14 +781,14 @@ impl Server {
                 });
             }
             Message::GetPooledTransactions { id, hashes } => {
-                let (id, hashes, pool) = (*id, hashes.clone(), self.pool.clone());
+                let (id, hashes, pool) = (*id, served(hashes), self.pool.clone());
                 return self.serve_blocking(*peer, move |_| Message::PooledTransactions {
                     id,
                     txs: pooled_answer(&hashes, |h| pool.raw_served(&h)),
                 });
             }
             Message::GetBlockAccessLists { id, hashes } => {
-                let (id, hashes) = (*id, hashes.clone());
+                let (id, hashes) = (*id, served(hashes));
                 return self.serve_blocking(*peer, move |core| Message::BlockAccessLists {
                     id,
                     lists: access_lists_answer(&hashes, |h| {
@@ -929,16 +985,20 @@ impl TxRequests {
     }
 }
 
-/// [`CellProofs`] by transaction hash, at most [`MAX_BLOB_SIDECARS`], oldest out first.
+/// [`CellProofs`] by transaction hash, with the peer that delivered them, at most
+/// [`MAX_BLOB_SIDECARS`], oldest out first. The first delivery of a hash is kept: a later one
+/// for the same hash does not replace it.
 #[derive(Debug, Default)]
 struct BlobSidecars {
-    map: HashMap<B256, CellProofs>,
+    map: HashMap<B256, (CellProofs, PeerId)>,
     order: VecDeque<B256>,
 }
 
 impl BlobSidecars {
-    fn insert(&mut self, h: B256, v: CellProofs) {
-        if self.map.insert(h, v).is_none() {
+    /// Stores the proofs of `h` as delivered by `from`. An entry that is already there stays.
+    fn insert(&mut self, h: B256, v: CellProofs, from: PeerId) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(h) {
+            e.insert((v, from));
             self.order.push_back(h);
         }
         while self.order.len() > MAX_BLOB_SIDECARS {
@@ -949,7 +1009,19 @@ impl BlobSidecars {
     }
 
     fn get(&self, h: &B256) -> Option<&CellProofs> {
-        self.map.get(h)
+        self.map.get(h).map(|(v, _)| v)
+    }
+
+    /// The peer to blame when the cells of `h` that `sender` delivered do not match the stored
+    /// proofs: the peer that delivered the proofs, else `sender`.
+    fn blame(&self, h: &B256, sender: PeerId) -> PeerId {
+        self.map.get(h).map_or(sender, |(_, from)| *from)
+    }
+
+    fn remove(&mut self, h: &B256) {
+        if self.map.remove(h).is_some() {
+            self.order.retain(|x| x != h);
+        }
     }
 
     fn contains_key(&self, h: &B256) -> bool {
@@ -1012,6 +1084,9 @@ struct Follower {
     progress: Arc<Progress>,
     known: HashMap<PeerId, Peer>,
     banned: HashMap<PeerId, Instant>,
+    /// Peers whose fork answer was only lag ([`fork_lag`]), until when: `best()` polls them last. Unlike
+    /// `banned`, a rested peer keeps its deferred wants, claims and body work.
+    rested: HashMap<PeerId, Instant>,
     /// Monotonic zero of the receive log lines.
     started: Instant,
     /// transactions each peer sent that were refused for a state-independent reason.
@@ -1055,6 +1130,8 @@ struct Follower {
     mark: Mark,
     /// BFT messages dropped because the producer's channel was full.
     bft_dropped: u64,
+    /// BFT messages each peer handed the producer this second.
+    bft_rate: BftRate,
     /// Sibling wants of votes that came while their peer had a request open, asked by `kick`.
     deferred: Vec<Want>,
 }
@@ -1065,7 +1142,15 @@ const DEFERRED_WANTS: usize = 16;
 /// the transactions of a peer's `Transactions` message that `ingress` takes. A limited
 /// ingress keeps only the sign transactions (to 0x89 or 0x90) of an untrusted peer, read from the
 /// RLP before any sender recovery, so the validators' liveness never depends on the policy.
-fn ingress_filter(ingress: crate::config::TxIngress, trusted: bool, raws: Vec<Raw>) -> Vec<Raw> {
+///
+/// At most [`MAX_TXS_PER_MESSAGE`] are taken from one message: their decode and sender
+/// recovery run serially on the follower task, and a 10 MiB message holds up to 163,840 of them.
+fn ingress_filter(
+    ingress: crate::config::TxIngress,
+    trusted: bool,
+    mut raws: Vec<Raw>,
+) -> Vec<Raw> {
+    raws.truncate(MAX_TXS_PER_MESSAGE);
     if ingress.takes(trusted) {
         return raws;
     }
@@ -1073,6 +1158,11 @@ fn ingress_filter(ingress: crate::config::TxIngress, trusted: bool, raws: Vec<Ra
         .filter(|r| xone_builder::txpool::special::raw_is_special(&from_wire(r)))
         .collect()
 }
+
+/// The transactions taken from one peer `Transactions` message. An honest sender packs about 100 KiB
+/// per message (canonical `txsyncPackSize`, xOne `MAX_TX_PACKET_SIZE`), which is well under this many;
+/// the rest of a larger message is dropped unread.
+const MAX_TXS_PER_MESSAGE: usize = xone_builder::txpool::propagate::Q6_TXS;
 
 /// whether remote transactions are taken, see [`Follower::txs`].
 #[derive(Debug, Default)]
@@ -1153,6 +1243,33 @@ pub type Bft = std::sync::mpsc::SyncSender<(PeerId, BftMessage)>;
 /// 108 masternodes and 100 peers' SyncInfos; per peer the net layer already keeps at most 256.
 pub const BFT_QUEUE: usize = 4096;
 
+/// BFT messages one peer may hand the producer per second. A committee of 108 sends about 108 votes and
+/// 108 timeouts a round, so an honest relay stays far below this, while one peer can no longer fill the
+/// shared [`BFT_QUEUE`] with junk the machine ignores unscored (another round, an unknown gap) and crowd out
+/// honest votes. Messages past it are dropped; the sender relays again or a SyncInfo carries
+/// the certificate.
+const BFT_PER_PEER_SEC: u32 = 1024;
+
+/// A one-second window count per peer of the BFT messages handed to the producer.
+#[derive(Default)]
+struct BftRate(HashMap<PeerId, (Instant, u32)>);
+
+impl BftRate {
+    fn allow(&mut self, peer: PeerId, now: Instant) -> bool {
+        // peers that left keep no entry for long
+        if self.0.len() > 4096 {
+            self.0
+                .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(1));
+        }
+        let (start, n) = self.0.entry(peer).or_insert((now, 0));
+        if now.duration_since(*start) >= Duration::from_secs(1) {
+            (*start, *n) = (now, 0);
+        }
+        *n += 1;
+        *n <= BFT_PER_PEER_SEC
+    }
+}
+
 /// hand one BFT message to the producer. A full channel drops the new message, as xOneGo's
 /// per-peer BFT queues do (`eth/xdpos2_bft.go` `enqueueMessage`: "queue full ..., dropped"); the
 /// sender relays it again or a SyncInfo carries its certificate. Returns false when it was dropped.
@@ -1228,6 +1345,12 @@ impl Follower {
         self.publish_mark();
     }
 
+    /// the top of a linked header run `peer` served: proven while the peer stays, dropped with it.
+    fn mark_linked(&mut self, peer: PeerId, n: u64) {
+        self.mark.linked(peer, n);
+        self.publish_mark();
+    }
+
     /// a number a peer only announced.
     fn mark_claim(&mut self, peer: PeerId, n: u64) {
         let head = self.core.head().0;
@@ -1240,10 +1363,20 @@ impl Follower {
         self.publish_mark();
     }
 
+    /// The top of a live body batch counts as proven until the batch ends, whoever serves it (its header
+    /// peer may leave while others serve the bodies).
     fn publish_mark(&self) {
+        let batch = self
+            .batch
+            .as_ref()
+            .and_then(|b| b.headers.last())
+            .map_or(0, |h| h.number);
         self.progress
             .highest
-            .store(self.mark.value(), Ordering::Relaxed);
+            .store(self.mark.value().max(batch), Ordering::Relaxed);
+        self.progress
+            .proven
+            .store(self.mark.proven().max(batch), Ordering::Relaxed);
     }
 
     /// An import error is the peer's fault unless the block is only early: a timestamp ahead of our clock
@@ -1269,13 +1402,23 @@ impl Follower {
             short(&p),
             d.as_secs()
         );
-        self.banned.insert(p, Instant::now() + d);
+        // a shorter set-aside never cuts a longer one short
+        let until = Instant::now() + d;
+        let t = self.banned.entry(p).or_insert(until);
+        *t = (*t).max(until);
         self.drop_claim(&p);
         if self.inflights.remove(&p).is_some() {
             if let Some(b) = self.batch.as_mut() {
                 b.release(&p);
             }
         }
+    }
+
+    /// Polls `p` after the others (`best()`); it keeps its claims, wants and body work.
+    fn rest(&mut self, p: PeerId) {
+        let now = Instant::now();
+        self.rested.retain(|_, u| *u > now);
+        self.rested.insert(p, now + NOT_YET);
     }
 
     /// Immediate subprotocol disconnect (Hive blob-violation tests wait only 100 ms).
@@ -1315,7 +1458,7 @@ impl Follower {
         if ann.hashes.is_empty() {
             return;
         }
-        self.pool.gossip_known(&peer, &ann.hashes);
+        self.pool.gossip_known(&peer, &ann.hashes, false);
         self.note_availability(peer, ann);
         let pool = self.pool.clone();
         let (take, gone) = self
@@ -1467,7 +1610,7 @@ impl Follower {
         slot.get(self.ann.nth(&peer, index)?).copied()
     }
 
-    fn remember_blob_sidecar(&mut self, cons: &[u8], wire: &[u8]) {
+    fn remember_blob_sidecar(&mut self, peer: PeerId, cons: &[u8], wire: &[u8]) {
         xone_evm::kzg::warmup();
         let Some((_, commitments, proofs)) = xone_executor::tx::blob_sidecar(cons) else {
             return;
@@ -1477,7 +1620,7 @@ impl Follower {
         }
         for h in Self::tx_hash_candidates(cons, wire) {
             self.blob_sidecars
-                .insert(h, (commitments.clone(), proofs.clone()));
+                .insert(h, (commitments.clone(), proofs.clone()), peer);
         }
     }
 
@@ -1511,7 +1654,7 @@ impl Follower {
                     self.drop_protocol(peer, &format!("blob delivery: {e}"));
                     return;
                 }
-                self.remember_blob_sidecar(&cons, &r.0);
+                self.remember_blob_sidecar(peer, &cons, &r.0);
             }
         }
         // delivered: no longer outstanding
@@ -1525,16 +1668,13 @@ impl Follower {
     }
 
     fn on_cells(&mut self, peer: PeerId, hashes: &[B256], cells: &Raw, mask: [u8; 16]) {
-        // `cells` is one RLP item: a list of per-tx cell lists.
-        let decoded: Result<Vec<Vec<Bytes>>, _> = alloy_rlp::Decodable::decode(&mut &cells.0[..]);
-        let Ok(per_tx) = decoded else {
-            self.drop_protocol(peer, "blob delivery: malformed cells");
-            return;
+        let per_tx = match decode_cells(cells, hashes.len()) {
+            Ok(p) => p,
+            Err(why) => {
+                self.drop_protocol(peer, &format!("blob delivery: {why}"));
+                return;
+            }
         };
-        if per_tx.len() != hashes.len() {
-            self.drop_protocol(peer, "blob delivery: cells reply length mismatch");
-            return;
-        }
         for (hash, delivered) in hashes.iter().zip(per_tx.iter()) {
             if self.blob_sidecars.contains_key(hash) {
                 if !self.verify_cell_delivery(peer, hash, delivered, mask) {
@@ -1584,8 +1724,12 @@ impl Follower {
                 true
             }
             Err(e) => {
-                self.drop_protocol(peer, &format!("blob delivery: invalid cells: {e}"));
-                false
+                // the proofs are not checked when they arrive without blobs, so a cell
+                // that fails may be the fault of the peer that delivered the proofs
+                let blamed = self.blob_sidecars.blame(hash, peer);
+                self.blob_sidecars.remove(hash);
+                self.drop_protocol(blamed, &format!("blob delivery: invalid cells: {e}"));
+                blamed != peer
             }
         }
     }
@@ -1687,19 +1831,27 @@ impl Follower {
                     .iter()
                     .map(|r| alloy_primitives::keccak256(&r.0))
                     .collect();
-                self.pool.gossip_known(&peer, &hashes);
+                self.pool.gossip_known(&peer, &hashes, true);
                 let bad = self.pool.add_wire(&taken);
                 self.charge_bad_txs(peer, bad);
             }
         }
     }
 
+    /// The peer to poll: not banned, a rested one only when no other is left (it is still polled then, as
+    /// before , so a validator with few peers keeps polling every tick).
+    /// The peer to poll for headers: not set aside and with no request open.
     fn best(&self) -> Option<PeerId> {
         let t = Instant::now();
         self.known
             .iter()
-            .filter(|(id, _)| self.banned.get(*id).is_none_or(|u| *u <= t))
-            .max_by_key(|(id, p)| (p.rank, p.cap.bps as u64, **id))
+            .filter(|(id, _)| {
+                !self.inflights.contains_key(*id) && self.banned.get(*id).is_none_or(|u| *u <= t)
+            })
+            .max_by_key(|(id, p)| {
+                let fresh = self.rested.get(*id).is_none_or(|u| *u <= t);
+                (fresh, p.rank, p.cap.bps as u64, **id)
+            })
             .map(|(id, _)| *id)
     }
 
@@ -1722,6 +1874,16 @@ impl Follower {
         // positive reputation: a non-empty answer to our request keeps the peer's slot
         if bytes > 0 {
             self.peers.credit(&peer);
+        }
+    }
+
+    /// An import holds the follower: answers that came meanwhile wait in the queue, so no open request is
+    /// timed out for the time it took. Each deadline moves by that time only: a reset to a full
+    /// [`REQUEST_TIMEOUT`] on every `NewBlock` import would keep a silent peer's request open for ever.
+    fn extend_deadlines(&mut self, since: Instant) {
+        let d = since.elapsed();
+        for i in self.inflights.values_mut() {
+            i.deadline += d;
         }
     }
 
@@ -1763,6 +1925,55 @@ impl Follower {
                 .is_some_and(|ttd| g.td >= ttd)
     }
 
+    /// Whether `h` may be imported now: the import gate (disk guard, `admin_pauseBlockProcessing`) is open,
+    /// `--synctarget` is not held and `--halt.block` / `--halt.time` allow it. Every import path checks it
+    /// (the two sibling paths did not).
+    fn may_import(&self, h: &Header) -> bool {
+        may_import(&self.gate, &self.core, self.stop_at, &self.halt, h)
+    }
+
+    /// A follower of `core` with no peers, for tests.
+    #[cfg(test)]
+    fn for_test(core: Arc<Core>) -> Self {
+        let (peers, _) = Peers::new(
+            xone_net::peers::Config::new("test", 1, core.genesis),
+            secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap_or_else(|e| panic!("{e}")),
+        );
+        let pool = Arc::new(PoolShared::new(core.clone()).unwrap_or_else(|e| panic!("{e}")));
+        Self {
+            snap: mpsc::channel(1).0,
+            core,
+            peers,
+            pool,
+            progress: Arc::default(),
+            known: HashMap::new(),
+            banned: HashMap::new(),
+            rested: HashMap::new(),
+            started: Instant::now(),
+            bad_txs: HashMap::new(),
+            next_id: 0,
+            pending_cells: HashSet::new(),
+            avail: super::custody::Availability::default(),
+            ann: Announced::default(),
+            blob_sidecars: BlobSidecars::default(),
+            pending_cell_replies: PendingCellReplies::default(),
+            tx_reqs: TxRequests::default(),
+            inflights: HashMap::new(),
+            batch: None,
+            bft: None,
+            gate: Default::default(),
+            stop_at: None,
+            halt: Default::default(),
+            txs: TxIntake::default(),
+            ingress: Default::default(),
+            wants: BlockWants::default(),
+            mark: Mark::default(),
+            bft_dropped: 0,
+            bft_rate: BftRate::default(),
+            deferred: Vec::new(),
+        }
+    }
+
     /// Starts a poll at the best peer when nothing is in flight.
     fn kick(&mut self) {
         if self.is_pos_head() {
@@ -1778,7 +1989,16 @@ impl Follower {
             self.dispatch_bodies();
             return;
         }
-        if !self.inflights.is_empty() {
+        // an open by-hash ask for a block a vote named does not hold the header poll: a peer
+        // that names a new unknown block in each round would otherwise starve it
+        let (_, head) = self.core.head();
+        let held = {
+            let h = self.core.hist.read();
+            self.inflights.values().any(
+                |i| !matches!(i.stage, Stage::Headers(x) if x != head && h.number_of(x).is_none()),
+            )
+        };
+        if held {
             return;
         }
         if let Some(w) = self.take_deferred() {
@@ -1792,7 +2012,6 @@ impl Follower {
             return;
         }
         let Some(peer) = self.best() else { return };
-        let (_, head) = self.core.head();
         // geth only fetches when the peer is ahead. A disconnect of an earlier
         // Hive peer used to kick() a caught-up peer and send GetBlockHeaders
         // from our head, which panics the tester's GetHeaders at the chain tip
@@ -1806,8 +2025,13 @@ impl Follower {
     /// A deferred sibling want whose peer is still connected and not set aside and whose block is still missing.
     fn take_deferred(&mut self) -> Option<Want> {
         use xone_sync::chain::ChainRead;
-        while !self.deferred.is_empty() {
-            let w = self.deferred.remove(0);
+        // a want of a peer with an open request waits for it: the peer answers one request at a time
+        while let Some(i) = self
+            .deferred
+            .iter()
+            .position(|w| !self.inflights.contains_key(&w.peer))
+        {
+            let w = self.deferred.remove(i);
             let live = self.known.contains_key(&w.peer)
                 && self
                     .banned
@@ -1831,6 +2055,12 @@ impl Follower {
 
     /// Headers from `origin`, sized from this peer's measured capacity.
     fn ask(&mut self, peer: PeerId, origin: Origin, stage: Stage) {
+        // one request per peer, none to a peer set aside (a vote names its sender as the source)
+        if self.inflights.contains_key(&peer)
+            || self.banned.get(&peer).is_some_and(|t| *t > Instant::now())
+        {
+            return;
+        }
         let (id, wire) = self.rid(&peer);
         let amount = self.cap(&peer).header_amount();
         let msg = Message::GetBlockHeaders {
@@ -1842,9 +2072,6 @@ impl Follower {
                 reverse: false,
             },
         };
-        if self.inflights.contains_key(&peer) {
-            return;
-        }
         if self.peers.send(&peer, msg).is_ok() {
             let now = Instant::now();
             self.inflights.insert(
@@ -1860,12 +2087,29 @@ impl Follower {
         }
     }
 
-    /// The answer to `Stage::Fork`: the peer's chain from our committed block. A branch that leaves ours above
-    /// it and ends above our head is fetched and adopted (`Core::adopt`).
+    /// The answer to `Stage::Fork`: the peer's chain from our committed block, one page at a time. A branch that
+    /// leaves ours above it and ends above our head is fetched and adopted (`Core::adopt`).
     fn on_fork_headers(&mut self, peer: PeerId, headers: Vec<Header>) {
+        let mut joined = Vec::new();
         if let Some(i) = self.inflights.remove(&peer) {
             self.record_ok(peer, Self::header_bytes(&headers), i.sent);
+            if let Stage::Fork(j) = i.stage {
+                joined = j;
+            }
         }
+        // a next page starts with the last header joined so far, and must add to it
+        if let Some(last) = joined.last() {
+            if headers.first().map(Header::hash) != Some(last.hash()) {
+                return self.ban(peer, "answered from another block");
+            }
+            if headers.len() < 2 {
+                return self.rest(peer);
+            }
+            joined.extend(headers.into_iter().skip(1));
+        } else {
+            joined = headers;
+        }
+        let headers = joined;
         let (number, _) = self.core.head();
         let at = {
             let h = self.core.hist.read();
@@ -1873,16 +2117,31 @@ impl Follower {
         };
         let at = match at {
             Ok(at) => at,
-            // the peer has not imported our newest block yet (it just left us, or another peer gave it to
-            // us first): propagation lag, not an offence; geth does not drop a peer for a head it lacks
-            // a sibling of our head at its height is not a longer branch (geth keeps its head for it too)
-            Err("no branch: every header is ours" | "the branch does not end above our head") => {
-                return
+            // our own chain echoed back up to our head, or a sibling of our head, is only lag: the
+            // peer is only rested. A run that does not pass our head (the committed block lags the head by more
+            // than a page, or the branch is longer than a page) is joined with the next page, asked from its
+            // last header
+            Err(why) if fork_lag(why) => {
+                let last = headers[headers.len() - 1].number;
+                let all_ours = why == "no branch: every header is ours";
+                if last < number || (last == number && !all_ours && headers.len() > 1) {
+                    return self.ask(peer, Origin::Number(last), Stage::Fork(headers));
+                }
+                return self.rest(peer);
             }
             Err(why) => return self.ban(peer, why),
         };
         let branch = headers[at..].to_vec();
-        let n = self.cap(&peer).body_count(branch.len());
+        // at least up to the first block above our head: fewer is not a longer chain and cannot be adopted
+        let above = branch
+            .iter()
+            .position(|h| h.number > number)
+            .map_or(branch.len(), |i| i + 1);
+        let n = self
+            .cap(&peer)
+            .body_count(branch.len())
+            .max(above)
+            .min(MAX_SERVE);
         let (id, wire) = self.rid(&peer);
         let msg = Message::GetBlockBodies {
             id: wire,
@@ -1936,6 +2195,16 @@ impl Follower {
             return;
         }
         headers.truncate(bodies.len());
+        if self.gate.stopped() {
+            return;
+        }
+        // a peer may answer part of a request: a part that does not reach above our head is not a fault
+        if headers
+            .last()
+            .is_none_or(|h| h.number <= self.core.head().0)
+        {
+            return self.set_aside(peer, "answered part of a branch", NOT_YET);
+        }
         // nothing past the halt
         if let Some(i) = headers
             .iter()
@@ -1961,10 +2230,12 @@ impl Follower {
             .map(|(h, b)| (h, to_body(b).0))
             .collect();
         let core = self.core.clone();
+        let t0 = Instant::now();
         let r = tokio::task::spawn_blocking(move || core.adopt(blocks, now()))
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
+        self.extend_deadlines(t0);
         match r {
             Ok((dropped, added)) => {
                 let (n, h, view) = {
@@ -2030,35 +2301,43 @@ impl Follower {
             if left == 0 {
                 break;
             }
-            let n = self.cap(&peer).body_count(usize::MAX);
-            let Some(batch) = self.batch.as_mut() else {
-                break;
-            };
-            let Some((start, headers)) = batch.take_run(peer, n) else {
-                break;
-            };
-            let (id, wire) = self.rid(&peer);
-            let msg = Message::GetBlockBodies {
-                id: wire,
-                hashes: headers.iter().map(Header::hash).collect(),
-            };
-            if self.peers.send(&peer, msg).is_ok() {
-                let now = Instant::now();
-                self.inflights.insert(
-                    peer,
-                    Inflight {
-                        peer,
-                        id,
-                        stage: Stage::Bodies(start),
-                        deadline: now + REQUEST_TIMEOUT,
-                        sent: now,
-                    },
-                );
+            if self.ask_bodies(peer) {
                 left -= 1;
-            } else if let Some(b) = self.batch.as_mut() {
-                b.release(&peer);
+            } else if self.batch.as_ref().is_none_or(|b| !b.has_run()) {
+                break;
             }
         }
+    }
+
+    /// Asks `peer` for the next unfilled, unreserved run of the batch; `false` when nothing was sent.
+    fn ask_bodies(&mut self, peer: PeerId) -> bool {
+        let n = self.cap(&peer).body_count(usize::MAX);
+        let Some((start, headers)) = self.batch.as_mut().and_then(|b| b.take_run(peer, n)) else {
+            return false;
+        };
+        let (id, wire) = self.rid(&peer);
+        let msg = Message::GetBlockBodies {
+            id: wire,
+            hashes: headers.iter().map(Header::hash).collect(),
+        };
+        if self.peers.send(&peer, msg).is_ok() {
+            let now = Instant::now();
+            self.inflights.insert(
+                peer,
+                Inflight {
+                    peer,
+                    id,
+                    stage: Stage::Bodies(start),
+                    deadline: now + REQUEST_TIMEOUT,
+                    sent: now,
+                },
+            );
+            return true;
+        }
+        if let Some(b) = self.batch.as_mut() {
+            b.release(&peer);
+        }
+        false
     }
 
     /// Import every contiguous filled prefix; a late range cannot jump ahead of a hole.
@@ -2096,14 +2375,13 @@ impl Follower {
                     .map_or(peer, |(_, p)| *p);
                 self.blame(culprit, &e.0, e.1);
                 self.batch = None;
+                self.publish_mark();
                 return;
             }
         }
-        let now = Instant::now();
-        for i in self.inflights.values_mut() {
-            i.deadline = i.deadline.max(now + REQUEST_TIMEOUT);
-        }
         if done {
+            // after the import, so the head has passed the batch before `proven` lets go of it
+            self.publish_mark();
             if let Some(h) = last {
                 if let Some(p) = self.idle_peers().into_iter().next() {
                     self.ask(p, Origin::Hash(h), Stage::Headers(h));
@@ -2121,16 +2399,13 @@ impl Follower {
         let stop_at = self.stop_at;
         let halt = self.halt.clone();
         let txs: usize = blocks.iter().map(|(_, b)| b.transactions.len()).sum();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let s0 = xone_sync::timing::get();
         let r = tokio::task::spawn_blocking(move || {
             let now = now();
             let mut kept = Vec::new();
             for (h, b) in blocks {
-                if gate.stopped()
-                    || crate::syncstop::reached(&core, stop_at)
-                    || !halt.allows(h.number, h.timestamp)
-                {
+                if !may_import(&gate, &core, stop_at, &halt, &h) {
                     break;
                 }
                 if core.hist.read().number_of(h.hash()) == Some(h.number) {
@@ -2145,6 +2420,7 @@ impl Follower {
         })
         .await
         .map_err(|e| (e.to_string(), false))?;
+        self.extend_deadlines(t0);
         let (head, _) = self.core.head();
         if r.0 > 0 {
             let (h, td, view) = {
@@ -2173,6 +2449,10 @@ impl Follower {
         if let Some(i) = self.inflights.remove(&peer) {
             self.record_ok(peer, Self::header_bytes(&headers), i.sent);
         }
+        // no request asks more than this: a longer run is not an answer to ours
+        if headers.len() as u64 > MAX_HEADERS_SERVE {
+            return self.ban(peer, "answered more headers than asked");
+        }
         let (number, head) = self.core.head();
         if let Some(first) = headers.first() {
             if first.hash() == origin
@@ -2186,15 +2466,21 @@ impl Follower {
             None => {
                 // not yet there, or our head is a block of ours that the network left (sealed, then the
                 // round timed out and the next leader built on the block below it): ask from the committed
-                // block for its branch; an answer that is all ours is the "not yet" case and costs nothing
+                // block for its branch; an answer that is all ours is the "not yet" case: the peer is only rested
+                // (polled after the others, `best()`), it keeps its claims, its deferred wants and its body work
                 let floor = self.fork_floor(number);
                 if origin == head && floor < number {
-                    return self.ask(peer, Origin::Number(floor), Stage::Fork);
+                    return self.ask(peer, Origin::Number(floor), Stage::Fork(Vec::new()));
                 }
                 return self.set_aside(peer, "does not know our head yet", NOT_YET);
             }
             Some(h) if h != origin => return self.ban(peer, "answered from another block"),
             _ => {}
+        }
+        // a by-hash ask (a block a vote named) answered from a block off our chain: what follows it does
+        // not extend ours, and the peer answered what we asked
+        if origin != head && self.core.hist.read().number_of(origin).is_none() {
+            return;
         }
         let all = &headers[1..];
         // a `NewBlock` may have moved the head while the request travelled
@@ -2213,7 +2499,7 @@ impl Follower {
                 // chain from below tells which
                 let floor = self.fork_floor(number);
                 if floor < number {
-                    self.ask(peer, Origin::Number(floor), Stage::Fork);
+                    self.ask(peer, Origin::Number(floor), Stage::Fork(Vec::new()));
                 } else {
                     self.set_aside(peer, "advertises a head it does not serve yet", NOT_YET);
                 }
@@ -2236,8 +2522,8 @@ impl Follower {
             self.ban(peer, "headers do not link");
             return;
         }
-        self.mark_verified(rest[rest.len() - 1].number);
-        self.batch = Some(BodyBatch::new(rest.to_vec()));
+        self.batch = Some(BodyBatch::new(rest.to_vec(), peer));
+        self.mark_linked(peer, rest[rest.len() - 1].number);
         self.dispatch_bodies();
     }
 
@@ -2250,17 +2536,45 @@ impl Follower {
             }) => {
                 self.record_ok(peer, Self::body_bytes(&bodies), sent);
                 if bodies.is_empty() {
+                    // the headers are not executed yet: a peer that does not hold their bodies may only be
+                    // behind (pruned, anchored); the peer that sent them is at fault on its own empty answer.
+                    // Once every peer asked has none, the supplier is judged on its own answer: while it
+                    // serves a range it is waited for, an idle supplier is asked, and a supplier that is gone,
+                    // set aside (it timed out) or cannot be asked loses the batch
+                    let mut forged = None;
+                    let mut judge = None;
                     if let Some(b) = self.batch.as_mut() {
                         b.release(&peer);
+                        b.empty += 1;
+                        if peer == b.supplier {
+                            forged = Some(peer);
+                        } else if b.empty >= MAX_BODY_PEERS && b.reserved_of(&b.supplier).is_none()
+                        {
+                            judge = Some(b.supplier);
+                        }
                     }
-                    self.ban(peer, "no bodies");
-                    self.dispatch_bodies();
+                    if forged != Some(peer) {
+                        self.set_aside(peer, "does not hold the batch bodies", NOT_YET);
+                    }
+                    if let Some(s) = judge {
+                        let gone = !self.known.contains_key(&s)
+                            || self.banned.get(&s).is_some_and(|t| *t > Instant::now());
+                        if gone || (!self.inflights.contains_key(&s) && !self.ask_bodies(s)) {
+                            forged = Some(s);
+                        }
+                    }
+                    if let Some(s) = forged {
+                        self.batch = None;
+                        self.ban(s, "no peer holds the bodies of its headers");
+                    }
+                    self.kick();
                     return;
                 }
                 let mut bad = None;
                 if let Some(b) = self.batch.as_mut() {
                     let end = b.reserved_of(&peer).map_or(start, |(_, e)| e);
                     b.release(&peer);
+                    b.empty = 0;
                     bad = b.fill(peer, start, end, bodies).err();
                 }
                 if let Some(i) = bad {
@@ -2285,11 +2599,17 @@ impl Follower {
                 ..
             }) => {
                 self.record_ok(peer, Self::body_bytes(&bodies), sent);
+                if !self.may_import(&h) {
+                    return;
+                }
                 if let Some(b) = bodies.into_iter().next() {
                     let core = self.core.clone();
                     let body = to_body(b).0;
                     let (n, hash) = (h.number, h.hash());
-                    match tokio::task::spawn_blocking(move || core.import(*h, body, now())).await {
+                    let t0 = Instant::now();
+                    let r = tokio::task::spawn_blocking(move || core.import(*h, body, now())).await;
+                    self.extend_deadlines(t0);
+                    match r {
                         Ok(Err(e)) => self.ban(peer, &e.to_string()),
                         Ok(Ok(o)) => eprintln!(
                             "chain: Stage::Sibling: block {n} {hash} from {} imported: {o:?}",
@@ -2414,6 +2734,9 @@ impl Follower {
         // a V2 sibling of the head (geth `handler_eth.go`, `keepsV2Head`): executed on the head's parent and stored
         // beside the head; the producer votes on it ([`Core::take_siblings`])
         if h.number == number && self.core.hist.read().is_head_sibling(&h) {
+            if !self.may_import(&h) {
+                return;
+            }
             let body = Body {
                 transactions: nb.block.transactions.iter().map(from_wire).collect(),
                 uncles: nb.block.uncles,
@@ -2423,9 +2746,10 @@ impl Follower {
                     .map(|w| w.into_iter().map(|r| r.0).collect()),
             };
             let core = self.core.clone();
-            if let Ok(Err(e)) =
-                tokio::task::spawn_blocking(move || core.import(h, body, now())).await
-            {
+            let t0 = Instant::now();
+            let r = tokio::task::spawn_blocking(move || core.import(h, body, now())).await;
+            self.extend_deadlines(t0);
+            if let Ok(Err(e)) = r {
                 self.blame(peer, &e.to_string(), is_early(&e));
             }
             return;
@@ -2434,6 +2758,13 @@ impl Follower {
             return;
         }
         if h.parent_hash == head && h.number == number + 1 {
+            let hash = h.hash();
+            let relay = (!self.core.spec.ethereum_rules).then(|| xone_net::eth::Block {
+                header: h.clone(),
+                transactions: nb.block.transactions.clone(),
+                uncles: nb.block.uncles.clone(),
+                withdrawals: nb.block.withdrawals.clone(),
+            });
             let body = Body {
                 transactions: nb.block.transactions.iter().map(from_wire).collect(),
                 uncles: nb.block.uncles,
@@ -2444,6 +2775,16 @@ impl Follower {
             };
             if let Err(e) = self.import(vec![(h, body)]).await {
                 self.blame(peer, &e.0, e.1);
+                return;
+            }
+            // canonical `BroadcastBlock(block, true)` (`eth/fetcher/block_fetcher.go`, `eth/handler.go`): a
+            // block that extends the head goes on whole to every peer that has not shown it
+            if let Some(block) = relay.filter(|_| self.core.head().1 == hash) {
+                let td = self.core.hist.read().td;
+                let msg = Message::NewBlock(Box::new(xone_net::eth::NewBlock { block, td }));
+                for p in relay_targets(&self.known, &peer, hash) {
+                    let _ = self.peers.send(&p, msg.clone());
+                }
             }
             return;
         }
@@ -2528,7 +2869,7 @@ impl Follower {
                             let origin = *origin;
                             self.on_headers(peer, origin, headers).await;
                         }
-                        Some(Stage::Fork) => self.on_fork_headers(peer, headers),
+                        Some(Stage::Fork(_)) => self.on_fork_headers(peer, headers),
                         _ => {}
                     }
                 }
@@ -2614,7 +2955,9 @@ impl Follower {
                 // and handles every BFT message of its peers. A node without `--mine` has no machine.
                 Message::Bft(m) => {
                     if let Some(tx) = &self.bft {
-                        forward_bft(tx, peer, m, &mut self.bft_dropped);
+                        if self.bft_rate.allow(peer, Instant::now()) {
+                            forward_bft(tx, peer, m, &mut self.bft_dropped);
+                        }
                     }
                 }
                 Message::Sub { sub, code, body } if sub.is_request(code) => {
@@ -2651,6 +2994,7 @@ impl Follower {
                         self.record_timeout(p);
                         self.ban(p, "request timed out");
                     }
+                    self.banned.retain(|_, t| *t > now);
                     self.custody_tick(now);
                     let fallback = self.avail.expire(now.into_std());
                     self.send_cell_fetches(fallback);
@@ -2738,6 +3082,7 @@ impl ChainService {
         let (n, _) = core.head();
         progress.start.store(n, Ordering::Relaxed);
         progress.highest.store(n, Ordering::Relaxed);
+        progress.proven.store(n, Ordering::Relaxed);
         Self {
             core,
             rt,
@@ -2786,6 +3131,7 @@ impl Service for ChainService {
             progress: self.progress.clone(),
             known: HashMap::new(),
             banned: HashMap::new(),
+            rested: HashMap::new(),
             started: Instant::now(),
             bad_txs: HashMap::new(),
             next_id: 0,
@@ -2805,11 +3151,13 @@ impl Service for ChainService {
             ingress: self.ingress,
             wants: self.wants.clone(),
             mark: Mark {
-                verified: self.progress.highest.load(Ordering::Relaxed),
+                verified: self.progress.proven.load(Ordering::Relaxed),
                 claims: HashMap::new(),
                 corroborated_claims: HashMap::new(),
+                linked: HashMap::new(),
             },
             bft_dropped: 0,
+            bft_rate: BftRate::default(),
             deferred: Vec::new(),
         };
         // Data requests are answered by a task of their own; the follower gets the rest.
@@ -2878,6 +3226,55 @@ impl Service for ChainService {
             Err(e) => eprintln!("chain: no checkpoint written: {e}"),
         }
     }
+}
+
+/// The per-transaction cell lists of a `Cells` reply, which is one RLP list of lists. The outer items are
+/// counted before anything is allocated: a 10 MiB list of empty lists decodes to about
+/// 26 bytes of memory per wire byte, so a count other than `want` is refused unread.
+fn decode_cells(cells: &Raw, want: usize) -> Result<Vec<Vec<Bytes>>, &'static str> {
+    const MALFORMED: &str = "malformed cells";
+    let mut buf = &cells.0[..];
+    let outer = alloy_rlp::Header::decode(&mut buf).map_err(|_| MALFORMED)?;
+    if !outer.list {
+        return Err(MALFORMED);
+    }
+    let mut items = buf.get(..outer.payload_length).ok_or(MALFORMED)?;
+    let mut n = 0usize;
+    while !items.is_empty() {
+        let h = alloy_rlp::Header::decode(&mut items).map_err(|_| MALFORMED)?;
+        items = items.get(h.payload_length..).ok_or(MALFORMED)?;
+        n += 1;
+        if n > want {
+            return Err("cells reply length mismatch");
+        }
+    }
+    if n != want {
+        return Err("cells reply length mismatch");
+    }
+    alloy_rlp::Decodable::decode(&mut &cells.0[..]).map_err(|_| MALFORMED)
+}
+
+/// The peers a received block `hash` from `from` is relayed to: every other peer whose last
+/// announcement is not that block, on a version that carries `NewBlock` (eth/69 to eth/72 dropped it).
+fn relay_targets(known: &HashMap<PeerId, Peer>, from: &PeerId, hash: B256) -> Vec<PeerId> {
+    known
+        .iter()
+        .filter(|(id, p)| *id != from && p.head != hash && !(69..100).contains(&p.version))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// See [`Follower::may_import`]; also called from the blocking import task.
+fn may_import(
+    gate: &crate::diskguard::ImportGate,
+    core: &Core,
+    stop_at: Option<B256>,
+    halt: &crate::syncstop::Halt,
+    h: &Header,
+) -> bool {
+    !gate.stopped()
+        && !crate::syncstop::reached(core, stop_at)
+        && halt.allows(h.number, h.timestamp)
 }
 
 /// Whether a reply that carries `got` answers the request `want` sent to a peer of `version`: a peer whose framing
@@ -2961,6 +3358,20 @@ mod tests {
         assert!(!reply_matches(Some(101), 0, None));
     }
 
+    /// one peer hands the producer at most `BFT_PER_PEER_SEC` messages a second, so it
+    /// cannot fill the shared channel alone; another peer and the next second are not held back.
+    #[test]
+    fn one_peer_has_a_bounded_bft_rate() {
+        let mut r = BftRate::default();
+        let t0 = Instant::now();
+        for _ in 0..BFT_PER_PEER_SEC {
+            assert!(r.allow(pid(1), t0));
+        }
+        assert!(!r.allow(pid(1), t0 + Duration::from_millis(900)));
+        assert!(r.allow(pid(2), t0));
+        assert!(r.allow(pid(1), t0 + Duration::from_secs(1)));
+    }
+
     #[test]
     fn the_bft_channel_is_bounded_and_counts_drops() {
         // the producer is not reading; ten times the bound is sent
@@ -3018,6 +3429,32 @@ mod tests {
         assert_eq!(m.value(), head);
     }
 
+    /// announced numbers are display only. One forged claim, or two that
+    /// corroborate each other, raise `highestBlock` but never the producer's gate.
+    #[test]
+    fn announced_claims_never_raise_the_proven_number() {
+        let mut m = Mark::default();
+        m.verified(100);
+        m.claim(pid(1), u64::MAX, 100);
+        assert_eq!(m.value(), 100 + MAX_AHEAD);
+        assert_eq!(m.proven(), 100);
+        m.claim(pid(2), u64::MAX, 100);
+        assert_eq!(m.value(), 100 + MAX_CORROBORATED_AHEAD);
+        assert_eq!(m.proven(), 100);
+    }
+
+    /// a linked header run holds the producer's gate only while its sender stays; a forger that
+    /// leaves or is set aside takes the number with it.
+    #[test]
+    fn a_linked_run_leaves_the_proven_number_with_its_peer() {
+        let mut m = Mark::default();
+        m.verified(100);
+        m.linked(pid(1), 5_100);
+        assert_eq!((m.proven(), m.value()), (5_100, 5_100));
+        m.drop_claim(&pid(1));
+        assert_eq!((m.proven(), m.value()), (100, 100));
+    }
+
     #[test]
     fn a_vote_for_an_unknown_far_block_does_not_latch_the_mark() {
         // the vote path (on_vote_block) uses the same per-peer claim
@@ -3032,6 +3469,26 @@ mod tests {
         m.verified(501);
         m.drop_claim(&pid(2));
         assert_eq!(m.value(), 501);
+    }
+
+    /// A legacy transaction wrapped in an RLP string is not the canonical wire form: geth refuses
+    /// the body, so the body does not match its header here either.
+    #[test]
+    fn a_string_wrapped_legacy_transaction_does_not_match_the_header() {
+        let legacy = Bytes::from(alloy_rlp::encode(vec![Bytes::from(vec![1u8; 3]); 9]));
+        let header = Header {
+            tx_root: alloy_trie::root::ordered_trie_root_encoded(std::slice::from_ref(&legacy)),
+            uncle_hash: keccak256(alloy_rlp::encode(Vec::<Header>::new())),
+            ..Header::default()
+        };
+        let body = |r: Raw| BlockBody {
+            transactions: vec![r],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        assert!(body_matches(&header, &body(Raw(legacy.clone()))));
+        let wrapped = Raw(alloy_rlp::encode(&legacy).into());
+        assert!(!body_matches(&header, &body(wrapped)));
     }
 
     /// a body that does not match its header is refused at fill and attributed to its
@@ -3059,7 +3516,7 @@ mod tests {
             .zip(1u64..)
             .map(|(bd, n)| header(bd, n))
             .collect();
-        let mut batch = BodyBatch::new(headers);
+        let mut batch = BodyBatch::new(headers, pid(9));
         assert!(bodies
             .iter()
             .zip(&batch.headers)
@@ -3078,6 +3535,42 @@ mod tests {
         assert!((0..4).all(|i| batch.from[i] == Some(b)));
         assert!(batch.got[5].is_none());
         assert_eq!(batch.reserved_of(&a), Some((4, 8)));
+    }
+
+    /// a second delivery of the proofs of a hash does not replace the stored ones: the cells
+    /// of an honest peer are checked against the first delivery, not against a later one.
+    #[test]
+    fn a_second_blob_sidecar_delivery_does_not_overwrite_the_first() {
+        let (a, b) = (pid(1), pid(2));
+        let h = keccak256(b"blob tx");
+        let first: CellProofs = (vec![vec![1; 48]], vec![vec![2; 48]]);
+        let second: CellProofs = (vec![vec![1; 48]], vec![vec![3; 48]]);
+        let mut s = BlobSidecars::default();
+        s.insert(h, first.clone(), a);
+        s.insert(h, second.clone(), b);
+        assert_eq!(s.get(&h), Some(&first));
+        assert_eq!(s.order.len(), 1);
+        // a removed entry can be stored again, from another peer
+        s.remove(&h);
+        assert!(s.get(&h).is_none() && s.order.is_empty());
+        s.insert(h, second.clone(), b);
+        assert_eq!(s.get(&h), Some(&second));
+        assert_eq!(s.len(), 1);
+    }
+
+    /// cells that fail against stored proofs are the fault of the peer that delivered those
+    /// proofs, not of the peer that delivered the cells.
+    #[test]
+    fn bad_cells_blame_the_peer_that_delivered_the_proofs() {
+        let (a, b) = (pid(1), pid(2));
+        let h = keccak256(b"blob tx");
+        let mut s = BlobSidecars::default();
+        s.insert(h, (vec![vec![1; 48]], vec![vec![2; 48]]), a);
+        // cells from b fail against the proofs a delivered: a is blamed, not b
+        assert_eq!(s.blame(&h, b), a);
+        assert_eq!(s.blame(&h, a), a);
+        // an unknown hash blames the sender of the cells
+        assert_eq!(s.blame(&keccak256(b"other"), b), b);
     }
 
     /// unsolicited replies answer no request; the blob sidecars and the waiting cells stay
@@ -3113,10 +3606,15 @@ mod tests {
         let mut s = BlobSidecars::default();
         let h = |i: usize| keccak256(i.to_be_bytes());
         for i in 0..3 * MAX_BLOB_SIDECARS {
-            s.insert(h(i), (vec![vec![1]], vec![vec![2]]));
+            s.insert(h(i), (vec![vec![1]], vec![vec![2]]), a);
         }
         assert_eq!(s.len(), MAX_BLOB_SIDECARS);
         assert!(!s.contains_key(&h(0)) && s.get(&h(3 * MAX_BLOB_SIDECARS - 1)).is_some());
+        // a second delivery does not replace the first
+        let last = h(3 * MAX_BLOB_SIDECARS - 1);
+        s.insert(last, (vec![vec![9]], vec![vec![9]]), b);
+        assert_eq!(s.get(&last), Some(&(vec![vec![1]], vec![vec![2]])));
+        assert_eq!(s.blame(&last, b), a);
         // waiting cells: bounded, timed out, removed with their peer
         let mut p = PendingCellReplies::default();
         let cell = |peer: PeerId, i: usize, at: Instant| PendingCell {
@@ -3320,6 +3818,19 @@ mod tests {
         }
     }
 
+    /// one `Transactions` message of 163,840 items is not decoded and recovered whole on the
+    /// follower task; at most `MAX_TXS_PER_MESSAGE` are taken, in their order.
+    #[test]
+    fn one_transactions_message_is_capped() {
+        use crate::config::TxIngress;
+        let raws: Vec<Raw> = (0..MAX_TXS_PER_MESSAGE + 500)
+            .map(|i| Raw(Bytes::from(i.to_be_bytes().to_vec())))
+            .collect();
+        let kept = ingress_filter(TxIngress::All, false, raws.clone());
+        assert_eq!(kept.len(), MAX_TXS_PER_MESSAGE);
+        assert_eq!(kept[..], raws[..MAX_TXS_PER_MESSAGE]);
+    }
+
     #[test]
     fn transactions_wait_for_the_initial_sync_and_stay_open() {
         let mut t = TxIntake::default();
@@ -3330,6 +3841,217 @@ mod tests {
         assert!(!t.open(), "said once");
         assert!(t.admit());
         assert_eq!(t.dropped, 2);
+    }
+
+    /// a `Cells` reply of millions of empty lists is refused on its item count, before the
+    /// `Vec<Vec<Bytes>>` decode; a reply of the right count still decodes.
+    #[test]
+    fn a_cells_reply_is_counted_before_it_is_decoded() {
+        let mut flood = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: 5_000_000,
+        }
+        .encode(&mut flood);
+        flood.resize(flood.len() + 5_000_000, 0xc0);
+        assert_eq!(
+            decode_cells(&Raw(flood.into()), 1),
+            Err("cells reply length mismatch")
+        );
+        let good: Vec<Vec<Bytes>> = vec![vec![Bytes::from(vec![1u8; 4])], vec![]];
+        let wire = Raw(alloy_rlp::encode(&good).into());
+        assert_eq!(decode_cells(&wire, 2), Ok(good));
+        assert_eq!(decode_cells(&wire, 3), Err("cells reply length mismatch"));
+        assert_eq!(
+            decode_cells(&Raw(vec![0x80].into()), 0),
+            Err("malformed cells")
+        );
+        // a declared length past the end of the item
+        assert_eq!(
+            decode_cells(&Raw(vec![0xc2, 0xc0].into()), 1),
+            Err("malformed cells")
+        );
+    }
+
+    /// a pushed V2 sibling of the head is not imported while the import gate is closed (disk
+    /// guard or `admin_pauseBlockProcessing`); once the gate opens, the same push is stored beside the head.
+    /// Fixture: the Gate D devnet run of `tests/sibling.rs` (block 64 of round 34, our head, and block 64 of
+    /// round 35, its sibling).
+    #[test]
+    fn a_sibling_new_block_waits_for_the_import_gate() {
+        use std::io::Read as _;
+        use xone_sync::chain::ChainRead;
+        let fx =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sibling");
+        let dir = std::env::temp_dir().join(format!("xone-node-hunt182-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gunzip = |name: &str| {
+            let mut out = String::new();
+            flate2::read::GzDecoder::new(std::fs::File::open(fx.join(name)).unwrap())
+                .read_to_string(&mut out)
+                .unwrap();
+            out
+        };
+        std::fs::write(dir.join("genesis.json"), gunzip("genesis.json.gz")).unwrap();
+        let cfg = crate::Config {
+            override_genesis: Some(dir.join("genesis.json")),
+            datadir: dir.join("node"),
+            ..crate::Config::default()
+        };
+        let (_, spec, genesis) = crate::datadir::prepare_chain(&cfg).unwrap();
+        let core = Arc::new(Core::open(spec, &genesis, &dir.join("node/xone"), 0).unwrap());
+        let blocks: Vec<xone_net::eth::Block> = gunzip("blocks.jsonl.gz")
+            .lines()
+            .take(66)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let raw = alloy_primitives::hex::decode(v["raw"].as_str().unwrap()).unwrap();
+                alloy_rlp::Decodable::decode(&mut &raw[..]).unwrap()
+            })
+            .collect();
+        let body = |b: &xone_net::eth::Block| Body {
+            transactions: b.transactions.iter().map(from_wire).collect(),
+            uncles: b.uncles.clone(),
+            withdrawals: b
+                .withdrawals
+                .as_ref()
+                .map(|w| w.iter().map(|r| r.0.clone()).collect()),
+        };
+        for b in &blocks[1..=64] {
+            core.import(b.header.clone(), body(b), now()).unwrap();
+        }
+        let sib = blocks[65].header.hash();
+        let push = || {
+            Box::new(xone_net::eth::NewBlock {
+                block: blocks[65].clone(),
+                td: alloy_primitives::U256::from(1u64),
+            })
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let mut f = Follower::for_test(core.clone());
+        f.gate.set(true);
+        rt.block_on(f.on_new_block(pid(1), push()));
+        assert!(
+            core.chain.reader().header(sib).is_none(),
+            "a closed gate stores no sibling"
+        );
+        f.gate.set(false);
+        rt.block_on(f.on_new_block(pid(1), push()));
+        assert!(
+            core.chain.reader().header(sib).is_some(),
+            "stored once open"
+        );
+        assert_eq!(core.head().1, blocks[64].header.hash(), "beside the head");
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a header request does not read the history on the peer-events task. With an import
+    /// holding the history write lock, `serve` returns at once; the answer is built on the serving pool.
+    #[test]
+    fn a_header_request_is_not_served_inline() {
+        let dir = std::env::temp_dir().join(format!("xone-node-hunt088-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let f = Follower::for_test(core.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut server = Server {
+            core: core.clone(),
+            peers: f.peers.clone(),
+            pool: f.pool.clone(),
+            serving: Arc::new(Semaphore::new(SERVING)),
+            jobs: ServeJobs::new(SERVING + SERVE_QUEUE),
+            budget: None,
+        };
+        let msg = Message::GetBlockHeaders {
+            id: Some(1),
+            query: xone_net::eth::GetHeaders {
+                origin: Origin::Number(0),
+                amount: 192,
+                skip: 0,
+                reverse: false,
+            },
+        };
+        let held = core.hist.write();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = rt.handle().clone();
+        let t = std::thread::spawn(move || {
+            let _in_rt = handle.enter();
+            server.serve(&pid(1), &msg);
+            let _ = tx.send(());
+            server
+        });
+        let returned = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(held);
+        drop(t.join().unwrap());
+        assert!(returned, "serve waited for the history lock");
+        drop((f, rt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cells that fail against proofs another peer delivered do not disconnect the cell
+    /// sender; the sidecar is forgotten and its sender blamed. Cells that fail against the sender's own
+    /// sidecar still disconnect it.
+    #[test]
+    fn cells_failing_another_peers_sidecar_drop_the_sidecar_not_the_peer() {
+        let dir = std::env::temp_dir().join(format!("xone-node-hunt086-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let mut f = Follower::for_test(core);
+        let (a, b) = (pid(1), pid(2));
+        let hash = B256::repeat_byte(0x33);
+        let garbage = (vec![vec![0u8; 48]], vec![vec![0u8; 48]; 128]);
+        let cells = [Bytes::from(vec![0u8; 2048])];
+        f.blob_sidecars.insert(hash, garbage.clone(), a);
+        assert!(
+            f.verify_cell_delivery(b, &hash, &cells, [0xff; 16]),
+            "b is kept"
+        );
+        assert!(
+            !f.blob_sidecars.contains_key(&hash),
+            "the sidecar is forgotten"
+        );
+        f.blob_sidecars.insert(hash, garbage, b);
+        assert!(
+            !f.verify_cell_delivery(b, &hash, &cells, [0xff; 16]),
+            "its own sidecar"
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a received block that extends the head is relayed to every other peer that has not
+    /// announced it, on a version with `NewBlock`; never back to its sender.
+    #[test]
+    fn a_received_block_is_relayed_to_the_peers_without_it() {
+        let hash = B256::repeat_byte(5);
+        let peer = |version, head| Peer {
+            version,
+            rank: 0,
+            head,
+            cap: PeerCap::default(),
+        };
+        let known: HashMap<PeerId, Peer> = [
+            (pid(1), peer(100, B256::ZERO)),
+            (pid(2), peer(101, B256::ZERO)),
+            (pid(3), peer(100, hash)),
+            (pid(4), peer(69, B256::ZERO)),
+            (pid(5), peer(68, B256::ZERO)),
+        ]
+        .into();
+        let mut got = relay_targets(&known, &pid(1), hash);
+        got.sort();
+        assert_eq!(got, vec![pid(2), pid(5)]);
     }
 
     /// `n` linked headers from block 0 with `extra` bytes of extraData each.
@@ -3523,6 +4245,495 @@ mod tests {
         ext.extend(chain(104, 1, ours[3].hash(), 1));
         assert_eq!(branch_start(&ext, lookup, 103), Ok(4));
     }
+
+    /// Blocks `1..=n` of the Apothem replay vector.
+    fn apothem_blocks(n: usize) -> Vec<xone_net::eth::Block> {
+        use std::io::BufRead;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/vectors/replay/apothem-0-1800.jsonl.gz"
+        );
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap());
+        std::io::BufReader::new(gz)
+            .lines()
+            .skip(1)
+            .take(n)
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let raw = alloy_primitives::hex::decode(v["raw"].as_str().unwrap()).unwrap();
+                alloy_rlp::Decodable::decode(&mut &raw[..]).unwrap()
+            })
+            .collect()
+    }
+
+    fn body_of(b: &xone_net::eth::Block) -> Body {
+        Body {
+            transactions: b.transactions.iter().map(from_wire).collect(),
+            uncles: b.uncles.clone(),
+            withdrawals: None,
+        }
+    }
+
+    /// A follower over an Apothem store that holds blocks `1..=n` of the replay vector. No peer is
+    /// connected, so no request leaves: `next_id` counts the requests the follower built.
+    fn apothem_follower(tag: &str, n: usize) -> Follower {
+        let net = xone_chainspec::Network::Apothem;
+        let dir = std::env::temp_dir().join(format!("xone-follower-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        for b in apothem_blocks(n) {
+            core.import(b.header.clone(), body_of(&b), now()).unwrap();
+        }
+        let key = secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
+        let (peers, _) = Peers::new(xone_net::peers::Config::new("t", 51, B256::ZERO), key);
+        Follower {
+            snap: mpsc::channel(1).0,
+            pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
+            core,
+            peers,
+            progress: Arc::default(),
+            known: HashMap::new(),
+            banned: HashMap::new(),
+            rested: HashMap::new(),
+            started: Instant::now(),
+            bad_txs: HashMap::new(),
+            next_id: 0,
+            pending_cells: HashSet::new(),
+            avail: super::super::custody::Availability::default(),
+            ann: Announced::default(),
+            blob_sidecars: BlobSidecars::default(),
+            pending_cell_replies: PendingCellReplies::default(),
+            tx_reqs: TxRequests::default(),
+            inflights: HashMap::new(),
+            batch: None,
+            bft: None,
+            gate: Default::default(),
+            stop_at: None,
+            halt: Default::default(),
+            txs: TxIntake::default(),
+            ingress: Default::default(),
+            wants: BlockWants::default(),
+            mark: Mark::default(),
+            bft_dropped: 0,
+            bft_rate: BftRate::default(),
+            deferred: Vec::new(),
+        }
+    }
+
+    fn connect(f: &mut Follower, p: PeerId, rank: u64) {
+        let head = f.core.head().1;
+        f.known.insert(
+            p,
+            Peer {
+                version: 100,
+                rank,
+                head,
+                cap: PeerCap::default(),
+            },
+        );
+    }
+
+    fn pending(f: &mut Follower, p: PeerId, stage: Stage) {
+        let now = Instant::now();
+        f.inflights.insert(
+            p,
+            Inflight {
+                peer: p,
+                id: 0,
+                stage,
+                deadline: now + REQUEST_TIMEOUT,
+                sent: now,
+            },
+        );
+    }
+
+    /// How long `p` is still set aside.
+    fn aside(f: &Follower, p: PeerId) -> Duration {
+        f.banned.get(&p).map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+    }
+
+    /// a peer with the top rank answers a linked run of forged headers from our head. The
+    /// honest peers asked for its bodies hold none: they are only set aside for [`NOT_YET`], and once
+    /// [`MAX_BODY_PEERS`] answers came back empty the batch is dropped and its supplier banned, so the
+    /// header poll starts again. A run longer than any request is refused at once.
+    #[tokio::test]
+    async fn a_forged_header_run_bans_its_supplier_not_the_body_peers() {
+        let mut f = apothem_follower("forged-run", 0);
+        let genesis = f.core.hist.read().tip().header.clone();
+        let gh = genesis.hash();
+        let forger = pid(1);
+        connect(&mut f, forger, u64::MAX);
+        let mut run = vec![genesis.clone()];
+        run.extend(chain(1, 50, gh, 9));
+        f.on_headers(forger, gh, run).await;
+        assert_eq!(f.batch.as_ref().map(|b| b.supplier), Some(forger));
+        for (i, p) in (2..6).map(pid).enumerate() {
+            connect(&mut f, p, 1);
+            pending(&mut f, p, Stage::Bodies(0));
+            f.on_bodies(p, vec![]).await;
+            assert!(aside(&f, p) <= NOT_YET, "body peer {i} banned");
+            assert_eq!(f.batch.is_none(), i + 1 == MAX_BODY_PEERS);
+        }
+        assert!(aside(&f, forger) > NOT_YET);
+
+        // a run longer than any request
+        let liar = pid(7);
+        connect(&mut f, liar, 1);
+        let mut long = vec![genesis];
+        long.extend(chain(1, MAX_HEADERS_SERVE, gh, 9));
+        f.on_headers(liar, gh, long).await;
+        assert!(f.batch.is_none());
+        assert!(aside(&f, liar) > NOT_YET);
+    }
+
+    // (round-2 review): empty answers of other peers (pruned, anchored) do not condemn a
+    /// supplier that is still serving its own range: the batch and the supplier stay until its answer.
+    #[tokio::test]
+    async fn empty_answers_of_others_do_not_ban_a_serving_supplier() {
+        let mut f = apothem_follower("serving-supplier", 0);
+        let genesis = f.core.hist.read().tip().header.clone();
+        let gh = genesis.hash();
+        let s = pid(1);
+        connect(&mut f, s, u64::MAX);
+        let mut run = vec![genesis];
+        run.extend(chain(1, 40, gh, 9));
+        f.on_headers(s, gh, run).await;
+        f.batch.as_mut().unwrap().take_run(s, 10);
+        pending(&mut f, s, Stage::Bodies(0));
+        for p in (2..2 + MAX_BODY_PEERS as u8).map(pid) {
+            connect(&mut f, p, 1);
+            pending(&mut f, p, Stage::Bodies(10));
+            f.on_bodies(p, vec![]).await;
+        }
+        assert!(
+            f.batch.is_some(),
+            "the batch was dropped while its supplier served it"
+        );
+        assert_eq!(aside(&f, s), Duration::ZERO);
+        // its own empty answer condemns it
+        f.on_bodies(s, vec![]).await;
+        assert!(f.batch.is_none());
+        assert!(aside(&f, s) > NOT_YET);
+    }
+
+    // (round-2 review): an open by-hash ask for a block a vote named does not stop the header
+    /// poll; the poll goes to another peer.
+    #[tokio::test]
+    async fn an_open_vote_ask_does_not_hold_the_header_poll() {
+        let mut f = apothem_follower("vote-ask-poll", 1);
+        let (voter, other) = (pid(1), pid(2));
+        connect(&mut f, voter, u64::MAX);
+        connect(&mut f, other, 1);
+        pending(&mut f, voter, Stage::Headers(B256::repeat_byte(0x55)));
+        assert_eq!(f.best(), Some(other));
+        let before = f.next_id;
+        f.kick();
+        assert_eq!(
+            f.next_id,
+            before + 1,
+            "no header poll while a vote ask was open"
+        );
+        // a poll from our head still holds it
+        let head = f.core.head().1;
+        pending(&mut f, other, Stage::Headers(head));
+        f.kick();
+        assert_eq!(f.next_id, before + 1);
+    }
+
+    /// a later [`NOT_YET`] does not shorten a [`BAN`], and a vote of a peer that
+    /// is set aside does not make it the source of a sibling ask (it would hold the header poll for a
+    /// request timeout on each vote).
+    #[tokio::test]
+    async fn a_banned_peer_keeps_its_ban_and_is_not_asked_for_the_sibling_it_votes_for() {
+        let mut f = apothem_follower("ban-vote", 1);
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        f.ban(p, "test");
+        f.set_aside(p, "test", NOT_YET);
+        assert!(aside(&f, p) > NOT_YET);
+        f.on_vote_block(Want {
+            peer: p,
+            hash: B256::repeat_byte(0x55),
+            number: 1,
+        });
+        assert_eq!(f.next_id, 0, "a request was built for a banned peer");
+    }
+
+    /// the block a vote named is at our height but on another branch, and its peer answers
+    /// it with the blocks above it. They do not extend our chain: no body batch, and no ban.
+    #[tokio::test]
+    async fn a_sibling_answer_off_our_chain_starts_no_batch() {
+        let mut f = apothem_follower("sibling-off-chain", 0);
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        let mut answer = chain(0, 3, B256::repeat_byte(0x42), 5);
+        let voted = answer[0].hash();
+        f.on_headers(p, voted, std::mem::take(&mut answer)).await;
+        assert!(f.batch.is_none());
+        assert_eq!(aside(&f, p), Duration::ZERO);
+    }
+
+    /// a `NewBlock` import holds the follower; a body request that was open meanwhile is
+    /// not timed out for that time on the next tick. The deadline moves by the import time only: a
+    /// request of a silent peer still expires while fast `NewBlock` imports arrive (round-2 review).
+    #[tokio::test]
+    async fn an_import_extends_the_deadlines_of_open_requests() {
+        let mut f = apothem_follower("deadlines", 0);
+        let (a, b) = (pid(1), pid(2));
+        connect(&mut f, a, 1);
+        connect(&mut f, b, 1);
+        pending(&mut f, b, Stage::Bodies(0));
+        let past = Instant::now() - Duration::from_secs(1);
+        f.inflights.get_mut(&b).unwrap().deadline = past;
+        let block = apothem_blocks(1).remove(0);
+        let nb = xone_net::eth::NewBlock {
+            block,
+            td: alloy_primitives::U256::from(2),
+        };
+        let before = Instant::now();
+        f.on_new_block(a, Box::new(nb)).await;
+        let took = before.elapsed();
+        assert_eq!(f.core.head().0, 1);
+        let d = f.inflights[&b].deadline;
+        assert!(d > past, "the import time was not added");
+        assert!(
+            d <= past + took,
+            "the deadline was reset, not moved by the import time"
+        );
+    }
+
+    /// a peer answers only the first bodies of its longer branch, which end below our head. A
+    /// short answer is no offence: the peer is set aside for [`NOT_YET`], not banned.
+    #[tokio::test]
+    async fn a_partial_branch_answer_is_not_an_offence() {
+        let mut f = apothem_follower("partial-branch", 3);
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        let fork = f.core.hist.read().hash_at(1).unwrap();
+        let branch = chain(2, 5, fork, 4);
+        f.on_branch_bodies(
+            p,
+            branch,
+            vec![BlockBody {
+                transactions: vec![],
+                uncles: vec![],
+                withdrawals: None,
+            }],
+        )
+        .await;
+        assert!(aside(&f, p) <= NOT_YET);
+        assert_eq!(f.core.head().0, 3);
+    }
+
+    /// the fork search asks one page from our committed block. A page that is all ours and ends
+    /// at our head is the "not yet" case and asks nothing. A run that does not pass our head (all ours, or a
+    /// fork that ends at our head) is joined with the next page, asked from its last header, until the branch
+    /// passes our head; a next page that does not start with that header is refused.
+    #[tokio::test]
+    async fn a_fork_page_below_our_head_asks_the_next_page() {
+        let mut f = apothem_follower("fork-page", 4);
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        let ours = |f: &Follower, n: std::ops::RangeInclusive<u64>| -> Vec<Header> {
+            let h = f.core.hist.read();
+            n.map(|i| h.header_at(i).unwrap().into_owned()).collect()
+        };
+        let to_head = ours(&f, 0..=4);
+        f.on_fork_headers(p, to_head);
+        assert_eq!(f.next_id, 0);
+        // that answer only rested the peer; it is still asked
+        assert!(f.rested.contains_key(&p) && aside(&f, p) == Duration::ZERO);
+        // all ours, below our head: the next page
+        let page = ours(&f, 0..=2);
+        f.on_fork_headers(p, page.clone());
+        assert_eq!(f.next_id, 1, "no next page was asked");
+        // (the test peer has no connection, so the open request is set by hand)
+        pending(&mut f, p, Stage::Fork(page.clone()));
+        // a fork that ends at our head: the next page from the fork's last header
+        let mut second = ours(&f, 2..=3);
+        let fork = chain(4, 2, second[1].hash(), 9);
+        second.push(fork[0].clone());
+        f.on_fork_headers(p, second.clone());
+        assert_eq!(
+            f.next_id, 2,
+            "a fork that ends at our head was not followed"
+        );
+        let mut joined = page.clone();
+        joined.extend(second.into_iter().skip(1));
+        pending(&mut f, p, Stage::Fork(joined.clone()));
+        // the branch passes our head: its bodies are asked
+        f.on_fork_headers(p, fork);
+        assert_eq!(f.next_id, 3, "the joined branch was not fetched");
+        assert_eq!(aside(&f, p), Duration::ZERO);
+        // a next page that does not start with the last joined header
+        pending(&mut f, p, Stage::Fork(page));
+        f.on_fork_headers(p, ours(&f, 1..=3));
+        assert!(aside(&f, p) > NOT_YET);
+    }
+
+    /// /148: claims raise `highest` (eth_syncing) but never the producer gate.
+    #[test]
+    fn claims_do_not_close_the_producer_gate() {
+        let p = Progress::default();
+        p.highest
+            .store(100 + MAX_CORROBORATED_AHEAD, Ordering::Relaxed);
+        p.proven.store(100, Ordering::Relaxed);
+        assert!(!p.ahead_of(100));
+        p.proven.store(101, Ordering::Relaxed);
+        assert!(p.ahead_of(100));
+    }
+
+    /// a highest-rank peer that advertises an unknown head and answers the fork request with our
+    /// own chain proves nothing; it is only rested so `best()` reaches the next peer. A bad answer is banned.
+    #[test]
+    fn a_fork_answer_of_our_own_chain_is_only_lag() {
+        let ours = chain(100, 4, B256::repeat_byte(7), 0);
+        let lookup = |n: u64| ours.iter().find(|h| h.number == n).map(Header::hash);
+        let echo = branch_start(&ours, lookup, 103).unwrap_err();
+        assert_eq!(echo, "no branch: every header is ours");
+        assert!(fork_lag(echo));
+        let mut sibling = ours[..3].to_vec();
+        sibling.extend(chain(103, 1, ours[2].hash(), 2));
+        let side = branch_start(&sibling, lookup, 103).unwrap_err();
+        assert_eq!(side, "the branch does not end above our head");
+        assert!(fork_lag(side));
+        let foreign = chain(100, 6, B256::repeat_byte(9), 3);
+        assert!(!fork_lag(branch_start(&foreign, lookup, 103).unwrap_err()));
+    }
+
+    /// A follower on a fresh Hoodi core (head = genesis) with no connections: every send fails, so the tests
+    /// drive the handlers directly and read the state they leave.
+    fn follower(tag: &str) -> Follower {
+        let net = xone_chainspec::EthereumNetwork::Hoodi;
+        let dir = std::env::temp_dir().join(format!("xone-follower-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(
+            Core::open(
+                net.spec().unwrap(),
+                &net.genesis().unwrap(),
+                &dir.join("xone"),
+                0,
+            )
+            .unwrap(),
+        );
+        let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
+        let key = secp256k1::SecretKey::from_slice(&[4u8; 32]).unwrap();
+        let peers = Peers::new(xone_net::peers::Config::new("t", 1, B256::ZERO), key).0;
+        Follower {
+            snap: mpsc::channel(1).0,
+            core,
+            peers,
+            pool,
+            progress: Arc::new(Progress::default()),
+            known: HashMap::new(),
+            banned: HashMap::new(),
+            rested: HashMap::new(),
+            started: Instant::now(),
+            bad_txs: HashMap::new(),
+            next_id: 0,
+            pending_cells: HashSet::new(),
+            avail: super::super::custody::Availability::default(),
+            ann: Announced::default(),
+            blob_sidecars: BlobSidecars::default(),
+            pending_cell_replies: PendingCellReplies::default(),
+            tx_reqs: TxRequests::default(),
+            inflights: HashMap::new(),
+            batch: None,
+            bft: None,
+            gate: Default::default(),
+            stop_at: None,
+            halt: Default::default(),
+            txs: TxIntake::default(),
+            ingress: Default::default(),
+            wants: BlockWants::default(),
+            mark: Mark::default(),
+            bft_dropped: 0,
+            bft_rate: BftRate::default(),
+            deferred: Vec::new(),
+        }
+    }
+
+    fn meet(f: &mut Follower, p: PeerId, rank: u64) {
+        let peer = Peer {
+            version: 100,
+            rank,
+            head: B256::repeat_byte(0xee),
+            cap: PeerCap::default(),
+        };
+        f.known.insert(p, peer);
+    }
+
+    // review: a fork echo only rests its sender. Its deferred sibling want, its claims and its
+    /// place as the last resort of `best()` stay; a bad fork answer is still a ban.
+    #[test]
+    fn a_fork_echo_rests_the_peer_and_keeps_its_wants() {
+        let mut f = follower("echo");
+        let (a, b) = (pid(1), pid(2));
+        meet(&mut f, a, 10);
+        meet(&mut f, b, 5);
+        f.mark_claim(a, 7);
+        let want = Want {
+            peer: a,
+            hash: B256::repeat_byte(0x55),
+            number: 1,
+        };
+        f.deferred.push(want);
+        let genesis = f.core.hist.read().tip().header.clone();
+        f.on_fork_headers(a, vec![genesis]);
+        assert!(f.banned.is_empty(), "lag is not a ban");
+        assert_eq!(
+            f.best(),
+            Some(b),
+            "the echoing top peer is polled after the others"
+        );
+        assert_eq!(f.mark.claims.get(&a), Some(&7), "lag keeps the claims");
+        assert_eq!(
+            f.take_deferred().map(|w| w.peer),
+            Some(a),
+            "the sibling want survives"
+        );
+        // the only peer left is still polled every tick
+        f.known.remove(&b);
+        assert_eq!(f.best(), Some(a));
+        // a fork answer that is not ours at all is a ban
+        f.on_fork_headers(a, chain(0, 3, B256::repeat_byte(9), 3));
+        assert!(f.banned.contains_key(&a));
+        assert_eq!(f.best(), None);
+    }
+
+    // review: a linked header run raises `proven` (not the monotonic `verified`), and the live batch
+    /// keeps it raised after its header peer leaves, until the batch ends.
+    #[test]
+    fn a_live_batch_holds_proven_after_its_header_peer_leaves() {
+        let mut f = follower("batch");
+        let a = pid(1);
+        meet(&mut f, a, 10);
+        let genesis = f.core.hist.read().tip().header.clone();
+        let mut run = vec![genesis.clone()];
+        run.extend(chain(1, 5, genesis.hash(), 1));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f.on_headers(a, genesis.hash(), run));
+        assert!(f.batch.is_some());
+        assert_eq!(f.mark.verified, 0, "linkage is not a seal check");
+        assert_eq!(f.progress.proven.load(Ordering::Relaxed), 5);
+        f.ban(a, "body timeout");
+        assert_eq!(
+            f.progress.proven.load(Ordering::Relaxed),
+            5,
+            "the batch is still live"
+        );
+        f.batch = None;
+        f.publish_mark();
+        assert_eq!(f.progress.proven.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[cfg(test)]
@@ -3536,6 +4747,18 @@ mod pooled_answer_tests {
 
     fn raw(n: u8, len: usize) -> Bytes {
         Bytes::from(vec![n; len])
+    }
+
+    /// a serving job copies at most `MAX_SERVE` hashes of a request, in order.
+    #[test]
+    fn a_serving_job_copies_only_the_hashes_it_can_serve() {
+        let many: Vec<B256> = (0..MAX_SERVE * 300)
+            .map(|i| B256::from(alloy_primitives::U256::from(i as u64)))
+            .collect();
+        let s = served(&many);
+        assert_eq!(s.len(), MAX_SERVE);
+        assert_eq!(s[..], many[..MAX_SERVE]);
+        assert_eq!(served(&many[..3]), many[..3].to_vec());
     }
 
     #[test]

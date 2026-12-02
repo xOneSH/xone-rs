@@ -509,6 +509,130 @@ impl<F: FlatWrite> StateProvider<F> {
         Ok((accounts, storage))
     }
 
+    /// Calls `f` for each account of the post-state of canonical block `hash` at or above `start`,
+    /// in hashed-key order, until `f` returns `false`. Reads the flat tables from `start` and the
+    /// keys a later changeset touches: the work is the rows `f` asks for, not the whole state.
+    /// A side block is [`Missing::Block`].
+    pub fn walk_accounts_from(
+        &self,
+        hash: B256,
+        start: B256,
+        f: &mut dyn FnMut(B256, Account) -> bool,
+    ) -> Result<(), Missing> {
+        let view = self.at(hash)?;
+        if !view.overlays.is_empty() {
+            return Err(Missing::Block(hash));
+        }
+        // keys a later block changed: held for the retained window only
+        let later: std::collections::BTreeSet<B256> = self
+            .chain
+            .range(view.number + 1..)
+            .flat_map(|(_, (_, c))| c.accounts.keys().copied())
+            .filter(|a| *a >= start)
+            .collect();
+        let mut later = later.into_iter().peekable();
+        let mut flat = self
+            .flat
+            .hashed_accounts_from(start)
+            .map(|(a, _)| a)
+            .peekable();
+        loop {
+            let key = match (flat.peek().copied(), later.peek().copied()) {
+                (None, None) => return Ok(()),
+                (Some(a), None) => {
+                    flat.next();
+                    a
+                }
+                (None, Some(b)) => {
+                    later.next();
+                    b
+                }
+                (Some(a), Some(b)) => {
+                    if a <= b {
+                        flat.next();
+                        if a == b {
+                            later.next();
+                        }
+                        a
+                    } else {
+                        later.next();
+                        b
+                    }
+                }
+            };
+            if let Some(acc) = view.hashed_account(key) {
+                if !f(key, acc) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Calls `f` for each non-zero slot of account `ha` in the post-state of canonical block
+    /// `hash` at or above `start`, in hashed-key order, until `f` returns `false`. An account
+    /// that is absent at `hash` has no slots.
+    pub fn walk_slots_from(
+        &self,
+        hash: B256,
+        ha: B256,
+        start: B256,
+        f: &mut dyn FnMut(B256, U256) -> bool,
+    ) -> Result<(), Missing> {
+        let view = self.at(hash)?;
+        if !view.overlays.is_empty() {
+            return Err(Missing::Block(hash));
+        }
+        if view.hashed_account(ha).is_none() {
+            return Ok(());
+        }
+        let later: std::collections::BTreeSet<B256> = self
+            .chain
+            .range(view.number + 1..)
+            .flat_map(|(_, (_, c))| {
+                c.storage
+                    .range((ha, B256::ZERO)..=(ha, B256::repeat_byte(0xff)))
+                    .map(|((_, s), _)| *s)
+            })
+            .filter(|s| *s >= start)
+            .collect();
+        let mut later = later.into_iter().peekable();
+        let mut flat = self
+            .flat
+            .hashed_slots(ha)
+            .map(|(s, _)| s)
+            .skip_while(|s| *s < start)
+            .peekable();
+        loop {
+            let key = match (flat.peek().copied(), later.peek().copied()) {
+                (None, None) => return Ok(()),
+                (Some(a), None) => {
+                    flat.next();
+                    a
+                }
+                (None, Some(b)) => {
+                    later.next();
+                    b
+                }
+                (Some(a), Some(b)) => {
+                    if a <= b {
+                        flat.next();
+                        if a == b {
+                            later.next();
+                        }
+                        a
+                    } else {
+                        later.next();
+                        b
+                    }
+                }
+            };
+            let v = view.hashed_storage(ha, key);
+            if !v.is_zero() && !f(key, v) {
+                return Ok(());
+            }
+        }
+    }
+
     /// The post-state of `hash`, canonical (inside the retained window) or side.
     pub fn at(&self, hash: B256) -> Result<StateView<'_, F>, Missing> {
         let mut overlays = Vec::new();

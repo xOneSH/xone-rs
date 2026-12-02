@@ -180,6 +180,8 @@ struct Peer {
     rank: u64,
     subs: Vec<Sub>,
     inbound: bool,
+    /// When the Status arrived: the head can be at most this old.
+    since: Instant,
 }
 
 /// the sessions of a finished snap sync, for the follower. geth refuses a new inbound
@@ -278,6 +280,33 @@ fn empty_headers(id: Option<u64>) -> Eth {
     }
 }
 
+/// Bytes of a request or answer that a proof fault writes to the dump file.
+const DUMP_MAX: usize = 64 * 1024;
+
+/// `x` in Debug form, cut at `max` bytes. Formatting stops there: an answer of up to 10 MiB is not
+/// printed whole on the driver thread.
+fn debug_prefix(x: &impl std::fmt::Debug, max: usize) -> String {
+    struct Cap(String, usize);
+    impl std::fmt::Write for Cap {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let room = self.1 - self.0.len();
+            if s.len() <= room {
+                self.0.push_str(s);
+                return Ok(());
+            }
+            let mut end = room;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.0.push_str(&s[..end]);
+            Err(std::fmt::Error)
+        }
+    }
+    let mut w = Cap(String::new(), max);
+    let _ = std::fmt::write(&mut w, format_args!("{x:?}"));
+    w.0
+}
+
 fn bad(peer: &PeerId, why: impl std::fmt::Display) -> SnapSyncError {
     SnapSyncError::Peer {
         peer: short(peer),
@@ -317,6 +346,7 @@ impl Drv<'_> {
                         rank,
                         subs,
                         inbound,
+                        since: Instant::now(),
                     },
                 );
                 None
@@ -537,6 +567,10 @@ impl Drv<'_> {
             Eth::GetBlockBodies { .. } => 1,
             _ => 2,
         };
+        let origin = match &req {
+            Eth::GetBlockHeaders { query, .. } => Some(query.origin),
+            _ => None,
+        };
         self.peers
             .send(&peer, req)
             .map_err(|e| bad(&peer, format!("send: {e}")))?;
@@ -546,7 +580,13 @@ impl Drv<'_> {
                 continue;
             }
             let hit = match &m {
-                Eth::BlockHeaders { id: i, .. } => want == 0 && *i == id,
+                // a bare (eth/100) answer has no id: a late answer to an earlier request is told
+                // apart by its first header
+                Eth::BlockHeaders { id: i, headers } => {
+                    want == 0
+                        && *i == id
+                        && (id.is_some() || headers.first().is_none_or(|h| starts(h, origin)))
+                }
                 Eth::BlockBodies { id: i, .. } => want == 1 && *i == id,
                 Eth::Receipts { id: i, .. } => want == 2 && *i == id,
                 _ => false,
@@ -589,7 +629,7 @@ impl Drv<'_> {
             let Some((from, m)) = self.next(until)? else {
                 break;
             };
-            if let Some(Some(h)) = take_header(&mut wait, &from, &m) {
+            if let Some(Some(h)) = take_header(&mut wait, &from, &m, number) {
                 out.push((from, h));
             }
         }
@@ -598,6 +638,25 @@ impl Drv<'_> {
             self.fault(p);
         }
         Ok(out)
+    }
+
+    /// The receipts of `hashes` from `peer`, one list per block, a prefix of `hashes`. A list cut
+    /// by the peer's size limit (`last_incomplete`) is dropped, so the block is asked for again
+    /// instead of failing its receipts root.
+    fn receipts(&mut self, peer: PeerId, hashes: Vec<B256>) -> R<Vec<Raw>> {
+        let r = self.eth(peer, |id| Eth::GetReceipts {
+            id,
+            first_index: 0,
+            hashes,
+        })?;
+        Ok(match r {
+            Eth::Receipts {
+                per_block,
+                last_incomplete,
+                ..
+            } => whole_receipts(per_block, last_incomplete),
+            _ => vec![],
+        })
     }
 
     fn headers_from(&mut self, peer: PeerId, origin: Origin, amount: u64) -> R<Vec<Header>> {
@@ -905,13 +964,10 @@ impl PeerSource for Src<'_, '_> {
         eprintln!("snap: peer {}: {fault}", short(&p));
         if let Fault::Proof(_) = fault {
             if let Some((q, a)) = d.recent.iter().rev().find(|(q, _)| q.id() == id) {
-                let clip = |x: String| x.chars().take(1500).collect::<String>();
-                let _ = std::fs::write(&d.dump, format!("{fault}\n{q:?}\n{a:?}\n"));
-                eprintln!(
-                    "snap:   request {}\nsnap:   answer {}",
-                    clip(format!("{q:?}")),
-                    clip(format!("{a:?}"))
-                );
+                let (q, a) = (debug_prefix(q, DUMP_MAX), debug_prefix(a, DUMP_MAX));
+                let _ = std::fs::write(&d.dump, format!("{fault}\n{q}\n{a}\n"));
+                let clip = |x: &str| x.chars().take(1500).collect::<String>();
+                eprintln!("snap:   request {}\nsnap:   answer {}", clip(&q), clip(&a));
             }
         }
         d.fault(&p);
@@ -944,6 +1000,14 @@ impl StateRead for One {
             .copied()
             .unwrap_or(U256::ZERO)
     }
+}
+
+/// The receipt lists of an answer without the last one when the peer says it is cut short.
+fn whole_receipts(mut per_block: Vec<Raw>, last_incomplete: bool) -> Vec<Raw> {
+    if last_incomplete {
+        per_block.pop();
+    }
+    per_block
 }
 
 /// One block's receipts from the eth list: each item is a consensus encoding (a typed receipt
@@ -1841,15 +1905,34 @@ fn access_plan(
     Some(client::AccessPlan { blocks })
 }
 
-/// Follows the chain from `head` to the tip of `src`: the headers after it, each linked to its parent.
-fn advance(d: &mut Drv<'_>, src: PeerId, mut head: Header) -> R<(Header, B256)> {
+/// Headers [`advance`] may walk past a Status head that is `age` old: one block a second (faster
+/// than any XDC period) plus a few batches. A peer that serves more feeds an endless run.
+fn advance_cap(age: Duration) -> u64 {
+    age.as_secs().saturating_add(4 * HEADERS)
+}
+
+/// Follows the chain from `head` to the tip of `src`: the headers after it, each linked to its
+/// parent, at most `cap` of them. `fetch(n)` asks `src` for the headers from `n`.
+fn advance(
+    src: PeerId,
+    mut head: Header,
+    cap: u64,
+    mut fetch: impl FnMut(u64) -> R<Vec<Header>>,
+) -> R<(Header, B256)> {
+    let start = head.number;
     loop {
-        let more = d.headers_from(src, Origin::Number(head.number + 1), HEADERS)?;
+        let more = fetch(head.number + 1)?;
         for x in &more {
             if x.number != head.number + 1 || x.parent_hash != head.hash() {
                 return Err(bad(&src, format!("header {} does not link", x.number)));
             }
             head = x.clone();
+        }
+        if head.number - start > cap {
+            return Err(bad(
+                &src,
+                format!("more than {cap} headers after its Status head"),
+            ));
         }
         if more.len() < HEADERS as usize {
             let h = head.hash();
@@ -2183,14 +2266,7 @@ fn pivot_eth(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec) -> R<Pivoted> {
         Eth::BlockBodies { bodies, .. } => bodies,
         _ => vec![],
     };
-    let receipts = match d.eth(src, |id| Eth::GetReceipts {
-        id,
-        first_index: 0,
-        hashes: vec![hash],
-    })? {
-        Eth::Receipts { per_block, .. } => per_block,
-        _ => vec![],
-    };
+    let receipts = d.receipts(src, vec![hash])?;
     let (Some(b), Some(r)) = (bodies.into_iter().next(), receipts.into_iter().next()) else {
         d.fault(&src);
         return Err(bad(&src, "no body or receipts for the pivot"));
@@ -2236,10 +2312,10 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     }
     // ---- the head and the pivot
     let src = d.pivot_src().ok_or(SnapSyncError::NoSnap(Duration::ZERO))?;
-    let (head_hash, rank) = d
+    let (head_hash, rank, since) = d
         .known
         .get(&src)
-        .map(|p| (p.head, p.rank))
+        .map(|p| (p.head, p.rank, p.since))
         .ok_or_else(|| bad(&src, "gone"))?;
     let head = d
         .headers_from(src, Origin::Hash(head_hash), 1)?
@@ -2250,7 +2326,9 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     let status = (head.number, rank);
     // the Status head is as old as the connection: go on to the peer's tip (a re-pivot, minutes
     // later, would otherwise pick the same stale pivot)
-    let (head, head_hash) = advance(d, src, head)?;
+    let (head, head_hash) = advance(src, head, advance_cap(since.elapsed()), |n| {
+        d.headers_from(src, Origin::Number(n), HEADERS)
+    })?;
     d.view.set_head(&head);
     let top = head.number;
     let first_try = top.checked_sub(PIVOT_DEPTH).ok_or(SnapSyncError::NoPivot {
@@ -2435,14 +2513,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             Eth::BlockBodies { bodies, .. } => bodies,
             _ => vec![],
         };
-        let receipts = match d.eth(src, |id| Eth::GetReceipts {
-            id,
-            first_index: 0,
-            hashes: hashes.clone(),
-        })? {
-            Eth::Receipts { per_block, .. } => per_block,
-            _ => vec![],
-        };
+        let receipts = d.receipts(src, hashes.clone())?;
         let got = bodies.len().min(receipts.len());
         if got == 0 {
             d.fault(&src);
@@ -2774,14 +2845,7 @@ fn receipts_below(
             Eth::BlockBodies { bodies, .. } => bodies,
             _ => vec![],
         };
-        let receipts = match d.eth(src, |id| Eth::GetReceipts {
-            id,
-            first_index: 0,
-            hashes: hashes.clone(),
-        })? {
-            Eth::Receipts { per_block, .. } => per_block,
-            _ => vec![],
-        };
+        let receipts = d.receipts(src, hashes.clone())?;
         let got = bodies.len().min(receipts.len());
         let checked = if got == 0 {
             Err(bad(&src, "no bodies or receipts"))
@@ -3140,18 +3204,29 @@ fn witness(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>, Str
     }
 }
 
-/// The answer `m` of `from` to a header request still in `wait` (peer, request id): `Some` with
-/// the hash of its first header (`None` for an empty answer), and the peer leaves `wait`. Any
-/// other message, or one with another id, gives `None` and changes nothing.
+/// Whether `h` is the first header of an answer to a request from `origin`.
+fn starts(h: &Header, origin: Option<Origin>) -> bool {
+    match origin {
+        Some(Origin::Number(n)) => h.number == n,
+        Some(Origin::Hash(x)) => h.hash() == x,
+        None => true,
+    }
+}
+
+/// The answer `m` of `from` to a request for header `number` still in `wait` (peer, request id):
+/// `Some` with the hash of its first header (`None` for an empty answer), and the peer leaves
+/// `wait`. Any other message, one with another id, or a header of another number (a late answer
+/// of a bare eth/100 peer) gives `None` and changes nothing.
 fn take_header(
     wait: &mut HashMap<PeerId, Option<u64>>,
     from: &PeerId,
     m: &Eth,
+    number: u64,
 ) -> Option<Option<B256>> {
     let Eth::BlockHeaders { id, headers } = m else {
         return None;
     };
-    if wait.get(from) != Some(id) {
+    if wait.get(from) != Some(id) || headers.first().is_some_and(|h| h.number != number) {
         return None;
     }
     wait.remove(from);
@@ -3292,14 +3367,7 @@ fn window_records(d: &mut Drv<'_>, spec: &ChainSpec, headers: &[Header]) -> R<Ve
             Eth::BlockBodies { bodies, .. } => bodies,
             _ => vec![],
         };
-        let receipts = match d.eth(src, |id| Eth::GetReceipts {
-            id,
-            first_index: 0,
-            hashes: hashes.clone(),
-        })? {
-            Eth::Receipts { per_block, .. } => per_block,
-            _ => vec![],
-        };
+        let receipts = d.receipts(src, hashes.clone())?;
         let got = bodies.len().min(receipts.len());
         if got == 0 {
             d.fault(&src);
@@ -3331,6 +3399,70 @@ fn window_records(d: &mut Drv<'_>, spec: &ChainSpec, headers: &[Header]) -> R<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a receipts answer whose last list is cut short keeps the whole lists before
+    /// it; the cut block is asked for again instead of failing its receipts root.
+    #[test]
+    fn audit_xor_hunt_082_a_cut_receipts_list_is_dropped() {
+        let r = |b: u8| Raw(Bytes::from(vec![b]));
+        assert_eq!(whole_receipts(vec![r(1), r(2)], true), vec![r(1)]);
+        assert_eq!(whole_receipts(vec![r(1), r(2)], false), vec![r(1), r(2)]);
+        assert!(whole_receipts(vec![], true).is_empty());
+    }
+
+    /// the dump of a proof fault holds a bounded prefix of the answer, and the
+    /// formatting stops at the cap instead of printing all of it.
+    #[test]
+    fn audit_xor_hunt_081_a_proof_fault_dump_is_bounded() {
+        struct Count<'a>(&'a std::cell::Cell<usize>);
+        impl std::fmt::Debug for Count<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str("0123456789")
+            }
+        }
+        let n = std::cell::Cell::new(0);
+        let big: Vec<Count<'_>> = (0..100_000).map(|_| Count(&n)).collect();
+        let out = debug_prefix(&big, DUMP_MAX);
+        assert_eq!(out.len(), DUMP_MAX);
+        assert!(n.get() < 10_000, "formatted {} of 100,000 items", n.get());
+        assert_eq!(debug_prefix(&"é", 2), "\"");
+        assert_eq!(debug_prefix(&7u8, DUMP_MAX), "7");
+    }
+
+    /// a peer that answers every header request with a full linked batch made the
+    /// pivot walk run for ever. The walk stops at its cap with a fault on the peer; a peer that
+    /// ends its chain within the cap gives its tip.
+    #[test]
+    fn audit_xor_hunt_038_the_pivot_walk_ends_on_an_endless_peer() {
+        let src = PeerId::repeat_byte(5);
+        let linked = |head: &mut Header, n: u64, tip: u64| {
+            let mut out = Vec::new();
+            for k in n..(n + HEADERS).min(tip.saturating_add(1)) {
+                let x = Header {
+                    number: k,
+                    parent_hash: head.hash(),
+                    ..Header::default()
+                };
+                *head = x.clone();
+                out.push(x);
+            }
+            Ok(out)
+        };
+        let start = Header::default();
+        let cap = advance_cap(Duration::from_secs(60));
+        let mut last = start.clone();
+        let mut asked = 0u64;
+        let r = advance(src, start.clone(), cap, |n| {
+            asked += 1;
+            assert!(asked < 1000, "the walk does not end");
+            linked(&mut last, n, u64::MAX)
+        });
+        assert!(matches!(r, Err(SnapSyncError::Peer { .. })), "{r:?}");
+        let mut last = start.clone();
+        let (tip, hash) = advance(src, start, cap, |n| linked(&mut last, n, 500)).unwrap();
+        assert_eq!((tip.number, hash), (500, tip.hash()));
+    }
 
     /// a moved pivot asks only for the window blocks the last window did not hold, by hash:
     /// a block whose header changed (another branch) is asked for again.
@@ -3390,35 +3522,52 @@ mod tests {
         let answer = |id, headers: Vec<Header>| Eth::BlockHeaders { id, headers };
         // another id, a peer not asked, and another message kind are ignored
         assert_eq!(
-            take_header(&mut wait, &a, &answer(Some(8), vec![h.clone()])),
+            take_header(&mut wait, &a, &answer(Some(8), vec![h.clone()]), 900),
             None
         );
         let stranger = PeerId::repeat_byte(4);
         assert_eq!(
-            take_header(&mut wait, &stranger, &answer(Some(7), vec![h.clone()])),
+            take_header(&mut wait, &stranger, &answer(Some(7), vec![h.clone()]), 900),
             None
         );
         assert_eq!(
-            take_header(&mut wait, &a, &Eth::NewBlockHashes(vec![])),
+            take_header(&mut wait, &a, &Eth::NewBlockHashes(vec![]), 900),
             None
         );
         assert_eq!(wait.len(), 3);
         // answers in any order, unframed (eth/100) too
         assert_eq!(
-            take_header(&mut wait, &c, &answer(Some(9), vec![])),
+            take_header(&mut wait, &c, &answer(Some(9), vec![]), 900),
             Some(None)
         );
         assert_eq!(
-            take_header(&mut wait, &b, &answer(None, vec![h.clone()])),
+            take_header(&mut wait, &b, &answer(None, vec![h.clone()]), 900),
             Some(Some(h.hash()))
         );
         assert_eq!(
-            take_header(&mut wait, &a, &answer(Some(7), vec![h.clone()])),
+            take_header(&mut wait, &a, &answer(Some(7), vec![h.clone()]), 900),
             Some(Some(h.hash()))
         );
         assert!(wait.is_empty());
+        // a late bare answer for another number is not the vote for this one
+        let mut late: HashMap<PeerId, Option<u64>> = [(b, None)].into_iter().collect();
+        let old = Header {
+            number: 899,
+            ..Default::default()
+        };
+        assert_eq!(
+            take_header(&mut late, &b, &answer(None, vec![old]), 900),
+            None
+        );
+        assert_eq!(late.len(), 1);
+        assert!(starts(&h, Some(Origin::Number(900))));
+        assert!(!starts(&h, Some(Origin::Number(899))));
+        assert!(starts(&h, Some(Origin::Hash(h.hash()))));
         // a second answer of the same peer is not a second vote
-        assert_eq!(take_header(&mut wait, &a, &answer(Some(7), vec![h])), None);
+        assert_eq!(
+            take_header(&mut wait, &a, &answer(Some(7), vec![h]), 900),
+            None
+        );
     }
 
     /// a switch header is witnessed once; a failed vote is not kept and is asked again.

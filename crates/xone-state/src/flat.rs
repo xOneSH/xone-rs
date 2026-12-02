@@ -18,6 +18,11 @@ pub trait FlatRead: Sync {
     fn hashed_accounts(&self) -> Box<dyn Iterator<Item = (B256, Account)> + '_>;
     /// Non-zero slots of one account, in key order.
     fn hashed_slots(&self, ha: B256) -> Box<dyn Iterator<Item = (B256, U256)> + '_>;
+    /// Accounts at or above `from`, in key order. The default skips from the start; a backend
+    /// with an ordered index starts at `from`.
+    fn hashed_accounts_from(&self, from: B256) -> Box<dyn Iterator<Item = (B256, Account)> + '_> {
+        Box::new(self.hashed_accounts().skip_while(move |(a, _)| *a < from))
+    }
 
     /// bring the rows of `keys` (hashed account, and hashed slot when `Some`) close, in
     /// parallel where the backend can, before execution reads them. It returns nothing and must
@@ -142,6 +147,9 @@ impl FlatRead for MemFlat {
                 .range((ha, B256::ZERO)..=(ha, B256::repeat_byte(0xff)))
                 .map(|((_, s), v)| (*s, *v)),
         )
+    }
+    fn hashed_accounts_from(&self, from: B256) -> Box<dyn Iterator<Item = (B256, Account)> + '_> {
+        Box::new(self.accounts.range(from..).map(|(a, x)| (*a, x.clone())))
     }
 }
 

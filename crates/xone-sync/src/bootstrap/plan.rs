@@ -57,13 +57,21 @@ pub fn plan_at(spec: &ChainSpec, pivot: u64) -> Result<Plan, Error> {
     let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
     let (w, rule) = retention.window(Class::GapSnapshot);
     if w > 0 {
+        // a V2 pivot never reads the pool of a gap block at or below the V2 switch: the first V2
+        // epoch takes the V1 list (`gap_snapshot::uses_v1_list`, `getSnapshot`)
+        let v1_top = spec
+            .xdpos
+            .v2
+            .as_ref()
+            .map(|v| v.switch_block)
+            .filter(|sw| pivot > *sw);
         let floor = retention.floor(Class::GapSnapshot);
         let mut k = floor.saturating_add(g).div_ceil(e).max(1);
         while let Some(at) = k.checked_mul(e).and_then(|m| m.checked_sub(g)) {
             if at > pivot {
                 break;
             }
-            if at > 0 {
+            if at > 0 && v1_top.is_none_or(|sw| at > sw) {
                 needs.push(Need {
                     class: Class::GapSnapshot,
                     first: at,

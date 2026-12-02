@@ -995,3 +995,59 @@ fn a_failed_adopt_restores_the_old_head() {
     // and the node still extends it: the history holds block 64 with its record
     assert!(built.core.hist.read().by_hash(head.1).is_some());
 }
+
+/// a branch whose first header fails its check is refused before any of our blocks is
+/// unwound: no `removed` events, no pool reset (`touched` stays valid).
+#[test]
+fn a_branch_with_a_bad_first_header_unwinds_nothing() {
+    let dir = scratch("adopt-precheck");
+    let fx = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sibling");
+    std::fs::create_dir_all(&dir).unwrap();
+    let genesis = dir.join("genesis.json");
+    let mut json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(fx.join("genesis.json.gz")).unwrap()),
+        &mut json,
+    )
+    .unwrap();
+    std::fs::write(&genesis, json).unwrap();
+    let all = common::read_vectors(&fx.join("blocks.jsonl.gz"), 65);
+    let (own, sibling) = (&all[..=64], all[65].clone());
+    let mut cfg = Config {
+        override_genesis: Some(genesis),
+        datadir: dir.join("node"),
+        ..Config::default()
+    };
+    cfg.p2p.port = 0;
+    cfg.p2p.no_discover = true;
+    cfg.ipc.disabled = true;
+    let (marker, spec, genesis) = datadir::prepare_chain(&cfg).unwrap();
+    let built = services::build(&cfg, &marker, spec, &genesis, STAMP).unwrap();
+    for b in &own[1..] {
+        let (h, body) = common::parts(b);
+        built
+            .core
+            .import(h, body, xone_node::services::core::now())
+            .unwrap();
+    }
+    let head = (64, own[64].header.hash());
+    // a forged block 64 (the sibling with another timestamp: its seal no longer recovers a masternode)
+    let (sh, sb) = common::parts(&sibling);
+    let mut forged = sh.clone();
+    forged.timestamp += 1;
+    let mut child = forged.clone();
+    child.number = 65;
+    child.parent_hash = forged.hash();
+    // a fresh accounts set: an unwind would reset it to `None` (a full pool reset)
+    let _ = built.core.take_touched();
+    let r = built.core.adopt(
+        vec![(forged, sb.clone()), (child, sb)],
+        xone_node::services::core::now(),
+    );
+    assert!(r.is_err(), "the branch must be refused");
+    assert_eq!(built.core.head(), head);
+    assert!(
+        built.core.take_touched().is_some(),
+        "our blocks were unwound for a branch that fails its first header: {r:?}"
+    );
+}

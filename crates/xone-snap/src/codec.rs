@@ -403,14 +403,23 @@ impl Message {
                 id,
                 codes: r.items("codes", MAX_ITEMS, Rd::bytes_owned)?,
             }),
-            GET_TRIE_NODES => Self::GetTrieNodes(GetTrieNodes {
-                id,
-                root: r.hash()?,
-                paths: r.items("path sets", MAX_REQUEST_ITEMS, |r| {
-                    r.list()?.rest("paths", MAX_REQUEST_ITEMS, Rd::bytes_owned)
-                })?,
-                bytes: r.u64()?,
-            }),
+            GET_TRIE_NODES => {
+                let root = r.hash()?;
+                // one cap on the paths of all sets together: a per-set cap times a per-list cap
+                // lets 10 MiB of empty strings allocate 10 M items
+                let mut left = MAX_REQUEST_ITEMS;
+                let paths = r.items("path sets", MAX_REQUEST_ITEMS, |r| {
+                    let set = r.list()?.rest("paths", left, Rd::bytes_owned)?;
+                    left -= set.len();
+                    Ok(set)
+                })?;
+                Self::GetTrieNodes(GetTrieNodes {
+                    id,
+                    root,
+                    paths,
+                    bytes: r.u64()?,
+                })
+            }
             TRIE_NODES => Self::TrieNodes(TrieNodes {
                 id,
                 nodes: r.items("nodes", MAX_ITEMS, Rd::bytes_owned)?,

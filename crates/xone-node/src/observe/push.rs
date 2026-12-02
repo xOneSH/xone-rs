@@ -382,12 +382,10 @@ impl InfluxPusher {
         src: Arc<dyn MetricsSource>,
     ) -> Result<Self, String> {
         let password = match password_file {
-            Some(p) => Some(
-                std::fs::read_to_string(p)
-                    .map_err(|e| format!("metrics.influxdb.password {}: {e}", p.display()))?
-                    .trim()
-                    .to_owned(),
-            ),
+            Some(p) => Some(crate::services::rpc::read_secret_text(
+                "metrics.influxdb.password",
+                p,
+            )?),
             None => None,
         };
         if password.as_ref().is_some_and(|s| s.is_empty()) {
@@ -413,10 +411,8 @@ impl InfluxPusher {
         interval: Duration,
         src: Arc<dyn MetricsSource>,
     ) -> Result<Self, String> {
-        let token = std::fs::read_to_string(&v.token_file)
-            .map_err(|e| format!("metrics.influxdb.token {}: {e}", v.token_file.display()))?
-            .trim()
-            .to_owned();
+        let token =
+            crate::services::rpc::read_secret_text("metrics.influxdb.token", &v.token_file)?;
         if token.is_empty() || token.contains(['\r', '\n']) {
             return Err("metrics.influxdb.token: the file must hold one token".into());
         }
@@ -446,6 +442,9 @@ impl Service for InfluxPusher {
     }
 
     fn start(&mut self) -> Result<(), ServiceError> {
+        if self.password.is_some() {
+            crate::endpoints::warn_secret_in_clear("metrics.influxdb", &self.target.host);
+        }
         let (t, pass, every, src, stop, failures) = (
             self.target.clone(),
             self.password.clone(),
@@ -528,6 +527,9 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("token");
         std::fs::write(&f, "tok\n").unwrap();
+        // a token file other users can read is refused, as the JWT file is
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         struct Empty;
         impl MetricsSource for Empty {
             fn snapshot(&self) -> crate::observe::metrics::Snapshot {
@@ -540,6 +542,16 @@ mod tests {
             bucket: "b".into(),
             token_file: file.to_path_buf(),
         };
+        let wide = InfluxPusher::new_v2(
+            "http://127.0.0.1:8086",
+            "xone",
+            "",
+            &v("o", &f),
+            Duration::from_secs(10),
+            src.clone(),
+        );
+        assert!(wide.err().is_some_and(|e| e.contains("chmod 600")));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         let ok = InfluxPusher::new_v2(
             "http://127.0.0.1:8086",
             "xone",

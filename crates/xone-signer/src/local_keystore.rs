@@ -18,7 +18,7 @@ use crate::secure_file::{read_secret_file, AllowInsecurePermissions, FileError};
 const MAX_FILE: u64 = 64 * 1024;
 /// scrypt memory is 128 * r * N bytes; refuse a file that asks for more than 1 GiB
 /// (geth standard is 256 MiB). geth has no cap.
-const MAX_SCRYPT_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_SCRYPT_BYTES: u64 = 1 << 30;
 const MAX_PBKDF2_C: u64 = 1 << 24;
 /// geth writes 32-byte salts; the field is bounded before any derivation.
 const MAX_SALT: usize = 64;
@@ -246,8 +246,18 @@ pub(crate) fn keystore_mac(dk_mac_half: &[u8], ct: &[u8]) -> B256 {
     keccak256(input.as_slice())
 }
 
+/// The `address` field of a v3 file: 20 hex bytes behind an optional `0x`, `0X` or `xdc` prefix.
+pub(crate) fn address_field(a: &str) -> Option<Address> {
+    let a = ["0x", "0X", "xdc", "XDC", "Xdc"]
+        .iter()
+        .find_map(|p| a.strip_prefix(p))
+        .unwrap_or(a);
+    let b = hex::decode(a).ok()?;
+    (b.len() == 20).then(|| Address::from_slice(&b))
+}
+
 /// A fixed-length byte string compared without an early exit on the first difference.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -358,13 +368,8 @@ fn decrypt_inner(
         KeyBytes::from_slice(&plain).ok_or(KeystoreError::Malformed("key is not 32 bytes"))?;
     let signer = LocalSigner::from_key_bytes(&key)?;
     if !ks.address.is_empty() {
-        let a = ks.address.as_str();
-        let a = ["0x", "0X", "xdc", "XDC", "Xdc"]
-            .iter()
-            .find_map(|p| a.strip_prefix(p))
-            .unwrap_or(a);
-        let want = hex::decode(a).map_err(|_| KeystoreError::Malformed("address field"))?;
-        if want.as_slice() != signer.address.as_slice() {
+        let want = address_field(&ks.address).ok_or(KeystoreError::Malformed("address field"))?;
+        if want != signer.address {
             return Err(KeystoreError::Malformed(
                 "address field does not match the key",
             ));

@@ -2,7 +2,7 @@
 //! resulting packets, and record them on [`PropStats`].
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,8 +19,8 @@ use xone_net::{eth::Message, peers::Peers, rlpx::PeerId};
 use super::to_wire;
 use crate::config::TxIngress;
 
-/// Most hashes kept for [`TxGossip`]'s first-sender and private sets; a full set is cleared.
-/// ponytail: clear-on-full, a FIFO if a peer's score ever needs the oldest entries.
+/// Most hashes kept for [`TxGossip`]'s first-sender and private sets. Each drops its oldest entries
+/// when full, so a burst of new hashes neither wipes every peer's credit nor makes every private hash public.
 const MAX_TRACKED: usize = 1 << 16;
 
 /// the operator's outbound policy (`--txpool.gossip`, `.mode`, `--txpool.nolocalgossip`).
@@ -65,10 +65,11 @@ pub struct TxGossip {
     ids: Mutex<HashMap<NumId, PeerId>>,
     states: Mutex<HashMap<NumId, PeerState>>,
     cfg: GossipCfg,
-    /// hashes kept out of gossip (`--txpool.nolocalgossip`).
-    private: Mutex<HashSet<B256>>,
-    /// the first peer to send each pooled hash, for the inclusion score of the dropper.
-    first: Mutex<HashMap<B256, PeerId>>,
+    /// hashes kept out of gossip (`--txpool.nolocalgossip`), with their insertion order.
+    private: Mutex<(HashSet<B256>, VecDeque<B256>)>,
+    /// the first peer to deliver each pooled hash, for the inclusion score of the dropper, and the
+    /// order the hashes came in (oldest out first).
+    first: Mutex<(HashMap<B256, PeerId>, VecDeque<B256>)>,
 }
 
 impl TxGossip {
@@ -88,8 +89,8 @@ impl TxGossip {
             ids: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
             cfg,
-            private: Mutex::new(HashSet::new()),
-            first: Mutex::new(HashMap::new()),
+            private: Mutex::new((HashSet::new(), VecDeque::new())),
+            first: Mutex::new((HashMap::new(), VecDeque::new())),
         }
     }
 
@@ -97,10 +98,34 @@ impl TxGossip {
     pub fn keep_private(&self, hashes: impl IntoIterator<Item = B256>) {
         if self.cfg.no_local {
             let mut p = self.private.lock().unwrap_or_else(PoisonError::into_inner);
-            if p.len() >= MAX_TRACKED {
-                p.clear();
+            let (set, order) = &mut *p;
+            for h in hashes {
+                if set.insert(h) {
+                    order.push_back(h);
+                }
+                // oldest first; `order` and `set` hold the same hashes
+                while order.len() > MAX_TRACKED {
+                    if let Some(old) = order.pop_front() {
+                        set.remove(&old);
+                    }
+                }
             }
-            p.extend(hashes);
+        }
+    }
+
+    /// Undo [`Self::keep_private`] for submissions the pool refused: they are not local
+    /// transactions, and must not take the place of ones that are.
+    pub fn forget_private(&self, hashes: impl IntoIterator<Item = B256>) {
+        let mut p = self.private.lock().unwrap_or_else(PoisonError::into_inner);
+        let (set, order) = &mut *p;
+        for h in hashes {
+            // free its FIFO slot too, or refused raws push real private hashes out;
+            // refused hashes are the newest, so search from the back
+            if set.remove(&h) {
+                if let Some(i) = order.iter().rposition(|x| *x == h) {
+                    order.remove(i);
+                }
+            }
         }
     }
 
@@ -111,6 +136,7 @@ impl TxGossip {
                 .private
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .0
                 .contains(h)
     }
 
@@ -120,7 +146,7 @@ impl TxGossip {
         {
             let mut f = self.first.lock().unwrap_or_else(PoisonError::into_inner);
             for h in hashes {
-                if let Some(p) = f.remove(h) {
+                if let Some(p) = f.0.remove(h) {
                     *credit.entry(p).or_default() += 1;
                 }
             }
@@ -136,18 +162,28 @@ impl TxGossip {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The sending peer already holds these hashes; do not bounce them back.
-    pub fn note_known(&self, peer: &PeerId, hashes: &[B256]) {
-        {
-            let mut f = self.first.lock().unwrap_or_else(PoisonError::into_inner);
-            if f.len() >= MAX_TRACKED {
-                f.clear();
-            }
+    /// The sending peer already holds these hashes; do not bounce them back. `delivered`: the peer sent
+    /// the transactions themselves, not only their hashes, so it is their first sender unless another peer
+    /// delivered them before (an announcement earns no inclusion credit).
+    pub fn note_known(&self, peer: &PeerId, hashes: &[B256], delivered: bool) {
+        if delivered {
+            let mut g = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+            let (f, order) = &mut *g;
             for h in hashes {
-                f.entry(*h).or_insert(*peer);
+                if let std::collections::hash_map::Entry::Vacant(e) = f.entry(*h) {
+                    e.insert(*peer);
+                    order.push_back(*h);
+                }
+            }
+            while order.len() > MAX_TRACKED {
+                if let Some(old) = order.pop_front() {
+                    f.remove(&old);
+                }
             }
         }
         let id = num_id(peer);
+        // `ids` before `states`, the order of `broadcast`: never both held the other way round
+        self.ids().insert(id, *peer);
         let mut st = self.states();
         let e = st
             .entry(id)
@@ -155,7 +191,6 @@ impl TxGossip {
         for h in hashes {
             e.known.add(*h);
         }
-        self.ids().insert(id, *peer);
     }
 
     /// Pack and send newly executable transactions, then record the effects on `stats`.
@@ -494,5 +529,91 @@ mod tests {
         let off = gossip(GossipCfg::default());
         off.keep_private([h(7)]);
         assert!(!off.is_private(&h(7)));
+    }
+
+    /// the inclusion credit goes to the peer that delivered a transaction, not to one that
+    /// only announced its hash first; and a flood of new hashes drops the oldest entries instead of
+    /// wiping every peer's pending credit.
+    #[test]
+    fn inclusion_credit_goes_to_the_deliverer_and_survives_a_flood() {
+        let g = gossip(GossipCfg::default());
+        let (announcer, deliverer) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let first = |g: &TxGossip, x: &B256| g.first.lock().unwrap().0.get(x).copied();
+        g.note_known(&announcer, &[h(1)], false);
+        g.note_known(&deliverer, &[h(1)], true);
+        g.note_known(&announcer, &[h(1)], true);
+        assert_eq!(first(&g, &h(1)), Some(deliverer));
+        let flood: Vec<B256> = (100..100 + MAX_TRACKED as u64).map(h).collect();
+        g.note_known(&announcer, &flood, true);
+        assert_eq!(g.first.lock().unwrap().0.len(), MAX_TRACKED);
+        assert_eq!(first(&g, &h(1)), None, "the oldest is out");
+        assert_eq!(first(&g, &h(100)), Some(announcer), "not cleared whole");
+        g.included(&[h(100)]);
+        assert_eq!(first(&g, &h(100)), None, "credited once");
+    }
+
+    /// `note_known` and `broadcast` run at once without an outer lock and do not deadlock
+    /// (they took `states`/`ids` in opposite orders).
+    #[test]
+    fn note_known_and_broadcast_do_not_deadlock() {
+        let g = Arc::new(gossip(GossipCfg::default()));
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let a = g.clone();
+        let done = tx_done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                a.note_known(&PeerId::repeat_byte(1), &[h(1)], true);
+            }
+            let _ = done.send(());
+        });
+        let b = g.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                b.broadcast(&[tx(1)], &HashMap::new(), &PropStats::default());
+            }
+            let _ = tx_done.send(());
+        });
+        for _ in 0..2 {
+            rx_done
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("deadlock");
+        }
+    }
+
+    /// a full private set drops its oldest hash, not all of them, and a refused submission
+    /// is forgotten.
+    #[test]
+    fn the_private_set_drops_the_oldest_not_everything() {
+        let g = gossip(GossipCfg {
+            no_local: true,
+            ..GossipCfg::default()
+        });
+        let n = |i: u64| B256::left_padding_from(&i.to_be_bytes());
+        g.keep_private((0..=MAX_TRACKED as u64).map(n));
+        assert!(!g.is_private(&n(0)));
+        assert!(g.is_private(&n(1)) && g.is_private(&n(MAX_TRACKED as u64)));
+        g.forget_private([n(5)]);
+        assert!(!g.is_private(&n(5)));
+        assert!(g.is_private(&n(6)));
+    }
+
+    #[test]
+    fn refused_raws_do_not_evict_a_private_hash() {
+        let g = gossip(GossipCfg {
+            no_local: true,
+            ..GossipCfg::default()
+        });
+        let n = |i: u64| B256::left_padding_from(&i.to_be_bytes());
+        g.keep_private([n(0)]);
+        for i in 1..=MAX_TRACKED as u64 + 1 {
+            g.keep_private([n(i)]);
+            g.forget_private([n(i)]);
+        }
+        assert!(g.is_private(&n(0)));
+        // forget then keep again: one FIFO entry, so it is not dropped early
+        g.keep_private([n(1)]);
+        g.forget_private([n(1)]);
+        g.keep_private([n(1)]);
+        assert_eq!(g.private.lock().unwrap().1.len(), 2);
     }
 }

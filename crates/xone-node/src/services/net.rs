@@ -341,6 +341,10 @@ pub struct NetHandle {
     bind: Arc<NetBind>,
     /// `admin_stopNetwork` has paused peer networking; the process and RPC stay up.
     paused: Arc<AtomicBool>,
+    /// Held across `admin_stopNetwork` and `admin_startNetwork`, so two calls cannot overlap.
+    /// It keeps the redial endpoints the stop cancelled (`admin_addPeer` ones included); the
+    /// start dials them again.
+    lifecycle: Arc<Mutex<Vec<Enode>>>,
     /// A snap sync is waiting for its first snap/1 peer: discovery dials more nodes per tick
     /// and frees the slots of outbound peers that only offer eth.
     pub want_snap: Arc<AtomicBool>,
@@ -458,13 +462,26 @@ impl NetHandle {
 
     /// Cancel dials, drop sessions, close listeners and discovery, keep the peer file and identity.
     pub fn stop_network(&self) -> Result<bool, String> {
+        let mut parked = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.stop_locked(&mut parked)
+    }
+
+    fn stop_locked(&self, parked: &mut Vec<Enode>) -> Result<bool, String> {
         if !self.networking {
             return Err(NETWORKING_DISABLED.into());
         }
         if self.paused.swap(true, Ordering::SeqCst) {
             return Ok(true);
         }
-        self.abort_dials();
+        // a failed start re-parks the configured targets `launch` added: keep one of each
+        for e in self.abort_dials() {
+            if !parked.contains(&e) {
+                parked.push(e);
+            }
+        }
         for t in self
             .tasks
             .lock()
@@ -490,6 +507,10 @@ impl NetHandle {
 
     /// Recreate listeners and discovery from the original configuration and resume redials.
     pub fn start_network(&self) -> Result<bool, String> {
+        let mut parked = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !self.networking {
             return Err(NETWORKING_DISABLED.into());
         }
@@ -498,10 +519,17 @@ impl NetHandle {
         }
         self.paused.store(false, Ordering::SeqCst);
         self.peers.set_closed(false);
+        // the configured targets first (`launch`), then the cancelled runtime dials
         if let Err(e) = self.launch() {
             // undo the half start (listener, accept loop, dials) so a retry starts again
-            let _ = self.stop_network();
+            let _ = self.stop_locked(&mut parked);
             return Err(e);
+        }
+        // one refused dial (the MAX_DIALS cap) must not drop the rest or fail the start
+        for e in std::mem::take(&mut *parked) {
+            if let Err(err) = self.add_peer(&e, false) {
+                tracing::warn!(target: "net", "not resuming the dial of {e}: {err}");
+            }
         }
         Ok(true)
     }
@@ -598,6 +626,11 @@ impl NetHandle {
 
     /// Stops redialling `id`. True if a job was running.
     pub fn remove_dial(&self, id: &PeerId) -> bool {
+        // a job a stop parked is not resumed by the next start
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|e| peer_id(e).ok().as_ref() != Some(id));
         let job = self
             .dials
             .lock()
@@ -850,15 +883,17 @@ impl NetHandle {
         Ok(())
     }
 
-    fn abort_dials(&self) {
-        for (_, (_, t)) in self
-            .dials
+    /// Cancels every redial job; the endpoints they dialled.
+    fn abort_dials(&self) -> Vec<Enode> {
+        self.dials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
-        {
-            t.abort();
-        }
+            .map(|(_, (e, t))| {
+                t.abort();
+                e
+            })
+            .collect()
     }
 
     /// Dials `e` once (a peer of the persistent table); a success refreshes its entry.
@@ -1247,6 +1282,7 @@ impl NetService {
                         .collect(),
                 }),
                 paused: Arc::new(AtomicBool::new(false)),
+                lifecycle: Arc::default(),
                 want_snap: Arc::new(AtomicBool::new(false)),
             },
             rt: Some(rt),
@@ -2522,6 +2558,8 @@ mod peer_file_tests {
         };
         cfg.p2p.port = port;
         cfg.p2p.nat = Some("extip:127.0.0.1".into());
+        // a configured target: `launch` adds it before the discovery bind fails
+        cfg.p2p.bootnodes = vec![format!("enode://{}@127.0.0.1:1", "ab".repeat(64))];
         let pc = PeersConfig::new("xone/test", 551, B256::ZERO);
         let (peers, _events) = Peers::new(pc.clone(), k);
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2543,7 +2581,13 @@ mod peer_file_tests {
         }
         let hold = hold.expect("the UDP port is released by stop_network");
         assert!(svc.h.start_network().is_err(), "the UDP port is taken");
+        assert!(svc.h.start_network().is_err(), "the UDP port is taken");
         assert!(!svc.h.online(), "a failed start leaves the network stopped");
+        assert_eq!(
+            svc.h.lifecycle.lock().unwrap().len(),
+            1,
+            "failed starts park the target once"
+        );
         let tcp_free = (0..50).any(|_| {
             let ok = std::net::TcpListener::bind(("0.0.0.0", port)).is_ok();
             if !ok {
@@ -2607,6 +2651,31 @@ mod peer_file_tests {
             "peer file kept: {table}"
         );
         a.svc.h.start_network().unwrap_or_else(|e| panic!("{e}"));
+        // a peer added at runtime keeps its redial job across a stop and a start
+        let kc = key(0x53);
+        let runtime = Enode {
+            id: alloy_primitives::hex::encode(xone_net::rlpx::peer_id(&kc)),
+            host: "127.0.0.1".into(),
+            port: free_port(),
+            discport: None,
+        };
+        a.svc.h.add_peer(&runtime, false).unwrap();
+        a.svc.h.stop_network().unwrap();
+        // the aborted accept loop releases the port on its next poll
+        for _ in 0..50 {
+            if std::net::TcpListener::bind(("127.0.0.1", pa)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        a.svc.h.start_network().unwrap();
+        let dials = a.svc.h.dials.lock().unwrap();
+        assert!(
+            dials.contains_key(&xone_net::rlpx::peer_id(&kc)),
+            "runtime peer redialled"
+        );
+        assert!(dials.contains_key(&idb), "static peer redialled");
+        drop(dials);
         assert!(a.svc.h.online());
         assert!(wait_connected(&a, idb), "reconnected after start");
         let mut a = a;

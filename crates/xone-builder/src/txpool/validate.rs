@@ -13,6 +13,9 @@ pub const MAX_INIT_CODE_SIZE: u64 = 2 * 24_576;
 pub const MAX_TX_GAS: u64 = 1 << 24;
 /// `params.MaxInitCodeSizeAmsterdam` (EIP-7954): twice the 64 KiB code limit.
 pub const MAX_INIT_CODE_SIZE_AMSTERDAM: u64 = 2 * 65_536;
+/// `common.LimitThresholdNonceInQueue`, `common/constants.go:18`: how far above the pending nonce
+/// a transaction may be (`validation.go:234-236`).
+pub const LIMIT_THRESHOLD_NONCE_IN_QUEUE: u64 = 10;
 /// `common.DefaultMinGasPrice`, `common/constants.go:15`: the floor before the `Gas50x` tier.
 pub const DEFAULT_MIN_GAS_PRICE: u128 = 250_000_000;
 
@@ -25,6 +28,16 @@ pub fn min_gas_price(spec: &xone_chainspec::ChainSpec, head: u64) -> u128 {
         tier_price(spec, pending)
     } else {
         DEFAULT_MIN_GAS_PRICE
+    }
+}
+
+/// geth `CheckGasLimitCap`: the per-transaction gas cap at a head, EIP-8037's total under
+/// Amsterdam, EIP-7825's [`MAX_TX_GAS`] from Osaka, none before.
+pub fn gas_cap(spec: &xone_chainspec::ChainSpec, number: u64, time: u64) -> Option<u64> {
+    if spec.is_amsterdam_at(number, time) {
+        Some(xone_evm::gas::TX_MAX_TOTAL_GAS_LIMIT)
+    } else {
+        spec.is_osaka_at(number, time).then_some(MAX_TX_GAS)
     }
 }
 
@@ -111,14 +124,7 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
             return Err(Error::MaxInitCodeSize { size, limit });
         }
     }
-    // geth `CheckGasLimitCap`: EIP-8037 caps the total under Amsterdam, EIP-7825 from Osaka.
-    let cap = if amsterdam {
-        Some(xone_evm::gas::TX_MAX_TOTAL_GAS_LIMIT)
-    } else {
-        spec.is_osaka_at(head.number, head.time)
-            .then_some(MAX_TX_GAS)
-    };
-    if let Some(cap) = cap.filter(|&c| t.gas > c) {
+    if let Some(cap) = gas_cap(spec, head.number, head.time).filter(|&c| t.gas > c) {
         return Err(Error::GasLimitTooHigh { cap, gas: t.gas });
     }
     if head.gas_limit < t.gas {
@@ -230,6 +236,17 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
             tx: tx.tx.nonce,
         });
     }
+    // XDC `ValidateTransactionWithState`: at most 10 above the pending nonce. Not an Ethereum
+    // rule, so Ethereum-rules (Hive) chains keep geth's unbounded queue.
+    if !keyed && !pool.spec.ethereum_rules {
+        let pending = pool.nonces.get(state, from);
+        if pending.saturating_add(LIMIT_THRESHOLD_NONCE_IN_QUEUE) < tx.tx.nonce {
+            return Err(Error::NonceTooHigh {
+                pending,
+                tx: tx.tx.nonce,
+            });
+        }
+    }
     // EIP-8141: the validation prefix against the head, and the payer's balance for the fee
     // pre-charge. A frame transaction moves no value of its own and has no TRC21 path.
     if let Some(f) = tx.tx.frame.as_deref() {
@@ -241,7 +258,9 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
         let payer = super::frame::check_state(state, pool.head.time, f, sim)?;
         return super::frame::check_limits(pool, state, tx, payer);
     }
-    let mut balance = acct.as_ref().map_or(U256::ZERO, |a| a.balance.low());
+    let mut balance = acct
+        .as_ref()
+        .map_or(U256::ZERO, |a| a.balance.to_u256().unwrap_or(U256::MAX));
     if pool.trc21.at != Some(pool.head.number) {
         pool.trc21 = super::Trc21Fees::read(&pool.spec, state, pool.head.number);
     }

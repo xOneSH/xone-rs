@@ -45,6 +45,7 @@ pub(crate) fn on_sync_info<S: Scheme, C: Chain>(
     if let Err(e) = verify(m, c, qc, tc) {
         return score(from, &e, fx);
     }
+    m.verified = true;
     // verified: now the state may change
     if m.process_qc(c, qc, fx).is_ok() {
         let _ = m.process_tc(tc, fx);

@@ -29,6 +29,8 @@ HealthStartPeriod=60s
 
 [Service]
 Restart=on-failure
+# 6: the node stopped at --halt.block/--halt.time; restarting would only halt again
+SuccessExitStatus=6
 RestartSec=5
 TimeoutStopSec=30
 

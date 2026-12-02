@@ -170,16 +170,7 @@ fn serve_one(mut s: TcpStream, live: &Live) {
         reply(&mut s, "404 Not Found", "text/plain", "not found\n");
         return;
     }
-    // a browser sends a cross-site POST without a preflight only as a "simple" content type
-    let json_body = head.split("\r\n").skip(1).any(|l| {
-        l.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("content-type")
-                && v.trim()
-                    .to_ascii_lowercase()
-                    .starts_with("application/json")
-        })
-    });
-    if !json_body {
+    if !crate::endpoints::content_type_is_json(&head) {
         reply(
             &mut s,
             "415 Unsupported Media Type",
@@ -591,7 +582,7 @@ fn syncing(live: &Live) -> Value {
     json!({
         "startingBlock": start,
         "currentBlock": head,
-        "highestBlock": highest,
+        "highestBlock": highest.max(head),
     })
 }
 

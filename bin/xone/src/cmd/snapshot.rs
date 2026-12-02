@@ -130,7 +130,10 @@ fn policy_from(s: &ArgMatches) -> Result<xone_node::checkpoint::Policy, String> 
         .unwrap_or(0);
     let token = match s.get_one::<String>("token-file") {
         Some(path) => {
-            let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let t = xone_node::services::rpc::read_secret_text(
+                "--token-file",
+                std::path::Path::new(path),
+            )?;
             Some(t.lines().next().unwrap_or("").trim().to_owned())
         }
         None => None,
@@ -654,10 +657,10 @@ fn publish(s: &ArgMatches) -> Result<(), String> {
 fn serve(s: &ArgMatches) -> Result<(), String> {
     let input = PathBuf::from(arg(s, "in"));
     let listen = arg(s, "listen").to_owned();
-    let token = std::fs::read_to_string(arg(s, "token-file"))
-        .map_err(|e| format!("--token-file: {e}"))?
-        .trim()
-        .to_owned();
+    let token = xone_node::services::rpc::read_secret_text(
+        "--token-file",
+        std::path::Path::new(arg(s, "token-file")),
+    )?;
     if token.is_empty() {
         return Err("--token-file is empty".into());
     }

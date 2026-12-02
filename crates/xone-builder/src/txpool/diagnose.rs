@@ -112,9 +112,9 @@ impl Pool {
 
     fn queued_reason<S: StateRead>(&mut self, state: &S, tx: &Tx) -> Queued {
         let from = tx.from();
-        let (account_nonce, balance) = state
-            .account(from)
-            .map_or((0, U256::ZERO), |a| (a.nonce, a.balance.low()));
+        let (account_nonce, balance) = state.account(from).map_or((0, U256::ZERO), |a| {
+            (a.nonce, a.balance.to_u256().unwrap_or(U256::MAX))
+        });
         let n = tx.tx.nonce;
         if n < account_nonce {
             return Queued::NonceTooLow { account_nonce };

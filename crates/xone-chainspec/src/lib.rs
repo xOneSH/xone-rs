@@ -11,6 +11,7 @@ pub mod ephemery;
 mod ethereum;
 mod forkid;
 mod genesis;
+mod historical_balance;
 mod nethermind;
 mod networks;
 mod required;
@@ -26,6 +27,7 @@ pub use ethereum::{
 };
 pub use forkid::{ForkId, ForkIdError, ForkSchedule};
 pub use genesis::{Genesis, GenesisAccount};
+pub use historical_balance::{historical_balance, HISTORICAL_BALANCE_LAST_BLOCK};
 pub use nethermind::{is_nethermind_subnet, load_nethermind_subnet};
 pub use networks::{
     apothem, devnet, devnet551, load, load_custom, load_named, mainnet, net2040, smc_addresses,

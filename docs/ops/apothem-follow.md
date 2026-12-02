@@ -139,9 +139,11 @@ xone --network apothem --datadir $DATA/xone-apothem/data --port 30307 \
      --bootnodes "$(paste -sd, bootnodes.txt)" \
      --http --http.addr 0.0.0.0 --http.port 8547 --http.api eth,net,web3,XDPoS \
      --ws --ws.addr 0.0.0.0 --ws.port 8548 --identity xone-rs-apothem-follow \
-     --metrics --metrics.addr 127.0.0.1 --metrics.port 6061 \
-     --ethstats "$XONE_ETHSTATS"
+     --metrics --metrics.addr 127.0.0.1 --metrics.port 6061
 ```
+
+The ethstats URL comes from `XONE_ETHSTATS` in the environment, which xone reads as `--ethstats`;
+it is not put on the command line, where `ps` would show the secret to every local user.
 
 The build measured here (v0.1.0) has no built-in boot list. Main has one since the built-in network bootnodes issue (`crates/xone-node/src/services/net.rs:442-453`, `crate::bootnodes::defaults`: used when no `--bootnodes` is given, discovery is on and `--maxpeers` is above 0). Started without `--bootnodes` it had no peer after 3 minutes (its
 discv4 loop seeds its table only from `--bootnodes`, `services/net.rs::discovery`). With the 28 bootnodes of geth-XDC (`params/bootnodes.go`

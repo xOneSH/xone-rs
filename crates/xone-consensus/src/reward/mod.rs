@@ -75,7 +75,8 @@ pub struct RewardWindow {
 }
 
 impl RewardWindow {
-    /// `blocks` ascending and contiguous from `start`, the rewarded blocks being `start..=end`.
+    /// `blocks` ascending and contiguous from `start`, the rewarded blocks being `start..=end`
+    /// (none when `end + 1 == start`).
     pub fn new(
         start: u64,
         end: u64,
@@ -97,7 +98,9 @@ impl RewardWindow {
             }
         }
         let have = blocks.last().map_or(start, |b| b.number);
-        if end < start || have < end {
+        // `end + 1 == start` is the empty window of a one-block epoch: canonical `GetSigningTxCount`
+        // loops `start..=end` zero times and pays nothing.
+        if end.saturating_add(1) < start || have < end {
             return Err(Error::NotContiguous {
                 start,
                 number: have,

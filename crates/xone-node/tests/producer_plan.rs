@@ -185,6 +185,32 @@ fn mainnet_mine_is_refused_and_shadow_plans() {
     assert_eq!(plan(&c, &mainnet), Err(ProducerError::NoKeystore));
 }
 
+/// `--signer.allow-http` is refused by the loaded chain id, so a mainnet genesis
+/// given through `--override.genesis` (no `--networkid`) cannot slip past the config check.
+#[test]
+fn signer_allow_http_is_refused_on_a_mainnet_spec() {
+    let mut c = Config::default();
+    c.set("mine.shadow", "true").unwrap();
+    c.set("signer.remote", "http://10.0.0.5:9000/v1/sign")
+        .unwrap();
+    c.set("signer.allow-http", "true").unwrap();
+    c.set(
+        "signer.address",
+        "0x0000000000000000000000000000000000000001",
+    )
+    .unwrap();
+    c.override_genesis = Some("/mainnet-genesis.json".into());
+    assert!(
+        c.public_mainnet().is_none(),
+        "the config check is blind here"
+    );
+    assert!(matches!(
+        plan(&c, &Network::Mainnet.spec()),
+        Err(ProducerError::BadRemote(m)) if m.contains("--signer.allow-http")
+    ));
+    assert!(plan(&c, &Network::Devnet.spec()).is_ok());
+}
+
 /// `--mine.shadow` and `--mine` are mutually exclusive, refused at config validation.
 #[test]
 fn shadow_and_mine_are_mutually_exclusive() {

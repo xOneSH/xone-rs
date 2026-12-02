@@ -188,10 +188,13 @@ impl Service for PprofPusher {
     }
 
     fn start(&mut self) -> Result<(), ServiceError> {
-        super::wire::parse_target(&self.cfg.url, ["https", "http"], "/")
+        let t = super::wire::parse_target(&self.cfg.url, ["https", "http"], "/")
             .map_err(|e| ServiceError(format!("--pprof.push.url: {e}")))?;
         let (cfg, stop) = (self.cfg.clone(), self.stop.clone());
         let auth = std::env::var(PUSH_AUTH_ENV).ok().filter(|v| !v.is_empty());
+        if auth.is_some() && !t.tls {
+            crate::endpoints::warn_secret_in_clear("pprof.push", &t.host);
+        }
         let th = thread::Builder::new()
             .name("pprof-push".into())
             .spawn(move || {

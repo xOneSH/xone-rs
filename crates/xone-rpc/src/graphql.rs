@@ -567,6 +567,21 @@ fn parse_u256(v: &Value, line: usize, column: usize) -> GqlRes<U256> {
 struct Run<'a> {
     c: &'a Ctx<'a>,
     vars: &'a Map<String, Value>,
+    /// Approximate size of the reply built so far, held to `limits.response_bytes` as it
+    /// grows: nested `transactions{block{transactions{..}}}` cycles and aliased `raw`
+    /// fields stop at the cap instead of after the whole answer is in memory.
+    bytes: std::cell::Cell<usize>,
+}
+
+/// Bytes a resolved field adds to the reply, without the objects inside it (each of those
+/// is counted by its own [`Run::fields`]).
+fn leaf_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => a.iter().map(leaf_bytes).sum::<usize>() + 2,
+        Value::Object(_) => 2,
+        _ => 8,
+    }
 }
 
 impl Run<'_> {
@@ -586,7 +601,16 @@ impl Run<'_> {
     ) -> GqlRes<Value> {
         let mut out = Map::new();
         for f in sel {
-            out.insert(f.alias.clone(), one(f)?);
+            // every resolved object passes here, so a nested or aliased selection stops at
+            // the deadline and at the reply cap, whatever loop produced it
+            self.check_cancel(f)?;
+            let v = one(f)?;
+            let bytes = self.bytes.get() + f.alias.len() + 4 + leaf_bytes(&v);
+            self.bytes.set(bytes);
+            if bytes > self.c.limits.response_bytes {
+                return Err(GqlErr::new("response too large", f.line, f.column));
+            }
+            out.insert(f.alias.clone(), v);
         }
         let _ = typ;
         Ok(Value::Object(out))
@@ -1683,7 +1707,11 @@ pub fn execute_doc(c: &Ctx, query: &str, vars: &Map<String, Value>, mutation: bo
     if let Some(e) = unknown_argument(&sel, if mutation { "Mutation" } else { "Query" }) {
         return json!({"errors": [e.to_json()]});
     }
-    let run = Run { c, vars };
+    let run = Run {
+        c,
+        vars,
+        bytes: std::cell::Cell::new(0),
+    };
     match if mutation {
         run.mutation(&sel)
     } else {
@@ -1816,9 +1844,24 @@ pub fn serve_cancel(
             retry_after: None,
         };
     }
+    // a class permit as `Rpc::serve` takes for a JSON-RPC call of the same cost
+    let _permit = match rpc.class_permit(cost) {
+        Ok(p) => p,
+        Err(()) => {
+            rpc.uncharge(conn, &ticket, units);
+            return Reply {
+                body: serde_json::to_vec(&json!({"errors":[{"message":"limit exceeded"}]})).ok(),
+                retry_after: Some(1),
+            };
+        }
+    };
     let env = execute_doc(&ctx, &query, &vars, mutation);
+    let body = serde_json::to_vec(&env)
+        .ok()
+        .filter(|b| b.len() <= rpc.limits.response_bytes)
+        .or_else(|| serde_json::to_vec(&json!({"errors":[{"message":"response too large"}]})).ok());
     Reply {
-        body: serde_json::to_vec(&env).ok(),
+        body,
         retry_after: None,
     }
 }

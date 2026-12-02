@@ -190,8 +190,19 @@ impl PenaltyHistory for HistInner {
         let at = self.switches.iter().rposition(|w| w.number <= number)?;
         // Canonical looks the switch up by epoch NUMBER (`epochNum - back`): an epoch that had no switch
         // block (a whole epoch of missed rounds) has an empty list, it is not the next older switch.
-        let want = self.switches[at].epoch.wrapping_sub(back as u64);
+        let cur = &self.switches[at];
+        let want = cur.epoch.wrapping_sub(back as u64);
         match self.switches.iter().find(|w| w.epoch == want) {
+            // Canonical `binarySearchBlockByEpochNumber(start = switch - epoch * back, end = switch - 1)`
+            // never reads `end`, and a `start` that underflows skips the search: either way the lookup
+            // fails and gives an empty list (`engine_v2/engine.go` `GetPreviousPenaltyByHash`).
+            Some(w)
+                if back > 0
+                    && (w.number + 1 == cur.number
+                        || cur.number < self.spec.xdpos.epoch.saturating_mul(back as u64)) =>
+            {
+                Some(vec![])
+            }
             Some(w) => Some(self.switch_penalties(w.number)),
             // Older than every kept switch: the data is gone, not skipped.
             None if self.switches.first().is_none_or(|f| want < f.epoch) => None,
@@ -395,6 +406,10 @@ impl HistInner {
             number.saturating_sub(epoch)
         };
         let mut walk = Vec::new();
+        let mut recent = Vec::new();
+        // Official `HookPenalty`: sign transactions of the walk blocks from `gap - 150 + 1` up
+        // release their senders from the penalties.
+        let from = (number + 1).saturating_sub(xone_consensus::chain::RANGE_RETURN_SIGNER as u64);
         let mut at = number.saturating_sub(1);
         let mut cur = self
             .header_at(number)
@@ -411,6 +426,9 @@ impl HistInner {
                 .subnet_snap_at(&h)
                 .map(|s| s.validators())
                 .unwrap_or_default();
+            if at >= from {
+                recent.push((at, cur));
+            }
             walk.push(subnet_snapshot::MinedBlock {
                 number: at,
                 coinbase: h.coinbase,
@@ -423,12 +441,17 @@ impl HistInner {
             cur = h.parent_hash;
             at -= 1;
         }
+        recent.reverse();
+        let mut signed = xone_consensus::penalty::comeback::Tally::new(false);
+        xone_consensus::penalty::comeback::scan(self, &recent, &mut signed)
+            .map_err(|e| format!("subnet comeback scan at gap {number}: {e}"))?;
+        let comebacks: BTreeSet<Address> = signed.counts.into_keys().collect();
         let pens = subnet_snapshot::penalties_at_gap(
             &walk,
             number,
             epoch,
             subnet_snapshot::SUBNET_MIN_MINER_BLOCKS,
-            &BTreeSet::new(),
+            &comebacks,
         );
         self.put_subnet_snap(SubnetSnapshot::new(number, hash, candidates, pens));
         Ok(())
@@ -986,15 +1009,101 @@ mod tests {
     /// (no switch block) gives an empty list, not the next older switch (GETH-AUDIT-2066).
     #[test]
     fn audit_2066_penalties_by_epoch_number() {
+        let (h, last) = switch_chain(6, &[(1, 5), (3, 6), (6, 8)]);
+        let a = |b: u8| Some(vec![Address::repeat_byte(b)]);
+        assert_eq!(h.penalties(last, 0), a(6));
+        assert_eq!(h.penalties(last, 1), Some(vec![]), "epoch 7 had no switch");
+        assert_eq!(h.penalties(last, 2), a(3));
+        assert_eq!(h.penalties(last, 3), a(1));
+        assert_eq!(h.penalties(last, 4), None, "below the kept switches");
+    }
+
+    /// canonical's binary search never reads the block just below the current switch,
+    /// so a one-block previous epoch gives an empty list; so does a search start below block 0.
+    #[test]
+    fn one_block_previous_epoch_has_no_penalties() {
+        let (mut h, last) = switch_chain(4, &[(1, 5), (3, 6), (4, 7)]);
+        let a = |b: u8| Some(vec![Address::repeat_byte(b)]);
+        assert_eq!(h.penalties(last, 0), a(4));
+        assert_eq!(
+            h.penalties(last, 1),
+            Some(vec![]),
+            "epoch 6 is block 3 only"
+        );
+        assert_eq!(h.penalties(last, 2), a(1));
+        h.spec.xdpos.epoch = 3;
+        assert_eq!(h.penalties(last, 2), Some(vec![]), "4 - 3 * 2 underflows");
+    }
+
+    /// at a subnet gap, a masternode that signed a block of the last 150 (a multiple of
+    /// 15) is released from the penalties, as the official `HookPenalty` does.
+    #[test]
+    fn subnet_gap_releases_comeback_signers() {
+        let (a, b) = (Address::repeat_byte(0xa), Address::repeat_byte(0xb));
+        let gap_pens = |signer: Option<Address>| {
+            let mut h = bare();
+            h.spec.xdpos.subnet = true;
+            h.spec.xdpos.v2.as_mut().unwrap().switch_block = 0;
+            let (epoch, gap) = (h.spec.xdpos.epoch, h.spec.xdpos.gap);
+            let genesis = h.tip().hash;
+            h.put_subnet_snap(SubnetSnapshot::new(0, genesis, vec![a, b], vec![]));
+            let mut hashes = BTreeMap::new();
+            for n in 1..=epoch - gap {
+                let header = Header {
+                    number: n,
+                    parent_hash: h.tip().hash,
+                    coinbase: a,
+                    ..Header::default()
+                };
+                let hash = header.hash();
+                hashes.insert(n, hash);
+                // b signs block 420 in block 430: inside `gap - 150 + 1..gap`.
+                let signs = match signer {
+                    Some(s) if n == 430 => vec![SignTx {
+                        sender: s,
+                        signed: hashes[&420],
+                        ok: true,
+                    }],
+                    _ => vec![],
+                };
+                h.blocks.push_back(Stored {
+                    hash,
+                    header,
+                    miner: a,
+                    signs,
+                    body: Body::default(),
+                    receipts: vec![],
+                });
+            }
+            let n = epoch - gap;
+            h.record_subnet_gap(n, hashes[&n]).unwrap();
+            h.subnet_snap(hashes[&n]).unwrap().next_penalties.clone()
+        };
+        assert_eq!(gap_pens(None), vec![b], "b mined nothing");
+        assert_eq!(gap_pens(Some(b)), Vec::<Address>::new(), "b came back");
+    }
+
+    /// Blocks `1..=tip`, each with its own number as penalty, and V2 switches at `(number, epoch)`.
+    /// The spec epoch is 1, so no canonical search start underflows.
+    fn switch_chain(tip: u64, switches: &[(u64, u64)]) -> (HistInner, B256) {
         let mut h = bare();
+        h.spec.xdpos.epoch = 1;
         let mut last = B256::ZERO;
-        for (n, epoch) in [(1u64, 5u64), (2, 6), (3, 8)] {
+        for n in 1..=tip {
             let header = Header {
                 number: n,
                 penalties: Address::repeat_byte(n as u8).to_vec().into(),
                 ..Header::default()
             };
             last = header.hash();
+            if let Some(&(_, epoch)) = switches.iter().find(|w| w.0 == n) {
+                h.switches.push(Switch {
+                    number: n,
+                    hash: last,
+                    round: 0,
+                    epoch,
+                });
+            }
             h.blocks.push_back(Stored {
                 hash: last,
                 header,
@@ -1003,19 +1112,8 @@ mod tests {
                 body: Body::default(),
                 receipts: vec![],
             });
-            h.switches.push(Switch {
-                number: n,
-                hash: last,
-                round: 0,
-                epoch,
-            });
         }
-        let a = |b: u8| Some(vec![Address::repeat_byte(b)]);
-        assert_eq!(h.penalties(last, 0), a(3));
-        assert_eq!(h.penalties(last, 1), Some(vec![]), "epoch 7 had no switch");
-        assert_eq!(h.penalties(last, 2), a(2));
-        assert_eq!(h.penalties(last, 3), a(1));
-        assert_eq!(h.penalties(last, 4), None, "below the kept switches");
+        (h, last)
     }
 
     /// CertiK XDC-35: an empty or misaligned stored row is no gap pool, a whole row is one.

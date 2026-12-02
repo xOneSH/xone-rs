@@ -740,3 +740,339 @@ fn a_valid_v2_header_with_an_appended_withdrawals_hash_is_refused_as_unsealed_fi
         run(&v, &spec, &decoded)
     );
 }
+
+// ---------------------------------------------------------------- seal malleability
+
+/// the `(r, N-s, v^1)` twin of a V2 seal recovers the same signer and gives another
+/// block hash. geth `verifyMsgSignature` refuses it (`hasLowS`); so must the header verifier.
+#[test]
+fn a_high_s_twin_of_a_v2_seal_is_refused() {
+    let mut checked = 0;
+    for v in spaced_vectors().into_iter().take(10) {
+        let spec = vector::spec_of(&v);
+        let h = header_of(&v.header);
+        run(&v, &spec, &h).unwrap_or_else(|e| panic!("{}: recorded header refused: {e}", v.id));
+
+        let sig = k256::ecdsa::Signature::from_slice(&h.validator[..64]).unwrap();
+        let (r, s) = sig.split_scalars();
+        let high = k256::ecdsa::Signature::from_scalars(r.to_bytes(), (-s).to_bytes()).unwrap();
+        let mut twin = h.clone();
+        let mut seal = high.to_bytes().to_vec();
+        seal.push(h.validator[64] ^ 1);
+        twin.validator = seal.into();
+        assert_eq!(
+            twin.v2_signer().unwrap(),
+            h.v2_signer().unwrap(),
+            "{}",
+            v.id
+        );
+        assert_ne!(twin.hash(), h.hash());
+        let r = run(&v, &spec, &twin);
+        assert!(
+            matches!(r, Err(HeaderError::ValidatorSignatureHighS)),
+            "{}: high-S twin {r:?}",
+            v.id
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5);
+}
+
+// ---------------------------------------------------------------- QC binds the parent
+
+/// a V2 header whose QC names the grandparent instead of the parent is refused with
+/// `QcEpochInfo`, as the pinned geth `VerifyBlockInfo` refuses it against the resolved parent. This
+/// is stricter than canonical single-header import (`verifyQC` with `parents = nil`), a deliberate
+/// deviation recorded on `verify_qc`. Covered within an epoch and across an epoch boundary (the
+/// header or its parent is an epoch-switch block, so the grandparent is in the previous epoch).
+#[test]
+fn a_qc_for_the_grandparent_is_refused() {
+    let (mut same, mut boundary) = (0, 0);
+    for v in spaced_vectors() {
+        let spec = vector::spec_of(&v);
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        let at_boundary = v.class == "v2_epoch" || ctx_of(&v).parent_epoch_switch == parent.number;
+        if (at_boundary && boundary >= 10) || (!at_boundary && same >= 10) {
+            continue;
+        }
+        run(&v, &spec, &h).unwrap_or_else(|e| panic!("{}: recorded header refused: {e}", v.id));
+        let mut extra = h.extra_fields_v2().unwrap();
+        let info = &mut extra.quorum_cert.proposed_block_info;
+        info.hash = parent.parent_hash;
+        info.number = parent.number - 1;
+        info.round -= 1;
+        let mut skip = h.clone();
+        skip.extra_data = extra.encode_extra().into();
+        let r = run(&v, &spec, &skip);
+        assert!(
+            matches!(r, Err(HeaderError::QcEpochInfo)),
+            "{}: QC for the grandparent {r:?}",
+            v.id
+        );
+        if at_boundary {
+            boundary += 1;
+        } else {
+            same += 1;
+        }
+    }
+    assert!(
+        same >= 5 && boundary >= 1,
+        "same epoch {same}, boundary {boundary}"
+    );
+}
+
+// ---------------------------------------------------------------- empty masternode list
+
+/// a V2 header verified against an empty masternode list for its epoch is a typed
+/// error, never accepted and never a panic. On an ordinary block the guard gives
+/// `EmptyMasternodes`. At an epoch switch the header's non-empty `Validators` no longer match the
+/// empty list, so the switch is refused one check earlier with `ValidatorsNotLegit`.
+#[test]
+fn an_empty_masternode_list_is_refused_with_a_typed_error() {
+    let (mut ordinary, mut switch) = (0, 0);
+    for v in spaced_vectors() {
+        let spec = vector::spec_of(&v);
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        let at_switch = !h.validators.is_empty();
+        if (at_switch && switch >= 5) || (!at_switch && ordinary >= 5) {
+            continue;
+        }
+        run(&v, &spec, &h).unwrap_or_else(|e| panic!("{}: recorded header refused: {e}", v.id));
+        let ctx = V2Context {
+            masternodes: Vec::new(),
+            ..ctx_of(&v)
+        };
+        let r = HeaderVerifier::new(&spec).verify(&h, &parent, v.context.now, &Context::V2(ctx));
+        let want = if at_switch {
+            switch += 1;
+            HeaderError::ValidatorsNotLegit
+        } else {
+            ordinary += 1;
+            HeaderError::EmptyMasternodes
+        };
+        assert_eq!(r, Err(want), "{}", v.id);
+    }
+    assert!(ordinary >= 5 && switch >= 1, "{ordinary} {switch}");
+}
+
+// ---------------------------------------------------------------- QC block info
+
+fn test_key(tag: &[u8]) -> k256::ecdsa::SigningKey {
+    k256::ecdsa::SigningKey::from_slice(&alloy_primitives::keccak256(tag)[..]).unwrap()
+}
+
+/// `h` with its QC edited by `edit` and re-signed by `key` alone, then sealed by `key` under `spec`
+/// with `key` as coinbase. With `key` the only masternode of the parent and of the block, every
+/// check passes unless the edit breaks one.
+fn remake(
+    spec: &xone_chainspec::ChainSpec,
+    h: &Header,
+    key: &k256::ecdsa::SigningKey,
+    edit: impl FnOnce(&mut xone_primitives::ExtraFieldsV2),
+) -> Header {
+    let mut extra = h.extra_fields_v2().unwrap();
+    edit(&mut extra);
+    let qc = &mut extra.quorum_cert;
+    qc.signatures = vec![sign_with(key, &cert::qc_digest(qc))];
+    let mut out = h.clone();
+    out.extra_data = extra.encode_extra().into();
+    out.coinbase = address_of(key);
+    out.validator = sign_with(key, &spec.v2_sig_hash(&out));
+    out
+}
+
+/// On ordinary V2 headers whose QC and seal are re-made by a stand-in key (the only masternode),
+/// the twin with the true block info passes and the QC edited by `edit` (signatures valid over the
+/// edited block info) is refused with `want(parent)`.
+fn qc_edit_is_refused(
+    edit: impl Fn(&Header, &mut xone_primitives::BlockInfo),
+    want: impl Fn(&Header) -> HeaderError,
+) {
+    let key = test_key(b"hunt-qc-block-info");
+    let me = address_of(&key);
+    let mut checked = 0;
+    for v in spaced_vectors()
+        .into_iter()
+        .filter(|v| v.class == "v2")
+        .take(10)
+    {
+        let spec = vector::spec_of(&v);
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        let ctx = V2Context {
+            masternodes: vec![me],
+            parent_masternodes: Some(vec![me]),
+            ..ctx_of(&v)
+        };
+        let verify = |h: &Header| {
+            HeaderVerifier::new(&spec).verify(h, &parent, v.context.now, &Context::V2(ctx.clone()))
+        };
+        assert_eq!(verify(&remake(&spec, &h, &key, |_| {})), Ok(()), "{}", v.id);
+        let bad = remake(&spec, &h, &key, |e| {
+            edit(&parent, &mut e.quorum_cert.proposed_block_info);
+        });
+        assert_eq!(verify(&bad), Err(want(&parent)), "{}", v.id);
+        checked += 1;
+    }
+    assert!(checked >= 5, "{checked}");
+}
+
+// (block number): a QC that names the parent hash with the number of the
+/// grandparent is `QcBlockNumber`.
+#[test]
+fn a_qc_whose_number_is_not_the_parent_is_refused() {
+    qc_edit_is_refused(
+        |p, info| info.number = p.number - 1,
+        |p| HeaderError::QcBlockNumber {
+            want: p.number,
+            got: p.number - 1,
+        },
+    );
+}
+
+// (switch round): the first V2 block's QC names the V2 switch block, whose round is 0
+/// by rule. A QC for it with round 1 is `QcSwitchRound(1)`; round 0 passes. The switch block's
+/// `extraData` is rewritten to list the stand-in key as its only masternode, so the QC signature is
+/// valid and only the round is wrong.
+#[test]
+fn a_qc_for_the_switch_block_with_a_non_zero_round_is_refused() {
+    let key = test_key(b"hunt-313-switch");
+    let me = address_of(&key);
+    let mut checked = 0;
+    for v in v2_vectors(&["v2_switch"]) {
+        let spec = vector::spec_of(&v);
+        let switch_block = spec.xdpos.v2.as_ref().unwrap().switch_block;
+        let (h, mut parent) = (header_of(&v.header), header_of(&v.parent));
+        if parent.number != switch_block {
+            continue;
+        }
+        // V1 checkpoint extra: vanity, the masternodes, the seal
+        let x = &parent.extra_data;
+        parent.extra_data = [&x[..32], me.as_slice(), &x[x.len() - 65..]]
+            .concat()
+            .into();
+        let mut h = h.clone();
+        h.parent_hash = parent.hash();
+        h.validators = me.to_vec().into();
+        h.penalties = Bytes::new();
+        let ctx = V2Context {
+            masternodes: vec![me],
+            penalties: Vec::new(),
+            parent_masternodes: None,
+            ..ctx_of(&v)
+        };
+        let verify = |round: u64, qc_round: u64| {
+            let h = remake(&spec, &h, &key, |e| {
+                e.round = round;
+                e.quorum_cert.proposed_block_info.hash = parent.hash();
+                e.quorum_cert.proposed_block_info.round = qc_round;
+            });
+            HeaderVerifier::new(&spec).verify(&h, &parent, v.context.now, &Context::V2(ctx.clone()))
+        };
+        assert_eq!(verify(2, 0), Ok(()), "{}", v.id);
+        assert_eq!(verify(2, 1), Err(HeaderError::QcSwitchRound(1)), "{}", v.id);
+        checked += 1;
+    }
+    assert!(checked >= 1, "{checked}");
+}
+
+// ---------------------------------------------------------------- subnet gap-plus-one lists
+
+/// the subnet gap-plus-one rules. A real ordinary V2 header is verified as a subnet
+/// header with `gap` set so that it is (or is one block after) the gap-plus-one block of its epoch;
+/// its QC gap number follows `gap`, and QC and seal are re-made by a stand-in key, the only
+/// masternode. On the gap-plus-one block `NextValidators` and `Penalties` must equal the context's
+/// as sets; on any other block both must be empty.
+#[test]
+fn subnet_gap_plus_one_lists_are_checked() {
+    let key = test_key(b"hunt-312-subnet");
+    let me = address_of(&key);
+    let list = |a: &[Address]| -> Bytes { a.iter().flat_map(|a| a.to_vec()).collect() };
+    let (n1, n2, n3, p) = (
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        Address::repeat_byte(3),
+        Address::repeat_byte(9),
+    );
+    let mut checked = 0;
+    for v in spaced_vectors()
+        .into_iter()
+        .filter(|v| v.class == "v2")
+        .take(5)
+    {
+        let mut spec = vector::spec_of(&v);
+        let epoch = spec.xdpos.epoch;
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        let pos = h.number % epoch;
+        if pos < 3 {
+            continue;
+        }
+        spec.xdpos.subnet = true;
+        let ctx = V2Context {
+            masternodes: vec![me],
+            penalties: vec![p],
+            next_validators: vec![n1, n2, n3],
+            parent_masternodes: Some(vec![me]),
+            ..ctx_of(&v)
+        };
+        let base = ctx.parent_epoch_switch - ctx.parent_epoch_switch % epoch;
+        let verify = |gap: u64, next: &[Address], penalties: &[Address]| {
+            let mut spec = spec.clone();
+            spec.xdpos.gap = gap;
+            let mut h = h.clone();
+            h.next_validators = list(next);
+            h.penalties = list(penalties);
+            let h = remake(&spec, &h, &key, |e| e.quorum_cert.gap_number = base - gap);
+            HeaderVerifier::new(&spec).verify(&h, &parent, v.context.now, &Context::V2(ctx.clone()))
+        };
+
+        // `pos == epoch - gap + 1`: the gap-plus-one block
+        let gap = epoch + 1 - pos;
+        assert_eq!(verify(gap, &[n3, n1, n2], &[p]), Ok(()), "{}", v.id);
+        assert_eq!(
+            verify(gap, &[n1, n2, p], &[p]),
+            Err(HeaderError::NextEpochValidatorsNotLegit),
+            "{}",
+            v.id
+        );
+        assert_eq!(
+            verify(gap, &[n1, n2, n3], &[p, n1]),
+            Err(HeaderError::PenaltiesNotLegit),
+            "{}",
+            v.id
+        );
+
+        // one block after the gap-plus-one block
+        assert_eq!(verify(gap + 1, &[], &[]), Ok(()), "{}", v.id);
+        assert_eq!(
+            verify(gap + 1, &[n1, n2, n3], &[]),
+            Err(HeaderError::InvalidFieldInNonGapPlusOne),
+            "{}",
+            v.id
+        );
+        assert_eq!(
+            verify(gap + 1, &[], &[p]),
+            Err(HeaderError::InvalidFieldInNonGapPlusOne),
+            "{}",
+            v.id
+        );
+        checked += 1;
+    }
+    assert!(checked >= 3, "{checked}");
+}
+
+/// a QC that names the parent hash and number with a round other than the round in
+/// the parent's extra is `QcRound`. (`round - 1` keeps the header round above the QC round, so the
+/// `RoundInvalid` check before it does not fire.)
+#[test]
+fn a_qc_whose_round_is_not_the_parent_round_is_refused() {
+    qc_edit_is_refused(
+        |_, info| info.round -= 1,
+        |p| {
+            let want = p.extra_fields_v2().unwrap().round;
+            HeaderError::QcRound {
+                want,
+                got: want - 1,
+            }
+        },
+    );
+}

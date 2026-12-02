@@ -66,9 +66,14 @@ pub fn append(file: &Path, raw: &[u8], now: u64) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(file)?;
-    if f.metadata()?.len() == 0 {
-        f.write_all(MAGIC)?;
-        f.write_all(&now.to_be_bytes())?;
+    // a file shorter than the header is a first append killed mid-header: start it again,
+    // else every later record is read behind a torn header and lost
+    if f.metadata()?.len() < HEADER as u64 {
+        f.set_len(0)?;
+        let mut head = [0u8; HEADER];
+        head[..4].copy_from_slice(MAGIC);
+        head[4..].copy_from_slice(&now.to_be_bytes());
+        f.write_all(&head)?;
     }
     f.write_all(&len.to_be_bytes())?;
     f.write_all(raw)?;
@@ -197,6 +202,16 @@ mod tests {
         append(&f, &tx(3, 7), 10).unwrap();
         assert_eq!(load(&f).unwrap(), (9, vec![tx(2, 6), tx(3, 7)]));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_torn_journal_header_is_written_again_by_the_next_append() {
+        let d = dir("torn-header");
+        let f = d.join("txpool-locals.bin");
+        std::fs::write(&f, MAGIC).unwrap(); // killed after the magic, before the time
+        append(&f, &tx(7, 5), 42).unwrap();
+        append(&f, &tx(8, 6), 43).unwrap();
+        assert_eq!(load(&f).unwrap(), (42, vec![tx(7, 5), tx(8, 6)]));
     }
 
     #[test]

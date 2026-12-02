@@ -22,3 +22,16 @@ prints them.
 ## Automatic compaction
 
 `--db.autocompact` (off by default) rewrites `chain.mdbx` at the next start after prune or finalization, only when `--db.autocompact.interval` (default 24h) has passed. The live database is never replaced while it is open. The foreground command is `xone db compact`, with `--if-due` to skip the work when the interval has not passed.
+
+## Unclean stop of a group-commit node
+
+A node that does not sign commits without fsync (`SafeNoSync`). After `kill -9`, a crash or a
+full disk, every read-only `xone db` command (`stats`, `metadata`, `copy`, `compact`,
+`segments verify`) fails with `MDBX_WANNA_RECOVERY`: MDBX must finish a recovery step that a
+read-only open cannot do. With the node stopped, run `xone db recover --datadir <dir>`. It takes
+the datadir lock, opens `chain.mdbx` read-write with the default geometry, its maximum raised
+to fit a larger `mdbx.dat`, lets MDBX recover to the last commit it keeps, and closes. It does not sync,
+replay or use the network. Then retry the command. It needs one growth step (64 MiB) of free
+space and refuses with "free some space first" below that: on a full filesystem the read-write
+open would die. A datadir run with a non-default `--db.max-size` or `--db.growth-step` has them
+re-applied by the node on its next start.

@@ -232,7 +232,7 @@ fn pmp_at(dest: SocketAddr, tcp: u16, udp: u16, timeout: Duration) -> Option<Map
     let mut buf = [0u8; 16];
     // only the gateway's answer counts
     let n = recv_only_from(&sock, dest, &mut buf, timeout)?;
-    let ip = parse_pmp_external(&buf[..n])?;
+    let ip = parse_pmp_external(&buf[..n]).filter(|ip| advertisable(*ip))?;
     let mut lease = u32::MAX;
     for (is_udp, port) in [(true, udp), (false, tcp)] {
         sock.send_to(&pmp_map_request(is_udp, port, port, LEASE_S), dest)
@@ -299,6 +299,32 @@ fn upnp_map(
     both(0).then_some(None)
 }
 
+/// Whether a gateway's external address can be advertised: not unspecified, loopback, private,
+/// link-local, shared (100.64.0.0/10, a gateway behind carrier NAT), multicast, broadcast or
+/// reserved. Such an answer (double NAT, no uplink) is no mapping.
+fn advertisable(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || o[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (o[0] == 100 && o[1] & 0xc0 == 64)
+        || ip.is_multicast()
+        || o[0] >= 240)
+}
+
+/// The description URL of an SSDP answer from `from`, or None for a datagram to skip: the
+/// sender must be a LAN host and the URL must be on that host.
+fn ssdp_answer(datagram: &[u8], from: IpAddr) -> Option<String> {
+    let lan = match from {
+        IpAddr::V4(a) => a.is_private() || a.is_link_local(),
+        IpAddr::V6(_) => false,
+    };
+    let l = parse_ssdp_location(std::str::from_utf8(datagram).ok()?)?;
+    (lan && url_is_on(&l, from)).then_some(l)
+}
+
 /// The local address the node uses toward `gw`, for `NewInternalClient`.
 fn local_ip_toward(gw: IpAddr) -> Option<IpAddr> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -311,14 +337,21 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
     sock.set_read_timeout(Some(timeout)).ok()?;
     sock.set_write_timeout(Some(timeout)).ok()?;
     sock.send_to(MSEARCH, SSDP).ok()?;
+    // the first SSDP answer from a LAN host whose description URL is on that host; a stray or
+    // off-LAN datagram is skipped, not the end of the probe
+    let end = Instant::now() + timeout;
     let mut buf = [0u8; 2048];
-    let (n, from) = sock.recv_from(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf[..n]).ok()?;
-    let location = parse_ssdp_location(text)?;
-    // the device description and the control URL are on the host that answered
-    if !url_is_on(&location, from.ip()) {
-        return None;
-    }
+    let (location, from) = loop {
+        let left = end.checked_duration_since(Instant::now())?;
+        if left.is_zero() {
+            return None;
+        }
+        sock.set_read_timeout(Some(left)).ok()?;
+        let (n, from) = sock.recv_from(&mut buf).ok()?;
+        if let Some(l) = ssdp_answer(&buf[..n], from.ip()) {
+            break (l, from);
+        }
+    };
     let desc = http_get(&location, timeout)?;
     let control = parse_control_url(&desc, &location)?;
     if !url_is_on(&control, from.ip()) {
@@ -331,7 +364,7 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
         "\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\"",
         timeout,
     )?;
-    let ip = parse_external_ip_soap(&body)?;
+    let ip = parse_external_ip_soap(&body).filter(|ip| advertisable(*ip))?;
     // a learned address without an open port is not advertised
     let client = local_ip_toward(from.ip())?;
     let lease = upnp_map(&control, client, tcp, udp, timeout)?;
@@ -487,6 +520,20 @@ fn http_exchange(
 mod tests {
     use super::*;
 
+    /// a stray, off-LAN or off-host SSDP datagram is skipped; the real answer is taken.
+    #[test]
+    fn ssdp_stray_datagrams_are_skipped() {
+        let gw: IpAddr = "192.168.1.1".parse().unwrap();
+        let ok = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/desc.xml\r\n\r\n";
+        assert_eq!(ssdp_answer(b"junk", gw), None);
+        assert_eq!(ssdp_answer(ok, "8.8.8.8".parse().unwrap()), None);
+        assert_eq!(ssdp_answer(ok, "192.168.1.9".parse().unwrap()), None);
+        assert_eq!(
+            ssdp_answer(ok, gw).as_deref(),
+            Some("http://192.168.1.1:5000/desc.xml")
+        );
+    }
+
     /// a datagram from another socket is dropped; the gateway's is taken.
     #[test]
     fn only_the_gateway_answer_is_read() {
@@ -577,6 +624,10 @@ mod tests {
     /// A fake NAT-PMP gateway on loopback: answers the external-address request with 203.0.113.9
     /// and each map request with `code` and `life`. Returns its address.
     fn fake_pmp(code: u16, life: u32) -> SocketAddr {
+        fake_pmp_ext([203, 0, 113, 9], code, life)
+    }
+
+    fn fake_pmp_ext(ext: [u8; 4], code: u16, life: u32) -> SocketAddr {
         let gw = UdpSocket::bind("127.0.0.1:0").unwrap();
         let at = gw.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -587,7 +638,7 @@ mod tests {
                     (2, 0) => {
                         let mut r = vec![0u8; 12];
                         r[1] = 128;
-                        r[8..12].copy_from_slice(&[203, 0, 113, 9]);
+                        r[8..12].copy_from_slice(&ext);
                         r
                     }
                     (12, op @ (1 | 2)) => {
@@ -613,6 +664,20 @@ mod tests {
         assert_eq!(renew_after(&m), Some(Duration::from_secs(60)));
         assert_eq!(pmp_at(fake_pmp(2, 120), 30303, 30304, t), None);
         assert_eq!(pmp_at(fake_pmp(0, 0), 30303, 30304, t), None);
+        // an external address that is not public is no mapping
+        for ext in [
+            [0, 0, 0, 0],
+            [10, 1, 2, 3],
+            [192, 168, 1, 1],
+            [100, 64, 0, 1],
+            [127, 0, 0, 1],
+        ] {
+            assert_eq!(
+                pmp_at(fake_pmp_ext(ext, 0, 120), 30303, 30304, t),
+                None,
+                "{ext:?}"
+            );
+        }
         // the parser: opcode, result code and public port are checked
         assert_eq!(parse_pmp_map(&map_reply(true, 1, 0, 7), true, 1), Some(7));
         assert_eq!(parse_pmp_map(&map_reply(true, 1, 0, 7), false, 1), None);

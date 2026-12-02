@@ -25,7 +25,9 @@ fn get<H: Headers>(h: &H, hash: B256, what: &'static str, number: u64) -> Result
 }
 
 /// The block `proposed` (the block a QC certifies) commits, if any. `highest` is the highest block
-/// committed so far; a candidate at or below it by round or by number is not committed again.
+/// committed so far; a candidate at or below it by round, or below it by number, is not committed
+/// again. A same-height candidate with a higher round commits (geth `Cmp(..) == 1`, `engine.go:1129`):
+/// that is the conflicting commit forensics must see.
 pub fn commit_blocks<H: Headers>(
     headers: &H,
     switch_block: u64,
@@ -54,7 +56,7 @@ pub fn commit_blocks<H: Headers>(
     if proposed.round.wrapping_sub(2) != grand.round {
         return Ok(None);
     }
-    if highest.is_some_and(|h| h.round >= grand.round || h.number >= grand.number) {
+    if highest.is_some_and(|h| h.round >= grand.round || h.number > grand.number) {
         return Ok(None);
     }
     Ok(Some(grand))

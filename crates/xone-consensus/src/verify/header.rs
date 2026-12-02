@@ -466,7 +466,7 @@ impl<'a> HeaderVerifier<'a> {
         if masternodes.is_empty() {
             return Err(HeaderError::EmptyMasternodes);
         }
-        let validator = signer_cache::recover(&self.spec.v2_sig_hash(h), &h.validator)?;
+        let validator = self.v2_seal_signer(h)?;
         if !masternodes.contains(&validator) {
             return Err(HeaderError::ValidatorNotWithinMasternodes(validator));
         }
@@ -555,7 +555,7 @@ impl<'a> HeaderVerifier<'a> {
         if masternodes.is_empty() {
             return Err(HeaderError::EmptyMasternodes);
         }
-        let validator = signer_cache::recover(&self.spec.v2_sig_hash(h), &h.validator)?;
+        let validator = self.v2_seal_signer(h)?;
         if !masternodes.contains(&validator) {
             return Err(HeaderError::ValidatorNotWithinMasternodes(validator));
         }
@@ -571,6 +571,22 @@ impl<'a> HeaderVerifier<'a> {
             return Err(HeaderError::NotItsTurn(validator));
         }
         Ok(())
+    }
+
+    /// The V2 seal signer. Canonical XDPoSChain `verifyMsgSignature` refuses a high-S seal
+    /// (`hasLowS`, v2.7.1 `engine_v2/utils.go:234`, v3.0.0-testnet-2 `:252`), so the `(r, N-s, v^1)`
+    /// twin of a seal, which recovers the same signer under another block hash, is refused here too.
+    /// The geth-XDC pin does not check it (`utils.go:55-81`; `hasLowS` is only in
+    /// QC/TC signer recovery, `:201`): this is stricter than the pin, recorded in
+    /// `docs/security/upstream-ledger-2026-11-20.md`. Honest seals from `crypto.Sign` are low-S.
+    fn v2_seal_signer(&self, h: &Header) -> Result<Address, HeaderError> {
+        if !cert::low_s(&h.validator) {
+            return Err(HeaderError::ValidatorSignatureHighS);
+        }
+        Ok(signer_cache::recover(
+            &self.spec.v2_sig_hash(h),
+            &h.validator,
+        )?)
     }
 
     /// The masternodes of the parent's epoch: those of the V1 switch block's `extraData` when the
@@ -592,6 +608,12 @@ impl<'a> HeaderVerifier<'a> {
 
     /// geth `verifyQC` (`engine_v2/utils.go:315`). Where geth tolerates a gap number that
     /// disagrees with the epoch switch because a snapshot matches, this rejects.
+    ///
+    /// The QC must certify the parent: the pin's `verifyHeader` always resolves the parent and
+    /// passes it to `VerifyBlockInfo` (`utils.go:470`), which refuses a hash mismatch
+    /// (`utils.go:628-633`). Canonical XDPoSChain skips that on a single-header import
+    /// (`parents = nil`) and accepts a QC for any known ancestor; this follows the pin, as
+    /// canonical's own batch import does.
     fn verify_qc(
         &self,
         qc: &QuorumCert,

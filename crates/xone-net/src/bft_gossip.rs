@@ -62,6 +62,12 @@ impl Known {
         true
     }
 
+    pub fn remove(&mut self, h: &B256) {
+        if self.set.remove(h) {
+            self.order.retain(|o| o != h);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.set.len()
     }
@@ -165,6 +171,13 @@ impl Gossip {
         self.global.insert(hash);
         let to = self.targets(&hash, None);
         (hash, to)
+    }
+
+    /// `to` did not get `hash` (its queue was full): the next `targets` or `originate` offers it again.
+    pub fn unmark(&mut self, to: &PeerId, hash: &B256) {
+        if let Some(k) = self.peers.get_mut(to) {
+            k.remove(hash);
+        }
     }
 
     pub fn global_len(&self) -> usize {
@@ -345,5 +358,20 @@ mod tests {
         }
         g.remove_peer(&peer(1));
         assert_eq!(g.peer_count(), 0);
+    }
+
+    /// a peer whose send failed is unmarked, and the next send of the same message reaches
+    /// it and only it (it was marked before the send and never offered again).
+    #[test]
+    fn an_unmarked_peer_is_offered_the_message_again() {
+        let mut g = gossip(3);
+        let m = vote(5);
+        let (hash, to) = g.originate(&m);
+        assert_eq!(to.len(), 3);
+        g.unmark(&peer(2), &hash);
+        assert_eq!(g.originate(&m).1, vec![peer(2)]);
+        assert!(g.originate(&m).1.is_empty(), "one delivery per peer");
+        g.unmark(&peer(3), &hash);
+        assert_eq!(g.targets(&hash, Some(&peer(1))), vec![peer(3)]);
     }
 }

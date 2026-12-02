@@ -312,6 +312,9 @@ where
                     if !evm.ctx().chain().rules.static_call_touch {
                         skip_static_call_touch(&mut init);
                     }
+                    if !evm.ctx().chain().rules.static_call_read_only {
+                        clear_static_flag(&mut init);
+                    }
                     match evm.inspect_frame_init(init)? {
                         ItemOrResult::Item(_) => continue,
                         ItemOrResult::Result(r) => r,
@@ -521,6 +524,9 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
                     if !evm.ctx().chain().rules.static_call_touch {
                         skip_static_call_touch(&mut init);
                     }
+                    if !evm.ctx().chain().rules.static_call_read_only {
+                        clear_static_flag(&mut init);
+                    }
                     match evm.frame_init(init)? {
                         ItemOrResult::Item(_) => continue,
                         ItemOrResult::Result(r) => r,
@@ -611,5 +617,13 @@ fn skip_static_call_touch(init: &mut FrameInit) {
         if inputs.scheme == CallScheme::StaticCall {
             inputs.value = CallValue::Apparent(U256::ZERO);
         }
+    }
+}
+
+/// Canonical XDPoSChain before `TIPXDCXCancellationFee` runs a STATICCALL frame with
+/// `readOnly = false`, so nothing is ever read-only: its callee may write state.
+fn clear_static_flag(init: &mut FrameInit) {
+    if let FrameInput::Call(inputs) = &mut init.frame_input {
+        inputs.is_static = false;
     }
 }

@@ -92,7 +92,9 @@ pub struct Config {
     pub pong_timeout: Duration,
     /// Time [`Peers::shutdown`] waits for sessions before aborting them.
     pub shutdown_grace: Duration,
-    /// Handshakes in progress at once; more are refused (unauthenticated sockets are cheap).
+    /// Handshakes in progress at once, inbound and our own dials each; more are refused
+    /// (unauthenticated sockets are cheap). Two pools, as geth `MaxPendingPeers` and
+    /// `maxActiveDials`: silent inbound sockets cannot block our dials to static peers.
     pub max_handshakes: usize,
     /// Messages queued for one peer to send.
     pub outbound_queue: usize,
@@ -302,6 +304,7 @@ pub struct Peers {
     /// watcher cannot stall the live follower.
     watchers: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     handshakes: Arc<Semaphore>,
+    dial_handshakes: Arc<Semaphore>,
     start: Instant,
     /// Peers dropped by the required-block check; `xone_peers_required_block_refused_total`.
     refused: Arc<AtomicU64>,
@@ -370,6 +373,7 @@ impl Peers {
             key,
             id: peer_id(&key),
             handshakes: Arc::new(Semaphore::new(cfg.max_handshakes.max(1))),
+            dial_handshakes: Arc::new(Semaphore::new(cfg.max_handshakes.max(1))),
             cfg: Arc::new(cfg),
             hello: Arc::new(hello),
             state: Arc::new(Mutex::new(state)),
@@ -825,7 +829,12 @@ impl Peers {
     where
         Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Ok(slot) = self.handshakes.try_acquire() else {
+        let pool = if remote.is_some() {
+            &self.dial_handshakes
+        } else {
+            &self.handshakes
+        };
+        let Ok(slot) = pool.try_acquire() else {
             self.meter.handshake("busy");
             return Err(NetError::Rejected(DisconnectReason::TooManyPeers));
         };
@@ -890,7 +899,8 @@ impl Peers {
                     &id,
                     inbound,
                 );
-                // full: a peer that has trailed our head for a long time gives up its slot
+                // full: a peer that has trailed our head for a long time gives up its slot. An
+                // inbound candidate takes only an inbound slot, so the dial share stays.
                 if adm == Admission::Reject(DisconnectReason::TooManyPeers)
                     && self.cfg.ethereum_rules
                     && connected.len() >= self.cfg.max_peers
@@ -899,7 +909,7 @@ impl Peers {
                     let stale = stale::pick(
                         st.peers
                             .iter()
-                            .filter(|(p, _)| !st.trust.is_trusted(p))
+                            .filter(|(p, e)| !st.trust.is_trusted(p) && (!inbound || e.inbound))
                             .map(|(p, e)| (*p, e.useful, e.latest, e.behind_since)),
                         now,
                         self.cfg.stale_after,
@@ -1213,32 +1223,49 @@ impl Peers {
         n
     }
 
-    fn send_bft(&self, st: &State, to: &[PeerId], msg: &BftMessage, own: bool) -> usize {
-        to.iter()
-            .filter_map(|p| st.peers.get(p))
-            .filter(|e| {
-                let q = if own { &e.own } else { &e.tx };
-                let ok = q.try_send(Cmd::Send(Message::Bft(msg.clone()))).is_ok();
-                if !ok {
-                    self.meter.out_full();
-                }
-                ok
-            })
-            .count()
+    /// A peer whose queue is full is unmarked, so a later send of the same message reaches it.
+    fn send_bft(
+        &self,
+        st: &mut State,
+        to: &[PeerId],
+        hash: &B256,
+        msg: &BftMessage,
+        own: bool,
+    ) -> usize {
+        let mut sent = 0;
+        for p in to {
+            let Some(e) = st.peers.get(p) else { continue };
+            let q = if own { &e.own } else { &e.tx };
+            if q.try_send(Cmd::Send(Message::Bft(msg.clone()))).is_ok() {
+                sent += 1;
+            } else {
+                self.meter.out_full();
+                st.gossip.unmark(p, hash);
+            }
+        }
+        sent
     }
 
     /// Send our own BFT message to every peer that has not seen it. Returns the peers reached.
     pub fn broadcast_bft(&self, msg: &BftMessage) -> usize {
         let mut st = lock(&self.state);
-        let (_, to) = st.gossip.originate(msg);
-        self.send_bft(&st, &to, msg, true)
+        let (hash, to) = st.gossip.originate(msg);
+        self.send_bft(&mut st, &to, &hash, msg, true)
     }
 
     /// After verifying a BFT message received from `from`: send it to the others, once each.
     pub fn relay_bft(&self, msg: &BftMessage, from: &PeerId) -> usize {
         let mut st = lock(&self.state);
-        let to = st.gossip.targets(&keccak256(msg.encode_body()), Some(from));
-        self.send_bft(&st, &to, msg, false)
+        let hash = keccak256(msg.encode_body());
+        let to = st.gossip.targets(&hash, Some(from));
+        self.send_bft(&mut st, &to, &hash, msg, false)
+    }
+
+    /// Count one offence the application found in a message of `id` that the wire layer could not judge (a
+    /// BFT message whose signature or signer fails). Past the threshold the session ends and
+    /// the peer is banned as for a wire offence. Returns whether the session was ended.
+    pub fn report(&self, id: &PeerId, offence: Offence) -> bool {
+        self.offend(id, offence).is_err() && self.disconnect(id, DisconnectReason::SubprotocolError)
     }
 
     /// Count one offence of `id`. `Err` means: end the session.

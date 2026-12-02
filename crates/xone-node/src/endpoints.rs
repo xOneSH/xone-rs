@@ -56,6 +56,19 @@ pub fn host_header_is_local(head: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// The request head carries `Content-Type: application/json`. A browser sends a cross-site POST
+/// without a CORS preflight only with a "simple" content type, so requiring JSON stops it.
+pub fn content_type_is_json(head: &str) -> bool {
+    head.split("\r\n").skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("content-type")
+                && v.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("application/json")
+        })
+    })
+}
+
 /// A warning line when a debug listener binds a non-loopback address.
 pub fn is_loopback(addr: &str) -> bool {
     addr.eq_ignore_ascii_case("localhost")
@@ -69,6 +82,23 @@ pub fn warn_unless_loopback(service: &str, addr: &str) {
     if !is_loopback(addr) {
         eprintln!("WARN {service}: listening on {addr}, not a loopback address: any host that reaches it can use it");
     }
+}
+
+/// Warns when `service` sends a credential over plain HTTP to `host` (a name or IP, optionally
+/// `:port` or `[v6]:port`) that is not loopback. True when it warned.
+pub fn warn_secret_in_clear(service: &str, host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or(r),
+        None => match host.rsplit_once(':') {
+            Some((a, _)) if !a.contains(':') => a,
+            _ => host,
+        },
+    };
+    if is_loopback(name) {
+        return false;
+    }
+    eprintln!("WARN {service}: the credential goes in clear over http:// to {name}; use a loopback endpoint or a TLS proxy");
+    true
 }
 
 /// The connections a side listener (pprof, MCP, light RPC, dev explorer) serves at once:
@@ -112,6 +142,28 @@ impl Drop for ConnSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a credential over plain HTTP to a non-loopback host is warned about.
+    #[test]
+    fn credential_over_plaintext_to_a_remote_host_warns() {
+        for h in [
+            "203.0.113.9:8086",
+            "influx.corp:8086",
+            "[2001:db8::1]:8086",
+            "2001:db8::1",
+        ] {
+            assert!(warn_secret_in_clear("t", h), "{h}");
+        }
+        for h in [
+            "127.0.0.1:8086",
+            "localhost:8086",
+            "[::1]:8086",
+            "::1",
+            "127.0.0.1",
+        ] {
+            assert!(!warn_secret_in_clear("t", h), "{h}");
+        }
+    }
 
     /// a side listener holds at most `max` connections; a closed one frees its slot.
     #[test]

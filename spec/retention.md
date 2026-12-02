@@ -28,7 +28,7 @@ One row per rule. "Reads" lists headers (H), bodies (B), receipts (R) and gap sn
 | 12 | Reorg depth | unwind and re-execute above the committed floor; state and changesets of every block above it | none below the pivot: the floor is the anchor | head - `P` | geth has no committed-floor check in `core/blockchain.go:3433` (`reorg`); `highestCommitBlock` `engine_v2/utils.go:584`; xOne: ADR-005 section 10, `BadUnwindTarget` below the first retained block |
 | 13 | `XDPoS_getMasternodesByNumber(b)` | masternodes: H of the switch of `b` (`E-1`); penalties: the switch H; standby pool: S at the gap block of that switch and its H | H and S `2E+G-2` | 2248 | `consensus/XDPoS/api_extended.go:171-215` |
 | 14 | `XDPoS_getMissedRoundsInEpochByBlockNum(b)` | H of the switch of `b` | H `E` | 900 | `api_extended.go:328-348`, `engine_v2/utils.go:824-834` |
-| 15 | `XDPoS_getEpochNumbersBetween(a, b)` | the switch infos of the whole range, up to 1,000 epochs | the range, not a lookback | up to 900,000 | `api_extended.go:285-322`, `:296` |
+| 15 | `XDPoS_getEpochNumbersBetween(a, b)` | the switch infos of the whole range, up to 50,000 blocks | the range, not a lookback | up to 50,000 | XDPoSChain `consensus/XDPoS/api.go:743-790` |
 | 16 | `eth_getLogs(from, to)` | R of every block in the range | the range; none below `P + 1` on a V2 pivot | `P + 1` | `eth/filters/filter.go:383` `rangeLogs`, `:429`, `:459` `blockLogs` |
 
 Not rules, but read by every node and counted here: the state of `P` (the account and storage trie, the 0x88 and 0x89 contracts and the minted record that the tiered reward reads, `engine_v2_hooks.go:179-205`) is the pivot state itself. Nothing below it is kept.

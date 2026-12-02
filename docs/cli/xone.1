@@ -31,10 +31,10 @@ Hash of the block to full sync to: nothing above it is imported, and the node th
 Stop the node (exit 0) once synced: with \-\-synctarget once the target is held, otherwise once the head is less than 10 minutes old. Not with \-\-mine.
 .TP
 \fB\-\-halt.block\fR \fI<<n>>\fR
-Import no block above this height, then stop the node (exit 0); a restart without the flag continues. Not with \-\-mine. Config: [sync] halt_block.
+Import no block above this height, then stop the node (exit 6); a restart without the flag continues. Not with \-\-mine. Config: [sync] halt_block.
 .TP
 \fB\-\-halt.time\fR \fI<<unix>>\fR
-Import no block whose header time is at or after this unix time, then stop the node (exit 0). Not with \-\-mine. Config: [sync] halt_time.
+Import no block whose header time is at or after this unix time, then stop the node (exit 6). Not with \-\-mine. Config: [sync] halt_time.
 .TP
 \fB\-\-snap.pins\fR \fI<<path>>\fR
 Pins file for \-\-syncmode snap (`<number> <0x hash>` per line): the pivot\*(Aqs epoch\-switch header (or the pivot) must be in it. Required on XDC mainnet, where the start is refused without it. On other XDC networks an unset pin takes the switch header from the connected peers, with a warning.

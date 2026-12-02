@@ -204,6 +204,12 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         &self.rec
     }
 
+    /// Closes the store (its lock is released) and gives the key back, so the caller can reopen
+    /// the same identity later, for example after a failed run-time key swap.
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
     pub fn fence_mut(&mut self) -> &mut Fence {
         &mut self.fence
     }

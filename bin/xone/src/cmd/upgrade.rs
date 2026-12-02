@@ -1,19 +1,24 @@
 //! `xone upgrade prepare|status|rollback|run`:
 //! verify and stage an upgrade binary for a target block height, switch at `--halt.block`
-//! when the running node exits cleanly (0), and support rollback without lowering `xone/safety/`.
+//! when the running node exits with the halt code (6), and support rollback without lowering `xone/safety/`.
 
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Write},
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::{
+        fs::{symlink, PermissionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, ExitCode, ExitStatus, Stdio},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use xone_node::{syncstop::HALT_EXIT_CODE, Shutdown};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -424,6 +429,20 @@ fn stage(
     }
 
     let dest = stage_dir.join("xone");
+    // prev is the binary that runs until the next halt and the rollback target; staging over it
+    // (same --name as the plan that owns it) would replace it and record prev == binary
+    let prev = match load_plan(abs_datadir) {
+        Ok(p) => p.and_then(|p| match p.status {
+            PlanStatus::Active => Some(p.binary),
+            _ => p.previous_binary,
+        }),
+        Err(e) => return refuse(e),
+    };
+    if let Some(prev) = prev.as_deref().filter(|p| same_file(Path::new(p), &dest)) {
+        return refuse(format!(
+            "{prev} is the running (previous) binary; stage the next upgrade under another --name"
+        ));
+    }
     fs::set_permissions(tmp_bin, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod {}: {e}", tmp_bin.display()))?;
     let f = File::open(tmp_bin).map_err(|e| format!("{}: {e}", tmp_bin.display()))?;
@@ -432,10 +451,6 @@ fn stage(
     drop(f);
     fs::rename(tmp_bin, &dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
 
-    let prev = load_plan(abs_datadir)?.and_then(|p| match p.status {
-        PlanStatus::Active => Some(p.binary),
-        _ => p.previous_binary,
-    });
     let plan = UpgradePlan {
         status: PlanStatus::Staged,
         name: name.clone(),
@@ -525,6 +540,10 @@ fn cmd_rollback(s: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
 fn resolve_initial_bin(s: &ArgMatches) -> Result<String, String> {
     if let Some(b) = s.get_one::<String>("bin") {
         return Ok(b.clone());
@@ -538,6 +557,61 @@ fn has_halt_block(args: &[String]) -> bool {
         .any(|a| a == "--halt.block" || a == "-halt.block" || a.starts_with("--halt.block="))
 }
 
+/// Common signal names for the log; others are logged by number only.
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+/// The supervisor's exit code for a child's status: its code, or `128 + signal` (logged by name).
+fn exit_of(bin: &str, status: ExitStatus) -> ExitCode {
+    if let Some(sig) = status.signal() {
+        eprintln!(
+            "xone upgrade: {bin} was killed by {} ({sig})",
+            signal_name(sig)
+        );
+        return ExitCode::from(u8::try_from(128 + sig).unwrap_or(1));
+    }
+    ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
+}
+
+/// Runs `bin args` to its end. A SIGTERM or SIGINT to the supervisor is sent on to the child as
+/// SIGTERM (the node's clean stop), so a container or service stop does not SIGKILL the node.
+/// Returns the child's status and whether a stop was forwarded.
+fn supervise(bin: &str, args: &[String], stop: &Shutdown) -> Result<(ExitStatus, bool), String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let mut forwarded = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait {bin}: {e}"))? {
+            return Ok((status, forwarded));
+        }
+        if !forwarded && stop.is_requested() {
+            forwarded = true;
+            eprintln!("xone upgrade: stop requested, sending SIGTERM to {bin}");
+            // `--`: procps reads a leading `-` as an option
+            let _ = Command::new("kill")
+                .args(["-s", "TERM", "--", &child.id().to_string()])
+                .status();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
     let datadir = default_datadir(s);
     let auto_rollback = s.get_flag("auto-rollback");
@@ -546,6 +620,9 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
         .get_many::<String>("args")
         .map(|it| it.cloned().collect())
         .unwrap_or_default();
+    let stop = Shutdown::default();
+    stop.install_signals()
+        .map_err(|e| format!("install signal handlers: {e}"))?;
 
     loop {
         let plan_opt = load_plan(&datadir)?;
@@ -556,22 +633,39 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
                     child_args.push("--halt.block".to_owned());
                     child_args.push(plan.halt_block.to_string());
                 }
+                // `prepare` records the binary that runs now (the active plan's, or the one rolled
+                // back to) as previousBinary; only a first upgrade falls back to `--bin`
+                let (bin, why) = match plan.previous_binary.as_deref() {
+                    Some(p) if Path::new(p).is_file() => (p.to_owned(), "the plan's previous binary"),
+                    Some(p) => {
+                        return Err(format!(
+                            "previous binary of upgrade '{}' does not exist: {p}; restore it, or remove {} and run prepare again",
+                            plan.name,
+                            plan_path(&datadir).display()
+                        ))
+                    }
+                    None => (initial_bin.clone(), "no previous binary recorded, using --bin"),
+                };
                 eprintln!(
-                    "xone upgrade: running {} until halt block {}",
-                    initial_bin, plan.halt_block
+                    "xone upgrade: running {bin} ({why}) until halt block {}",
+                    plan.halt_block
                 );
-                let status = Command::new(&initial_bin)
-                    .args(&child_args)
-                    .status()
-                    .map_err(|e| format!("spawn {initial_bin}: {e}"))?;
-                if !status.success() {
-                    let code = status.code().unwrap_or(1);
-                    return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+                let (status, _) = supervise(&bin, &child_args, &stop)?;
+                // only the halt exit code proves the head reached the halt block; a stop, crash or
+                // --exitwhensynced below it keeps the plan staged
+                if status.code() != Some(i32::from(HALT_EXIT_CODE)) {
+                    if status.success() {
+                        eprintln!(
+                            "xone upgrade: {bin} exited 0 below halt block {}; upgrade '{}' stays staged",
+                            plan.halt_block, plan.name
+                        );
+                    }
+                    return Ok(exit_of(&bin, status));
                 }
                 if !Path::new(&plan.binary).is_file() {
                     return Err(format!("staged binary missing: {}", plan.binary));
                 }
-                plan.previous_binary = Some(initial_bin.clone());
+                plan.previous_binary = Some(bin);
                 plan.status = PlanStatus::Active;
                 plan.activated_at = Some(now_secs());
                 update_current_symlink(&datadir, Path::new(&plan.binary))?;
@@ -582,21 +676,21 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
                 );
             }
             Some(mut plan) if plan.status == PlanStatus::Active => {
-                let status = Command::new(&plan.binary)
-                    .args(&node_args)
-                    .status()
-                    .map_err(|e| format!("spawn {}: {e}", plan.binary))?;
+                let (status, stopped) = supervise(&plan.binary, &node_args, &stop)?;
                 if status.success() {
                     return Ok(ExitCode::SUCCESS);
                 }
-                let code = status.code().unwrap_or(1);
-                if auto_rollback {
+                // a signal death (kill -9, OOM) or an operator stop does not show the new binary is bad
+                if auto_rollback && !stopped && status.signal().is_none() {
                     if let Some(prev) = plan
                         .previous_binary
                         .clone()
                         .filter(|p| Path::new(p).is_file())
                     {
-                        eprintln!("xone upgrade: new binary exited {code}, rolling back to {prev}");
+                        eprintln!(
+                            "xone upgrade: new binary exited {}, rolling back to {prev}",
+                            status.code().unwrap_or(1)
+                        );
                         update_current_symlink(&datadir, Path::new(&prev))?;
                         plan.status = PlanStatus::RolledBack;
                         plan.rolled_back_at = Some(now_secs());
@@ -604,27 +698,19 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
                         continue;
                     }
                 }
-                return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+                return Ok(exit_of(&plan.binary, status));
             }
             Some(plan) if plan.status == PlanStatus::RolledBack => {
                 let bin = plan
                     .previous_binary
                     .as_deref()
                     .unwrap_or(initial_bin.as_str());
-                let status = Command::new(bin)
-                    .args(&node_args)
-                    .status()
-                    .map_err(|e| format!("spawn {bin}: {e}"))?;
-                let code = status.code().unwrap_or(1);
-                return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+                let (status, _) = supervise(bin, &node_args, &stop)?;
+                return Ok(exit_of(bin, status));
             }
             _ => {
-                let status = Command::new(&initial_bin)
-                    .args(&node_args)
-                    .status()
-                    .map_err(|e| format!("spawn {initial_bin}: {e}"))?;
-                let code = status.code().unwrap_or(1);
-                return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+                let (status, _) = supervise(&initial_bin, &node_args, &stop)?;
+                return Ok(exit_of(&initial_bin, status));
             }
         }
     }
@@ -780,6 +866,252 @@ mod tests {
         assert_eq!(plan.sha256, sha256_file(Path::new(&plan.binary)).unwrap());
         assert_eq!(plan.sha256, sha256_file(&bin).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stub node: appends its name and argv to `log`, exits with the halt code when given
+    /// `--halt.block`, else 0.
+    fn stub(dir: &Path, name: &str, log: &Path) -> String {
+        script(
+            dir,
+            name,
+            &format!(
+                "echo \"{name} $*\" >> '{}'\ncase \"$*\" in *--halt.block*) exit {HALT_EXIT_CODE};; esac\n",
+                log.display()
+            ),
+        )
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    /// an exit 0 is not proof of the halt (a SIGTERM or --exitwhensynced below it); the
+    /// plan stays staged and the staged binary does not run.
+    #[test]
+    fn exit_zero_below_the_halt_keeps_the_plan_staged() {
+        let dir = scratch("below-halt");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v1) = (
+            script(
+                &dir,
+                "v0",
+                &format!("echo \"v0 $*\" >> '{}'\n", log.display()),
+            ),
+            stub(&dir, "v1", &log),
+        );
+        plan_in(&dd, PlanStatus::Staged, "first", &v1, &v0);
+        let m = upgrade_matches(&["run", "--datadir", dd.to_str().unwrap(), "--bin", &v0]);
+        let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(load_plan(&dd).unwrap().unwrap().status, PlanStatus::Staged);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "v0 --halt.block 10\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// a new binary killed by a signal (kill -9, OOM) is not rolled back; the supervisor
+    /// exits 128 + signal.
+    #[test]
+    fn signal_death_is_not_an_auto_rollback() {
+        let dir = scratch("sigkill");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let v0 = stub(&dir, "v0", &log);
+        let v1 = script(&dir, "v1", "kill -9 $$\n");
+        plan_in(&dd, PlanStatus::Active, "first", &v1, &v0);
+        let dd_s = dd.to_str().unwrap();
+        let m = upgrade_matches(&["run", "--auto-rollback", "--datadir", dd_s, "--bin", &v0]);
+        let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert_eq!(code, ExitCode::from(137));
+        assert_eq!(load_plan(&dd).unwrap().unwrap().status, PlanStatus::Active);
+        assert!(!log.exists(), "the previous binary must not run");
+        // a normal non-zero exit still rolls back
+        let v1 = script(&dir, "v1", "exit 42\n");
+        plan_in(&dd, PlanStatus::Active, "first", &v1, &v0);
+        let m = upgrade_matches(&["run", "--auto-rollback", "--datadir", dd_s, "--bin", &v0]);
+        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert_eq!(
+            load_plan(&dd).unwrap().unwrap().status,
+            PlanStatus::RolledBack
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn upgrade_matches(args: &[&str]) -> ArgMatches {
+        let m = crate::flags::command()
+            .try_get_matches_from(["xone", "upgrade"].iter().chain(args))
+            .unwrap();
+        m.subcommand_matches("upgrade").unwrap().clone()
+    }
+
+    fn plan_in(dd: &Path, status: PlanStatus, name: &str, bin: &str, prev: &str) -> UpgradePlan {
+        let plan = UpgradePlan {
+            status,
+            name: name.to_owned(),
+            halt_block: 10,
+            binary: bin.to_owned(),
+            sha256: String::new(),
+            previous_binary: Some(prev.to_owned()),
+            staged_at: 0,
+            activated_at: None,
+            rolled_back_at: None,
+        };
+        save_plan(dd, &plan).unwrap();
+        plan
+    }
+
+    /// stage `bin` as upgrade `name` at block 20, as `prepare` does after the signature check.
+    fn stage_as(dd: &Path, bin: &str, name: &str) -> Result<(), String> {
+        let m = upgrade_matches(&["prepare", bin, "--at", "20"]);
+        let s = m.subcommand_matches("prepare").unwrap();
+        let stage_dir = upgrades_dir(dd).join(name);
+        fs::create_dir_all(&stage_dir).unwrap();
+        let tmp = stage_dir.join("xone.tmp");
+        fs::copy(bin, &tmp).unwrap();
+        stage(
+            s,
+            dd,
+            dd,
+            &stage_dir,
+            &tmp,
+            name.to_owned(),
+            20,
+            String::new(),
+        )
+    }
+
+    /// with v1 Active, a second upgrade (v2) runs v1 until its halt, not `--bin` (v0), and
+    /// keeps v1 as the rollback target.
+    #[test]
+    fn second_upgrade_runs_the_active_binary_and_keeps_it_as_rollback() {
+        let dir = scratch("second");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v1, v2) = (
+            stub(&dir, "v0", &log),
+            stub(&dir, "v1", &log),
+            stub(&dir, "v2", &log),
+        );
+        plan_in(&dd, PlanStatus::Active, "first", &v1, &v0);
+        stage_as(&dd, &v2, "second").unwrap();
+        let staged = load_plan(&dd).unwrap().unwrap();
+        assert_eq!(staged.previous_binary.as_deref(), Some(v1.as_str()));
+
+        let dd_s = dd.to_str().unwrap();
+        let run_args = ["run", "--datadir", dd_s, "--bin", &v0, "--", "--foo"];
+        let m = upgrade_matches(&run_args);
+        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        let plan = load_plan(&dd).unwrap().unwrap();
+        assert_eq!(plan.status, PlanStatus::Active);
+        assert_eq!(plan.previous_binary.as_deref(), Some(v1.as_str()));
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "v1 --foo --halt.block 20\nv2 --foo\n"
+        );
+
+        let m = upgrade_matches(&["rollback", "--datadir", dd_s]);
+        cmd_rollback(m.subcommand_matches("rollback").unwrap()).unwrap();
+        assert_eq!(
+            fs::read_link(upgrades_dir(&dd).join("current")).unwrap(),
+            PathBuf::from(&v1)
+        );
+        let m = upgrade_matches(&run_args);
+        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert!(fs::read_to_string(&log).unwrap().ends_with("\nv1 --foo\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recorded previous binary that is gone is an error, not a silent fall back to `--bin`.
+    #[test]
+    fn staged_run_refuses_a_missing_previous_binary() {
+        let dir = scratch("missing-prev");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v2) = (stub(&dir, "v0", &log), stub(&dir, "v2", &log));
+        let gone = dir.join("v1").to_string_lossy().into_owned();
+        plan_in(&dd, PlanStatus::Staged, "second", &v2, &gone);
+        let m = upgrade_matches(&["run", "--datadir", dd.to_str().unwrap(), "--bin", &v0]);
+        let err = cmd_run(m.subcommand_matches("run").unwrap()).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!log.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Staging under the active plan's name would overwrite the running binary and record
+    /// previousBinary == binary; it is refused and the active binary is untouched.
+    #[test]
+    fn staging_under_the_active_name_is_refused() {
+        let dir = scratch("same-name");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v2) = (stub(&dir, "v0", &log), stub(&dir, "v2", &log));
+        let active_bin = upgrades_dir(&dd).join("first").join("xone");
+        fs::create_dir_all(active_bin.parent().unwrap()).unwrap();
+        fs::copy(&v0, &active_bin).unwrap();
+        let before = fs::read(&active_bin).unwrap();
+        plan_in(
+            &dd,
+            PlanStatus::Active,
+            "first",
+            active_bin.to_str().unwrap(),
+            &v0,
+        );
+        let err = stage_as(&dd, &v2, "first").unwrap_err();
+        assert!(err.contains("is the running (previous) binary"), "{err}");
+        assert_eq!(fs::read(&active_bin).unwrap(), before);
+        assert_eq!(load_plan(&dd).unwrap().unwrap().status, PlanStatus::Active);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The binary a staged plan runs until its halt (its previousBinary) is protected whatever the
+    /// plan status: after a rollback to it (A), and with --force over a staged plan (B).
+    #[test]
+    fn staging_over_the_previous_binary_is_refused() {
+        for (tag, status) in [
+            ("rolled", PlanStatus::RolledBack),
+            ("staged", PlanStatus::Staged),
+        ] {
+            let dir = scratch(tag);
+            let dd = dir.join("dd");
+            let log = dir.join("argv.log");
+            let (v0, v2, v3) = (
+                stub(&dir, "v0", &log),
+                stub(&dir, "v2", &log),
+                stub(&dir, "v3", &log),
+            );
+            let first = upgrades_dir(&dd).join("first").join("xone");
+            fs::create_dir_all(first.parent().unwrap()).unwrap();
+            fs::copy(&v0, &first).unwrap();
+            let before = fs::read(&first).unwrap();
+            plan_in(&dd, status, "second", &v2, first.to_str().unwrap());
+            let m = upgrade_matches(&["prepare", &v3, "--at", "20", "--force"]);
+            let s = m.subcommand_matches("prepare").unwrap();
+            let tmp = first.with_file_name("xone.tmp");
+            fs::copy(&v3, &tmp).unwrap();
+            let stage_dir = first.parent().unwrap();
+            let err = stage(
+                s,
+                &dd,
+                &dd,
+                stage_dir,
+                &tmp,
+                "first".to_owned(),
+                20,
+                String::new(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("is the running (previous) binary"),
+                "{tag}: {err}"
+            );
+            assert_eq!(fs::read(&first).unwrap(), before, "{tag}");
+            assert!(!tmp.exists(), "{tag}");
+            assert_eq!(load_plan(&dd).unwrap().unwrap().name, "second", "{tag}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

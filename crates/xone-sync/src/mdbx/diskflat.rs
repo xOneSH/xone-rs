@@ -743,6 +743,12 @@ impl FlatRead for Flat {
             Flat::Disk(f) => f.hashed_slots(ha),
         }
     }
+    fn hashed_accounts_from(&self, from: B256) -> Box<dyn Iterator<Item = (B256, Account)> + '_> {
+        match self {
+            Flat::Mem(f) => f.hashed_accounts_from(from),
+            Flat::Disk(f) => f.hashed_accounts_from(from.to_vec()),
+        }
+    }
 }
 
 impl FlatWrite for Flat {

@@ -9,7 +9,6 @@
 //! Format [`FMT_JUMPDEST_V2`] is the current one; any other format is "stale".
 
 use alloy_primitives::{keccak256, Bytes, B256};
-use revm::bytecode::JumpTable;
 use revm::state::Bytecode;
 
 pub const VERSION: u8 = 1;
@@ -205,8 +204,9 @@ pub fn bitmap_for(hash: &B256, code: &[u8], record: Option<&[u8]>) -> (Vec<u8>, 
     }
 }
 
-/// Analysed [`Bytecode`] from a stored V2 record when it passes every check, else a fresh
-/// `new_raw` (which repeats the analysis). V1 records have no padded length and are recomputed.
+/// Analysed [`Bytecode`] (always revm's `new_raw`) and whether the stored V2 record agreed with it:
+/// [`Source::Stored`] when it passes every check and its padded length is revm's. V1 records have no
+/// padded length and count as recomputed.
 pub fn bytecode_for(hash: &B256, code: &[u8], record: Option<&[u8]>) -> (Bytecode, Source) {
     // A jumpdest record must not turn an EIP-7702 designator into legacy analysed
     // bytecode (the interpreter would then run 0xef as an opcode).
@@ -218,7 +218,7 @@ pub fn bytecode_for(hash: &B256, code: &[u8], record: Option<&[u8]>) -> (Bytecod
         return (raw(), Source::Computed);
     };
     match decode_verified(hash, code, r) {
-        Ok(bits) => {
+        Ok(_) => {
             let Some(pad) = padded_len(r) else {
                 return (
                     raw(),
@@ -228,18 +228,13 @@ pub fn bytecode_for(hash: &B256, code: &[u8], record: Option<&[u8]>) -> (Bytecod
             if code.is_empty() {
                 return (Bytecode::new(), Source::Stored);
             }
-            let mut padded = code.to_vec();
-            padded.resize(pad, 0);
-            // SAFETY: pad was bounded in decode, bits passed decode_verified against analyze(),
-            // and the padded buffer is original code plus trailing zeros, matching analyze_legacy.
-            #[allow(unsafe_code)]
-            let b = unsafe {
-                Bytecode::new_analyzed(
-                    Bytes::from(padded),
-                    code.len(),
-                    JumpTable::from_slice(&bits, code.len()),
-                )
-            };
+            // The interpreter reads PUSH immediates and the final STOP unchecked, so the buffer is
+            // revm's own (`new_raw`), never one sized from the record: a stored padded length that
+            // differs from revm's (forged row, or a revm release that pads differently) is stale.
+            let b = raw();
+            if b.bytecode().len() != pad {
+                return (b, Source::Recomputed(Reject::Malformed));
+            }
             (b, Source::Stored)
         }
         Err(e) => (raw(), Source::Recomputed(e)),
@@ -371,6 +366,33 @@ mod tests {
         assert_eq!(backfill(&h, &CODE, None), Some(good.clone()));
         assert_eq!(backfill(&h, &CODE, Some(&bad)), Some(good.clone()));
         assert_eq!(backfill(&h, &CODE, Some(&stale)), Some(good));
+    }
+
+    /// A checksummed record whose padded length differs from revm's is not used: the buffer
+    /// would lack the PUSH immediate and STOP padding the interpreter reads.
+    #[test]
+    fn a_record_with_a_padded_length_other_than_revms_is_recomputed() {
+        let code = [PUSH1, 0, PUSH32];
+        let h = keccak256(code);
+        let honest = encode(&h, &code);
+        let want = raw_code(Bytes::copy_from_slice(&code)).bytecode().len();
+        assert!(want > code.len() + 32);
+        let (b, src) = bytecode_for(&h, &code, Some(&honest));
+        assert_eq!((b.bytecode().len(), src), (want, Source::Stored));
+        // forge the same record with padded length = code length and a valid checksum
+        let bits = analyze(&code);
+        let p = u32::try_from(code.len()).unwrap();
+        let mut forged = vec![VERSION, FMT_JUMPDEST_V2];
+        forged.extend_from_slice(&p.to_le_bytes());
+        forged.extend_from_slice(&p.to_le_bytes());
+        forged.extend_from_slice(&bits);
+        forged.extend_from_slice(&check_v2(FMT_JUMPDEST_V2, &h, p, &bits));
+        assert_eq!(decode_verified(&h, &code, &forged), Ok(bits));
+        let (b, src) = bytecode_for(&h, &code, Some(&forged));
+        assert_eq!(
+            (b.bytecode().len(), src),
+            (want, Source::Recomputed(Reject::Malformed))
+        );
     }
 
     #[test]

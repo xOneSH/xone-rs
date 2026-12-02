@@ -98,20 +98,27 @@ fn a_new_tx_goes_whole_to_ceil_sqrt_of_the_peers_and_by_hash_to_the_rest() {
     assert_eq!(a, b);
 }
 
+/// eth/100 and eth/101 have no announcement, so canonical `txBroadcastLoop` sends every
+/// transaction whole to every peer without it (`eth/handler.go:1131-1138`), whatever its size. A 6000-byte
+/// contract creation must reach all 9 XDC peers, not none of them.
 #[test]
-fn xdc_wire_peers_get_no_announcement_and_a_large_tx_is_never_sent_whole() {
+fn xdc_wire_peers_get_every_tx_whole_of_any_size() {
     let mut ps = peers(9, Wire::Full);
     let fx = broadcast(&mut ps, &[tx(1, 200)], &KEY, 1);
-    assert_eq!(
-        fx.len(),
-        3,
-        "only the 3 chosen peers get a message; eth/100 and eth/101 have no announce"
-    );
+    assert_eq!(fx.len(), 9, "every eth/100 peer gets it whole");
     assert!(fx.iter().all(|e| matches!(e, Effect::Transactions { .. })));
+    assert!(ps.iter().all(|p| p.known.contains(&h(1))));
+    let mut ps = peers(9, Wire::Full);
+    let fx = broadcast(&mut ps, &[tx(5, 6000)], &KEY, 1);
+    assert_eq!(whole(&fx), 9, "a large tx goes whole to every eth/100 peer");
     assert!(
-        ps.iter().all(|p| p.known.contains(&h(1))),
-        "the rest are marked known, as geth does"
+        broadcast(&mut ps, &[tx(5, 6000)], &KEY, 1).is_empty(),
+        "once"
     );
+    // a blob transaction has no XDC wire form: known, nothing sent
+    let mut ps = peers(9, Wire::Full);
+    assert!(broadcast(&mut ps, &[typed(6, 200, 3)], &KEY, 1).is_empty());
+    // eth/68+ keeps the geth rule: a large tx is only announced
     let mut ps = peers(9, Wire::Announce);
     let fx = broadcast(&mut ps, &[tx(2, MAX_TX_BROADCAST_SIZE + 1)], &KEY, 1);
     assert_eq!(whole(&fx), 0);

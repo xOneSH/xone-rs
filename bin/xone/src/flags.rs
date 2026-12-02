@@ -115,7 +115,7 @@ pub const FLAGS: &[Flag] = &[
         Some("<n>"),
         "unset",
         "90000000",
-        "Import no block above this height, then stop the node (exit 0); a restart without the flag continues. Not with --mine. Config: [sync] halt_block.",
+        "Import no block above this height, then stop the node (exit 6); a restart without the flag continues. Not with --mine. Config: [sync] halt_block.",
         "not in geth-XDC; Cosmos SDK halt-height",
     ),
     f(
@@ -123,7 +123,7 @@ pub const FLAGS: &[Flag] = &[
         Some("<unix>"),
         "unset",
         "1767225600",
-        "Import no block whose header time is at or after this unix time, then stop the node (exit 0). Not with --mine. Config: [sync] halt_time.",
+        "Import no block whose header time is at or after this unix time, then stop the node (exit 6). Not with --mine. Config: [sync] halt_time.",
         "not in geth-XDC; Cosmos SDK halt-time",
     ),
     f(
@@ -3500,6 +3500,11 @@ pub fn command() -> Command {
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
+                    Command::new("recover")
+                        .about("Finish MDBX recovery after an unclean stop (kill -9, crash, full disk) of a node that commits without fsync, so the read-only db commands open chain.mdbx again. Opens chain.mdbx read-write with the node's default geometry (its maximum raised to fit a larger file) and closes it: no sync, no network, no replay. Takes the datadir lock, so the node must not be running. Refuses when less than one growth step (64 MiB) is free: free some space first.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir")),
+                )
+                .subcommand(
                     Command::new("compact-code")
                         .about("Rewrite large Bytecodes rows as bounded compressed records. Legacy and raw rows still read. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
@@ -3953,10 +3958,10 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("run")
-                        .about("Supervise a node across a staged --halt.block upgrade and switch binaries on exit 0")
+                        .about("Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir").default_value("xone-data").help("Node datadir"))
-                        .arg(Arg::new("bin").long("bin").value_name("path").help("Initial xone binary path (default: current executable)"))
-                        .arg(Arg::new("auto-rollback").long("auto-rollback").action(ArgAction::SetTrue).help("Automatically roll back to previousBinary if the upgraded binary exits non-zero"))
+                        .arg(Arg::new("bin").long("bin").value_name("path").help("xone binary for a first upgrade or no plan (default: current executable); a staged plan with a previousBinary runs that"))
+                        .arg(Arg::new("auto-rollback").long("auto-rollback").action(ArgAction::SetTrue).help("Automatically roll back to previousBinary if the upgraded binary exits non-zero (not when a signal killed it)"))
                         .arg(Arg::new("args").num_args(0..).trailing_var_arg(true).allow_hyphen_values(true).help("Arguments passed to the supervised xone process")),
                 ),
         )

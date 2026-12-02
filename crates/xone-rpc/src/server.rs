@@ -659,7 +659,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Sets the flag when dropped: the request future was dropped (client gone) or finished.
-struct CancelOnDrop(Arc<AtomicBool>);
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
@@ -802,6 +802,21 @@ impl Rpc {
     pub(crate) fn uncharge(&self, conn: &Conn, key: &Option<ClientKey>, units: u64) {
         self.refund_own(conn, key, units);
         lock(&self.global_bucket).refund_capped(units);
+    }
+
+    /// One permit of `cost`'s class (C0 is not bounded), or `Err` when the class is full.
+    pub(crate) fn class_permit(
+        &self,
+        cost: Cost,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        if cost == Cost::C0 {
+            return Ok(None);
+        }
+        self.class_sem[cost.index()]
+            .clone()
+            .try_acquire_owned()
+            .map(Some)
+            .map_err(drop)
     }
 
     /// The time budget of one method: the class deadline, or `evm_timeout` for `eth_call` when

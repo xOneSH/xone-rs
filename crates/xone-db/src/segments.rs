@@ -214,6 +214,11 @@ pub fn chunk_path(s: Segment, chunk_first: u64) -> String {
     format!("{}/{chunk_first:010}.seg", seg_dir(s))
 }
 
+/// Side file of a chunk rewrite ([`Segs::stage_rewrite`]).
+fn rewrite_path(s: Segment, chunk_first: u64) -> String {
+    format!("{}.rw", chunk_path(s, chunk_first))
+}
+
 fn idx(s: Segment) -> usize {
     s as usize - 1
 }
@@ -754,6 +759,59 @@ impl<D: SegDir> Segs<D> {
         f.write_at(0, &header_bytes(s, chunk))?;
         f.write_at(HEADER_LEN, frames)?;
         f.sync_all()?;
+        Ok(())
+    }
+
+    /// Writes the new content of a chunk that holds committed bytes to its side file and syncs it.
+    /// The live chunk is not touched: [`Self::finish_rewrite`] puts the side file in its place once
+    /// a manifest that describes the new layout is committed.
+    pub fn stage_rewrite(&mut self, s: Segment, chunk: u64, frames: &[u8]) -> Result<(), SegError> {
+        let mut f = self.dir.create(&rewrite_path(s, chunk))?;
+        f.write_at(0, &header_bytes(s, chunk))?;
+        f.write_at(HEADER_LEN, frames)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Renames the side file of [`Self::stage_rewrite`] over the chunk. The directory sync is the caller's.
+    pub fn finish_rewrite(&mut self, s: Segment, chunk: u64) -> Result<(), SegError> {
+        self.writers.remove(&(idx(s), chunk));
+        self.drop_readers(s, chunk);
+        self.dir
+            .rename(&rewrite_path(s, chunk), &chunk_path(s, chunk))?;
+        Ok(())
+    }
+
+    /// At open: finishes a staged rewrite whose manifest was committed (the manifest's first block is at
+    /// or below the side file's first frame) and removes one whose manifest was not.
+    pub fn recover_rewrites(&mut self, m: &Manifest) -> Result<(), SegError> {
+        let mut changed = false;
+        for e in &m.entries {
+            let s = e.segment;
+            for name in self.dir.list(seg_dir(s))? {
+                let Some(c) = name
+                    .strip_suffix(".seg.rw")
+                    .and_then(|n| n.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let path = rewrite_path(s, c);
+                let first = self.dir.open(&path)?.and_then(|f| {
+                    let mut b = [0u8; FRAME_HEAD];
+                    f.read_at(HEADER_LEN, &mut b).ok()?;
+                    Some(le_u64(&b[4..]))
+                });
+                if first.is_some_and(|b| e.first_block <= b) {
+                    self.finish_rewrite(s, c)?;
+                } else {
+                    self.dir.remove(&path)?;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_dirs()?;
+        }
         Ok(())
     }
 
@@ -1470,6 +1528,59 @@ mod read_bounds_tests {
         assert_eq!(
             sg.read(Segment::Headers, 1, second).unwrap(),
             b"second, the last frame"
+        );
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    /// a staged rewrite never touches the live chunk; at open it is finished when the
+    /// manifest names its first block and dropped when it does not.
+    #[test]
+    fn a_staged_rewrite_is_finished_or_dropped_by_the_manifest() {
+        let (p, mut sg) = segs("rewrite");
+        let old = frame(5, b"committed");
+        sg.write_chunk(Segment::Headers, 0, &old).unwrap();
+        let mut new = frame(4, b"backfilled");
+        new.extend_from_slice(&old);
+        let entry = |first_block| SegmentEntry {
+            segment: Segment::Headers,
+            first_block,
+            last_block: 5,
+            len: 0,
+            tail_digest: B256::ZERO,
+        };
+        let manifest = |first_block| Manifest {
+            generation: 1,
+            head_number: 5,
+            head_hash: B256::ZERO,
+            entries: [entry(first_block); 3],
+        };
+        // killed before the commit: the old manifest (first block 5) drops the side file
+        sg.stage_rewrite(Segment::Headers, 0, &new).unwrap();
+        assert_eq!(
+            sg.read(Segment::Headers, 5, HEADER_LEN).unwrap(),
+            b"committed"
+        );
+        sg.recover_rewrites(&manifest(5)).unwrap();
+        assert!(sg
+            .dir
+            .open(&rewrite_path(Segment::Headers, 0))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sg.read(Segment::Headers, 5, HEADER_LEN).unwrap(),
+            b"committed"
+        );
+        // killed after the commit: the new manifest (first block 4) finishes it
+        sg.stage_rewrite(Segment::Headers, 0, &new).unwrap();
+        sg.recover_rewrites(&manifest(4)).unwrap();
+        assert!(sg
+            .dir
+            .open(&rewrite_path(Segment::Headers, 0))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sg.read(Segment::Headers, 4, HEADER_LEN).unwrap(),
+            b"backfilled"
         );
         let _ = fs::remove_dir_all(&p);
     }

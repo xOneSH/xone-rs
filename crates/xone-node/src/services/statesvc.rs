@@ -498,13 +498,20 @@ impl Service for StateService {
     }
 }
 
-/// Writes a generated token to `path` with mode 0600.
+/// Writes a generated token to `path` with mode 0600. A file left by an
+/// earlier run is removed first, so a wider mode on it (or a symlink in its
+/// place) is never reused.
 pub fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", path.display()));
+        }
+        _ => {}
+    }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -512,23 +519,65 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
     writeln!(&mut f, "{token}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// A 32-byte hex token.
-pub fn generate_token() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// A 32-byte hex token from the OS CSPRNG.
+pub fn generate_token() -> Result<String, String> {
     let mut b = [0u8; 32];
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    for (i, slot) in b.iter_mut().enumerate() {
-        *slot = ((t >> ((i % 16) * 8)) ^ ((i as u128) * 0x9e).wrapping_add(t << 1)) as u8;
-        *slot ^= (i as u8).wrapping_mul(0x5d);
+    getrandom::fill(&mut b).map_err(|e| format!("state-service token: {e}"))?;
+    Ok(alloy_primitives::hex::encode(b))
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    /// the token must not be a function of the clock. The old
+    /// generator derived all 32 bytes from the nanosecond timestamp; replay
+    /// that formula over every nanosecond around the call.
+    #[test]
+    fn generate_token_is_not_a_function_of_time() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let old = |t: u128| -> String {
+            let mut b = [0u8; 32];
+            for (i, slot) in b.iter_mut().enumerate() {
+                *slot = ((t >> ((i % 16) * 8)) ^ ((i as u128) * 0x9e).wrapping_add(t << 1)) as u8;
+                *slot ^= (i as u8).wrapping_mul(0x5d);
+            }
+            alloy_primitives::hex::encode(b)
+        };
+        let lo = now();
+        let tok = generate_token().unwrap();
+        let hi = now();
+        assert_eq!(tok.len(), 64);
+        assert!(
+            (lo..=hi).all(|t| old(t) != tok),
+            "token derived from the clock"
+        );
+        let a = alloy_primitives::hex::decode(&tok).unwrap();
+        let b = alloy_primitives::hex::decode(generate_token().unwrap()).unwrap();
+        assert!(a.iter().zip(&b).filter(|(x, y)| x != y).count() > 8);
     }
-    let mut s = String::with_capacity(64);
-    for x in b {
-        s.push_str(&format!("{x:02x}"));
+
+    /// A token file left with a wide mode is replaced by a 0600 one.
+    #[test]
+    fn token_file_is_0600_even_over_a_wider_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("xone-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("rpc-state.token");
+        std::fs::write(&p, "old\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_token_file(&p, "new").unwrap();
+        let m = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        let _ = std::fs::remove_dir_all(&d);
     }
-    s
 }
 
 #[cfg(test)]
