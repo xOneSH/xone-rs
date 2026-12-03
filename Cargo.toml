@@ -51,7 +51,7 @@ xone-rpc = { path = "crates/xone-rpc" }
 xone-rpc-client = { path = "crates/xone-rpc-client" }
 xone-snap = { path = "crates/xone-snap" }
 # The one crate in the tree that may hold unsafe code for MDBX (docs/assurance/unsafe-ffi-audit). Pinned exactly.
-libmdbx = "=0.6.6"
+libmdbx = "=0.9.0"
 
 # R3 rule 1 and 2 (the rebuild plan). Crates opt in with `[lints] workspace = true`; the lint
 # set is per crate, see docs/assurance/README.md. disallowed-* lists live in each
