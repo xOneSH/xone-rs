@@ -24,7 +24,7 @@ alloy-trie.workspace = true
 base64 = "0.22"
 # gzip HTTP responses; already in the lock, pure Rust backend
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-hmac = "0.12"
+hmac = "0.13"
 # SIMD substring search for the `bigint` mark rewrite; already in the lock.
 memchr = "2"
 getrandom.workspace = true

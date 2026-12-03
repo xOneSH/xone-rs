@@ -50,7 +50,7 @@ xone-snap.workspace = true
 xone-state.workspace = true
 xone-sync = { workspace = true }
 schemars = { version = "1.2", features = ["derive"] }
-hmac = "0.12"
+hmac = "0.13"
 pbkdf2.workspace = true
 sha1.workspace = true
 sha2.workspace = true
