@@ -491,16 +491,37 @@ async fn graphql_dispatch(
             None,
         ));
     }
-    // off the async worker, under the C3 deadline, like a JSON-RPC call
+    // off the async worker, under its class deadline, like a JSON-RPC call
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // a client that drops the request drops this future: the resolvers stop too
     let _guard = crate::server::CancelOnDrop(cancel.clone());
-    let deadline = st.rpc.limits.deadline[crate::server::Cost::C3.index()];
+    // the document is parsed once, on the blocking pool, which reports its class for the deadline
+    let start = tokio::time::Instant::now();
+    let (class_tx, class_rx) = tokio::sync::oneshot::channel();
     let task = tokio::task::spawn_blocking({
         let (rpc, conn, cancel) = (st.rpc.clone(), conn.clone(), cancel.clone());
-        move || crate::graphql::serve_cancel(&rpc, &conn, body, &cancel)
+        move || {
+            crate::graphql::serve_classed(&rpc, &conn, body, &cancel, |c| {
+                let _ = class_tx.send(c);
+            })
+        }
     });
-    let reply = match tokio::time::timeout(deadline, task).await {
+    // no class means the request ended before its document parsed; any deadline will do. The
+    // wait for the class (a saturated blocking pool) is bounded by the largest deadline, C3: past
+    // it the queued task is aborted, so it never parses, charges or takes a permit, and the
+    // request is answered as timed out.
+    let c3 = start + st.rpc.limits.deadline[crate::server::Cost::C3.index()];
+    let out = match tokio::time::timeout_at(c3, class_rx).await {
+        Ok(c) => {
+            let class = c.unwrap_or(crate::server::Cost::C1);
+            tokio::time::timeout_at(start + st.rpc.limits.deadline[class.index()], task).await
+        }
+        Err(e) => {
+            task.abort();
+            Err(e)
+        }
+    };
+    let reply = match out {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => crate::server::Reply {
             body: Some(br#"{"errors":[{"message":"internal error"}]}"#.to_vec()),
@@ -1218,23 +1239,62 @@ impl Session {
                     self.syncing_feeds(act);
                     return;
                 }
-                // a batch of only subscription requests: each one admitted like a single one,
-                // one array reply without the notifications' entries
+                // a batch with subscription requests: each one admitted like a single one; the
+                // other members run as one batch through `serve` (its quotas and reply cap), and
+                // one array reply holds both (geth `handleBatch`; JSON-RPC 2.0 lets a batch
+                // reply come in any order, clients match by id)
                 Value::Array(items)
                     if !items.is_empty()
                         && items.len() <= self.rpc.limits.batch_items
-                        && items.iter().all(Self::is_sub) =>
+                        && items.iter().any(Self::is_sub) =>
                 {
                     let (mut replies, mut act) = (vec![], vec![]);
+                    let mut rest = vec![];
                     for it in items {
-                        let (r, a) = self.subscription(it);
-                        replies.extend(r);
-                        act.extend(a);
+                        if Self::is_sub(it) {
+                            let (r, a) = self.subscription(it);
+                            replies.extend(r);
+                            act.extend(a);
+                        } else {
+                            rest.push(it.clone());
+                        }
                     }
-                    let reply = (!replies.is_empty()).then_some(Value::Array(replies));
-                    self.answer(reply, act.clone()).await;
-                    self.trace_feeds(&act);
-                    self.syncing_feeds(act);
+                    // the rest runs off the reader like any request, so a slow member does not
+                    // stop Pong, Close and the next requests from being read; the reply and the
+                    // activation follow from the task, still before any notification. The task
+                    // takes an in-flight permit even with no rest: its reply may wait on a full
+                    // output queue, and without the cap a client that never reads would spawn
+                    // one blocked task per batch
+                    let Ok(permit) = self.conn.in_flight.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let mut s = Session {
+                        rpc: self.rpc.clone(),
+                        conn: self.conn.clone(),
+                        out: self.out.clone(),
+                        tasks: JoinSet::new(),
+                    };
+                    self.tasks.spawn(async move {
+                        if !rest.is_empty() {
+                            let body = Value::Array(rest).to_string().into_bytes();
+                            let r = s.rpc.serve(&s.conn, body).await;
+                            match r
+                                .body
+                                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            {
+                                Some(Value::Array(a)) => replies.extend(a),
+                                Some(v) => replies.push(v),
+                                None => {}
+                            }
+                        }
+                        let reply = (!replies.is_empty()).then_some(Value::Array(replies));
+                        s.answer(reply, act.clone()).await;
+                        drop(permit);
+                        s.trace_feeds(&act);
+                        s.syncing_feeds(act);
+                        // the feeds live in this task; closing the connection drops it and them
+                        while s.tasks.join_next().await.is_some() {}
+                    });
                     return;
                 }
                 _ => {}
@@ -1497,6 +1557,19 @@ async fn drive_ws<S>(
         };
         match r {
             Ok(Message::Text(t)) => s.on_message(t.as_str().to_owned()).await,
+            // geth reads JSON from text and binary messages alike (gorilla `ReadJSON`)
+            Ok(Message::Binary(b)) => match String::from_utf8(b.to_vec()) {
+                Ok(t) => s.on_message(t).await,
+                Err(_) => {
+                    if let Some(tx) = close_tx.take() {
+                        let _ = tx.send(CloseFrame {
+                            code: CloseCode::Invalid,
+                            reason: "binary message is not UTF-8 JSON".into(),
+                        });
+                    }
+                    break;
+                }
+            },
             Ok(Message::Close(_)) => break,
             Ok(Message::Pong(_)) => {
                 pongs.fetch_add(1, Ordering::AcqRel);
@@ -2107,6 +2180,18 @@ pub fn bind_ipc(path: &Path) -> std::io::Result<UnixListener> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    // sun_path holds 107 bytes and a NUL; geth's listen fails above that too.
+    const SUN_PATH_MAX: usize = 107;
+    if path.as_os_str().len() > SUN_PATH_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{}: IPC path is {} bytes, the limit is {SUN_PATH_MAX}; set a shorter --ipcpath",
+                path.display(),
+                path.as_os_str().len()
+            ),
+        ));
+    }
     let parent = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -2123,7 +2208,25 @@ pub fn bind_ipc(path: &Path) -> std::io::Result<UnixListener> {
     fs::DirBuilder::new().mode(0o700).create(&tmp)?;
     let inner = tmp.join("s");
     let bound = (|| {
-        let l = UnixListener::bind(&inner)?;
+        // The private directory makes the bound path ~15 bytes longer than `path`. When that no
+        // longer fits sun_path, Linux binds through the directory's descriptor instead.
+        #[cfg(target_os = "linux")]
+        let dir = fs::File::open(&tmp)?;
+        #[cfg(target_os = "linux")]
+        let at = if inner.as_os_str().len() > SUN_PATH_MAX {
+            use std::os::fd::AsRawFd;
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/s", dir.as_raw_fd()))
+        } else {
+            inner.clone()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let at = inner.clone();
+        let l = UnixListener::bind(&at).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("IPC bind {} (via {}): {e}", path.display(), at.display()),
+            )
+        })?;
         fs::set_permissions(&inner, fs::Permissions::from_mode(0o600))?;
         fs::rename(&inner, path)?;
         Ok(l)

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use xone_executor::witness::XdposInputs;
 use xone_executor::Witness;
 use xone_state::trie::AccountProof;
+use xone_state::StateDiff;
 
 /// geth `stateless.ExecutionWitness` as served over RPC.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,13 +30,19 @@ pub struct ExecutionWitness {
     pub xdpos: Option<XdposInputs>,
 }
 
-/// The accounts and slots whose parent-state proofs the witness needs, sorted.
-pub fn proof_targets(w: &Witness) -> Vec<(Address, Vec<B256>)> {
-    let mut m: BTreeMap<Address, Vec<B256>> = w.accounts.keys().map(|a| (*a, vec![])).collect();
-    for (a, s) in w.storage.keys() {
-        m.entry(*a).or_default().push(*s);
+/// The accounts and slots whose parent-state proofs the witness needs, sorted: those the block
+/// read and those it wrote (`diff`), so the post-state root can be computed from the witness.
+pub fn proof_targets(w: &Witness, diff: &StateDiff) -> Vec<(Address, Vec<B256>)> {
+    let mut m: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
+    for a in w.accounts.keys().chain(diff.accounts.keys()) {
+        m.entry(*a).or_default();
     }
-    m.into_iter().collect()
+    for (a, s) in w.storage.keys().chain(diff.storage.keys()) {
+        m.entry(*a).or_default().insert(*s);
+    }
+    m.into_iter()
+        .map(|(a, s)| (a, s.into_iter().collect()))
+        .collect()
 }
 
 /// Lowest ancestor number the block read, if any (the oldest header the witness must carry).
@@ -43,14 +50,17 @@ pub fn lowest_ancestor(w: &Witness) -> Option<u64> {
     w.ancestors.keys().next().copied()
 }
 
-/// Assemble the answer: the union of the proof nodes, the codes, and the key preimages. Each list
-/// is de-duplicated and sorted so two runs over one block give the same bytes.
+/// Assemble the answer: the union of the proof nodes and the `collapse` nodes (what deletions
+/// merge, [`xone_state::trie::Gone`]), the codes, and the key preimages. Each list is
+/// de-duplicated and sorted so two runs over one block give the same bytes.
 pub fn assemble(
     w: &Witness,
+    diff: &StateDiff,
     proofs: &[(Address, AccountProof)],
+    collapse: Vec<Bytes>,
     headers: Vec<Bytes>,
 ) -> ExecutionWitness {
-    let mut state = BTreeSet::new();
+    let mut state: BTreeSet<Bytes> = collapse.into_iter().collect();
     for (_, p) in proofs {
         state.extend(p.account_proof.iter().cloned());
         for (_, _, nodes) in &p.storage {
@@ -59,7 +69,7 @@ pub fn assemble(
     }
     let codes: BTreeSet<Bytes> = w.codes.values().cloned().collect();
     let mut keys = BTreeSet::new();
-    for (a, slots) in proof_targets(w) {
+    for (a, slots) in proof_targets(w, diff) {
         keys.insert(Bytes::copy_from_slice(a.as_slice()));
         for s in slots {
             keys.insert(Bytes::copy_from_slice(s.as_slice()));
@@ -150,7 +160,8 @@ mod tests {
             .insert(B256::ZERO, Bytes::from_static(&[0x60, 0x00]));
         w.ancestors.insert(5, None);
         w.ancestors.insert(3, None);
-        assert_eq!(proof_targets(&w), vec![(a, vec![s]), (b, vec![])]);
+        let d = StateDiff::default();
+        assert_eq!(proof_targets(&w, &d), vec![(a, vec![s]), (b, vec![])]);
         assert_eq!(lowest_ancestor(&w), Some(3));
         let shared = Bytes::from_static(&[0xc0]);
         let proof = |extra: u8| AccountProof {
@@ -159,7 +170,7 @@ mod tests {
             storage_root: B256::ZERO,
             storage: vec![(s, U256::ZERO, vec![Bytes::from(vec![extra, 1])])],
         };
-        let out = assemble(&w, &[(a, proof(2)), (b, proof(1))], vec![]);
+        let out = assemble(&w, &d, &[(a, proof(2)), (b, proof(1))], vec![], vec![]);
         assert_eq!(out.state.len(), 5);
         assert!(out.state.windows(2).all(|p| p[0] < p[1]));
         assert_eq!(out.codes, vec![Bytes::from_static(&[0x60, 0x00])]);

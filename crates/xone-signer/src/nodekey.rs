@@ -135,6 +135,8 @@ pub fn load_or_create(
     // Write a private temp file, then hard-link it into place: it never exists half-written
     // at `nodekey`, and of two racing creators exactly one wins.
     let tmp = datadir.join(format!("{NODE_KEY_FILE}.tmp{}", std::process::id()));
+    // a temp file of ours left by a crash (same pid after a container restart) is stale
+    let _ = std::fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -145,7 +147,12 @@ pub fn load_or_create(
     let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
     let removed = std::fs::remove_file(&tmp);
     match linked {
-        Ok(()) => removed.map_err(io_err)?,
+        Ok(()) => {
+            removed.map_err(io_err)?;
+            std::fs::File::open(datadir)
+                .and_then(|d| d.sync_all())
+                .map_err(io_err)?;
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return load(&path, allow),
         Err(e) => return Err(io_err(e)),
     }

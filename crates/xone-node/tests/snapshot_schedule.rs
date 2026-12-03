@@ -308,3 +308,32 @@ fn disk_state_checkpoint_and_reopen_omit_codes_and_export_from_store() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A manifest that cannot be written leaves no `.snap`, so the next tick retries.
+#[test]
+fn a_failed_manifest_write_leaves_no_snapshot_and_the_next_tick_retries() {
+    let blocks = vectors(125);
+    let dir = scratch("snapsched-manifest");
+    let core = open(&dir, false);
+    import(&core, &blocks, 1, 120);
+    let s = Schedule {
+        interval: 50,
+        dir: dir.join("snaps"),
+        keep: 2,
+        chain_id: core.spec.chain_id,
+    };
+    let manifest = s.dir.join(format!("xone-{}-119.snap.json", s.chain_id));
+    std::fs::create_dir_all(&manifest).unwrap();
+    assert!(tick(&core, &s, now()).is_err());
+    let left: Vec<_> = std::fs::read_dir(&s.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [manifest.file_name().unwrap()], "only the blocker");
+    std::fs::remove_dir(&manifest).unwrap();
+    let w = tick(&core, &s, now()).unwrap().expect("retried");
+    assert_eq!(w.block, 119);
+    assert!(manifest.is_file());
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}

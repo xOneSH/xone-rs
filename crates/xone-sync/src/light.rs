@@ -9,7 +9,10 @@ use alloy_trie::{proof::verify_proof, Nibbles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use xone_chainspec::{ChainSpec, V2};
-use xone_consensus::v2::{cert, epoch_switch, masternodes::leader};
+use xone_consensus::v2::{
+    cert, epoch_switch,
+    masternodes::{first_v2_block, leader, max_masternodes},
+};
 use xone_primitives::{signer_cache, Header};
 
 /// Version of the on-disk checkpoint record.
@@ -88,6 +91,10 @@ pub enum LightError {
     Io(String),
     #[error("{0}")]
     Invalid(String),
+    /// An epoch switch header whose masternode list nothing trusted vouches for: the list is
+    /// signed only by its own leader, so a light client cannot tell it from a forged one.
+    #[error("epoch switch at block {0}: its masternode list cannot be verified without state (pin it with trust_next_masternodes, or anchor at or above it)")]
+    UnverifiedEpochSwitch(u64),
 }
 
 /// A light-follow session pinned to one explicit anchor hash.
@@ -102,6 +109,9 @@ pub struct Light {
     rules: Option<Rules>,
     /// Nothing is written and only the tip is kept ([`Light::in_memory`]).
     memory: bool,
+    /// The list the next epoch switch header must carry, from a trusted source
+    /// ([`Light::trust_next_masternodes`]).
+    next_masternodes: Option<Vec<Address>>,
 }
 
 impl Light {
@@ -116,6 +126,7 @@ impl Light {
             chain: Vec::new(),
             rules: None,
             memory: false,
+            next_masternodes: None,
         };
         if light.path().exists() {
             light.chain = load_chain(&light.path())?;
@@ -143,6 +154,7 @@ impl Light {
             chain: Vec::new(),
             rules: None,
             memory: true,
+            next_masternodes: None,
         }
     }
 
@@ -274,9 +286,11 @@ impl Light {
     ///   against them; any other header carries none and keeps the tip's list;
     /// - the header is signed by the leader of its round among those masternodes, as coinbase.
     ///
-    /// The list of a switch header is taken from the header: a light client has no state to
-    /// derive it from candidates and penalties. It is bound by the leader's signature and by the
-    /// QCs of the new epoch, not by the old masternodes.
+    /// The list of a switch header is signed only by the leader of that same list, so nothing in
+    /// the header ties it to the old masternodes, and a light client has no state to derive it from
+    /// candidates and penalties. It is accepted only when it is the one a trusted source gave
+    /// ([`Light::trust_next_masternodes`]) or, for the first V2 block, the switch block's list
+    /// cut to `maxMasternodes`; any other switch is [`LightError::UnverifiedEpochSwitch`].
     pub fn apply_header(&mut self, header: Header) -> Result<(), LightError> {
         let rules = self.rules.as_ref().ok_or_else(|| {
             LightError::Invalid("no XDPoS V2 rules: open the light client with_spec".into())
@@ -342,7 +356,23 @@ impl Light {
                     "an epoch switch header without a valid masternode list".into(),
                 ));
             }
-            addresses(&header.validators)
+            let list = addresses(&header.validators);
+            let want = if tip.number == rules.v2.switch_block {
+                let max = max_masternodes(&rules.v2, extra.round)
+                    .map_err(|e| LightError::Invalid(e.to_string()))?;
+                first_v2_block(&tip.masternodes, max)
+            } else {
+                self.next_masternodes
+                    .clone()
+                    .ok_or(LightError::UnverifiedEpochSwitch(header.number))?
+            };
+            if list != want {
+                return Err(LightError::Invalid(format!(
+                    "epoch switch at block {} lists other masternodes than the trusted ones",
+                    header.number
+                )));
+            }
+            list
         } else {
             if !header.validators.is_empty() || !header.penalties.is_empty() {
                 return Err(LightError::Invalid(
@@ -377,11 +407,20 @@ impl Light {
         let mut next = Checkpoint::from_header(&header, masternodes);
         next.round = extra.round;
         next.epoch_switch = epoch_switch;
+        if switch {
+            self.next_masternodes = None;
+        }
         self.chain.push(next);
         if self.memory && self.chain.len() > 1 {
             self.chain.remove(0);
         }
         self.persist()
+    }
+
+    /// Sets the masternode list, from a source the caller trusts, that the next epoch switch
+    /// header must carry for [`Light::apply_header`] to accept it.
+    pub fn trust_next_masternodes(&mut self, masternodes: Vec<Address>) {
+        self.next_masternodes = Some(masternodes);
     }
 
     pub fn tip(&self) -> Option<&Checkpoint> {
@@ -598,6 +637,7 @@ mod tests {
             0,
             xone_chainspec::V2Config {
                 cert_threshold: 0.667,
+                max_masternodes: 18,
                 ..xone_chainspec::V2Config::default()
             },
         );
@@ -795,12 +835,51 @@ mod tests {
     }
 
     #[test]
+    fn forged_epoch_switch_by_an_outsider_is_refused() {
+        // a switch header listing only the attacker's key, sealed by that key as
+        // the leader of its own list, with the real parent's QC
+        let dir = tmp();
+        let (mut light, a, _, second) = opened(&dir);
+        let k = set(20..=20);
+        let forged = v2_header(&second, 2, EPOCH, 0, &a, &k, Some(&k));
+        assert!(matches!(
+            light.apply_header(forged.clone()),
+            Err(LightError::UnverifiedEpochSwitch(_))
+        ));
+        light.trust_next_masternodes(addrs(&set(4..=6)));
+        assert!(matches!(
+            light.apply_header(forged),
+            Err(LightError::Invalid(_))
+        ));
+        assert_eq!(light.tip().map(|c| c.number), Some(SWITCH + 2));
+
+        // the first V2 block needs no QC signature: its list must still be the switch block's
+        let anchor = switch_block();
+        let mut fresh = Light::in_memory(anchor.hash())
+            .with_spec(&spec())
+            .expect("spec");
+        fresh.install_anchor(&anchor, addrs(&a)).expect("anchor");
+        let first = v2_header(&anchor, 0, 1, 0, &[], &k, Some(&k));
+        assert!(matches!(
+            fresh.apply_header(first),
+            Err(LightError::Invalid(_))
+        ));
+        assert_eq!(fresh.tip().map(|c| c.number), Some(SWITCH));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn epoch_switch_rotates_the_masternodes() {
         let dir = tmp();
         let (mut light, a, _, second) = opened(&dir);
         let b = set(4..=6);
         // round 900 opens epoch 1: the header lists B and is sealed by B's leader
         let switch = v2_header(&second, 2, EPOCH, 0, &a, &b, Some(&b));
+        assert!(matches!(
+            light.apply_header(switch.clone()),
+            Err(LightError::UnverifiedEpochSwitch(n)) if n == switch.number
+        ));
+        light.trust_next_masternodes(addrs(&b));
         light.apply_header(switch.clone()).expect("epoch switch");
         assert_eq!(light.tip().map(|c| c.masternodes.clone()), Some(addrs(&b)));
         let gap = (switch.number - switch.number % EPOCH).saturating_sub(450);

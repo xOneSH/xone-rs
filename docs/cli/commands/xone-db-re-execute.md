@@ -29,6 +29,16 @@ Options:
       --chainspec <file>
           Fork table of a private chain (as --chainspec).
 
+      --network <name>
+          Built-in XDC network of the datadir (default: the network its chain marker records).
+
+          [possible values: mainnet, apothem, devnet, net2040]
+
+      --chain <name>
+          Built-in Ethereum network of the datadir (default: the network its chain marker records).
+
+          [possible values: mainnet, sepolia, hoodi]
+
       --keep-going
           List every bad block instead of stopping at the first.
 

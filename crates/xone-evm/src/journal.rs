@@ -111,6 +111,8 @@ pub struct WideJournal<DB: Database + StorageProbe> {
     pub fault: Option<WideBalanceError>,
     /// EIP-7610: a create into an address with storage is a collision (Ethereum rules).
     pub eip7610: bool,
+    /// Canonical XDPoSChain v3 SELFDESTRUCT: the whole wide balance moves (see `selfdestruct`).
+    pub wide_balance_fix: bool,
     /// EIP-8298 (Bogota): accounts that adopted code through `SETCODEFROM` in this transaction.
     /// The block access list records their code change as the adopted hash; the executor takes it
     /// after each transaction.
@@ -328,6 +330,7 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
             side: SideMap::default(),
             fault: None,
             eip7610: false,
+            wide_balance_fix: false,
             adopted: Vec::new(),
             initcode_adopted: Vec::new(),
             adopted_marks: Vec::new(),
@@ -376,6 +379,8 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
 
     /// geth moves `GetBalance(this)`, the wrapped part, then `SubBalance(this, low)`: the
     /// high part stays behind (and is deleted with the account unless EIP-6780 keeps it).
+    /// With [`Self::wide_balance_fix`] (canonical v3 `opSelfdestruct`, a `big.Int` balance) the
+    /// whole value moves to another beneficiary and nothing stays behind.
     fn selfdestruct(
         &mut self,
         address: Address,
@@ -386,7 +391,12 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
             .true_balance(address)
             .map_err(JournalLoadError::DBError)?;
         let old_low = old.low();
-        let res = self.inner.selfdestruct(address, target, skip_cold_load)?;
+        let mut res = self.inner.selfdestruct(address, target, skip_cold_load)?;
+        // canonical v3 charges the new-account gas on `balance.Sign() != 0` (the whole value),
+        // revm looked only at the low part
+        if self.wide_balance_fix && old.is_wide() {
+            res.data.had_value = true;
+        }
         let after = self
             .inner
             .load_account(address)
@@ -399,7 +409,9 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         } else {
             U256::ZERO
         };
-        if !moved.is_zero() {
+        // revm always empties the source for another beneficiary, so the high part goes too
+        let full = self.wide_balance_fix && address != target && old.is_wide();
+        if !moved.is_zero() || full {
             // revm moved (and wrapped) the low part; bring the carried part in step.
             if address != target {
                 // The target's low part already changed. Its true value is the carried one,
@@ -414,12 +426,22 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
                     .get(&target)
                     .cloned()
                     .unwrap_or_else(|| WideBalance::from(acc.info.balance.wrapping_sub(moved)));
-                match t.checked_add(moved) {
+                let new = if full {
+                    t.checked_add_wide(&old)
+                } else {
+                    t.checked_add(moved)
+                };
+                match new {
                     Ok(new) => self.set_carry_only(target, &new),
                     Err(e) => self.fail(e),
                 }
             }
-            match old.checked_sub(moved) {
+            let rest = if full {
+                Ok(WideBalance::default())
+            } else {
+                old.checked_sub(moved)
+            };
+            match rest {
                 Ok(rest) => self.set_carry_only(address, &rest),
                 Err(e) => self.fail(e),
             }

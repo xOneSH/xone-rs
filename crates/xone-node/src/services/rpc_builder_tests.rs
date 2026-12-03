@@ -1990,6 +1990,63 @@ fn a_state_view_build_does_not_hold_the_view_lock() {
     assert!(core.held_state_view().is_some());
 }
 
+/// The pending execution reads the store, then the history, like `with_block`: while the
+/// store is held for writing, it waits with no history guard, so the history writer of an import is
+/// not blocked by a reader that itself waits on the store (a deadlock with a queued store writer).
+#[test]
+fn the_pending_execution_takes_the_store_before_the_history() {
+    let core = eth_chain("pending-order", &[], 6).core.clone();
+    let parent = core.chain.with_store(|s| s.header(core.head().1)).unwrap();
+    let mut header = parent.clone();
+    header.parent_hash = parent.hash();
+    header.number += 1;
+    header.timestamp += 1;
+    header.gas_used = 0;
+    let body = xone_consensus::verify::Body {
+        transactions: vec![],
+        uncles: vec![],
+        withdrawals: core.spec.amsterdam.is_active(header.number).then(Vec::new),
+    };
+    let run = core.chain.with_store_mut(|_| {
+        let c = core.clone();
+        let run = std::thread::spawn(move || {
+            super::super::pending::execute_on(&c, &parent, &header, header.coinbase, &body).is_ok()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            core.hist.inner.try_write().is_ok(),
+            "the pending execution held the history while it waited on the store"
+        );
+        run
+    });
+    assert!(run.join().unwrap());
+}
+
+/// The head checkpoint waits on the store with no history guard, like the pending
+/// execution above.
+#[test]
+fn the_head_checkpoint_takes_the_store_before_the_history() {
+    let chain = eth_chain("ckpt-order", &[], 6);
+    let (_, b1) = engine_build_payload(&chain, chain.core.head().1, attrs()).unwrap();
+    let h1 = store(&chain, &b1);
+    chain
+        .core
+        .engine_set_canonical(h1, super::super::core::now())
+        .unwrap();
+    let core = chain.core.clone();
+    let run = core.chain.with_store_mut(|_| {
+        let c = core.clone();
+        let run = std::thread::spawn(move || c.checkpoint().map_err(|e| e.to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            core.hist.inner.try_write().is_ok(),
+            "the head checkpoint held the history while it waited on the store"
+        );
+        run
+    });
+    assert_eq!(run.join().unwrap(), Ok(Some(1)));
+}
+
 /// two blocks on `genesis` from a producer chain, for a follower to import
 fn two_blocks(tag: &str) -> (B256, EngineBuilt, EngineBuilt) {
     let producer = eth_chain(tag, &[], 6);

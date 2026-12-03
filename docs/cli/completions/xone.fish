@@ -297,7 +297,7 @@ complete -c xone -n "__fish_xone_needs_command" -l rpc.allow-unprotected-txs -d 
 complete -c xone -n "__fish_xone_needs_command" -l rpc.xdc-prefix -d 'Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config: [limits] rpc_xdc_prefix.' -r
 complete -c xone -n "__fish_xone_needs_command" -l rpc.slow -d 'Log each RPC request that runs at least this long (WARN, target xone_rpc::slow) with method, transport, class, milliseconds and outcome; parameters are never logged. 0 is off. Config: [limits] rpc_slow_ms.' -r
 complete -c xone -n "__fish_xone_needs_command" -l rpc.evmtimeout -d 'Deadline of eth_call, such as 5s or 1m30s (0 = the RPC class deadline). Config: [limits] rpc_evm_timeout_ms.' -r
-complete -c xone -n "__fish_xone_needs_command" -l rpc.batch-request-limit -d 'Maximum requests in one batch. Config: [limits] rpc_batch_items.' -r
+complete -c xone -n "__fish_xone_needs_command" -l rpc.batch-request-limit -d 'Maximum requests in one batch, and resolver-backed fields in one GraphQL document. Config: [limits] rpc_batch_items.' -r
 complete -c xone -n "__fish_xone_needs_command" -l rpc.batch-response-max-size -d 'Maximum bytes of one response, batch or single. Config: [limits] rpc_response_bytes.' -r
 complete -c xone -n "__fish_xone_needs_command" -l txpool.pricelimit -d 'Minimum gas price tip to enter the pool (wei). Config: [txpool] price_limit.' -r
 complete -c xone -n "__fish_xone_needs_command" -l txpool.pricebump -d 'Percent a replacement must raise both fee cap and tip. Config: [txpool] price_bump.' -r
@@ -823,6 +823,13 @@ complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from analyze-code" -s h -l help -d 'Print help'
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from unwind" -l datadir -r
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from unwind" -l to -d 'Block number to become the new head.' -r
+complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from unwind" -l network -d 'Built-in XDC network of the datadir (default: the network its chain marker records).' -r -f -a "mainnet\t''
+apothem\t''
+devnet\t''
+net2040\t''"
+complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from unwind" -l chain -d 'Built-in Ethereum network of the datadir (default: the network its chain marker records).' -r -f -a "mainnet\t''
+sepolia\t''
+hoodi\t''"
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from unwind" -s h -l help -d 'Print help'
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from reconstruct" -l datadir -r
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from reconstruct" -l from -d 'First block (default: 0).' -r
@@ -861,6 +868,13 @@ complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l chunk -d 'Blocks per chunk (default 5000).' -r
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l genesis -d 'Genesis JSON of a private chain (as --override.genesis).' -r
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l chainspec -d 'Fork table of a private chain (as --chainspec).' -r
+complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l network -d 'Built-in XDC network of the datadir (default: the network its chain marker records).' -r -f -a "mainnet\t''
+apothem\t''
+devnet\t''
+net2040\t''"
+complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l chain -d 'Built-in Ethereum network of the datadir (default: the network its chain marker records).' -r -f -a "mainnet\t''
+sepolia\t''
+hoodi\t''"
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -l keep-going -d 'List every bad block instead of stopping at the first.'
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from re-execute" -s h -l help -d 'Print help'
 complete -c xone -n "__fish_xone_using_subcommand db; and __fish_seen_subcommand_from reward-backfill" -l datadir -r
@@ -1182,11 +1196,13 @@ complete -c xone -n "__fish_xone_using_subcommand upgrade; and not __fish_seen_s
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and not __fish_seen_subcommand_from prepare status rollback run help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l at -d 'Fork/halt block height for the switch' -r
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l name -d 'Upgrade name (default: block-<at>)' -r
-complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l sig -d 'Detached GPG signature (.sig/.asc) for the binary or --sums file' -r
-complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l sums -d 'SHA256SUMS manifest covered by --sig' -r
-complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l keyring -d 'Public key file to import into an isolated GPG keyring' -r
+complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l sums -d 'Release SHA256SUMS manifest that lists <binary> (required unless --gpg)' -r
+complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l sig -d 'Signature of --sums: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary' -r
+complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l pubkey -d 'minisign public key file (default: the pinned release key keys/xone-release.minisign.pub, built in)' -r
+complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l keyring -d 'With --gpg: public key file to import into an isolated GPG keyring' -r
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l sha256 -d 'Expected SHA-256 digest of <binary>' -r
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l datadir -d 'Node datadir' -r
+complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l gpg -d 'Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature'
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l force -d 'Replace an existing staged upgrade plan'
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -l json -d 'Print machine-readable JSON output'
 complete -c xone -n "__fish_xone_using_subcommand upgrade; and __fish_seen_subcommand_from prepare" -s h -l help -d 'Print help'

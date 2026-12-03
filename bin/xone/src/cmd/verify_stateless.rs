@@ -10,8 +10,9 @@
 //! `fetch_timeout` (an endpoint timed out), `fetch_error` (the block was not served),
 //! `exec_error` (the block does not decode or does not execute) and `chain_break` (the block
 //! executes but its parent is not the previous block), `seal_invalid` (the header links but the
-//! validators did not make it) and `seal_unchecked` (an earlier header failed, so this one cannot
-//! be checked). Not in this version: `--state proofs`, a contract-code cache and `--follow`.
+//! validators did not make it) and `seal_unchecked` (an earlier header failed, or a V2 epoch switch
+//! or a V1 checkpoint inside the range has a list nothing trusted vouches for, so this one cannot
+//! be checked). Not in this version: `--state proofs` and a contract-code cache.
 //!
 //! `--data-dir <dir>` keeps `progress.json`: the highest block of a contiguous run of `ok` blocks
 //! from the anchor and its hash, written by temp file and rename. A run that finds it resumes
@@ -22,9 +23,12 @@
 //!
 //! Seal checks (on unless `--no-seal-check`): the headers are followed in block order with
 //! [`xone_sync::seal::SealChain`], so a chain that links by hash but was not signed by the
-//! masternodes (V1 seal, V2 quorum certificate and leader signature) is refused. The only trusted
-//! input is `--anchor`; the epoch's masternodes are read from the epoch opening header found by
-//! walking back from it.
+//! anchor epoch's masternodes (V1 seal, V2 quorum certificate and leader signature) is refused.
+//! The only trusted input is `--anchor`; the epoch's masternodes are read from the epoch opening
+//! header found by walking back from it. A new list that only its own signer vouches for (a V2
+//! epoch switch, or a V1 checkpoint sealed by a masternode it adds) is not trusted: that block and
+//! the ones after it are `seal_unchecked`, and a run with `--follow` or `--data-dir` stops there
+//! until it is started again from a new trusted `--anchor` (see docs/ops/verify-stateless.md).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -741,7 +745,11 @@ fn run(s: &ArgMatches) -> Result<bool, String> {
                             Some(sc) => match r.header.as_ref() {
                                 Some(h) if !seal_dead && linked == Some(true) => {
                                     match sc.check(h) {
-                                        Ok(()) => "ok".to_string(),
+                                        Ok(true) => "ok".to_string(),
+                                        Ok(false) => {
+                                            seal_dead = true;
+                                            "unchecked".to_string()
+                                        }
                                         Err(e) => {
                                             seal_dead = true;
                                             format!("invalid: {e}")
@@ -766,7 +774,7 @@ fn run(s: &ArgMatches) -> Result<bool, String> {
                             r.verdict = "seal_invalid";
                         } else if r.verdict == "ok" && seal == "unchecked" {
                             r.verdict = "seal_unchecked";
-                            r.detail = "an earlier header was refused or missing".into();
+                            r.detail = "an earlier header was refused or missing, or an epoch switch list cannot be verified".into();
                         }
                         let line = json!({
                             "block": r.n,

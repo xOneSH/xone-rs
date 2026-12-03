@@ -1935,6 +1935,12 @@ fn tx_to_msg(t: &Tx) -> CallMsg {
 
 /// Sequential calls and signed transactions on a throw-away overlay of `view`.
 /// Writes stay on the overlay; the base view and the canonical chain are not written.
+/// Each item's output goes to `on_item` as soon as it is traced, so the caller can stop the run
+/// (return `false`) once its response budget is spent instead of holding every trace.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a sequence run needs independent view, environment, item sink and cancellation inputs"
+)]
 pub fn trace_sequence<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,
@@ -1943,9 +1949,9 @@ pub fn trace_sequence<V: StateRead, E: Env>(
     items: &[SeqItem],
     kind: TraceKind,
     cancel: &AtomicBool,
-) -> Result<Vec<SeqOut>, CallError> {
+    on_item: &mut dyn FnMut(SeqOut) -> bool,
+) -> Result<(), CallError> {
     let mut fork = Fork::new(view);
-    let mut out = Vec::with_capacity(items.len());
     for item in items {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CallError::Aborted);
@@ -1965,17 +1971,20 @@ pub fn trace_sequence<V: StateRead, E: Env>(
         let (result, trace, diff, codes) =
             call_traced_with_state(spec, &fork, header, &env2, &msg, kind, cancel)?;
         fork.apply(diff, codes);
-        out.push(SeqOut {
+        if !on_item(SeqOut {
             result,
             trace,
             signed,
-        });
+        }) {
+            break;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Like [`trace_sequence`], but each item is observed by live step hooks (JavaScript tracers).
-/// The hook is reset between items so each one starts with a fresh tracer object.
+/// The hook is reset between items so each one starts with a fresh tracer object. Each outcome
+/// goes to `on_item` as it is produced; `false` stops the run.
 #[allow(
     clippy::too_many_arguments,
     reason = "live tracing needs independent view, environment, hook, budget, deadline and cancellation inputs"
@@ -1990,9 +1999,9 @@ pub fn trace_sequence_live<V: StateRead, E: Env>(
     budget: u64,
     deadline: Option<Instant>,
     cancel: &AtomicBool,
-) -> Result<Vec<LiveTxOutcome>, CallError> {
+    on_item: &mut dyn FnMut(LiveTxOutcome) -> bool,
+) -> Result<(), CallError> {
     let mut fork = Fork::new(view);
-    let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CallError::Aborted);
@@ -2024,9 +2033,11 @@ pub fn trace_sequence_live<V: StateRead, E: Env>(
             cancel,
         )?;
         fork.apply(diff, codes);
-        out.push(outcome);
+        if !on_item(outcome) {
+            break;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The fee recipient `mev_simBundle` measures, with its balance before the first transaction and
@@ -2064,6 +2075,10 @@ pub fn balances_after_each<V: StateRead, E: Env>(
         .unwrap_or_else(|| xone_evm::fees::block_author(spec, parent).unwrap_or(parent.coinbase));
     let rules = xone_evm::spec::rules_at(spec, header.number, header.timestamp, header.difficulty)
         .map_err(|e| CallError::Invalid(e.to_string()))?;
+    // ponytail: the measured recipient is the owner before the bundle. Each transaction's fee
+    // goes to the owner of the state it runs on (`run_msg` reads it per call), so with
+    // `coinbaseOwnerPerTxBlock` (Apothem from 83,600,000) a bundle that changes the owner
+    // is measured on the old one; known limit of the RPC, block execution is per transaction.
     let who = if rules.fee_to_owner {
         xone_state::system_contracts::validator_0x88::candidate_owner(view, author)
             .unwrap_or(author)

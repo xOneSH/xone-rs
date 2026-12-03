@@ -2254,7 +2254,7 @@ pub const FLAGS: &[Flag] = &[
         N,
         "100",
         "50",
-        "Maximum requests in one batch. Config: [limits] rpc_batch_items.",
+        "Maximum requests in one batch, and resolver-backed fields in one GraphQL document. Config: [limits] rpc_batch_items.",
         "flags.go:936",
     ),
     f(
@@ -3518,7 +3518,9 @@ pub fn command() -> Command {
                     Command::new("unwind")
                         .about("Roll a stopped node's chain head back to block N. Uses the same unwind as a peer reorg (Core::unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
-                        .arg(Arg::new("to").long("to").value_name("n").required(true).help("Block number to become the new head.")),
+                        .arg(Arg::new("to").long("to").value_name("n").required(true).help("Block number to become the new head."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
                 )
                 .subcommand(
                     Command::new("reconstruct")
@@ -3579,6 +3581,8 @@ pub fn command() -> Command {
                         .arg(Arg::new("chunk").long("chunk").value_name("n").help("Blocks per chunk (default 5000)."))
                         .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
                         .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records)."))
                         .arg(Arg::new("keep-going").long("keep-going").action(ArgAction::SetTrue).help("List every bad block instead of stopping at the first.")),
                 )
                 .subcommand(
@@ -3936,9 +3940,11 @@ pub fn command() -> Command {
                         .arg(Arg::new("binary").required(true).value_name("binary").help("Path to the new xone binary"))
                         .arg(Arg::new("at").long("at").required(true).value_name("block").help("Fork/halt block height for the switch"))
                         .arg(Arg::new("name").long("name").value_name("name").help("Upgrade name (default: block-<at>)"))
-                        .arg(Arg::new("sig").long("sig").value_name("file").help("Detached GPG signature (.sig/.asc) for the binary or --sums file"))
-                        .arg(Arg::new("sums").long("sums").value_name("SHA256SUMS").help("SHA256SUMS manifest covered by --sig"))
-                        .arg(Arg::new("keyring").long("keyring").value_name("pub.gpg").help("Public key file to import into an isolated GPG keyring"))
+                        .arg(Arg::new("sums").long("sums").value_name("SHA256SUMS").help("Release SHA256SUMS manifest that lists <binary> (required unless --gpg)"))
+                        .arg(Arg::new("sig").long("sig").value_name("file").help("Signature of --sums: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary"))
+                        .arg(Arg::new("pubkey").long("pubkey").value_name("file").help("minisign public key file (default: the pinned release key keys/xone-release.minisign.pub, built in)"))
+                        .arg(Arg::new("gpg").long("gpg").action(ArgAction::SetTrue).help("Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature"))
+                        .arg(Arg::new("keyring").long("keyring").value_name("pub.gpg").requires("gpg").help("With --gpg: public key file to import into an isolated GPG keyring"))
                         .arg(Arg::new("sha256").long("sha256").value_name("hex").help("Expected SHA-256 digest of <binary>"))
                         .arg(Arg::new("datadir").long("datadir").value_name("dir").default_value("xone-data").help("Node datadir"))
                         .arg(Arg::new("force").long("force").action(ArgAction::SetTrue).help("Replace an existing staged upgrade plan"))
@@ -3959,6 +3965,7 @@ pub fn command() -> Command {
                 .subcommand(
                     Command::new("run")
                         .about("Supervise a node across a staged --halt.block upgrade and switch binaries when it exits at the halt (code 6)")
+                        .after_help("Not for validators: with a staged plan, a node that mines (--mine, XONE_MINE, GETH_MINE or mine in the --config file, resolved as the node does) is refused before it starts (exit 78), because the node refuses --halt.block with --mine. Upgrade a validator at a fork height by a manual stop at the halt height, binary swap and start (ops/upgrade-rollback.md), or by the binary's own fork gate.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir").default_value("xone-data").help("Node datadir"))
                         .arg(Arg::new("bin").long("bin").value_name("path").help("xone binary for a first upgrade or no plan (default: current executable); a staged plan with a previousBinary runs that"))
                         .arg(Arg::new("auto-rollback").long("auto-rollback").action(ArgAction::SetTrue).help("Automatically roll back to previousBinary if the upgraded binary exits non-zero (not when a signal killed it)"))

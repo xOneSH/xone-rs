@@ -1,6 +1,8 @@
 //! `xone upgrade prepare|status|rollback|run`:
-//! verify and stage an upgrade binary for a target block height, switch at `--halt.block`
-//! when the running node exits with the halt code (6), and support rollback without lowering `xone/safety/`.
+//! verify (SHA256SUMS.minisig against the pinned release key) and stage an upgrade binary for a
+//! target block height, switch at `--halt.block` when the running node exits with the halt code (6)
+//! (or, for a binary from before that code, exits 0 with its durable head at the halt block),
+//! and support rollback without lowering `xone/safety/`.
 
 use std::{
     fs::{self, File},
@@ -209,6 +211,55 @@ fn gpg_status_ok(status: &str, need_trust: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The primary release public key, pinned at build time (`ci/release.sh` signs SHA256SUMS with it).
+const RELEASE_PUBKEY: &str = include_str!("../../../../keys/xone-release.minisign.pub");
+
+/// `minisign -V` of `sums` with `sig` against `pubkey` (a key file) or the pinned release key.
+/// Fails closed: a missing signature, a missing `minisign`, another key or a changed file refuse.
+fn verify_minisign(sig: &Path, sums: &Path, pubkey: Option<&Path>) -> Result<(), String> {
+    if !sig.is_file() {
+        return Err(format!(
+            "unsigned binary refused: signature file does not exist: {}",
+            sig.display()
+        ));
+    }
+    if !sums.is_file() {
+        return Err(format!("signed file does not exist: {}", sums.display()));
+    }
+    let mut cmd = Command::new("minisign");
+    cmd.args(["-V", "-q", "-m"]).arg(sums).arg("-x").arg(sig);
+    match pubkey {
+        Some(p) => cmd.arg("-p").arg(p),
+        None => {
+            let key = RELEASE_PUBKEY
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+                .ok_or("the built-in release public key is empty")?;
+            cmd.arg("-P").arg(key)
+        }
+    };
+    let out = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "minisign is not on PATH; install minisign to verify SHA256SUMS".to_owned()
+            }
+            _ => format!("failed to run minisign: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "bad signature on {} (not signed by the {} key, or changed after signing): {}",
+            sums.display(),
+            pubkey.map_or("pinned release".to_owned(), |p| p.display().to_string()),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 fn verify_sums_entry(sums: &Path, binary: &Path, actual_sha256: &str) -> Result<(), String> {
     let text = fs::read_to_string(sums).map_err(|e| format!("{}: {e}", sums.display()))?;
     let name = binary
@@ -319,12 +370,26 @@ fn cmd_prepare(s: &ArgMatches) -> Result<(), String> {
         return Err("--at must be > 0".to_owned());
     }
 
-    let sig_raw = s.get_one::<String>("sig").ok_or_else(|| {
-        "unsigned binary refused: --sig <file> is required to verify the release".to_owned()
-    })?;
-    let sig_path = Path::new(sig_raw);
-    let keyring = s.get_one::<String>("keyring").map(Path::new);
     let sums = s.get_one::<String>("sums").map(Path::new);
+    let gpg = s.get_flag("gpg");
+    let sig_path = match (s.get_one::<String>("sig"), sums) {
+        (Some(sig), Some(_)) => PathBuf::from(sig),
+        (Some(sig), None) if gpg => PathBuf::from(sig),
+        (None, Some(sums)) if !gpg => {
+            let mut p = sums.as_os_str().to_owned();
+            p.push(".minisig");
+            PathBuf::from(p)
+        }
+        (None, _) if gpg => {
+            return Err("unsigned binary refused: --gpg needs --sig <file>".to_owned())
+        }
+        _ => {
+            return Err(
+                "unsigned binary refused: --sums <SHA256SUMS> (signed in SHA256SUMS.minisig) is required to verify the release"
+                    .to_owned(),
+            )
+        }
+    };
 
     let name = s
         .get_one::<String>("name")
@@ -343,11 +408,14 @@ fn cmd_prepare(s: &ArgMatches) -> Result<(), String> {
     fs::create_dir_all(&stage_dir).map_err(|e| format!("{}: {e}", stage_dir.display()))?;
     let tmp_bin = stage_dir.join(format!("xone.tmp.{}", std::process::id()));
     fs::copy(bin_src, &tmp_bin).map_err(|e| format!("copy {}: {e}", bin_src.display()))?;
-    let checked = check_release(s, &tmp_bin, bin_src, sig_path, keyring, sums);
+    let checked = check_release(s, &tmp_bin, bin_src, &sig_path, sums);
     let actual_sha = match checked {
         Ok(sha) => sha,
         Err(e) => {
             let _ = fs::remove_file(&tmp_bin);
+            // only removed when empty: an earlier upgrade's files stay
+            let _ = fs::remove_dir(&stage_dir);
+            let _ = fs::remove_dir(upgrades_dir(&abs_datadir));
             return Err(e);
         }
     };
@@ -363,14 +431,13 @@ fn cmd_prepare(s: &ArgMatches) -> Result<(), String> {
     )
 }
 
-/// The digest of `copy` once its signature (or the signed `sums` entry for `named`'s file name) and
-/// the optional `--sha256` match.
+/// The digest of `copy` once the signed `sums` entry for `named`'s file name (or with `--gpg` its
+/// own signature) and the optional `--sha256` match.
 fn check_release(
     s: &ArgMatches,
     copy: &Path,
     named: &Path,
     sig_path: &Path,
-    keyring: Option<&Path>,
     sums: Option<&Path>,
 ) -> Result<String, String> {
     let actual_sha = sha256_file(copy)?;
@@ -386,11 +453,17 @@ fn check_release(
         }
     }
 
+    let keyring = s.get_one::<String>("keyring").map(Path::new);
+    match sums {
+        Some(sums_path) if s.get_flag("gpg") => verify_gpg(sig_path, sums_path, keyring)?,
+        Some(sums_path) => {
+            let pubkey = s.get_one::<String>("pubkey").map(Path::new);
+            verify_minisign(sig_path, sums_path, pubkey)?;
+        }
+        None => verify_gpg(sig_path, copy, keyring)?,
+    }
     if let Some(sums_path) = sums {
-        verify_gpg(sig_path, sums_path, keyring)?;
         verify_sums_entry(sums_path, named, &actual_sha)?;
-    } else {
-        verify_gpg(sig_path, copy, keyring)?;
     }
     Ok(actual_sha)
 }
@@ -557,6 +630,89 @@ fn has_halt_block(args: &[String]) -> bool {
         .any(|a| a == "--halt.block" || a == "-halt.block" || a.starts_with("--halt.block="))
 }
 
+/// Exit code of `upgrade run` when it refuses a staged upgrade of a mining node (sysexits
+/// EX_CONFIG); the service units do not restart on it.
+pub const MINE_REFUSED_EXIT_CODE: u8 = 78;
+
+/// The configuration the node resolves from `args`, as `main.rs` does: the `--config` file (or
+/// `XONE_CONFIG`), then the environment (`XONE_*`, `GETH_*`), then the command-line values of
+/// the flags named in `from_cli`. `None` when the args cannot be parsed or the config is bad: the
+/// node then fails on its own.
+fn node_config(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+    from_cli: &[&str],
+) -> Option<xone_node::config::Config> {
+    use clap::parser::ValueSource;
+    let argv = std::iter::once("xone".into()).chain(args.iter().map(Into::into));
+    let m = crate::flags::command()
+        .try_get_matches_from(crate::flags::normalise(argv).0)
+        .ok()?;
+    let env = |k: &str| env(k).filter(|v| !v.is_empty());
+    let mut cfg = match m
+        .get_one::<String>("config")
+        .cloned()
+        .or_else(|| env(&crate::flags::env_name("config")))
+    {
+        Some(p) => xone_node::config::Config::from_file(Path::new(&p)).ok()?,
+        None => xone_node::config::Config::default(),
+    };
+    let on_cli = |n: &str| m.value_source(n) == Some(ValueSource::CommandLine);
+    crate::flags::apply_env(&mut cfg, on_cli, env).ok()?;
+    for name in from_cli.iter().filter(|n| on_cli(n)) {
+        if let Some(v) = m.get_one::<String>(name) {
+            cfg.set(name, v).ok()?;
+        }
+    }
+    Some(cfg)
+}
+
+/// Whether the node would mine with `args`, resolved as the node does (`main.rs`): the
+/// `--config` file (or `XONE_CONFIG`), then `XONE_MINE` or `GETH_MINE`, then `--mine` on the
+/// command line. The node refuses `--halt.block` with `--mine` (`Config::halt`), so a staged
+/// upgrade cannot supervise it. Args this binary cannot parse (or a bad config) count as not
+/// mining: the node then fails on its own, as before.
+fn mines(args: &[String], env: impl Fn(&str) -> Option<String>) -> bool {
+    node_config(args, env, &["mine"]).is_some_and(|cfg| cfg.mining.mine)
+}
+
+/// The datadir the node resolves from `args` (same sources as [`mines`], plus `--datadir`).
+fn node_datadir(args: &[String], env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    node_config(args, env, &["datadir"]).map(|cfg| cfg.datadir)
+}
+
+/// The head a stopped node left in `datadir`, from its durable chain manifest (read-only; the
+/// node has exited). A datadir with no manifest falls back to the committed block. `None` when
+/// the datadir holds no readable chain database.
+fn durable_head(datadir: &Path) -> Option<u64> {
+    let v = crate::cmd::db::metadata(datadir).ok()?;
+    v["head"]["number"]
+        .as_u64()
+        .or_else(|| v["committed"]["number"].as_u64())
+}
+
+/// Whether a child that exited with `status` has reached the halt block `halt_block`.
+/// - [`HALT_EXIT_CODE`] says so itself.
+/// - A binary from before that code (up to v0.2.12) stops at `--halt.block` and exits 0, the
+///   same as a stop below the halt. Exit 0 counts only when `head` (the durable head the node
+///   left in its datadir, read only for this case) is at or above the halt block.
+///
+/// The second field is that head, for the log, when it was read.
+fn halt_reached(
+    status: ExitStatus,
+    halt_block: u64,
+    head: impl FnOnce() -> Option<u64>,
+) -> (bool, Option<u64>) {
+    if status.code() == Some(i32::from(HALT_EXIT_CODE)) {
+        return (true, None);
+    }
+    if !status.success() {
+        return (false, None);
+    }
+    let head = head();
+    (head.is_some_and(|h| h >= halt_block), head)
+}
+
 /// Common signal names for the log; others are logged by number only.
 fn signal_name(sig: i32) -> &'static str {
     match sig {
@@ -628,6 +784,15 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
         let plan_opt = load_plan(&datadir)?;
         match plan_opt {
             Some(mut plan) if plan.status == PlanStatus::Staged => {
+                // ponytail: refuse, not halt-and-seal; letting a validator stop sealing at the
+                // halt (Config::halt with --mine) is an open owner option
+                if mines(&node_args, |k| std::env::var(k).ok()) {
+                    eprintln!(
+                        "xone upgrade: upgrade '{}' is staged, but this node mines (--mine); a staged upgrade does not support validators (the node refuses --halt.block with --mine). Switch binaries manually: stop the node at block {}, swap the binary, start it (ops/upgrade-rollback.md), or rely on the binary's own fork gate",
+                        plan.name, plan.halt_block
+                    );
+                    return Ok(ExitCode::from(MINE_REFUSED_EXIT_CODE));
+                }
                 let mut child_args = node_args.clone();
                 if !has_halt_block(&child_args) {
                     child_args.push("--halt.block".to_owned());
@@ -651,16 +816,29 @@ fn cmd_run(s: &ArgMatches) -> Result<ExitCode, String> {
                     plan.halt_block
                 );
                 let (status, _) = supervise(&bin, &child_args, &stop)?;
-                // only the halt exit code proves the head reached the halt block; a stop, crash or
-                // --exitwhensynced below it keeps the plan staged
-                if status.code() != Some(i32::from(HALT_EXIT_CODE)) {
+                // the halt exit code proves the head reached the halt block; so does an exit 0
+                // with the durable head at or above it (a binary before that code); a
+                // stop, crash or --exitwhensynced below it keeps the plan staged
+                let (reached, head) = halt_reached(status, plan.halt_block, || {
+                    node_datadir(&node_args, |k| std::env::var(k).ok())
+                        .as_deref()
+                        .and_then(durable_head)
+                });
+                if !reached {
                     if status.success() {
+                        let head = head.map_or("unknown".to_owned(), |h| h.to_string());
                         eprintln!(
-                            "xone upgrade: {bin} exited 0 below halt block {}; upgrade '{}' stays staged",
+                            "xone upgrade: {bin} exited 0 below halt block {} (head {head}); upgrade '{}' stays staged",
                             plan.halt_block, plan.name
                         );
                     }
                     return Ok(exit_of(&bin, status));
+                }
+                if let Some(h) = head {
+                    eprintln!(
+                        "xone upgrade: {bin} exited 0 with head {h} at halt block {} (it predates the halt exit code); treating the halt as reached",
+                        plan.halt_block
+                    );
                 }
                 if !Path::new(&plan.binary).is_file() {
                     return Err(format!("staged binary missing: {}", plan.binary));
@@ -754,6 +932,31 @@ mod tests {
         let err = run(m.subcommand_matches("upgrade").unwrap()).unwrap_err();
         assert!(err.contains("unsigned binary refused"), "{err}");
         assert!(!plan_path(&dd).exists());
+
+        // SHA256SUMS without its SHA256SUMS.minisig is refused before minisign runs
+        let sums = dir.join("SHA256SUMS");
+        fs::write(
+            &sums,
+            format!("{}  fake-xone\n", sha256_file(&bin).unwrap()),
+        )
+        .unwrap();
+        let m = crate::flags::command()
+            .try_get_matches_from([
+                "xone",
+                "upgrade",
+                "prepare",
+                bin.to_str().unwrap(),
+                "--at",
+                "10",
+                "--sums",
+                sums.to_str().unwrap(),
+                "--datadir",
+                dd.to_str().unwrap(),
+            ])
+            .unwrap();
+        let err = run(m.subcommand_matches("upgrade").unwrap()).unwrap_err();
+        assert!(err.contains("SHA256SUMS.minisig"), "{err}");
+        assert!(!dd.join("upgrades").exists(), "nothing is written");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -846,6 +1049,7 @@ mod tests {
                     bin.to_str().unwrap(),
                     "--at",
                     "10",
+                    "--gpg",
                     "--sig",
                     sig.to_str().unwrap(),
                     "--keyring",
@@ -912,6 +1116,173 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A datadir whose durable manifest says the node stopped at `head`, as a node leaves it.
+    fn datadir_with_head(dd: &Path, head: u64) {
+        use xone_db::mdbx::{Env, T};
+        use xone_db::{Manifest, Segment, SegmentEntry, MANIFEST_KEY};
+        let store = dd.join("xone");
+        fs::create_dir_all(&store).unwrap();
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let env = Env::open(&store.join("chain.mdbx"), &names).unwrap();
+        let w = env.write().unwrap();
+        let e = |segment| SegmentEntry {
+            segment,
+            first_block: 0,
+            last_block: head,
+            len: 0,
+            tail_digest: Default::default(),
+        };
+        let m = Manifest {
+            generation: 1,
+            head_number: head,
+            head_hash: Default::default(),
+            entries: [
+                e(Segment::Headers),
+                e(Segment::Bodies),
+                e(Segment::Receipts),
+            ],
+        };
+        w.put(T::Meta, MANIFEST_KEY, &m.encode()).unwrap();
+        w.commit().unwrap();
+    }
+
+    /// A node from before the halt exit code (v0.2.12): it stops at `--halt.block` and exits 0.
+    fn legacy(dir: &Path, name: &str, log: &Path) -> String {
+        script(
+            dir,
+            name,
+            &format!("echo \"{name} $*\" >> '{}'\n", log.display()),
+        )
+    }
+
+    /// Runs `upgrade run` for a staged plan (halt block 10, no previous binary recorded, so
+    /// `--bin` is the node `stop`) whose node leaves `head` in the datadir; returns the scratch
+    /// dir, the datadir, the plan after the run and the node's path.
+    fn run_staged(
+        tag: &str,
+        stop: impl Fn(&Path, &str, &Path) -> String,
+        head: Option<u64>,
+    ) -> (PathBuf, PathBuf, UpgradePlan, String) {
+        let dir = scratch(tag);
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v1) = (stop(&dir, "v0", &log), stub(&dir, "v1", &log));
+        if let Some(h) = head {
+            datadir_with_head(&dd, h);
+        }
+        let mut plan = plan_in(&dd, PlanStatus::Staged, "first", &v1, &v0);
+        plan.previous_binary = None;
+        save_plan(&dd, &plan).unwrap();
+        let dd_s = dd.to_str().unwrap();
+        let m = upgrade_matches(&[
+            "run",
+            "--datadir",
+            dd_s,
+            "--bin",
+            &v0,
+            "--",
+            "--datadir",
+            dd_s,
+        ]);
+        let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        (dir, dd.clone(), load_plan(&dd).unwrap().unwrap(), v0)
+    }
+
+    /// the halt exit code switches, whatever the datadir holds, and records the binary that ran
+    /// as the rollback target (here from `--bin`, a first upgrade).
+    #[test]
+    fn halt_exit_code_switches_and_records_the_previous_binary() {
+        let (dir, dd, plan, v0) = run_staged("exit6", stub, None);
+        assert_eq!(plan.status, PlanStatus::Active);
+        assert_eq!(plan.previous_binary.as_deref(), Some(v0.as_str()));
+        let log = fs::read_to_string(dir.join("argv.log")).unwrap();
+        let dd_s = dd.to_str().unwrap();
+        assert_eq!(
+            log,
+            format!("v0 --datadir {dd_s} --halt.block 10\nv1 --datadir {dd_s}\n")
+        );
+        let m = upgrade_matches(&["rollback", "--datadir", dd_s]);
+        cmd_rollback(m.subcommand_matches("rollback").unwrap()).unwrap();
+        assert_eq!(
+            load_plan(&dd).unwrap().unwrap().status,
+            PlanStatus::RolledBack
+        );
+        assert_eq!(
+            fs::read_link(upgrades_dir(&dd).join("current")).unwrap(),
+            PathBuf::from(&v0)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// a node without the halt exit code exits 0 at the halt block: the head in its datadir is
+    /// the proof, the plan switches, and the old binary stays the rollback target.
+    #[test]
+    fn legacy_exit_zero_at_the_halt_block_switches_and_rolls_back() {
+        for head in [10, 12] {
+            let (dir, dd, plan, v0) = run_staged("legacy-at", legacy, Some(head));
+            assert_eq!(plan.status, PlanStatus::Active, "head {head}");
+            assert_eq!(plan.previous_binary.as_deref(), Some(v0.as_str()));
+            let log = fs::read_to_string(dir.join("argv.log")).unwrap();
+            assert!(
+                log.contains("v0 ") && log.ends_with(&format!("v1 --datadir {}\n", dd.display())),
+                "{log}"
+            );
+            let m = upgrade_matches(&["rollback", "--datadir", dd.to_str().unwrap()]);
+            cmd_rollback(m.subcommand_matches("rollback").unwrap()).unwrap();
+            assert_eq!(
+                load_plan(&dd).unwrap().unwrap().status,
+                PlanStatus::RolledBack
+            );
+            assert_eq!(
+                fs::read_link(upgrades_dir(&dd).join("current")).unwrap(),
+                PathBuf::from(&v0)
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// the same exit 0 with the head below the halt block, or no readable head, is a stop, not
+    /// the halt: the plan stays staged and the staged binary does not run.
+    #[test]
+    fn legacy_exit_zero_below_the_halt_block_stays_staged() {
+        for head in [Some(9), Some(0), None] {
+            let (dir, _, plan, _) = run_staged("legacy-below", legacy, head);
+            assert_eq!(plan.status, PlanStatus::Staged, "head {head:?}");
+            let log = fs::read_to_string(dir.join("argv.log")).unwrap();
+            assert!(!log.contains("v1 "), "{log}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// a failing exit never counts as the halt, even with the head at the halt block.
+    #[test]
+    fn failing_exit_at_the_halt_block_stays_staged() {
+        let dir = scratch("legacy-fail");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let v0 = script(&dir, "v0", "exit 1\n");
+        let v1 = stub(&dir, "v1", &log);
+        datadir_with_head(&dd, 10);
+        plan_in(&dd, PlanStatus::Staged, "first", &v1, &v0);
+        let dd_s = dd.to_str().unwrap();
+        let m = upgrade_matches(&[
+            "run",
+            "--datadir",
+            dd_s,
+            "--bin",
+            &v0,
+            "--",
+            "--datadir",
+            dd_s,
+        ]);
+        let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(load_plan(&dd).unwrap().unwrap().status, PlanStatus::Staged);
+        assert!(!log.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// a new binary killed by a signal (kill -9, OOM) is not rolled back; the supervisor
     /// exits 128 + signal.
     #[test]
@@ -937,6 +1308,43 @@ mod tests {
             load_plan(&dd).unwrap().unwrap().status,
             PlanStatus::RolledBack
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// a staged plan with a mining node is refused before any spawn, with its own exit code:
+    /// the node would refuse --halt.block with --mine and restart in a loop.
+    #[test]
+    fn staged_run_refuses_a_mining_node() {
+        let dir = scratch("mine");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v1) = (stub(&dir, "v0", &log), stub(&dir, "v1", &log));
+        plan_in(&dd, PlanStatus::Staged, "first", &v1, &v0);
+        let toml = dir.join("mine.toml");
+        fs::write(&toml, "[mining]\nmine = true\n").unwrap();
+        let toml = format!("--config={}", toml.display());
+        let dd_s = dd.to_str().unwrap();
+        for extra in [&["--mine"][..], &["-mine=true"], &[toml.as_str()]] {
+            let mut args = vec!["run", "--datadir", dd_s, "--bin", &v0, "--"];
+            args.extend_from_slice(extra);
+            let m = upgrade_matches(&args);
+            let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+            assert_eq!(code, ExitCode::from(MINE_REFUSED_EXIT_CODE), "{extra:?}");
+            assert!(!log.exists(), "nothing may run: {extra:?}");
+        }
+        assert_eq!(load_plan(&dd).unwrap().unwrap().status, PlanStatus::Staged);
+        // resolved as the node does: file < XONE_MINE/GETH_MINE < command line
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_owned())
+        };
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let no_env = env(&[]);
+        assert!(mines(&[], env(&[("GETH_MINE", "true")])));
+        assert!(!mines(&a(&["--mine=false"]), env(&[("XONE_MINE", "true")])));
+        assert!(!mines(&a(&[&toml]), env(&[("XONE_MINE", "false")])));
+        assert!(mines(&a(&["--datadir", "config", "--mine"]), no_env));
+        assert!(!mines(&a(&["--identity", "mine"]), no_env));
+        assert!(!mines(&a(&["--mine=false", "--mine.shadow"]), no_env));
         let _ = fs::remove_dir_all(&dir);
     }
 

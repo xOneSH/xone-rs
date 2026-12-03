@@ -175,34 +175,21 @@ fn save(pf: &SharedPeerFile) {
     }
 }
 
-/// The node's p2p identity: `<datadir>/nodekey` (hex), created on first start with mode 0600.
-/// Only a missing file makes a new key: any other read error, or a key that does not
-/// parse, is an error and leaves the file as it is.
+/// The node's p2p identity: `<datadir>/nodekey` (hex), created on first start with mode 0600
+/// ([`crate::p2p::write_key`]). Only a missing or empty file (a crash before the key was written
+/// never held an identity) makes a new key: any other read error, a mode wider than 0600, or a
+/// key that does not parse is an error and leaves the file as it is.
 pub fn load_or_create_key(datadir: &Path) -> Result<SecretKey, String> {
     let path = datadir.join("nodekey");
-    match std::fs::read_to_string(&path) {
-        Ok(t) => {
-            #[cfg(unix)]
-            if let Ok(m) = std::fs::metadata(&path) {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = m.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    eprintln!(
-                        "WARN {}: mode {mode:o} is wider than 0600: other local users can read the node key",
-                        path.display()
-                    );
-                }
-            }
-            let b = alloy_primitives::hex::decode(t.trim())
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            return SecretKey::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()));
-        }
+    match std::fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "{}: {e} (the node key is not replaced; fix or remove the file)",
-                path.display()
-            ))
+        Ok(m) if m.is_file() && m.len() == 0 => {
+            eprintln!("WARN {}: empty node key, making a new one", path.display());
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        _ => {
+            return crate::p2p::read_key(&path)
+                .map_err(|e| format!("{e} (the node key is not replaced; fix or remove the file)"))
         }
     }
     let key = loop {
@@ -213,8 +200,11 @@ pub fn load_or_create_key(datadir: &Path) -> Result<SecretKey, String> {
         }
     };
     create_private_dir(datadir).map_err(|e| format!("{}: {e}", datadir.display()))?;
-    crate::p2p::write_key(&path, &key)?;
-    Ok(key)
+    match crate::p2p::write_key(&path, &key) {
+        Ok(()) => Ok(key),
+        // another starter linked its key first: use that one
+        Err(e) => crate::p2p::read_key(&path).map_err(|_| e),
+    }
 }
 
 /// Creates `dir` and any missing parents with mode 0700 on unix, so a datadir created
@@ -2864,6 +2854,30 @@ mod partial_start_tests {
             std::fs::write(root.join("nodekey"), bad).unwrap();
             assert!(load_or_create_key(&root).is_err());
             assert_eq!(std::fs::read(root.join("nodekey")).unwrap(), bad);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let nk = root.join("nodekey");
+            let text = alloy_primitives::hex::encode(k.secret_bytes());
+            // a geth `LoadECDSA` file: 64 hex digits and a line break
+            std::fs::write(&nk, format!("{text}\n")).unwrap();
+            assert_eq!(load_or_create_key(&root).unwrap(), k);
+            // wider than 0600: refused, not loaded, not replaced
+            std::fs::set_permissions(&nk, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let e = load_or_create_key(&root).unwrap_err();
+            assert!(e.contains("chmod 600"), "{e}");
+            // an empty key left by a crash before the write never held an identity: replaced
+            std::fs::write(&nk, b"").unwrap();
+            std::fs::set_permissions(&nk, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let fresh = load_or_create_key(&root).unwrap();
+            assert_ne!(fresh, k);
+            assert_eq!(load_or_create_key(&root).unwrap(), fresh);
+            assert_eq!(
+                std::fs::read_dir(&root).unwrap().count(),
+                1,
+                "no temporary file left"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }

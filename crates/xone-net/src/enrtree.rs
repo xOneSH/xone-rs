@@ -244,7 +244,9 @@ fn b32_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Walk a tree: `fetch(name)` returns one TXT string for `name` (the domain, or `<hash>.<domain>`).
-/// Returns the accepted root sequence and the `enr:` texts of verified leaves.
+/// Returns the accepted root sequence and the `enr:` texts of verified leaves. The root must
+/// verify; an entry that cannot be fetched or is refused only costs its own subtree, and a name
+/// already walked is not walked again. The walk fails when an entry failed and no leaf was found.
 pub fn walk_tree(
     domain: &str,
     pinned: &[u8; 33],
@@ -255,15 +257,44 @@ pub fn walk_tree(
     let mut walk = Walk::default();
     let mut pending = vec![root.enr_root.clone()];
     let mut enrs = Vec::new();
+    let mut failed = None;
+    let mut lost = 0usize;
     while let Some(name) = pending.pop() {
+        if walk.seen.contains(&name) {
+            continue;
+        }
         let host = format!("{name}.{domain}");
-        match walk.entry(&name, &fetch(&host)?)? {
-            Entry::Branch(kids) => pending.extend(kids),
-            Entry::Enr(t) => enrs.push(t),
-            Entry::Link(_) => {}
+        match fetch(&host).and_then(|text| walk.entry(&name, &text)) {
+            Ok(Entry::Branch(kids)) => pending.extend(kids),
+            Ok(Entry::Enr(t)) => enrs.push(t),
+            Ok(Entry::Link(_)) => {}
+            Err(TreeError::TooManyEntries) => {
+                lost += 1;
+                failed.get_or_insert(TreeError::TooManyEntries);
+                break;
+            }
+            Err(e) => {
+                lost += 1;
+                failed.get_or_insert(e);
+            }
         }
     }
-    Ok((root.seq, enrs))
+    match failed {
+        Some(e) if enrs.is_empty() => Err(e),
+        Some(e) => {
+            // a partial tree still gives peers, but the loss must show in the log
+            tracing::warn!(
+                target: "xone_net::enrtree",
+                domain,
+                found = enrs.len(),
+                lost,
+                first = %e,
+                "DNS tree walk lost entries"
+            );
+            Ok((root.seq, enrs))
+        }
+        None => Ok((root.seq, enrs)),
+    }
 }
 
 /// Decode an `enr:` record to `(node-id hex, ip, tcp, udp)`.
@@ -360,15 +391,18 @@ pub fn lookup_txt(name: &str) -> Result<String, TreeError> {
 const MAX_NAMESERVERS: usize = 3;
 
 /// [`lookup_txt_at`] on each server in order: the first answer wins, a failure (timeout, refused,
-/// bad answer, no TXT) moves to the next one. Each server gets one bounded attempt.
+/// bad answer, no TXT) is retried once with a new query id, then moves to the next one.
 pub fn lookup_txt_any(
     servers: &[std::net::SocketAddr],
     name: &str,
     timeout: std::time::Duration,
 ) -> Result<String, TreeError> {
     for ns in servers.iter().take(MAX_NAMESERVERS) {
-        if let Ok(txt) = lookup_txt_at(*ns, name, timeout) {
-            return Ok(txt);
+        // one lost datagram is not a dead server
+        for _ in 0..2 {
+            if let Ok(txt) = lookup_txt_at(*ns, name, timeout) {
+                return Ok(txt);
+            }
         }
     }
     Err(TreeError::Dns)
@@ -705,6 +739,13 @@ fn subtree(leaves: &[String]) -> Result<(String, Vec<(String, String)>), TreeErr
     if leaves.iter().any(|t| t.len() > MAX_ENTRY_LEN) {
         return Err(TreeError::TooLong);
     }
+    // a repeated text would be one name listed twice
+    let mut uniq = HashSet::new();
+    let leaves: Vec<String> = leaves
+        .iter()
+        .filter(|t| uniq.insert(t.as_str()))
+        .cloned()
+        .collect();
     if leaves.is_empty() {
         let text = "enrtree-branch:".to_owned();
         let name = entry_name(&text);
@@ -717,7 +758,7 @@ fn subtree(leaves: &[String]) -> Result<(String, Vec<(String, String)>), TreeErr
     }
     let mut records = Vec::new();
     let mut names = Vec::new();
-    for text in leaves {
+    for text in &leaves {
         let name = entry_name(text);
         records.push((name.clone(), text.clone()));
         names.push(name);
@@ -1215,13 +1256,74 @@ mod tests {
             .find(|(_, t)| t.starts_with("enr:"))
             .unwrap();
         z.insert(format!("{}.{domain}", leaf.0), "enr:attacker".into());
-        assert_eq!(walk(&z, None), Err(TreeError::HashMismatch));
+        let got = walk(&z, None).unwrap().1;
+        assert_eq!(got.len(), 4);
+        assert!(!got.contains(&"enr:attacker".to_owned()));
 
         // Replaying this (older) root after a newer one was accepted.
         assert!(matches!(
             walk(&zone, Some(5)),
             Err(TreeError::Rollback { got: 4, last: 5 })
         ));
+    }
+
+    /// one lost or bad entry costs that subtree, not the walk; a repeated ENR is listed once.
+    #[test]
+    fn one_failed_entry_does_not_discard_the_rest_of_the_tree() {
+        let secret = [7u8; 32];
+        let pk = public_key(&secret).unwrap();
+        let domain = "nodes.example.org";
+        let zone_of = |t: &SignedTree| {
+            let mut z = std::collections::HashMap::new();
+            z.insert(domain.to_owned(), t.root.clone());
+            for (name, text) in &t.records {
+                z.insert(format!("{name}.{domain}"), text.clone());
+            }
+            z
+        };
+        let enrs: Vec<String> = (0..50).map(|i| format!("enr:node-{i}")).collect();
+        let tree = build_signed_tree(&enrs, &[], 1, &secret, domain).unwrap();
+        let lost = format!("{}.{domain}", entry_name("enr:node-17"));
+        let zone = zone_of(&tree);
+        let (_, got) = walk_tree(domain, &pk, None, |n| {
+            if n == lost {
+                return Err(TreeError::Dns);
+            }
+            zone.get(n).cloned().ok_or(TreeError::Dns)
+        })
+        .unwrap();
+        assert_eq!(got.len(), 49);
+        assert!(!got.contains(&"enr:node-17".to_owned()));
+
+        let twice = vec!["enr:a".to_owned(), "enr:b".to_owned(), "enr:a".to_owned()];
+        let tree = build_signed_tree(&twice, &[], 1, &secret, domain).unwrap();
+        let zone = zone_of(&tree);
+        let (_, mut got) = walk_tree(domain, &pk, None, |n| {
+            zone.get(n).cloned().ok_or(TreeError::Dns)
+        })
+        .unwrap();
+        got.sort();
+        assert_eq!(got, ["enr:a", "enr:b"]);
+
+        // a branch that names the same child twice: walked once, not refused
+        let leaf = "enr:x".to_owned();
+        let branch = format!("enrtree-branch:{},{}", entry_name(&leaf), entry_name(&leaf));
+        let root = sign_root(
+            &secret,
+            &entry_name(&branch),
+            &entry_name("enrtree-branch:"),
+            2,
+        )
+        .unwrap();
+        let mut zone = std::collections::HashMap::new();
+        zone.insert(domain.to_owned(), root);
+        zone.insert(format!("{}.{domain}", entry_name(&branch)), branch);
+        zone.insert(format!("{}.{domain}", entry_name(&leaf)), leaf.clone());
+        let (_, got) = walk_tree(domain, &pk, None, |n| {
+            zone.get(n).cloned().ok_or(TreeError::Dns)
+        })
+        .unwrap();
+        assert_eq!(got, [leaf]);
     }
 
     #[test]

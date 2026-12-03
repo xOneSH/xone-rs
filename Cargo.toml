@@ -58,7 +58,7 @@ libmdbx = "=0.6.6"
 # opted-in crate's clippy.toml (ci/check-fixtures.sh keeps the copies identical).
 [workspace.lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(xone_no_xdcx_privacy)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(xone_no_xdcx_privacy)", "cfg(kani)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

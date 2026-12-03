@@ -31,7 +31,7 @@ pub use historical_balance::{historical_balance, HISTORICAL_BALANCE_LAST_BLOCK};
 pub use nethermind::{is_nethermind_subnet, load_nethermind_subnet};
 pub use networks::{
     apothem, devnet, devnet551, load, load_custom, load_named, mainnet, net2040, smc_addresses,
-    Network, FORKS_JSON,
+    Network, APOTHEM_COINBASE_OWNER_PER_TX, FORKS_JSON,
 };
 pub use required::{
     check_required, merge_required_blocks, parse_required_blocks, RequiredBlockMismatch,
@@ -56,6 +56,11 @@ pub enum Error {
     #[error("genesis activates `{0}` at block 0, which is not supported yet")]
     Unsupported(&'static str),
 }
+
+/// Custom genesis `config` key of [`ChainSpec::wide_balance_fix`] (not a geth-XDC row).
+pub const WIDE_BALANCE_FIX_KEY: &str = "wideBalanceFixBlock";
+/// Custom genesis `config` key of [`ChainSpec::coinbase_owner_per_tx`] (not a geth-XDC row).
+pub const COINBASE_OWNER_PER_TX_KEY: &str = "coinbaseOwnerPerTxBlock";
 
 /// geth uses this block number for forks that are declared but not scheduled.
 pub const UNSCHEDULED_BLOCK: u64 = 99_999_999_999;
@@ -156,6 +161,16 @@ macro_rules! chain_spec {
             /// `zeroNonceStorageAccounts` of an Ethereum genesis (EIP-8253): accounts with no code, a zero
             /// nonce and non-empty storage; their nonce becomes 1 in the Bogota fork block.
             pub zero_nonce_storage_accounts: Vec<alloy_primitives::Address>,
+            /// xOne-only row ([`WIDE_BALANCE_FIX_KEY`]), canonical XDPoSChain v3: SELFDESTRUCT moves the
+            /// whole wide balance, not its low 256 bits. The geth-XDC pin and v2.7.1 move the
+            /// low part only. Never on a built-in network; a custom genesis may set it.
+            pub wide_balance_fix: ForkBlock,
+            /// xOne-only row ([`COINBASE_OWNER_PER_TX_KEY`]), canonical XDPoSChain v3: the fee owner is
+            /// read from the live state before each transaction (`ApplyTransactionWithEVM`), not once
+            /// from the parent state. Apothem: 83,600,000, its TIPUpgradePenalty block, as the
+            /// reference geth-XDC release. Never on the other built-in networks; a custom
+            /// genesis may set it.
+            pub coinbase_owner_per_tx: ForkBlock,
         }
 
         impl ChainSpec {
@@ -202,6 +217,8 @@ macro_rules! chain_spec {
                     fork_schedule: ForkSchedule::default(),
                     trc21_issuer: None,
                     zero_nonce_storage_accounts: Vec::new(),
+                    wide_balance_fix: ForkBlock::Never,
+                    coinbase_owner_per_tx: ForkBlock::Never,
                 })
             }
 

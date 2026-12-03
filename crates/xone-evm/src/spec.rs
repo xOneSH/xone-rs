@@ -71,6 +71,9 @@ pub struct XdcRules {
     /// Bogota (`bogotaTime`, Ethereum rules only): Amsterdam's `spec_id` plus the Bogota EIPs that
     /// xone-evm adds on top. Never set on an XDC network.
     pub bogota: bool,
+    /// Canonical XDPoSChain v3: SELFDESTRUCT moves the whole wide balance
+    /// (`ChainSpec::wide_balance_fix`, never on a built-in network).
+    pub wide_balance_fix: bool,
 }
 
 fn active_after(f: ForkBlock, n: u64) -> bool {
@@ -158,6 +161,7 @@ pub fn rules_at(
         ethereum_rules: false,
         blob_fee_fraction: None,
         bogota: false,
+        wide_balance_fix: spec.wide_balance_fix.is_active(n),
     })
 }
 
@@ -222,6 +226,7 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
             .and_then(|i| xone_chainspec::eip7910::active_blob_schedule(i, time))
             .map(|s| s.base_fee_update_fraction),
         bogota: spec.is_bogota_at(n, time),
+        wide_balance_fix: false,
     }
 }
 

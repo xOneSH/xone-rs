@@ -288,7 +288,7 @@ _xone() {
 '--rpc.xdc-prefix=[Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config\: \[limits\] rpc_xdc_prefix.]:: :_default' \
 '--rpc.slow=[Log each RPC request that runs at least this long (WARN, target xone_rpc\:\:slow) with method, transport, class, milliseconds and outcome; parameters are never logged. 0 is off. Config\: \[limits\] rpc_slow_ms.]:<duration>:_default' \
 '--rpc.evmtimeout=[Deadline of eth_call, such as 5s or 1m30s (0 = the RPC class deadline). Config\: \[limits\] rpc_evm_timeout_ms.]:<duration>:_default' \
-'--rpc.batch-request-limit=[Maximum requests in one batch. Config\: \[limits\] rpc_batch_items.]:<n>:_default' \
+'--rpc.batch-request-limit=[Maximum requests in one batch, and resolver-backed fields in one GraphQL document. Config\: \[limits\] rpc_batch_items.]:<n>:_default' \
 '--rpc.batch-response-max-size=[Maximum bytes of one response, batch or single. Config\: \[limits\] rpc_response_bytes.]:<n>:_default' \
 '--txpool.pricelimit=[Minimum gas price tip to enter the pool (wei). Config\: \[txpool\] price_limit.]:<n>:_default' \
 '--txpool.pricebump=[Percent a replacement must raise both fee cap and tip. Config\: \[txpool\] price_bump.]:<n>:_default' \
@@ -1331,6 +1331,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--datadir=[]:dir:_default' \
 '--to=[Block number to become the new head.]:n:_default' \
+'--network=[Built-in XDC network of the datadir (default\: the network its chain marker records).]:name:(mainnet apothem devnet net2040)' \
+'(--network)--chain=[Built-in Ethereum network of the datadir (default\: the network its chain marker records).]:name:(mainnet sepolia hoodi)' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1439,6 +1441,8 @@ _arguments "${_arguments_options[@]}" : \
 '--chunk=[Blocks per chunk (default 5000).]:n:_default' \
 '--genesis=[Genesis JSON of a private chain (as --override.genesis).]:file:_default' \
 '--chainspec=[Fork table of a private chain (as --chainspec).]:file:_default' \
+'(--genesis)--network=[Built-in XDC network of the datadir (default\: the network its chain marker records).]:name:(mainnet apothem devnet net2040)' \
+'(--network --genesis)--chain=[Built-in Ethereum network of the datadir (default\: the network its chain marker records).]:name:(mainnet sepolia hoodi)' \
 '--keep-going[List every bad block instead of stopping at the first.]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -2527,11 +2531,13 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--at=[Fork/halt block height for the switch]:block:_default' \
 '--name=[Upgrade name (default\: block-<at>)]:name:_default' \
-'--sig=[Detached GPG signature (.sig/.asc) for the binary or --sums file]:file:_default' \
-'--sums=[SHA256SUMS manifest covered by --sig]:SHA256SUMS:_default' \
-'--keyring=[Public key file to import into an isolated GPG keyring]:pub.gpg:_default' \
+'--sums=[Release SHA256SUMS manifest that lists <binary> (required unless --gpg)]:SHA256SUMS:_default' \
+'--sig=[Signature of --sums\: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary]:file:_default' \
+'--pubkey=[minisign public key file (default\: the pinned release key keys/xone-release.minisign.pub, built in)]:file:_default' \
+'--keyring=[With --gpg\: public key file to import into an isolated GPG keyring]:pub.gpg:_default' \
 '--sha256=[Expected SHA-256 digest of <binary>]:hex:_default' \
 '--datadir=[Node datadir]:dir:_default' \
+'--gpg[Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature]' \
 '--force[Replace an existing staged upgrade plan]' \
 '--json[Print machine-readable JSON output]' \
 '-h[Print help]' \

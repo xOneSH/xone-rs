@@ -150,7 +150,7 @@ pub enum MinimalError {
 }
 
 fn firsts(store: &impl Store) -> Option<(u64, u64, u64)> {
-    match store.scan().manifest {
+    match store.manifest_state() {
         ManifestState::Ok(m) => Some((
             m.entries[0].first_block,
             m.entries[1].first_block,

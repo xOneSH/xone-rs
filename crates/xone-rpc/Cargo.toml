@@ -25,6 +25,8 @@ base64 = "0.22"
 # gzip HTTP responses; already in the lock, pure Rust backend
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
+# SIMD substring search for the `bigint` mark rewrite; already in the lock.
+memchr = "2"
 getrandom.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http-body-util = "0.1"
@@ -55,4 +57,5 @@ boa_engine = { version = "0.20", optional = true }
 scoped-tls-hkt = { version = "0.1.5", optional = true }
 
 [dev-dependencies]
+proptest.workspace = true
 k256.workspace = true

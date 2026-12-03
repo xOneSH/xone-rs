@@ -981,7 +981,7 @@ fn a_qc_for_the_switch_block_with_a_non_zero_round_is_refused() {
 /// header with `gap` set so that it is (or is one block after) the gap-plus-one block of its epoch;
 /// its QC gap number follows `gap`, and QC and seal are re-made by a stand-in key, the only
 /// masternode. On the gap-plus-one block `NextValidators` and `Penalties` must equal the context's
-/// as sets; on any other block both must be empty.
+/// as sets; on any other block both must be empty. An empty masternode list is `EmptyMasternodes`.
 #[test]
 fn subnet_gap_plus_one_lists_are_checked() {
     let key = test_key(b"hunt-312-subnet");
@@ -1015,7 +1015,7 @@ fn subnet_gap_plus_one_lists_are_checked() {
             ..ctx_of(&v)
         };
         let base = ctx.parent_epoch_switch - ctx.parent_epoch_switch % epoch;
-        let verify = |gap: u64, next: &[Address], penalties: &[Address]| {
+        let verify_in = |ctx: &V2Context, gap: u64, next: &[Address], penalties: &[Address]| {
             let mut spec = spec.clone();
             spec.xdpos.gap = gap;
             let mut h = h.clone();
@@ -1023,6 +1023,9 @@ fn subnet_gap_plus_one_lists_are_checked() {
             h.penalties = list(penalties);
             let h = remake(&spec, &h, &key, |e| e.quorum_cert.gap_number = base - gap);
             HeaderVerifier::new(&spec).verify(&h, &parent, v.context.now, &Context::V2(ctx.clone()))
+        };
+        let verify = |gap: u64, next: &[Address], penalties: &[Address]| {
+            verify_in(&ctx, gap, next, penalties)
         };
 
         // `pos == epoch - gap + 1`: the gap-plus-one block
@@ -1052,6 +1055,18 @@ fn subnet_gap_plus_one_lists_are_checked() {
         assert_eq!(
             verify(gap + 1, &[], &[p]),
             Err(HeaderError::InvalidFieldInNonGapPlusOne),
+            "{}",
+            v.id
+        );
+
+        // the subnet `EmptyMasternodes` guard: same valid header, empty list for its epoch
+        let empty = V2Context {
+            masternodes: Vec::new(),
+            ..ctx.clone()
+        };
+        assert_eq!(
+            verify_in(&empty, gap + 1, &[], &[]),
+            Err(HeaderError::EmptyMasternodes),
             "{}",
             v.id
         );

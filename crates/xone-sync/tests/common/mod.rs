@@ -490,6 +490,9 @@ impl xone_sync::store::Store for Mutant {
     fn scan(&self) -> xone_sync::store::Scan {
         self.inner.scan()
     }
+    fn manifest_state(&self) -> xone_db::ManifestState {
+        self.inner.manifest_state()
+    }
     fn repair(&mut self, a: &[xone_db::Action]) -> Result<(), xone_sync::store::StoreError> {
         self.inner.repair(a)
     }

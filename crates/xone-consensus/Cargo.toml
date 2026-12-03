@@ -25,3 +25,6 @@ xone-signer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xone-state.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

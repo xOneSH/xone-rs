@@ -29,7 +29,7 @@ Correction to the run above: the runner of that run signed every transaction its
 
 ## 2026-11-26 IST, ethereum/tests `c67e485f`, first full run
 
-- `python3 conformance/ethtests/run.py <xone> --jobs 12`, xone `ad933a41` (release build), shared build machine, nice 15 / ionice idle. The runner and the suites are in `conformance/ethtests/README.md`.
+- `python3 conformance/ethtests/run.py <xone> --jobs 12`, xone internal build (release build), shared build machine, nice 15 / ionice idle. The runner and the suites are in `conformance/ethtests/README.md`.
 - 10 suites, **155,257 cases run, 155,257 passed, 0 failed**. The allowlist is empty and `allow_max` is 0. No fixture is skipped as broken: geth's "Broken tests" files (75 cases) all pass with EIP-7610.
 - TransitionTests: 18 of 18, with the `XToYAtN` networks and `HomesteadToDaoAt5` (the DAO fork).
 - Skipped, never a pass: the `Constantinople` network (EIP-1283, never on mainnet) 21,666; `sealEngine` `Ethash` 105; `ArrowGlacierToParisAtDiffC0000` 3 (a merge by total difficulty; the runner switches forks by block number only).
@@ -37,8 +37,8 @@ Correction to the run above: the runner of that run signed every transaction its
 
 ## 2026-11-26 IST, same `tests@v21.0.3` pin, after the fixes for the 79 failing cases
 
-- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone `87ea11b4` (release build), shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,198 passed, 0 failed. The allowlist is empty and `allow_max` is 0.
-- Intermediate run, xone `3796d070` (header rules plus the first mapper entries): 26 failed, all text-mapping gaps fixed by the next two commits.
+- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone internal build (release build), shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,198 passed, 0 failed. The allowlist is empty and `allow_max` is 0.
+- Intermediate run, xone internal build (header rules plus the first mapper entries): 26 failed, all text-mapping gaps fixed by the next two commits.
 - What the 79 were:
   - 27 `test_block_gas_limit_below_minimum`, Frontier to London: pre-Merge Ethereum headers had only the parent-link check. They now get gas used ≤ limit, the 1/1024 limit band with the 5000 floor, the London base fee (none before London), timestamp after the parent and at most 32 bytes of extra data. The proof-of-work difficulty and ommers stay unchecked.
   - 1 London `test_invalid_header` `field_base_fee_per_gas`: the same pre-Merge base-fee rule.
@@ -49,8 +49,8 @@ Correction to the run above: the runner of that run signed every transaction its
 ## 2026-11-25 IST, execution-specs `tests@v21.0.3`, full EEST gate
 
 - Release `tests@v21.0.3`, `fixtures.tar.gz` 944,748,649 bytes, sha256 `46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24` (checked against `PIN`).
-- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone `992abca4`, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
-- Before the blocktest harness read the fixture `blobSchedule` and the BPO/transition networks (same pin, xone `9999f11d`): 187,893 cases, 4,995 failed (4,952 of them Amsterdam blob cases), 13 directories ran no case.
+- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone internal build, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
+- Before the blocktest harness read the fixture `blobSchedule` and the BPO/transition networks (same pin, xone internal build): 187,893 cases, 4,995 failed (4,952 of them Amsterdam blob cases), 13 directories ran no case.
 
 ## 2026-11-15, execution-specs `tests@v21.0.2` `fixtures.tar.gz`, `fixtures/state_tests`
 

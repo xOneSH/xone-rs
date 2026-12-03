@@ -399,6 +399,12 @@ fn pruning_history_keeps_the_epoch_switch_rows_below_the_floor() {
         .row(T::ConsensusEpoch, 10)
         .unwrap();
     assert_eq!(kept, Some(row), "the epoch row below the floor survives");
+    // `XDPoS_getEpochNumbersBetween` reads only the rows in its range
+    let hist = core.hist.read();
+    assert!(hist.switch_numbers_between(5, 20).contains(&10));
+    assert!(!hist.switch_numbers_between(11, 20).contains(&10));
+    assert!(!hist.switch_numbers_between(0, 9).contains(&10));
+    drop(hist);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -582,11 +588,15 @@ fn bounded_prune_steps_resume_and_leave_the_floor_until_done() {
         calls += 1;
         assert!(calls < 10_000);
         if floor(&core) < 400 {
-            // imports proceed between steps; every eighth step is a crash and a restart
-            let (h, body) = parts(&blocks[next]);
-            core.import(h, body, xone_node::services::core::now())
-                .unwrap();
-            next += 1;
+            // imports proceed between steps while the vectors last (the last stage is bounded too:
+            // a one-row budget takes more steps than there are blocks); every
+            // eighth step is a crash and a restart
+            if let Some(b) = blocks.get(next) {
+                let (h, body) = parts(b);
+                core.import(h, body, xone_node::services::core::now())
+                    .unwrap();
+                next += 1;
+            }
             if calls % 8 == 0 {
                 drop(core);
                 core = open_bounded();

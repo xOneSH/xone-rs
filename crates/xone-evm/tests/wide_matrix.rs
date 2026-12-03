@@ -259,6 +259,10 @@ fn true_of(m: &MemAcct, side: Option<&WideBalance>) -> WideBalance {
 }
 
 pub fn run(row: &Row) -> Final {
+    run_on(row, &apothem())
+}
+
+pub fn run_on(row: &Row, spec: &xone_chainspec::ChainSpec) -> Final {
     let mut mem = Mem::default();
     let mut seeds = Vec::new();
     for (a, i) in &row.accounts {
@@ -291,7 +295,7 @@ pub fn run(row: &Row) -> Final {
         base_fee: (row.rule == "cancun").then_some(0),
         ..Default::default()
     };
-    let mut evm: XdcEvm<Mem> = build_evm(mem, &apothem(), &block, None).expect("rules");
+    let mut evm: XdcEvm<Mem> = build_evm(mem, spec, &block, None).expect("rules");
     for (a, w) in seeds {
         evm.ctx.journaled_state.side.insert(a, w);
     }
@@ -475,7 +479,10 @@ fn flush(evm: &mut XdcEvm<Mem>) {
         if !acct.is_touched() && !acct.is_created() && !acct.is_selfdestructed() {
             continue;
         }
-        if acct.is_selfdestructed() || acct.is_empty() {
+        // with wideBalanceFixBlock (canonical v3) emptiness is on the true balance, as the
+        // executor's `Overlay::set` does; geth-XDC (the oracle) looks at the low part
+        let wide = j.wide_balance_fix && j.side.get(&a).is_some_and(|w| w.is_wide());
+        if acct.is_selfdestructed() || (acct.is_empty() && !wide) {
             j.inner.database.accounts.remove(&a);
             j.side.forget(&a);
             continue;
@@ -572,4 +579,87 @@ fn matrix_equals_geth() {
         })
         .collect();
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// With `wideBalanceFixBlock` active (canonical XDPoSChain v3 `opSelfdestruct`, a `big.Int`
+/// balance) a wide contract's SELFDESTRUCT moves its whole true balance to the beneficiary and keeps
+/// nothing; without it (every built-in network, `matrix_equals_geth`) only the low part moves.
+#[test]
+fn wide_balance_fix_moves_the_whole_wide_balance_on_selfdestruct() {
+    let mut spec = apothem();
+    spec.wide_balance_fix = xone_chainspec::ForkBlock::At(0);
+    let (c5, a2) = (
+        "0x00000000000000000000000000000000000000c5",
+        "0x00000000000000000000000000000000000000a2",
+    );
+    let sd: Vec<Row> = rows()
+        .into_iter()
+        .filter(|r| r.id.starts_with("selfdestruct_wide."))
+        .collect();
+    assert_eq!(sd.len(), 2, "legacy and cancun");
+    for r in &sd {
+        let before = wb(&r.accounts[c5].balance)
+            .checked_add_wide(&wb(&r.accounts[a2].balance))
+            .unwrap();
+        assert!(before.is_wide());
+        let got = run_on(r, &spec);
+        let b = &got.accounts[a2];
+        assert_eq!(b.r#true, hx(&before), "{}: beneficiary gets all", r.id);
+        assert!(b.wide, "{}", r.id);
+        let c = &got.accounts[c5];
+        assert!(
+            !c.exists || c.r#true == hx(&WideBalance::default()),
+            "{}: nothing stays behind: {c:?}",
+            r.id
+        );
+        // inactive: the oracle row, only the low part moves
+        let geth = run(r);
+        assert_ne!(geth.accounts[a2].r#true, hx(&before), "{}", r.id);
+        assert!(diff(r, &geth).is_empty(), "{}", r.id);
+    }
+}
+
+/// A balance that is an exact multiple of 2^256 (low part 0) to a fresh beneficiary.
+/// Canonical v3 charges the new-account gas on the whole value and moves all of it, so 2^256 costs
+/// what 2^256+1 costs; geth-XDC sees a zero low part and charges less.
+#[test]
+fn wide_balance_fix_low_zero_selfdestruct_to_a_fresh_beneficiary() {
+    let mut spec = apothem();
+    spec.wide_balance_fix = xone_chainspec::ForkBlock::At(0);
+    let (c5, a2) = (
+        "0x00000000000000000000000000000000000000c5",
+        "0x00000000000000000000000000000000000000a2",
+    );
+    for base in rows()
+        .into_iter()
+        .filter(|r| r.id.starts_with("selfdestruct_wide."))
+    {
+        let with = |bal: &str| {
+            let mut r = base.clone();
+            r.accounts.remove(a2);
+            r.accounts.get_mut(c5).unwrap().balance = bal.into();
+            r
+        };
+        let zero = with("0x10000000000000000000000000000000000000000000000000000000000000000");
+        let one = with("0x10000000000000000000000000000000000000000000000000000000000000001");
+        let (gz, g1) = (run_on(&zero, &spec), run_on(&one, &spec));
+        assert_eq!(gz.txs[0].gas_used, g1.txs[0].gas_used, "{}", base.id);
+        assert!(
+            run(&zero).txs[0].gas_used < gz.txs[0].gas_used,
+            "{}",
+            base.id
+        );
+        for (r, got) in [(&zero, &gz), (&one, &g1)] {
+            let b = &got.accounts[a2];
+            assert!(b.exists, "{}: {b:?}", base.id);
+            assert_eq!(b.r#true, hx(&wb(&r.accounts[c5].balance)), "{}", base.id);
+            let c = &got.accounts[c5];
+            // EIP-6780 (cancun) keeps the contract, at zero
+            assert!(
+                !c.exists || c.r#true == hx(&WideBalance::default()),
+                "{}: {c:?}",
+                base.id
+            );
+        }
+    }
 }

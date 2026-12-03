@@ -282,6 +282,37 @@ fn balance_above_2_to_256_is_judged_by_its_true_value() {
     assert_eq!(p.stats(), (1, 1));
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1_000))]
+
+    /// Property P2 of the wide-balance audit: a balance of `high * 2^256 + low` with `low` below the cost (0 included) pays
+    /// for the transaction at admission, promotion and reset; no path judges the low 256 bits.
+    #[test]
+    fn a_wide_balance_with_a_poor_low_word_is_judged_by_its_true_value(
+        high in proptest::strategy::Strategy::prop_filter(
+            proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=8),
+            "high word not 0",
+            |h| h.iter().any(|b| *b != 0),
+        ),
+        low in 0u64..100_000_000_000_000_000,
+    ) {
+        let a = who(1);
+        let mut s = MapState::default();
+        let mut b = high;
+        b.extend_from_slice(&U256::from(low).to_be_bytes::<32>());
+        let wide = xone_primitives::WideBalance::from_be_bytes(&b);
+        proptest::prop_assert!(wide.is_wide());
+        s.0.insert(a, xone_state::Account { balance: wide, ..Default::default() });
+        let mut p = pool(&Config::default(), &[]);
+        // cost 200,000 * 625 gwei = 1.25e17 is above every low word generated
+        proptest::prop_assert!(one(&mut p, &s, &tx(a, 0, who(9), TIER, vec![])).is_ok());
+        proptest::prop_assert!(one(&mut p, &s, &tx(a, 2, who(9), TIER, vec![])).is_ok());
+        proptest::prop_assert_eq!(p.stats(), (1, 1));
+        p.reset(&s, NOW, HEAD + 1, 50_000_000).unwrap();
+        proptest::prop_assert_eq!(p.stats(), (1, 1));
+    }
+}
+
 #[test]
 fn queued_accounts_expire_after_the_lifetime_on_a_fixed_clock_and_pending_ones_never_do() {
     let (a, b) = (who(1), who(2));

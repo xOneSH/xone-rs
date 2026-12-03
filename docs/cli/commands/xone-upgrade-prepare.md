@@ -18,14 +18,20 @@ Options:
       --name <name>
           Upgrade name (default: block-<at>)
 
-      --sig <file>
-          Detached GPG signature (.sig/.asc) for the binary or --sums file
-
       --sums <SHA256SUMS>
-          SHA256SUMS manifest covered by --sig
+          Release SHA256SUMS manifest that lists <binary> (required unless --gpg)
+
+      --sig <file>
+          Signature of --sums: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary
+
+      --pubkey <file>
+          minisign public key file (default: the pinned release key keys/xone-release.minisign.pub, built in)
+
+      --gpg
+          Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature
 
       --keyring <pub.gpg>
-          Public key file to import into an isolated GPG keyring
+          With --gpg: public key file to import into an isolated GPG keyring
 
       --sha256 <hex>
           Expected SHA-256 digest of <binary>

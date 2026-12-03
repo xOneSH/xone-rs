@@ -356,3 +356,52 @@ fn an_unwind_restores_the_trie_storage_root_of_the_account_row() {
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `disk_proofs_at` on the disk state gives the collapse nodes the memory state gives
+/// (`StateView::collapse_nodes`) for the same keys removed, at the head and below it.
+#[test]
+fn disk_collapse_nodes_equal_the_memory_ones() {
+    use xone_state::{trie::Gone, FlatRead};
+    let bs = blocks();
+    let (d, dd) = chain("collapse-d", true);
+    let (m, dm) = chain("collapse-m", false);
+    for b in bs.clone() {
+        d.insert_open(b.clone(), u64::MAX).unwrap();
+        d.flush_pipeline().unwrap();
+        m.insert_open(b, u64::MAX).unwrap();
+        m.flush_pipeline().unwrap();
+    }
+    let (d, m) = (d.into_store(), m.into_store());
+    // every account and slot the last blocks changed, as if the block removed them
+    let mut gone = Gone::default();
+    let mut slots = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for blk in &bs[bs.len() - 20..] {
+        let r = d.record(blk.hash()).unwrap();
+        gone.accounts.extend(r.diff.accounts.keys().take(3));
+        for (a, s) in r.diff.storage.keys() {
+            slots.entry(*a).or_default().push(*s);
+        }
+    }
+    gone.slots = slots.into_iter().collect();
+    assert!(!gone.slots.is_empty() && !gone.accounts.is_empty());
+    for blk in [&bs[bs.len() - 1], &bs[bs.len() - 40]] {
+        let (n, root) = (blk.number(), blk.header.state_root);
+        let (_, mut got) = d.disk_proofs_at(n, root, &[], &gone).unwrap().unwrap();
+        let f = m.mem_flat_at(n, blk.hash()).unwrap();
+        let view = xone_state::trie::StateView::new(
+            f.hashed_accounts(),
+            f.hashed_accounts()
+                .flat_map(|(ha, _)| f.hashed_slots(ha).map(move |(hs, v)| (ha, hs, v))),
+        );
+        let mut want = view.collapse_nodes(&gone);
+        for v in [&mut got, &mut want] {
+            v.sort();
+            v.dedup();
+        }
+        assert!(!want.is_empty());
+        assert_eq!(got, want, "block {n}");
+    }
+    drop((d, m));
+    let _ = std::fs::remove_dir_all(dd);
+    let _ = std::fs::remove_dir_all(dm);
+}

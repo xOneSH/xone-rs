@@ -641,6 +641,11 @@ pub trait Store {
 
     // ---- restart
     fn scan(&self) -> Scan;
+    /// The manifest alone, as [`Self::scan`] reads it, without the segment-file scan: the
+    /// retention floors on every RPC read come from here.
+    fn manifest_state(&self) -> ManifestState {
+        self.scan().manifest
+    }
     /// Applies the actions of `xone_db::reconcile` and the idempotent publication: truncates, removes
     /// orphan chunk files and a stale journal.
     fn repair(&mut self, actions: &[Action]) -> Result<(), StoreError>;

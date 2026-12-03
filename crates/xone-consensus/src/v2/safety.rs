@@ -204,7 +204,8 @@ impl SafetyRecord {
         Ok(Self {
             identity,
             seq,
-            highest_voted_round,
+            // Repairs a record written by an older import: a vote is a voted round.
+            highest_voted_round: highest_voted_round.max(signed[Kind::Vote.idx()].round),
             signed,
             lock_qc,
             highest_qc,
@@ -297,11 +298,8 @@ impl SafetyRecord {
             j.highest_qc = o.highest_qc;
         }
         j.highest_tc = j.highest_tc.max(o.highest_tc);
-        j.seq = if j == *self {
-            self.seq
-        } else {
-            self.seq.max(o.seq).saturating_add(1)
-        };
+        // Never below either seq, so the join dominates both; one more when it holds something new.
+        j.seq = self.seq.max(o.seq).saturating_add(u64::from(j != *self));
         j
     }
 }
@@ -373,6 +371,11 @@ pub fn decide(
         return Err(Refusal::RoundZero);
     }
     let slot = rec.signed[i.kind.idx()];
+    // No timeout below a voted round. The vote slot counts too: a record from an old import or
+    // decode can hold a vote above `highest_voted_round`.
+    let vote_bound = rec
+        .highest_voted_round
+        .max(rec.signed[Kind::Vote.idx()].round);
     if slot.round == i.round {
         // A retry. A vote that was authorised but never sent is not released after a timeout
         // for the same or a later round was signed (ADR-010 section 7).
@@ -385,6 +388,13 @@ pub fn decide(
         }
         return if slot.digest == i.digest {
             Ok(rec.clone())
+        } else if i.kind == Kind::Timeout && i.round < vote_bound {
+            // A new digest is a new timeout: it may not go below a voted round either.
+            Err(Refusal::BelowBound {
+                kind: i.kind,
+                round: i.round,
+                bound: vote_bound,
+            })
         } else if i.kind == Kind::Timeout {
             // geth `sendTimeout` recomputes the gap from the current head and signs again
             // (`timeout.go:225-258`, `OnCountdownTimeout`). A late epoch block in the same
@@ -441,11 +451,11 @@ pub fn decide(
             }
         }
         // A timeout may not go below a voted round (the timeout slot also refuses a lower timeout).
-        Kind::Timeout if i.round < rec.highest_voted_round => {
+        Kind::Timeout if i.round < vote_bound => {
             return Err(Refusal::BelowBound {
                 kind: i.kind,
                 round: i.round,
-                bound: rec.highest_voted_round,
+                bound: vote_bound,
             });
         }
         // mining.go:26: one proposal per round, none below the highest.
@@ -755,7 +765,7 @@ mod tests {
                 (slot(j.signed[0].round, n), d(n)),
                 "round {round}"
             );
-            assert_eq!(j.seq, if want_new { 8 } else { 3 }, "round {round}");
+            assert_eq!(j.seq, if want_new { 8 } else { 7 }, "round {round}");
         }
         let mut o = rec();
         o.seq = 1;
@@ -1355,5 +1365,195 @@ mod tests {
         assert_eq!(r.lock_qc, Some(lock(7, 2)));
         assert!(r.observe_qc(lock(10, 5), Some(lock(8, 6))), "higher round");
         assert_eq!(r.lock_qc, Some(lock(8, 6)));
+    }
+}
+
+/// Kani harnesses for the safety-record invariants 1 to 9 (run with `ci/kani.sh`).
+/// Bound: one symbolic record (every `u64` round, every digest), one or two symbolic steps; a step
+/// from an arbitrary record covers every reachable record. `keccak256` is stubbed, so the codec
+/// proofs cover structure, not hashing.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn b256() -> B256 {
+        B256::new(kani::any())
+    }
+    fn bref() -> BlockRef {
+        BlockRef {
+            hash: b256(),
+            round: kani::any(),
+            number: kani::any(),
+        }
+    }
+    fn kind() -> Kind {
+        match kani::any::<u8>() % 4 {
+            0 => Kind::Vote,
+            1 => Kind::Timeout,
+            2 => Kind::Propose,
+            _ => Kind::SealV1,
+        }
+    }
+    fn record(identity: Address) -> SafetyRecord {
+        let slot = || Slot {
+            round: kani::any(),
+            digest: b256(),
+        };
+        SafetyRecord {
+            identity,
+            seq: kani::any(),
+            highest_voted_round: kani::any(),
+            signed: [slot(), slot(), slot(), slot()],
+            lock_qc: kani::any::<bool>().then(bref),
+            highest_qc: bref(),
+            highest_tc: kani::any(),
+        }
+    }
+    fn intent() -> Intent {
+        Intent {
+            kind: kind(),
+            round: kani::any(),
+            digest: b256(),
+            ctx: VoteCtx {
+                qc_round: kani::any(),
+                extends_lock: kani::any(),
+            },
+        }
+    }
+    /// One symbolic transition: decide, observe_qc, observe_tc, sight or join with `other`.
+    fn step_with(r: &SafetyRecord, other: &SafetyRecord) -> SafetyRecord {
+        match kani::any::<u8>() % 5 {
+            0 => decide(r, &intent(), Durability::Durable).unwrap_or_else(|_| r.clone()),
+            1 => {
+                let mut n = r.clone();
+                n.observe_qc(bref(), kani::any::<bool>().then(bref));
+                n
+            }
+            2 => {
+                let mut n = r.clone();
+                n.observe_tc(kani::any());
+                n
+            }
+            3 => {
+                let mut n = r.clone();
+                n.sight(kind(), kani::any(), b256());
+                n
+            }
+            _ => r.join(other),
+        }
+    }
+    fn step(r: &SafetyRecord) -> SafetyRecord {
+        step_with(r, &record(r.identity))
+    }
+    fn covers(r: &SafetyRecord) -> bool {
+        r.highest_voted_round >= r.signed[Kind::Vote.idx()].round
+    }
+    fn hash_stub<T: AsRef<[u8]>>(_: T) -> B256 {
+        B256::ZERO
+    }
+
+    /// Invariant 1: every transition dominates its input.
+    #[kani::proof]
+    fn transition_dominates() {
+        let r = record(Address::ZERO);
+        assert!(step(&r).dominates(&r));
+    }
+
+    /// Invariant 2: one digest per (vote, propose, sealV1, round). Bound: sign, any transition, sign again.
+    #[kani::proof]
+    fn one_digest_per_round() {
+        let r = record(Address::ZERO);
+        let a = intent();
+        kani::assume(a.kind != Kind::Timeout);
+        let Ok(r1) = decide(&r, &a, Durability::Durable) else {
+            return;
+        };
+        let r2 = step(&r1);
+        let mut b = intent();
+        b.kind = a.kind;
+        b.round = a.round;
+        kani::assume(b.digest != a.digest);
+        assert!(decide(&r2, &b, Durability::Durable).is_err());
+    }
+
+    /// Invariant 3: no vote below a signed timeout.
+    #[kani::proof]
+    fn no_vote_below_timeout() {
+        let r = record(Address::ZERO);
+        let i = intent();
+        if i.kind == Kind::Vote && decide(&r, &i, Durability::Durable).is_ok() {
+            assert!(i.round >= r.signed[Kind::Timeout.idx()].round);
+        }
+    }
+
+    /// Invariant 4: no timeout below a voted round (Kani found a counterexample in the same-round
+    /// timeout re-sign).
+    #[kani::proof]
+    fn no_timeout_below_vote() {
+        let r = record(Address::ZERO);
+        let i = intent();
+        // A same-digest retry returns the record unchanged and signs nothing new.
+        let new = decide(&r, &i, Durability::Durable).is_ok_and(|n| n != r);
+        if i.kind == Kind::Timeout && new {
+            let bound = r.highest_voted_round.max(r.signed[Kind::Vote.idx()].round);
+            assert!(i.round >= bound);
+        }
+    }
+
+    /// Invariant 5: `highest_voted_round >= signed[Vote].round` is kept by every transition (a joined record
+    /// is assumed to hold it too: an import that does not is a counterexample Kani found).
+    #[kani::proof]
+    fn voted_round_covers_vote_slot_is_kept() {
+        let r = record(Address::ZERO);
+        let o = record(Address::ZERO);
+        kani::assume(covers(&r) && covers(&o));
+        assert!(covers(&step_with(&r, &o)));
+    }
+
+    /// Invariant 5 on decode: a decoded record keeps it (Kani found a counterexample in a document
+    /// without `highest_voted_round`). Bound: 339 bytes.
+    #[kani::proof]
+    #[kani::stub(alloy_primitives::keccak256, hash_stub)]
+    fn decoded_voted_round_covers_vote_slot() {
+        let b: [u8; RECORD_LEN] = kani::any();
+        if let Ok(r) = SafetyRecord::decode(&b) {
+            assert!(covers(&r));
+        }
+    }
+
+    /// Invariant 6: encode then decode is exact.
+    #[kani::proof]
+    #[kani::unwind(400)]
+    #[kani::stub(alloy_primitives::keccak256, hash_stub)]
+    fn encode_decode_round_trip() {
+        let r = record(Address::new(kani::any()));
+        // decode repairs a record that breaks invariant 5, so exactness holds only for one that keeps it.
+        kani::assume(covers(&r));
+        assert_eq!(SafetyRecord::decode(&r.encode()), Ok(r));
+    }
+
+    /// Invariant 6: decode is total: any 339 bytes give a record or a typed error, never a panic.
+    #[kani::proof]
+    #[kani::stub(alloy_primitives::keccak256, hash_stub)]
+    fn decode_is_total() {
+        let b: [u8; RECORD_LEN] = kani::any();
+        let _ = SafetyRecord::decode(&b);
+    }
+
+    /// Invariant 7: `join` dominates both inputs (Kani found a counterexample in `seq`).
+    #[kani::proof]
+    fn join_dominates_both() {
+        let a = record(Address::ZERO);
+        let b = record(Address::ZERO);
+        let j = a.join(&b);
+        assert!(j.dominates(&a) && j.dominates(&b));
+    }
+
+    /// Invariant 9: seq saturates at `u64::MAX` and never wraps.
+    #[kani::proof]
+    fn seq_saturates() {
+        let mut r = record(Address::ZERO);
+        r.seq = u64::MAX;
+        assert_eq!(step(&r).seq, u64::MAX);
     }
 }

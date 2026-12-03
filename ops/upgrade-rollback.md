@@ -33,6 +33,14 @@ changed `xone@.service` is used at that start; on a host where it could not, run
 one atomically. A switch to an older version is refused unless you pass `--format-unchanged` (the release notes say
 so, rule 1) or `--backup DIR` (the pre-upgrade datadir backup). It replaces the `mv /opt/xone` steps below.
 
+A validator cannot use the staged `xone upgrade run` (`XONE_SUPERVISE=1`): with a staged plan it refuses a node
+that mines (`--mine`, `XONE_MINE`/`GETH_MINE` or `mine` in the `--config` file, with the node's own precedence)
+and exits 78, since the node refuses `--halt.block` with `--mine`. The systemd and podman units do not restart on
+78; Docker compose (`restart: unless-stopped`) cannot exclude an exit code and restarts into the same refusal, so
+remove the staged plan or `XONE_SUPERVISE` there. To switch a validator at a fork
+height, stop it at that height and do steps A3-A4 by hand, or run a binary whose own fork gate activates the rule.
+Letting a supervised validator stop sealing at the halt is an open owner option.
+
 ## A. Upgrade
 
 ```bash
@@ -136,20 +144,18 @@ resume.
 
 For coordinated upgrades at a target block height without manual stop timing:
 
-1. Stage and verify the new binary before the fork height (`--sig` is required; unsigned or mismatched binaries are refused):
+1. Stage and verify the new binary before the fork height. Pass the raw release binary (`xone-rs-v<version>-linux-<amd64|arm64>`) and the release `SHA256SUMS`; `prepare` checks `SHA256SUMS.minisig` next to it (or `--sig <file>`) with `minisign` against the pinned release key `keys/xone-release.minisign.pub`, built into `xone` (`--pubkey <file>` to use another key file). A missing signature, a missing `minisign`, a signature by another key, a changed `SHA256SUMS` or a binary not listed in it is refused and nothing is staged. A packager GPG signature is accepted only with `--gpg --sig <file> [--keyring <pub.gpg>]`.
 
    ```bash
-   xone upgrade prepare /path/to/xone-next \
+   xone upgrade prepare /path/to/xone-rs-v1.2.0-linux-amd64 \
      --at 90000000 \
      --sums /path/to/SHA256SUMS \
-     --sig /path/to/SHA256SUMS.sig \
-     --keyring /path/to/release-key.gpg \
      --datadir /data/xone/apothem
    ```
 
    This writes the verified executable under `<datadir>/upgrades/block-90000000/xone` and `<datadir>/upgrades/upgrade-plan.json` (`status: "staged"`).
 
-2. Start the node under the upgrade supervisor (`XONE_SUPERVISE=1 ops/run-xone.sh` or `xone upgrade run --datadir /data/xone/apothem -- <node flags>`). The supervisor launches the binary that runs now with `--halt.block <at>`: the plan's `previousBinary` (recorded by `prepare` as the active, or rolled-back-to, binary), or `--bin` for a first upgrade with none recorded, when it also records `--bin` as `previousBinary`. If the recorded `previousBinary` is missing, `run` stops with an error: restore that file, or remove `<datadir>/upgrades/upgrade-plan.json` and run `prepare` again. Stage each upgrade under a new `--name`; `prepare` refuses a name whose binary is the `previousBinary`. When the chain reaches `<at>`, the node exits `6` (the halt exit code), the supervisor updates `<datadir>/upgrades/current`, and starts the staged binary without `--halt.block`. Any other exit `0` (a stop below the halt) leaves the plan staged. The supervisor forwards SIGTERM and SIGINT to the node and waits for it. A node killed by a signal (kill -9, OOM) is not rolled back by `--auto-rollback`; the supervisor logs the signal and exits `128 + signal`.
+2. Start the node under the upgrade supervisor (`XONE_SUPERVISE=1 ops/run-xone.sh` or `xone upgrade run --datadir /data/xone/apothem -- <node flags>`). The supervisor launches the binary that runs now with `--halt.block <at>`: the plan's `previousBinary` (recorded by `prepare` as the active, or rolled-back-to, binary), or `--bin` for a first upgrade with none recorded, when it also records `--bin` as `previousBinary`. If the recorded `previousBinary` is missing, `run` stops with an error: restore that file, or remove `<datadir>/upgrades/upgrade-plan.json` and run `prepare` again. Stage each upgrade under a new `--name`; `prepare` refuses a name whose binary is the `previousBinary`. When the chain reaches `<at>`, the node exits `6` (the halt exit code), the supervisor updates `<datadir>/upgrades/current`, and starts the staged binary without `--halt.block`. A binary from before the halt exit code (v0.2.12 and older) exits `0` at the halt, so an exit `0` also counts as the halt when the head in the node's datadir (`xone db metadata`, read after the node exited, from the node's own `--datadir`, config or environment) is at or above `<at>`. Any other exit `0` (a stop below the halt, or a head that cannot be read) leaves the plan staged. The supervisor forwards SIGTERM and SIGINT to the node and waits for it. A node killed by a signal (kill -9, OOM) is not rolled back by `--auto-rollback`; the supervisor logs the signal and exits `128 + signal`.
 
 3. Check state or roll back (never lowers `xone/safety/`):
 

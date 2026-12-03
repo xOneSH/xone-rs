@@ -86,7 +86,11 @@ pub fn reconcile(
             manifest: m.generation,
         });
     }
-    if m.entries.iter().any(|e| e.last_block != m.head_number) {
+    // A segment retains `first_block..=last_block`; writers keep `first_block <= head` (ADR-005 6.3).
+    if m.entries
+        .iter()
+        .any(|e| e.last_block != m.head_number || e.first_block > e.last_block)
+    {
         return No(Refuse::ManifestInconsistent);
     }
     let mut actions = Vec::new();
@@ -332,5 +336,91 @@ mod tests {
             run(&m, &t),
             Recovery::Refuse(Refuse::SegmentShort(Segment::Receipts))
         );
+    }
+}
+
+/// Kani harnesses, invariants 13 to 15 (`ci/kani.sh`). Bound: one symbolic manifest and
+/// generation, three symbolic segment tails.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Bound: `Headers` is fully symbolic; `Bodies` and `Receipts` are fixed at a consistent,
+    /// present, untruncated segment at the head. Three symbolic segments did not finish in 20 min.
+    fn run() -> (Manifest, [SegmentTail; 3], Recovery) {
+        let head: u64 = kani::any();
+        let sym = |s| s == Segment::Headers;
+        // Digests and the head hash are not read by `reconcile`: fixed, to keep the formula small.
+        let e = |segment| crate::manifest::SegmentEntry {
+            segment,
+            first_block: if sym(segment) { kani::any() } else { head },
+            last_block: if sym(segment) { kani::any() } else { head },
+            len: if sym(segment) { kani::any() } else { 0 },
+            tail_digest: Default::default(),
+        };
+        let m = Manifest {
+            generation: kani::any(),
+            head_number: head,
+            head_hash: Default::default(),
+            entries: Segment::ALL.map(e),
+        };
+        let tail = |segment| SegmentTail {
+            segment,
+            present: !sym(segment) || kani::any(),
+            file_len: if sym(segment) { kani::any() } else { 0 },
+            committed_tail_ok: !sym(segment) || kani::any(),
+            ahead_frames: if sym(segment) { kani::any() } else { 0 },
+        };
+        let tails = Segment::ALL.map(tail);
+        let r = reconcile(
+            m.generation,
+            &ManifestState::Ok(Box::new(m.clone())),
+            &tails,
+        );
+        (m, tails, r)
+    }
+    fn accepted(r: &Recovery) -> bool {
+        matches!(r, Recovery::Ready | Recovery::Repair(_))
+    }
+
+    /// Invariant 13: an accepted manifest has `last_block == head_number` in every entry.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn accepted_last_block_is_head() {
+        let (m, _, r) = run();
+        if accepted(&r) {
+            assert!(m.entries.iter().all(|e| e.last_block == m.head_number));
+        }
+    }
+
+    /// Invariant 14: an accepted manifest has `first_block <= last_block`. Fails (Kani counterexample, 24 s):
+    /// `reconcile` checks only `last_block == head_number`; that is one of the counterexamples Kani found.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn accepted_first_block_not_above_last() {
+        let (m, _, r) = run();
+        if accepted(&r) {
+            assert!(m.entries.iter().all(|e| e.first_block <= e.last_block));
+        }
+    }
+
+    /// Invariant 15: a repair truncates a segment to its committed `len`, and only a file longer than it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn repair_truncates_only_above_len() {
+        let (m, tails, r) = run();
+        if let Recovery::Repair(actions) = r {
+            for a in &actions {
+                let e = m.entries.iter().find(|e| e.segment == a.segment);
+                let t = tails.iter().find(|t| t.segment == a.segment && t.present);
+                let (Some(e), Some(t)) = (e, t) else {
+                    panic!("action for an unknown segment");
+                };
+                assert!(a.to_len == e.len && t.file_len > e.len);
+            }
+        }
     }
 }

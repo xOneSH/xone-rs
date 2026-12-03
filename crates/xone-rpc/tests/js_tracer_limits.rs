@@ -197,6 +197,65 @@ fn a_looping_result_hook_returns_an_error_instead_of_hanging() {
     assert!(is_limit_or_timeout(&err), "{err}");
 }
 
+/// Runs `result` hooks of `src` under a 300 ms deadline and returns the error text.
+fn result_hook_error(src: &'static str) -> String {
+    returns_within(Duration::from_secs(5), move || {
+        let (spec, mem, header) = setup();
+        let deadline = Some(Instant::now() + Duration::from_millis(300));
+        let js = JsTracer::new(
+            src,
+            None,
+            BTreeSet::new(),
+            JsLimits::new(10_000_000, deadline),
+        )
+        .expect("tracer object must evaluate");
+        let hook: std::rc::Rc<std::cell::RefCell<dyn LiveHooks>> =
+            std::rc::Rc::new(std::cell::RefCell::new(js));
+        let cancel = AtomicBool::new(false);
+        call_traced_live(
+            &spec,
+            &mem,
+            &header,
+            &mem,
+            &msg(),
+            hook,
+            10_000_000,
+            deadline,
+            &cancel,
+        )
+        .expect_err("a hook past the deadline must fail")
+        .to_string()
+    })
+}
+
+/// Boa's loop limit is per call frame: a hook that calls a looping function from its own loop
+/// stays under it in every frame. The deadline must stop it during evaluation.
+#[test]
+fn a_looping_function_called_from_a_hook_stops_at_the_deadline() {
+    let err = result_hook_error(
+        r#"{
+            spin: function() { for (var i = 0; i < 900000; i++) {} },
+            result: function() { for (var j = 0; j < 900000; j++) { this.spin(); } return 1; },
+            fault: function() {}
+        }"#,
+    );
+    assert!(err.contains("timed out"), "{err}");
+}
+
+/// A hook body with no loop, inside the recursion limit, that still runs for a long time
+/// (2^40 calls) must stop at the deadline.
+#[test]
+fn a_long_running_hook_body_stops_at_the_deadline() {
+    let err = result_hook_error(
+        r#"{
+            fan: function(n) { if (n > 0) { this.fan(n - 1); this.fan(n - 1); } },
+            result: function() { this.fan(40); return 1; },
+            fault: function() {}
+        }"#,
+    );
+    assert!(err.contains("timed out"), "{err}");
+}
+
 /// An already-cancelled request is refused before the tracer source is evaluated.
 #[test]
 fn a_cancelled_request_is_refused_before_the_tracer_runs() {

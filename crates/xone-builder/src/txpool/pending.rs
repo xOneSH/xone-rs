@@ -363,6 +363,7 @@ impl Pool {
         self.nonces = Default::default();
         self.forward_events(state);
         self.sweep_gas_cap(state, old);
+        self.sweep_underpriced(state, old.0);
         let all = self.queue.addresses();
         let promoted = self.promote_executables(state, &all);
         self.demote_unexecutables(state);
@@ -409,6 +410,33 @@ impl Pool {
         self.priced.removed(drop.len(), &self.all);
     }
 
+    /// XDPoSChain `runReorg` (`raisedGasPriceFloor`, `sweepUnderpriced`, `legacypool.go:1351-1359`,
+    /// `:1723-1757`, XinFinOrg/XDPoSChain#2532): when the head moves from `old` across a gas tier that
+    /// raises the floor of the pending block, every held transaction priced below the new floor is dropped,
+    /// pending and queued. Such a transaction can no longer be built and would hold its sender's pending
+    /// nonce for ever; promotion does not check price, so this runs before it. Unpriced special
+    /// transactions are exempt, as at admission.
+    fn sweep_underpriced<S: StateRead>(&mut self, state: &S, old: u64) {
+        if self.spec.ethereum_rules {
+            return;
+        }
+        let floor = validate::min_gas_price(&self.spec, self.head.number);
+        if floor <= validate::min_gas_price(&self.spec, old) {
+            return;
+        }
+        let drop: Vec<B256> = self
+            .all
+            .values()
+            .filter(|t| !t.is_unpriced() && t.fee_cap() < floor)
+            .map(|t| t.hash)
+            .collect();
+        for h in &drop {
+            self.remove_tx(state, *h, false);
+            self.emit(super::lifecycle::Event::Evicted(*h));
+        }
+        self.priced.removed(drop.len(), &self.all);
+    }
+
     /// [`Pool::reset`] for a head above the old head on the same branch, given the accounts every block since the
     /// last reset changed. Only those senders are read and revalidated; every other sender keeps its cached nonce and its
     /// lists, which an unchanged account cannot alter. Anything the touched set cannot describe is a full reset:
@@ -444,7 +472,9 @@ impl Pool {
             && forks(&head) == forks(&self.head)
             && trc21.caps == self.trc21.caps
             && trc21.price == self.trc21.price
-            && fee_same;
+            && fee_same
+            && validate::min_gas_price(&self.spec, number)
+                == validate::min_gas_price(&self.spec, self.head.number);
         if !same {
             self.full_next = false;
             self.reset(state, now, number, gas_limit)?;

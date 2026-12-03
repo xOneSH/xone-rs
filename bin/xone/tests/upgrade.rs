@@ -145,7 +145,7 @@ fn bad_signature_and_tampered_binary_are_refused() {
         .arg(&bin)
         .args(["--at", "5", "--sig"])
         .arg(&sig)
-        .args(["--keyring"])
+        .args(["--gpg", "--keyring"])
         .arg(&pubkey)
         .args(["--datadir"])
         .arg(&dd)
@@ -240,7 +240,7 @@ fn devnet_upgrade_switches_at_halt_height_and_supports_rollback() {
         .arg(&staged_src)
         .args(["--at", "3", "--name", "vnext", "--sig"])
         .arg(&sig)
-        .args(["--keyring"])
+        .args(["--gpg", "--keyring"])
         .arg(&pubkey)
         .args(["--datadir"])
         .arg(&dd)
@@ -383,7 +383,7 @@ fn auto_rollback_restores_previous_binary_on_failing_upgrade() {
         .arg(&bad_next)
         .args(["--at", "10", "--sig"])
         .arg(&sig)
-        .args(["--keyring"])
+        .args(["--gpg", "--keyring"])
         .arg(&pubkey)
         .args(["--datadir"])
         .arg(&dd)
@@ -482,5 +482,124 @@ fn supervisor_forwards_sigterm_and_a_stop_below_the_halt_stays_staged() {
     assert!(status.success(), "{status:?}: {err}");
     let plan: Value = serde_json::from_slice(&fs::read(&plan_file).unwrap()).unwrap();
     assert_eq!(plan["status"], json!("staged"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `prepare` verifies SHA256SUMS.minisig against the pinned release key. `minisign` is a
+/// stub on PATH (it is not installed on every test host): it accepts a signature file holding the
+/// verifying key and the SHA-256 of the signed file, like minisign's key-id and digest checks.
+#[test]
+fn minisign_signed_sums_stage_and_other_key_tampered_or_missing_minisign_are_refused() {
+    let dir = scratch("minisign");
+    let dd = dir.join("dd");
+    let stub_dir = dir.join("stub");
+    fs::create_dir_all(&stub_dir).unwrap();
+    fs::write(
+        stub_dir.join("minisign"),
+        r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) m=$2; shift ;;
+    -x) x=$2; shift ;;
+    -P) key=$2; shift ;;
+    -p) key=$(tail -n 1 "$2"); shift ;;
+  esac
+  shift
+done
+[ "$(sed -n 1p "$x")" = "$key" ] || exit 1
+[ "$(sed -n 2p "$x")" = "$(sha256sum "$m" | cut -d' ' -f1)" ] || exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(stub_dir.join("minisign"), fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/xone-release.minisign.pub"),
+    )
+    .unwrap();
+    let pinned = pinned.lines().last().unwrap().to_owned();
+    let other = "RWQOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERK".to_owned();
+
+    let bin = dir.join("xone-rs-v9.9.9-linux-amd64");
+    fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    let sums = dir.join("SHA256SUMS");
+    let digest = |p: &Path| {
+        let o = Command::new("sha256sum").arg(p).output().unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    fs::write(
+        &sums,
+        format!("{}  xone-rs-v9.9.9-linux-amd64\n", digest(&bin)),
+    )
+    .unwrap();
+    let minisig = dir.join("SHA256SUMS.minisig");
+    let sign = |key: &str| fs::write(&minisig, format!("{key}\n{}\n", digest(&sums))).unwrap();
+    let path = format!("{}:/usr/bin:/bin", stub_dir.display());
+    let prepare = |path: &str, extra: &[&str]| {
+        Command::new(xone_bin())
+            .env("PATH", path)
+            .args(["upgrade", "prepare"])
+            .arg(&bin)
+            .args(["--at", "10", "--sums"])
+            .arg(&sums)
+            .args(extra)
+            .args(["--datadir"])
+            .arg(&dd)
+            .output()
+            .unwrap()
+    };
+    let refused = |out: std::process::Output, why: &str| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{why}: accepted");
+        assert!(err.contains(why), "{why}: {err}");
+        assert!(!dd.join("upgrades").exists(), "{why}: wrote state");
+    };
+
+    sign(&other);
+    refused(prepare(&path, &[]), "bad signature");
+    sign(&pinned);
+    // a PATH with no minisign on it, even on a host that has one installed
+    refused(
+        prepare(stub_dir.parent().unwrap().to_str().unwrap(), &[]),
+        "minisign is not on PATH",
+    );
+    fs::write(
+        &sums,
+        format!(
+            "{}\n0000  extra\n",
+            fs::read_to_string(&sums).unwrap().trim_end()
+        ),
+    )
+    .unwrap();
+    refused(prepare(&path, &[]), "bad signature");
+    fs::write(
+        &sums,
+        format!("{}  xone-rs-v9.9.9-linux-amd64\n", digest(&bin)),
+    )
+    .unwrap();
+
+    let out = prepare(&path, &["--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["status"], json!("staged"));
+
+    // --pubkey replaces the pinned key
+    let _ = fs::remove_dir_all(&dd);
+    let key_file = dir.join("other.pub");
+    fs::write(&key_file, format!("untrusted comment: test\n{other}\n")).unwrap();
+    sign(&other);
+    let out = prepare(&path, &["--pubkey", key_file.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = fs::remove_dir_all(&dir);
 }

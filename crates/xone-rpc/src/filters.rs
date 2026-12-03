@@ -5,10 +5,12 @@
 //! Block and log filters subscribe to the transport's event hub ([`Hub`]), which the node feeds
 //! with each canonical block and, on a reorg, the removed logs (`removed: true`). Each filter's
 //! buffer is the hub queue, bounded to [`BUFFER`] events and [`crate::outbox::MAX_QUEUE_BYTES`]
-//! bytes: when either cap is exceeded the hub drops the filter and releases the buffered
-//! messages at once. The next poll answers an error, never a silent gap. The pending filter compares the
-//! pool's content between polls (the node publishes no pending-transaction events): it reports
-//! the transactions that entered since the previous poll and still are in the pool.
+//! bytes, and all filters of a transport share [`crate::outbox::MAX_SHARED_BYTES`]: when a cap
+//! is exceeded the hub drops the filter and releases the buffered messages at once (on the shared
+//! cap, filters polled less recently than the one sent to go first, least recent first, so
+//! filters that are not polled cannot close a polled one). The next
+//! poll answers an error, never a silent gap. The pending filter reads the hub's `newPendingTransactions` events, so a transaction mined or dropped between two polls is
+//! still reported (geth keeps every `NewTxsEvent` hash until the next poll).
 //!
 //! A filter not polled for [`TIMEOUT`] is removed (geth's 5-minute deadline); the table is swept
 //! on every filter call. At most [`MAX_FILTERS`] filters exist per transport. Filter ids are 16
@@ -17,17 +19,15 @@
 
 use crate::{
     eth::get_logs,
-    json::{h256, tx_json},
-    outbox::{Inbox, Outbox, Overflow, MAX_QUEUE_BYTES},
+    outbox::{Budget, Inbox, Outbox, Overflow, MAX_QUEUE_BYTES, MAX_SHARED_BYTES},
     server::{Cost, Ctx, Registry},
     subscriptions::{Hub, Kind, LogFilter},
     types::{parse_quantity, Params, RpcError, R},
 };
-use alloy_primitives::{keccak256, B256};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{Mutex, PoisonError},
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::error::TryRecvError;
@@ -44,11 +44,10 @@ const FILTER_CONN: u64 = u64::MAX;
 /// geth `maxTopics`.
 const MAX_TOPICS: usize = 4;
 
-enum Feed {
-    /// The hub subscription id and its queue.
-    Hub { sub: String, rx: Inbox },
-    /// The pool's transaction hashes at the last poll.
-    Pending { seen: BTreeSet<B256>, full_tx: bool },
+/// The hub subscription id and its queue.
+struct Feed {
+    sub: String,
+    rx: Inbox,
 }
 
 enum Ty {
@@ -68,9 +67,19 @@ struct Filter {
     polled: Instant,
 }
 
-#[derive(Default)]
 pub struct Filters {
     table: Mutex<HashMap<String, Filter>>,
+    /// The bytes every filter queue holds together.
+    budget: Arc<Budget>,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            table: Mutex::default(),
+            budget: Budget::new(MAX_SHARED_BYTES),
+        }
+    }
 }
 
 fn not_found() -> RpcError {
@@ -94,9 +103,7 @@ impl Filters {
         t.retain(|_, f| {
             let live = now.saturating_duration_since(f.polled) < TIMEOUT;
             if !live {
-                if let Feed::Hub { sub, .. } = &f.feed {
-                    hub.unsubscribe(FILTER_CONN, sub);
-                }
+                hub.unsubscribe(FILTER_CONN, &f.feed.sub);
             }
             live
         });
@@ -106,9 +113,7 @@ impl Filters {
         self.sweep(hub, now);
         let mut t = self.table();
         if t.len() >= MAX_FILTERS {
-            if let Feed::Hub { sub, .. } = &feed {
-                hub.unsubscribe(FILTER_CONN, sub);
-            }
+            hub.unsubscribe(FILTER_CONN, &feed.sub);
             return Err(RpcError::limit(json!(format!(
                 "too many filters (at most {MAX_FILTERS})"
             ))));
@@ -125,19 +130,22 @@ impl Filters {
         Ok(json!(id))
     }
 
-    fn subscribe(hub: &Hub, kind: Kind) -> Feed {
-        let (tx, rx) = Outbox::channel(BUFFER, MAX_QUEUE_BYTES, Overflow::DrainAndClose);
+    fn subscribe(&self, hub: &Hub, kind: Kind) -> Feed {
+        let (tx, rx) = Outbox::channel_in(
+            BUFFER,
+            MAX_QUEUE_BYTES,
+            Overflow::DrainAndClose,
+            Some(Arc::clone(&self.budget)),
+        );
         let sub = hub.subscribe(FILTER_CONN, kind, tx);
-        Feed::Hub { sub, rx }
+        Feed { sub, rx }
     }
 
     pub fn uninstall(&self, hub: &Hub, id: &str, now: Instant) -> bool {
         self.sweep(hub, now);
         match self.table().remove(id) {
             Some(f) => {
-                if let Feed::Hub { sub, .. } = &f.feed {
-                    hub.unsubscribe(FILTER_CONN, sub);
-                }
+                hub.unsubscribe(FILTER_CONN, &f.feed.sub);
                 true
             }
             None => false,
@@ -150,64 +158,35 @@ impl Filters {
         let mut t = self.table();
         let f = t.get_mut(id).ok_or_else(not_found)?;
         f.polled = now;
-        let out = match &mut f.feed {
-            Feed::Hub { rx, .. } => {
-                let mut items = Vec::new();
-                let overflow = loop {
-                    match rx.try_recv() {
-                        Ok(msg) => items.push(msg),
-                        Err(TryRecvError::Empty) => break false,
-                        // the hub dropped the filter: its buffer was full
-                        Err(TryRecvError::Disconnected) => break true,
-                    }
-                };
-                if overflow {
-                    t.remove(id);
-                    return Err(RpcError::server(format!(
-                        "filter buffer overflow: more than {BUFFER} events or {MAX_QUEUE_BYTES} buffered bytes between polls; install a new filter"
-                    )));
-                }
-                items
-                    .iter()
-                    .filter_map(|m| serde_json::from_str::<Value>(m).ok())
-                    .filter_map(|m| m.get("params")?.get("result").cloned())
-                    .filter_map(|r| match &f.ty {
-                        Ty::Blocks => r.get("hash").cloned(),
-                        Ty::Logs { from, to, .. } => in_range(&r, *from, *to).then_some(r),
-                        Ty::Pending => None,
-                    })
-                    .collect()
-            }
-            Feed::Pending { seen, full_tx } => {
-                // Hash the whole pool without the table lock: one slow poll must not
-                // stall every other filter call.
-                let (prev, full_tx) = (seen.clone(), *full_tx);
-                drop(t);
-                let (pending, queued) = c.be.pool.content();
-                let chain = c.be.chain.spec().chain_id;
-                let mut now_seen = BTreeSet::new();
-                let mut out = Vec::new();
-                for raw in pending.values().chain(queued.values()).flatten() {
-                    let h = keccak256(raw);
-                    if now_seen.insert(h) && !prev.contains(&h) {
-                        out.push(if full_tx {
-                            tx_json(raw, chain, None)?
-                        } else {
-                            h256(h)
-                        });
-                    }
-                }
-                if let Some(Filter {
-                    feed: Feed::Pending { seen, .. },
-                    ..
-                }) = self.table().get_mut(id)
-                {
-                    *seen = now_seen;
-                }
-                return Ok(Value::Array(out));
+        let rx = &mut f.feed.rx;
+        let mut items = Vec::new();
+        let overflow = loop {
+            match rx.try_recv() {
+                Ok(msg) => items.push(msg),
+                Err(TryRecvError::Empty) => break false,
+                // the hub dropped the filter: its buffer was full
+                Err(TryRecvError::Disconnected) => break true,
             }
         };
-        Ok(Value::Array(out))
+        if overflow {
+            t.remove(id);
+            return Err(RpcError::server(format!(
+                "filter buffer overflow: more than {BUFFER} events or {MAX_QUEUE_BYTES} buffered bytes between polls, or all filters over {MAX_SHARED_BYTES} bytes; install a new filter"
+            )));
+        }
+        Ok(Value::Array(
+            items
+                .iter()
+                .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+                .filter_map(|m| m.get("params")?.get("result").cloned())
+                .filter_map(|r| match &f.ty {
+                    Ty::Blocks => r.get("hash").cloned(),
+                    Ty::Logs { from, to, .. } => in_range(&r, *from, *to).then_some(r),
+                    // the hash, or the object when the filter asked for full transactions
+                    Ty::Pending => Some(r),
+                })
+                .collect(),
+        ))
     }
 
     /// Whether `id` is a live log filter.
@@ -296,31 +275,22 @@ fn new_filter(c: &Ctx, p: &Params) -> R {
             return Err(RpcError::invalid_params("invalid block range params"));
         }
     }
-    let feed = Filters::subscribe(c.hub, Kind::Logs(lf));
+    let feed = c.filters.subscribe(c.hub, Kind::Logs(lf));
     c.filters
         .install(c.hub, Ty::Logs { crit: o, from, to }, feed, Instant::now())
 }
 
 fn new_block_filter(c: &Ctx, _: &Params) -> R {
-    let feed = Filters::subscribe(c.hub, Kind::NewHeads);
+    let feed = c.filters.subscribe(c.hub, Kind::NewHeads);
     c.filters.install(c.hub, Ty::Blocks, feed, Instant::now())
 }
 
 fn new_pending_filter(c: &Ctx, p: &Params) -> R {
-    let full_tx = p.opt(0).and_then(Value::as_bool).unwrap_or(false);
-    let (pending, queued) = c.be.pool.content();
-    let seen = pending
-        .values()
-        .chain(queued.values())
-        .flatten()
-        .map(keccak256)
-        .collect();
-    c.filters.install(
-        c.hub,
-        Ty::Pending,
-        Feed::Pending { seen, full_tx },
-        Instant::now(),
-    )
+    let full = p.opt(0).and_then(Value::as_bool).unwrap_or(false);
+    let feed = c
+        .filters
+        .subscribe(c.hub, Kind::PendingTransactions { full });
+    c.filters.install(c.hub, Ty::Pending, feed, Instant::now())
 }
 
 fn get_filter_logs_with_proof(c: &Ctx, p: &Params) -> R {
@@ -400,7 +370,7 @@ mod tests {
         let hub = Hub::default();
         let f = Filters::default();
         let t0 = Instant::now();
-        let feed = Filters::subscribe(&hub, Kind::NewHeads);
+        let feed = f.subscribe(&hub, Kind::NewHeads);
         let id = f.install(&hub, Ty::Blocks, feed, t0).ok();
         let id = id
             .and_then(|v| v.as_str().map(str::to_owned))
@@ -420,13 +390,35 @@ mod tests {
         let f = Filters::default();
         let now = Instant::now();
         for _ in 0..MAX_FILTERS {
-            let feed = Filters::subscribe(&hub, Kind::NewHeads);
+            let feed = f.subscribe(&hub, Kind::NewHeads);
             assert!(f.install(&hub, Ty::Blocks, feed, now).is_ok());
         }
-        let feed = Filters::subscribe(&hub, Kind::NewHeads);
+        let feed = f.subscribe(&hub, Kind::NewHeads);
         let e = f.install(&hub, Ty::Blocks, feed, now);
         assert_eq!(e.err().map(|e| e.code), Some(-32005));
         assert_eq!((f.len(), hub.len()), (MAX_FILTERS, MAX_FILTERS));
+    }
+
+    #[test]
+    fn idle_filters_together_stay_within_the_shared_byte_budget() {
+        let hub = Hub::default();
+        let f = Filters::default();
+        let now = Instant::now();
+        // 32 filters, each sent ~3.8 MiB (under its own 4 MiB cap): 120 MiB without a shared cap
+        for _ in 0..32 {
+            let feed = f.subscribe(&hub, Kind::NewHeads);
+            assert!(f.install(&hub, Ty::Blocks, feed, now).is_ok());
+        }
+        let head = json!({"extraData": "a".repeat(128 * 1024)});
+        for _ in 0..30 {
+            let _ = hub.publish_head(&head);
+        }
+        let held: usize = f.table().values().map(|x| x.feed.rx.queued_bytes()).sum();
+        assert!(held <= MAX_SHARED_BYTES, "{held} > {MAX_SHARED_BYTES}");
+        assert_eq!(held, f.budget.used());
+        // the filters that overflowed the budget were closed; the others still hold their events
+        assert!(held > MAX_SHARED_BYTES / 2);
+        drop(f);
     }
 
     #[test]

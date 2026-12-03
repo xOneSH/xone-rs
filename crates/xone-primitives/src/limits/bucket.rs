@@ -16,7 +16,8 @@ pub struct TokenBucket {
 impl TokenBucket {
     /// Starts full. `burst` is the capacity, `per_sec` the sustained rate.
     pub fn new(burst: u64, per_sec: u64, now_ms: u64) -> Self {
-        let cap = burst.saturating_mul(1000);
+        // Clamped so the scaled capacity is exact: a saturated cap would admit a cost above `burst`.
+        let cap = burst.min(u64::MAX / 1000) * 1000;
         Self {
             cap,
             rate: per_sec,
@@ -79,5 +80,21 @@ mod tests {
         assert!(!b.try_take(1_000_000, 11));
         assert!(b.try_take(5, 10)); // earlier time: no refill, but a full bucket pays
         assert!(!b.try_take(0, 1));
+    }
+}
+
+/// Kani harness, invariant 40 (`ci/kani.sh`). Bound: one bucket, 2 symbolic takes, all `u64` inputs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn cost_above_burst_never_passes() {
+        let burst: u64 = kani::any();
+        let mut b = TokenBucket::new(burst, kani::any(), kani::any());
+        let _ = b.try_take(kani::any(), kani::any());
+        let cost: u64 = kani::any();
+        kani::assume(cost > burst);
+        assert!(!b.try_take(kani::any(), cost));
     }
 }

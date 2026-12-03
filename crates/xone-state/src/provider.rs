@@ -354,8 +354,24 @@ impl<F: FlatWrite> StateProvider<F> {
     /// The rows of [`Self::trie_rows`] are committed: prune the trie to its top levels.
     pub fn trie_finish(&mut self) {
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if h.pending.is_empty() {
+        if h.pending.is_empty() || !h.trie.is_persisted() {
             h.trie.finish();
+            return;
+        }
+        // a diff is held over the committed head (--sync.overlap: the next block's root). Skipping
+        // the finish kept every node dirty since the last one, so each flush wrote them all again:
+        // take the held diffs out, finish, and apply them again on the committed trie.
+        let held: Vec<_> = std::mem::take(&mut h.pending)
+            .into_iter()
+            .rev()
+            .map(|(d, _, undo, k)| {
+                h.trie.undo(undo);
+                (d, k)
+            })
+            .collect();
+        h.trie.finish();
+        for (d, k) in held.into_iter().rev() {
+            h.apply_keys(&d, k);
         }
     }
 

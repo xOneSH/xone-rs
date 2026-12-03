@@ -5,6 +5,7 @@
 //! links to the one before. Spec: `spec/sync/import-export.md`.
 
 use crate::store::Store;
+use alloy_primitives::B256;
 use alloy_rlp::Encodable;
 use std::io::Write;
 use xone_consensus::verify::Body;
@@ -71,17 +72,29 @@ pub fn export<S: Store>(
     last: u64,
     w: &mut impl Write,
 ) -> Result<u64, ExportError> {
+    export_linked(store, first, last, &mut None, w)
+}
+
+/// [`export`] continuing a file: `parent` is the hash of the block written before `first`
+/// (`None` at the start) and is the hash of `last` after, so an export written in several calls
+/// (each under its own store lock) refuses a reorg between them.
+pub fn export_linked<S: Store>(
+    store: &S,
+    first: u64,
+    last: u64,
+    parent: &mut Option<B256>,
+    w: &mut impl Write,
+) -> Result<u64, ExportError> {
     if first > last {
         return Err(ExportError::Range { first, last });
     }
-    let mut parent = None;
     for n in first..=last {
         let hash = store.canonical_hash(n).ok_or(ExportError::NotFound(n))?;
         let rec = store.record(hash).ok_or(ExportError::NotFound(n))?;
         if parent.is_some_and(|p| p != rec.block.parent()) {
             return Err(ExportError::Reorg);
         }
-        parent = Some(hash);
+        *parent = Some(hash);
         w.write_all(&encode_block(&rec.block.header, &rec.block.body))?;
     }
     Ok(last - first + 1)

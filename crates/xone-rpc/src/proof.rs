@@ -99,24 +99,50 @@ pub fn prove(items: &[Bytes], index: usize) -> (B256, Vec<(B256, Bytes)>) {
     if items.is_empty() || index >= items.len() {
         return (EMPTY_ROOT_HASH, vec![]);
     }
+    let (root, proofs) = prove_many(items, &[index]);
+    (root, proofs.into_iter().flatten().collect())
+}
+
+/// [`prove`] for each of `indices` from one build of the trie (an empty proof for an index out of
+/// range): the hits of one block share the build instead of one build each.
+pub fn prove_many(items: &[Bytes], indices: &[usize]) -> (B256, Vec<Vec<(B256, Bytes)>>) {
+    if items.is_empty() {
+        return (EMPTY_ROOT_HASH, vec![Vec::new(); indices.len()]);
+    }
+    #[cfg(test)]
+    tests::BUILDS.with(|b| b.set(b.get() + 1));
     let key = |i: usize| Nibbles::unpack(alloy_rlp::encode(u64::try_from(i).unwrap_or(u64::MAX)));
     let mut leaves: Vec<(Nibbles, &Bytes)> =
         items.iter().enumerate().map(|(i, v)| (key(i), v)).collect();
     // the trie takes its leaves in key order; rlp(0) = 0x80 sorts after rlp(1..=127)
     leaves.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(vec![key(index)]));
+    let targets = indices
+        .iter()
+        .filter(|&&i| i < items.len())
+        .map(|&i| key(i))
+        .collect();
+    let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
     for (k, v) in &leaves {
         hb.add_leaf(*k, v);
     }
     let root = hb.root();
-    let nodes = hb.take_proof_nodes().matching_nodes_sorted(&key(index));
-    let proof = nodes
-        .into_iter()
-        .enumerate()
-        .filter(|(i, (_, n))| *i == 0 || n.len() >= 32)
-        .map(|(_, (_, n))| (keccak256(&n), n))
+    let nodes = hb.take_proof_nodes();
+    let proofs = indices
+        .iter()
+        .map(|&i| {
+            if i >= items.len() {
+                return Vec::new();
+            }
+            nodes
+                .matching_nodes_sorted(&key(i))
+                .into_iter()
+                .enumerate()
+                .filter(|(i, (_, n))| *i == 0 || n.len() >= 32)
+                .map(|(_, (_, n))| (keccak256(&n), n))
+                .collect()
+        })
         .collect();
-    (root, proof)
+    (root, proofs)
 }
 
 /// Inclusion proof of transaction and receipt `index` in a block.
@@ -135,14 +161,36 @@ pub fn receipt_inclusion_proof(
     header_tx_root: B256,
     header_receipt_root: B256,
 ) -> Result<Value, RpcError> {
-    if index >= txs.len() || index >= receipts.len() || txs.len() != receipts.len() {
+    receipt_inclusion_proofs(
+        block_hash,
+        block_number,
+        txs,
+        receipts,
+        &[(index, tx_hash)],
+        header_tx_root,
+        header_receipt_root,
+    )?
+    .pop()
+    .ok_or_else(proof_unavailable)
+}
+
+/// [`receipt_inclusion_proof`] for each `(index, tx_hash)` of one block, from one build of each
+/// trie (a block whose T receipts match costs two builds, not 2T).
+pub fn receipt_inclusion_proofs(
+    block_hash: B256,
+    block_number: u64,
+    txs: &[Bytes],
+    receipts: &[Bytes],
+    hits: &[(usize, B256)],
+    header_tx_root: B256,
+    header_receipt_root: B256,
+) -> Result<Vec<Value>, RpcError> {
+    if txs.len() != receipts.len() || hits.iter().any(|(i, _)| *i >= txs.len()) {
         return Err(proof_unavailable());
     }
-    let (tx_root, tx_proof) = prove(txs, index);
-    let (receipt_root, receipt_proof) = prove(receipts, index);
-    if tx_proof.is_empty() || receipt_proof.is_empty() {
-        return Err(proof_unavailable());
-    }
+    let indices: Vec<usize> = hits.iter().map(|(i, _)| *i).collect();
+    let (tx_root, tx_proofs) = prove_many(txs, &indices);
+    let (receipt_root, receipt_proofs) = prove_many(receipts, &indices);
     if !header_tx_root.is_zero() && header_tx_root != tx_root {
         return Err(proof_unavailable());
     }
@@ -151,19 +199,27 @@ pub fn receipt_inclusion_proof(
     }
     let keys = |v: &[(B256, Bytes)]| v.iter().map(|(h, _)| h256(*h)).collect::<Vec<_>>();
     let vals = |v: &[(B256, Bytes)]| v.iter().map(|(_, n)| hex(n)).collect::<Vec<_>>();
-    Ok(json!({
-        "blockHash": h256(block_hash),
-        "blockNumber": q(block_number),
-        "transactionHash": h256(tx_hash),
-        "transactionIndex": q(u64::try_from(index).unwrap_or(u64::MAX)),
-        "txRoot": h256(tx_root),
-        "receiptRoot": h256(receipt_root),
-        "key": hex(&alloy_rlp::encode(u64::try_from(index).unwrap_or(u64::MAX))),
-        "txProofKeys": keys(&tx_proof),
-        "txProofValues": vals(&tx_proof),
-        "receiptProofKeys": keys(&receipt_proof),
-        "receiptProofValues": vals(&receipt_proof),
-    }))
+    hits.iter()
+        .zip(tx_proofs.iter().zip(&receipt_proofs))
+        .map(|(&(index, tx_hash), (tx_proof, receipt_proof))| {
+            if tx_proof.is_empty() || receipt_proof.is_empty() {
+                return Err(proof_unavailable());
+            }
+            Ok(json!({
+                "blockHash": h256(block_hash),
+                "blockNumber": q(block_number),
+                "transactionHash": h256(tx_hash),
+                "transactionIndex": q(u64::try_from(index).unwrap_or(u64::MAX)),
+                "txRoot": h256(tx_root),
+                "receiptRoot": h256(receipt_root),
+                "key": hex(&alloy_rlp::encode(u64::try_from(index).unwrap_or(u64::MAX))),
+                "txProofKeys": keys(tx_proof),
+                "txProofValues": vals(tx_proof),
+                "receiptProofKeys": keys(receipt_proof),
+                "receiptProofValues": vals(receipt_proof),
+            }))
+        })
+        .collect()
 }
 
 /// Attach a receipt inclusion proof to each distinct receipt referenced by `logs`.
@@ -171,6 +227,7 @@ pub fn logs_with_attached_proofs(c: &Ctx, logs: Value) -> R {
     let arr = logs.as_array().ok_or_else(proof_unavailable)?;
     let mut proofs = Vec::new();
     let mut proven: BTreeSet<(B256, usize)> = BTreeSet::new();
+    let mut want = Vec::new();
     for log in arr {
         let bh = log
             .get("blockHash")
@@ -182,22 +239,28 @@ pub fn logs_with_attached_proofs(c: &Ctx, logs: Value) -> R {
             .and_then(Value::as_str)
             .ok_or_else(proof_unavailable)?;
         let idx = crate::eth::parse_index(idx)?;
-        if !proven.insert((bh, idx)) {
-            continue;
+        if proven.insert((bh, idx)) {
+            want.push((bh, idx));
         }
+    }
+    // one read of each block and one build of its tries for every receipt of it
+    for run in want.chunk_by(|a, b| a.0 == b.0) {
+        let bh = run[0].0;
         let b = c.be.chain.block(bh).ok_or_else(proof_unavailable)?;
         let raw = c.be.chain.receipts(bh).ok_or_else(proof_unavailable)?;
-        if raw.len() != b.txs.len() || idx >= b.txs.len() {
+        if raw.len() != b.txs.len() || run.iter().any(|(_, i)| *i >= b.txs.len()) {
             return Err(proof_unavailable());
         }
-        let tx = keccak256(&b.txs[idx]);
-        proofs.push(receipt_inclusion_proof(
+        let hits: Vec<_> = run
+            .iter()
+            .map(|(_, i)| (*i, keccak256(&b.txs[*i])))
+            .collect();
+        proofs.extend(receipt_inclusion_proofs(
             bh,
             b.header.number,
-            tx,
             &b.txs,
             &raw,
-            idx,
+            &hits,
             b.header.tx_root,
             b.header.receipt_root,
         )?);
@@ -211,6 +274,10 @@ fn proof_unavailable() -> RpcError {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Trie builds by [`prove_many`] on this test thread.
+        pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     use super::*;
     use alloy_primitives::hex;
     use serde_json::Value;
@@ -262,6 +329,76 @@ mod tests {
             assert!(proof.len() >= 2);
         }
         assert_eq!(prove(&[], 0).0, EMPTY_ROOT_HASH);
+    }
+
+    /// Proofs of several indices from one trie build (the hits of one block) are
+    /// the proofs each index gets from a build of its own, and the receipt proofs of a block
+    /// equal the one-receipt answers.
+    #[test]
+    fn one_build_proves_every_hit_of_a_block() {
+        let items: Vec<Bytes> = (0..300usize)
+            .map(|i| Bytes::from(vec![u8::try_from(i % 251).unwrap(); 40 + (i % 7)]))
+            .collect();
+        let hits = [0usize, 1, 5, 127, 128, 200, 299, 300];
+        let (root, many) = prove_many(&items, &hits);
+        assert_eq!(root, alloy_trie::root::ordered_trie_root_encoded(&items));
+        for (i, p) in hits.iter().zip(&many) {
+            let (_, one) = prove_many(&items, &[*i]);
+            assert_eq!(&one[0], p, "{i}");
+            assert_eq!(p.is_empty(), *i >= items.len());
+            if *i < items.len() {
+                let key = Nibbles::unpack(alloy_rlp::encode(u64::try_from(*i).unwrap()));
+                alloy_trie::proof::verify_proof(
+                    root,
+                    key,
+                    Some(items[*i].to_vec()),
+                    p.iter().map(|(_, n)| n),
+                )
+                .unwrap_or_else(|e| panic!("{i}: {e}"));
+            }
+        }
+        let receipts: Vec<Bytes> = items.iter().rev().cloned().collect();
+        let in_range: Vec<_> = hits[..7]
+            .iter()
+            .map(|i| (*i, keccak256(&items[*i])))
+            .collect();
+        let all = receipt_inclusion_proofs(
+            B256::repeat_byte(1),
+            9,
+            &items,
+            &receipts,
+            &in_range,
+            root,
+            B256::ZERO,
+        )
+        .unwrap();
+        for ((i, tx), v) in in_range.iter().zip(&all) {
+            let one = receipt_inclusion_proof(
+                B256::repeat_byte(1),
+                9,
+                *tx,
+                &items,
+                &receipts,
+                *i,
+                root,
+                B256::ZERO,
+            )
+            .unwrap();
+            assert_eq!(&one, v, "{i}");
+        }
+        // seven hits of one block: one build of each trie, not one per hit
+        BUILDS.with(|b| b.set(0));
+        receipt_inclusion_proofs(
+            B256::repeat_byte(1),
+            9,
+            &items,
+            &receipts,
+            &in_range,
+            root,
+            B256::ZERO,
+        )
+        .unwrap();
+        assert_eq!(BUILDS.with(std::cell::Cell::get), 2);
     }
 
     #[test]

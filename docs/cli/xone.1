@@ -829,7 +829,7 @@ Log each RPC request that runs at least this long (WARN, target xone_rpc::slow) 
 Deadline of eth_call, such as 5s or 1m30s (0 = the RPC class deadline). Config: [limits] rpc_evm_timeout_ms.
 .TP
 \fB\-\-rpc.batch\-request\-limit\fR \fI<<n>>\fR
-Maximum requests in one batch. Config: [limits] rpc_batch_items.
+Maximum requests in one batch, and resolver\-backed fields in one GraphQL document. Config: [limits] rpc_batch_items.
 .TP
 \fB\-\-rpc.batch\-response\-max\-size\fR \fI<<n>>\fR
 Maximum bytes of one response, batch or single. Config: [limits] rpc_response_bytes.

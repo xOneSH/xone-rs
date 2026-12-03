@@ -103,6 +103,29 @@ impl Schedule {
         gone
     }
 
+    /// Delete this schedule's own part files (`xone-<chain>-<block>.snap.part` and its manifest's
+    /// `.snap.json.part`), left by an export that a crash or kill cut short. Other files stay.
+    pub fn remove_parts(&self) -> Vec<PathBuf> {
+        let pre = format!("xone-{}-", self.chain_id);
+        let mut gone = Vec::new();
+        for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            let ours = name
+                .strip_prefix(&pre)
+                .and_then(|r| {
+                    r.strip_suffix(".snap.part")
+                        .or_else(|| r.strip_suffix(".snap.json.part"))
+                })
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if ours && fs::remove_file(e.path()).is_ok() {
+                gone.push(e.path());
+            }
+        }
+        gone
+    }
+
     /// Whether a snapshot is due at proof block `at`, after the last one at `last`.
     pub fn due(&self, last: Option<u64>, at: u64) -> bool {
         at > 0 && last.is_none_or(|l| at >= l.saturating_add(self.interval))
@@ -144,6 +167,8 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
     fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
     let path = s.dir.join(s.name(at));
     let part = path.with_extension("snap.part");
+    let manifest = manifest_path(&path);
+    let mpart = manifest.with_extension("json.part");
     let t0 = Instant::now();
     let made = (|| {
         let f = File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -158,7 +183,6 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
         let bytes = w.bytes;
         let f = w.inner.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
         let m = serde_json::json!({
             "block": done.at,
             "hash": format!("{:#x}", done.hash),
@@ -168,13 +192,25 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
             "chainId": s.chain_id,
             "createdAt": now,
         });
-        fs::write(manifest_path(&path), format!("{m:#}\n")).map_err(|e| e.to_string())?;
+        // the manifest first and the snapshot last, each through a synced part file: a `.snap`
+        // on disk always has its manifest
+        let mut mf = File::create(&mpart).map_err(|e| format!("{}: {e}", mpart.display()))?;
+        mf.write_all(format!("{m:#}\n").as_bytes())
+            .and_then(|()| mf.sync_all())
+            .map_err(|e| format!("{}: {e}", mpart.display()))?;
+        fs::rename(&mpart, &manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        File::open(&s.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", s.dir.display()))?;
         Ok((bytes, sha))
     })();
     let (bytes, sha256) = match made {
         Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_file(&part);
+            for f in [&part, &mpart, &path, &manifest] {
+                let _ = fs::remove_file(f);
+            }
             FAILED.fetch_add(1, Relaxed);
             return Err(e);
         }
@@ -198,6 +234,9 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
 /// Start the schedule thread.
 pub fn spawn(core: Arc<Core>, s: Schedule) -> Result<(), String> {
     ON.store(1, Relaxed);
+    for p in s.remove_parts() {
+        tracing::info!(target: "xone::snapshot", path = %p.display(), "removed the part file of an interrupted snapshot");
+    }
     if let Some((n, _)) = s.existing().last() {
         LAST_BLOCK.store(*n, Relaxed);
     }
@@ -241,6 +280,31 @@ mod tests {
         assert!(!s.due(None, 0));
         assert!(!s.due(Some(900), 999));
         assert!(s.due(Some(900), 1000));
+    }
+
+    /// An interrupted export's part files go at start; other files stay.
+    #[test]
+    fn start_removes_only_this_schedules_part_files() {
+        let d = std::env::temp_dir().join(format!("xone-snapparts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let mine = ["xone-51-900.snap.json.part", "xone-51-900.snap.part"];
+        let other = [
+            "xone-50-100.snap.part",
+            "xone-51-x.snap.part",
+            "xone-51-1800.snap",
+            "notes.txt",
+        ];
+        for f in mine.iter().chain(&other) {
+            fs::write(d.join(f), b"p").unwrap();
+        }
+        let mut gone = sched(&d, 2).remove_parts();
+        gone.sort();
+        assert_eq!(gone, mine.map(|f| d.join(f)));
+        for f in other {
+            assert!(d.join(f).exists(), "{f}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -73,6 +73,13 @@ impl WideBalance {
         Ok(sum)
     }
 
+    /// `self + other` at full width (canonical v3 SELFDESTRUCT of a wide contract).
+    pub fn checked_add_wide(&self, other: &Self) -> Result<Self, WideBalanceError> {
+        let sum = Self(&self.0 + &other.0);
+        sum.check_legal()?;
+        Ok(sum)
+    }
+
     pub fn checked_sub(&self, amount: U256) -> Result<Self, WideBalanceError> {
         let amount = BigUint::from_bytes_be(&amount.to_be_bytes::<32>());
         if amount > self.0 {

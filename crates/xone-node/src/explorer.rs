@@ -115,7 +115,16 @@ impl Service for Explorer {
     }
 }
 
+/// The node RPC to call: `hint` when it names a concrete `ip:port`, else the bound `http`
+/// endpoint (resolves `:0`, a host name or a bare IPv6 address). The registry is process-wide,
+/// so an earlier listener must not override an explicit address.
 pub(crate) fn resolve_rpc(hint: &str) -> String {
+    if hint
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.port() != 0)
+    {
+        return hint.to_owned();
+    }
     for (k, a) in crate::endpoints::all() {
         if k == "http" {
             return a;
@@ -153,8 +162,40 @@ fn serve_one(mut s: TcpStream, rpc: &str) {
             "application/json",
             &capabilities().to_string(),
         ),
-        ("POST", "/rpc") => proxy(&mut s, rpc, &body),
+        ("POST", "/rpc") => match rpc_allowed(&req.head, &body) {
+            Ok(()) => proxy(&mut s, rpc, &body),
+            Err(e) => reply(&mut s, "403 Forbidden", "text/plain", &format!("{e}\n")),
+        },
         _ => reply(&mut s, "404 Not Found", "text/plain", "not found\n"),
+    }
+}
+
+/// The read-only methods the page calls; Otterscan reads ([`OTS_SUPPORTED`]) pass too.
+const PAGE_METHODS: &[&str] = &[
+    "eth_blockNumber",
+    "eth_getBlockByHash",
+    "eth_getBlockByNumber",
+    "eth_getTransactionByHash",
+    "eth_getTransactionReceipt",
+];
+
+/// `/rpc` takes a same-origin (or no) `Origin` and one call of a read-only method, so the
+/// proxy never forwards a state-changing or admin method of the node behind it.
+fn rpc_allowed(head: &str, body: &[u8]) -> Result<(), String> {
+    if crate::endpoints::origin_is_foreign(head) {
+        return Err("cross-origin request refused".into());
+    }
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "bad json")?;
+    let m = v
+        .as_object()
+        .ok_or("batch calls are refused")?
+        .get("method")
+        .and_then(|m| m.as_str())
+        .ok_or("no method")?;
+    if PAGE_METHODS.contains(&m) || OTS_SUPPORTED.contains(&m) {
+        Ok(())
+    } else {
+        Err(format!("method {m} is not allowed on the explorer"))
     }
 }
 
@@ -354,6 +395,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_rpc_hint_beats_a_stale_registry_entry() {
+        crate::endpoints::record("http", "127.0.0.1:1");
+        assert_eq!(resolve_rpc("127.0.0.1:12345"), "127.0.0.1:12345");
+        assert_ne!(resolve_rpc("127.0.0.1:0"), "127.0.0.1:0");
+    }
+
+    #[test]
     fn capabilities_mark_unsupported_explicitly() {
         let v = capabilities();
         let sup = v["supportedOtterscan"].as_array().unwrap();
@@ -365,9 +413,10 @@ mod tests {
         }
     }
 
-    /// a foreign Host or a non-JSON POST never reaches the RPC proxy.
+    /// a foreign Host or Origin, a non-JSON POST or a method the page does not read never
+    /// reaches the RPC proxy.
     #[test]
-    fn rpc_proxy_refuses_foreign_host_and_simple_content_type() {
+    fn rpc_proxy_refuses_foreign_host_origin_simple_content_type_and_writes() {
         let ask = |req: &str| {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let at = l.local_addr().unwrap();
@@ -379,17 +428,37 @@ mod tests {
             th.join().unwrap();
             out
         };
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"anvil_reset","params":[]}"#;
-        let post = |host: &str, ct: &str| {
+        let call = |m: &str, extra: &str| {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}","params":[]}}"#);
             format!(
-                "POST /rpc HTTP/1.1\r\nHost: {host}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         };
+        let post = |host: &str, ct: &str| {
+            call("eth_blockNumber", "")
+                .replace("127.0.0.1:3000", host)
+                .replace("application/json", ct)
+        };
         assert!(ask(&post("evil.example", "application/json")).starts_with("HTTP/1.1 403"));
         assert!(ask(&post("127.0.0.1:3000", "text/plain")).starts_with("HTTP/1.1 415"));
-        // passes both checks; the proxy then answers that no RPC is bound
-        assert!(ask(&post("127.0.0.1:3000", "application/json")).starts_with("HTTP/1.1 502"));
+        // a method the page does not read, a batch and a foreign Origin never reach the node
+        for m in [
+            "anvil_reset",
+            "eth_sendTransaction",
+            "admin_addPeer",
+            "debug_setHead",
+        ] {
+            assert!(ask(&call(m, "")).starts_with("HTTP/1.1 403"), "{m}");
+        }
+        let batch = call("eth_blockNumber", "").replace(r#"{"jsonrpc""#, r#"[{"jsonrpc""#);
+        assert!(ask(&batch).starts_with("HTTP/1.1 403"));
+        let foreign = call("eth_blockNumber", "Origin: http://attacker.example\r\n");
+        assert!(ask(&foreign).starts_with("HTTP/1.1 403"));
+        // passes every check; the proxy then answers that no RPC is bound
+        assert!(ask(&call("eth_blockNumber", "")).starts_with("HTTP/1.1 502"));
+        let same = call("ots_getApiLevel", "Origin: http://127.0.0.1:3000\r\n");
+        assert!(ask(&same).starts_with("HTTP/1.1 502"));
         assert!(ask("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n").starts_with("HTTP/1.1 403"));
     }
 

@@ -31,6 +31,8 @@ HealthStartPeriod=60s
 Restart=on-failure
 # 6: the node stopped at --halt.block/--halt.time; restarting would only halt again
 SuccessExitStatus=6
+# 78: `xone upgrade run` refused a staged upgrade of a mining node; a restart refuses again
+RestartPreventExitStatus=78
 RestartSec=5
 TimeoutStopSec=30
 

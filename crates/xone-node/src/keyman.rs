@@ -89,6 +89,18 @@ pub fn is_disabled(datadir: &Path, address: Address) -> Result<bool, String> {
     Ok(load_disabled(datadir)?.contains(&address))
 }
 
+/// Refuses a key in the disabled set (or any key when the set cannot be read). Every path that
+/// makes a key the producer's signer (`miner_start`, a run-time swap) goes through it.
+pub fn refuse_disabled(datadir: &Path, address: Address) -> Result<(), String> {
+    if is_disabled(datadir, address)? {
+        return Err(format!(
+            "validator key {} is disabled; enable it first",
+            address.to_checksum(None)
+        ));
+    }
+    Ok(())
+}
+
 /// The datadir of a store directory (`<datadir>/xone`), which the admin RPC holds.
 pub fn datadir_of(store: &Path) -> &Path {
     match store.file_name() {

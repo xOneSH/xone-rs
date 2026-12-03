@@ -147,3 +147,30 @@ mod tests {
         assert_eq!(q.push(2), Push::Rejected(2));
     }
 }
+
+/// Kani harness, invariant 39 (`ci/kani.sh`). Bound: capacity 0..=3, 5 symbolic operations.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn len_never_exceeds_cap() {
+        let cap: usize = kani::any_where(|c: &usize| *c <= 3);
+        let policy = match kani::any::<u8>() % 4 {
+            0 => Overflow::DropOldest,
+            1 => Overflow::Reject,
+            2 => Overflow::DisconnectPeer,
+            _ => Overflow::Backpressure,
+        };
+        let mut q = BoundedQueue::new(cap, policy);
+        for _ in 0..5 {
+            if kani::any() {
+                let _ = q.push(kani::any::<u8>());
+            } else {
+                let _ = q.pop();
+            }
+            assert!(q.len() <= cap.max(1));
+        }
+    }
+}

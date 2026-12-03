@@ -918,7 +918,10 @@ pub struct Discv4 {
     local: SocketAddr,
     tcp_port: u16,
     table: Table,
-    pings: HashMap<PeerId, PendingPing>,
+    /// Pending pings by (id, endpoint): a ping to one id at another IP or port (a Neighbors
+    /// entry) neither replaces nor blocks the ping to its real address. A Pong is matched as
+    /// geth's reply matchers (`v4_udp.go:485`): same id and IP, and the token picks the ping.
+    pings: HashMap<(PeerId, SocketAddr), PendingPing>,
     finds: HashMap<PeerId, PendingFind>,
     restrict: Option<crate::netrestrict::NetRestrict>,
     ips: IpTracker,
@@ -1099,10 +1102,10 @@ impl Discv4 {
     }
 
     /// Whether a new ping fits its quota: every ping within [`MAX_PENDING`], a bond-back one
-    /// also within [`MAX_BOND_BACK`] and [`MAX_BOND_BACK_PER_SUBNET`]. A ping to an id already
-    /// waiting replaces that entry and always fits.
+    /// also within [`MAX_BOND_BACK`] and [`MAX_BOND_BACK_PER_SUBNET`]. A ping to an (id, endpoint)
+    /// already waiting replaces that entry and always fits.
     fn ping_fits(&self, to: SocketAddr, to_id: &PeerId, bond_back: bool) -> bool {
-        if self.pings.contains_key(to_id) {
+        if self.pings.contains_key(&(*to_id, to)) {
             return true;
         }
         if self.pings.len() >= MAX_PENDING {
@@ -1140,7 +1143,7 @@ impl Discv4 {
             return;
         }
         // a ping of our own to an id we are bonding back with makes the entry ours
-        let bond_back = bond_back && self.pings.get(&to_id).is_none_or(|p| p.bond_back);
+        let bond_back = bond_back && self.pings.get(&(to_id, to)).is_none_or(|p| p.bond_back);
         let kind = if self.xdc_ping { PING_XDC } else { PING };
         let (data, hash) = encode_typed(
             &self.key,
@@ -1153,7 +1156,7 @@ impl Discv4 {
             kind,
         );
         self.pings.insert(
-            to_id,
+            (to_id, to),
             PendingPing {
                 hash,
                 addr: to,
@@ -1194,7 +1197,7 @@ impl Discv4 {
     /// recorded endpoint counts as a failure of that member ([`Table::fail`]).
     pub fn expire(&mut self, now_ms: u64) {
         let table = &mut self.table;
-        self.pings.retain(|id, p| {
+        self.pings.retain(|(id, _), p| {
             let live = now_ms.saturating_sub(p.sent_ms) < RESP_TIMEOUT_MS;
             if !live && table.get(id).is_some_and(|n| n.addr == p.addr) {
                 table.fail(id);
@@ -1211,7 +1214,7 @@ impl Discv4 {
     pub fn revalidate(&mut self, now_ms: u64, t: &mut impl Transport) {
         let t0 = std::time::Instant::now();
         if let Some(n) = self.table.stalest(now_ms) {
-            if !self.pings.contains_key(&n.id) {
+            if !self.pings.contains_key(&(n.id, n.addr)) {
                 self.ping_with_tcp(now_ms, n.addr, n.id, n.tcp, false, t);
             }
         }
@@ -1258,9 +1261,7 @@ impl Discv4 {
                 t.send(from, pong);
                 // Bond back unless a current bond proves this endpoint (`v4_udp.go:704-711`) or a
                 // ping to it is already waiting: a replayed Ping must not reflect two packets.
-                if self.proven(&id, now_ms) != Some(from)
-                    && self.pings.get(&id).is_none_or(|p| p.addr != from)
-                {
+                if self.proven(&id, now_ms) != Some(from) && !self.pings.contains_key(&(id, from)) {
                     self.ping_with_tcp(now_ms, from, id, ep.tcp, true, t);
                 }
                 Ok(())
@@ -1273,16 +1274,22 @@ impl Discv4 {
                 if expired(expiration, now_ms) {
                     return Err(DiscError::Expired);
                 }
-                let p = self.pings.get(&id).ok_or(DiscError::Unsolicited)?;
-                if p.addr.ip() != from.ip() || reply_tok.as_ref() != p.hash.as_slice() {
-                    return Err(DiscError::Unsolicited);
-                }
+                let key = self
+                    .pings
+                    .iter()
+                    .find(|((pid, to), p)| {
+                        *pid == id
+                            && to.ip() == from.ip()
+                            && reply_tok.as_ref() == p.hash.as_slice()
+                    })
+                    .map(|(k, _)| *k)
+                    .ok_or(DiscError::Unsolicited)?;
+                let p = self.pings.remove(&key).ok_or(DiscError::Unsolicited)?;
                 let node = Node {
                     id,
                     addr: p.addr,
                     tcp: p.tcp,
                 };
-                self.pings.remove(&id);
                 self.bond(id, node.addr, now_ms);
                 let t0 = std::time::Instant::now();
                 self.table.insert(node, now_ms);
@@ -2102,7 +2109,9 @@ mod tests {
         out.clear();
         d.revalidate(NOW + REVALIDATE_MS, &mut out);
         assert_eq!(out.len(), 1, "the revalidation ping is sent");
-        assert!(members.iter().any(|m| d.pings.contains_key(&m.id)));
+        assert!(members
+            .iter()
+            .any(|m| d.pings.contains_key(&(m.id, m.addr))));
         // our own pings fill the rest of MAX_PENDING
         for i in 0..MAX_PENDING {
             let mut id = [0xaau8; 64];
@@ -2377,5 +2386,41 @@ mod tests {
         net.run();
         assert!(net.nodes[&addr(1)].table().get(&net.id(2)).is_some());
         assert!(net.nodes[&addr(2)].table().get(&net.id(1)).is_some());
+    }
+
+    /// Pings are kept by (id, endpoint), so a ping to the same id at another IP or
+    /// at its real IP with a wrong port (a Neighbors entry) neither replaces nor blocks the ping
+    /// to the real one, in either order.
+    #[test]
+    fn a_ping_to_another_address_neither_replaces_nor_blocks_the_real_one() {
+        let wrong_port = SocketAddr::new(addr(2).ip(), addr(2).port() + 1);
+        for (wrong, wrong_first) in [addr(3), wrong_port]
+            .into_iter()
+            .flat_map(|w| [(w, false), (w, true)])
+        {
+            let mut net = Net::new(3);
+            let y = net.id(2);
+            let mut stray = Vec::new();
+            if wrong_first {
+                let a = net.nodes.get_mut(&addr(1)).unwrap();
+                a.ping(NOW, wrong, y, &mut stray);
+            }
+            net.ping(1, 2);
+            if !wrong_first {
+                let a = net.nodes.get_mut(&addr(1)).unwrap();
+                a.ping(NOW, wrong, y, &mut stray);
+            }
+            assert_eq!(stray.len(), 1, "both pings are sent");
+            net.run();
+            // the honest Pong matches its own ping, not the one to the wrong endpoint
+            assert!(
+                net.errors.is_empty(),
+                "{wrong} first={wrong_first}: {:?}",
+                net.errors
+            );
+            let a = &net.nodes[&addr(1)];
+            assert_eq!(a.table().get(&y).map(|n| n.addr), Some(addr(2)));
+            assert_eq!(a.dropped_pings, 0);
+        }
     }
 }

@@ -1449,6 +1449,59 @@ mod tests {
         assert_eq!(serial.max_used, parallel.max_used);
     }
 
+    /// Two block runs per case: 64 by default, `PROPTEST_CASES=1000` for the full sweep.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test knob: the case count of the P3 sweep"
+    )]
+    fn p3_cases() -> u32 {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(64)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(p3_cases()))]
+
+        /// Property P3 of the wide-balance audit: for any batch (conflicting recipient, one sender,
+        /// called code that returns or halts, a wide recipient, shared view or proxy) the parallel path gives the serial
+        /// receipts, diff, outputs, halts and gas.
+        #[test]
+        fn parallel_equals_serial(
+            n in 1u8..=12,
+            shared in proptest::prelude::any::<bool>(),
+            sync in proptest::prelude::any::<bool>(),
+            one_sender in proptest::prelude::any::<bool>(),
+            code in proptest::collection::vec(0u8..3, 0..=4),
+            wide in proptest::option::of(1u8..=255),
+        ) {
+            // `PUSH1 0x2a PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`, `INVALID`, `STOP`
+            const RET: &[u8] = &[0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+            const HALT: &[u8] = &[0xfe];
+            const STOP: &[u8] = &[0x00];
+            let codes: Vec<&'static [u8]> =
+                code.iter().map(|c| [RET, HALT, STOP][usize::from(*c)]).collect();
+            // 2^256 * high + 5: the recipient 0xa0 holds a wide balance
+            let wide = wide.map(|h| {
+                let mut b = vec![h];
+                b.extend_from_slice(&U256::from(5u8).to_be_bytes::<32>());
+                WideBalance::from_be_bytes(&b)
+            });
+            let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());
+            let run = |p| run_transfers_from(n, p, shared, sync, one_sender, &codes, wide.clone());
+            let (serial, parallel) = (run(false), run(true));
+            proptest::prop_assert_eq!(serial.is_ok(), parallel.is_ok());
+            if let (Ok(serial), Ok(parallel)) = (serial, parallel) {
+                same(&serial, &parallel);
+                proptest::prop_assert_eq!(&serial.receipts, &parallel.receipts);
+                proptest::prop_assert_eq!(&serial.outputs, &parallel.outputs);
+                proptest::prop_assert_eq!(&serial.halts, &parallel.halts);
+                proptest::prop_assert_eq!(&serial.max_used, &parallel.max_used);
+            }
+        }
+    }
+
     #[test]
     fn a_re_speculation_reads_the_committed_wide_balance() {
         let _g = FLAG.lock().unwrap_or_else(|e| e.into_inner());

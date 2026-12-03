@@ -224,7 +224,7 @@ fn no_header() -> RpcError {
 }
 
 /// the canonical chain or store generation moved mid-request; the client retries.
-fn chain_changed() -> RpcError {
+pub(crate) fn chain_changed() -> RpcError {
     RpcError::server("canonical chain changed during the query; retry")
 }
 
@@ -1583,16 +1583,16 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
             }
             continue;
         }
-        let Some(b) = c.be.chain.block(bh) else {
-            return Err(match at {
-                Some(n) => incomplete(n, "block"),
-                None => RpcError::server("unknown block"),
-            });
+        let missing = || match at {
+            Some(n) => incomplete(n, "block"),
+            None => RpcError::server("unknown block"),
         };
-        // The header bloom rules out a block before its receipts are read or decoded.
-        if !filter.may_match(&b.header.bloom) {
+        // The header bloom rules out a block before its body or receipts are read or decoded.
+        let bloom = c.be.chain.header(bh).ok_or_else(missing)?.bloom;
+        if !filter.may_match(&bloom) {
             continue;
         }
+        let b = c.be.chain.block(bh).ok_or_else(missing)?;
         let rc = match c.receipts_of(bh, || incomplete(b.header.number, "receipts")) {
             Ok(rc) => rc,
             // A block without transactions has no receipts to lose: its empty list is complete.
@@ -1612,17 +1612,15 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
         let mut idx = 0u64;
         for (i, r) in rc.iter().enumerate() {
             let l = loc(c.be.chain.spec(), &b, i);
-            let tx = b
-                .txs
-                .get(i)
-                .map(keccak256)
-                .ok_or_else(|| RpcError::internal("receipt without transaction"))?;
+            // `rc.len() == b.txs.len()` above; the hash is taken only for a matching log.
+            let mut tx = None;
             for lg in &r.logs {
                 if filter.matches(lg.address, lg.data.topics()) {
                     if !first {
                         buf.push(b',');
                     }
                     first = false;
+                    let tx = *tx.get_or_insert_with(|| keccak256(&b.txs[i]));
                     serde_json::to_writer(&mut buf, &log_json(lg, &l, tx, l.index, idx, false))
                         .map_err(|e| RpcError::internal(e.to_string()))?;
                     n += 1;
@@ -1640,6 +1638,16 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
     buf.push(b']');
     c.set_raw_result(buf);
     Ok(Value::Array(Vec::new()))
+}
+
+/// The length `{"logs":[..],"receiptProofs":[..]}` packs to, from the summed packed length
+/// `items` of its `logs` and `proofs` entries: a running count instead of packing the whole
+/// result again after each block.
+fn packed_logs_with_proof_len(items: usize, logs: usize, proofs: usize) -> usize {
+    r#"{"logs":[],"receiptProofs":[]}"#.len()
+        + items
+        + logs.saturating_sub(1)
+        + proofs.saturating_sub(1)
 }
 
 /// `eth_getLogsWithProof`: the same filter and limits as `eth_getLogs`, plus a receipt
@@ -1673,6 +1681,12 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
     let mut logs = Vec::new();
     let mut proofs = Vec::new();
     let mut proven: BTreeSet<(B256, usize)> = BTreeSet::new();
+    let mut bytes = 0usize;
+    let json_len = |v: &Value| {
+        serde_json::to_vec(v)
+            .map(|b| b.len())
+            .map_err(|e| RpcError::internal(e.to_string()))
+    };
     let spans: Vec<Option<u64>> = blocks.iter().map(|(n, _)| *n).collect();
     for (k, (at, bh)) in blocks.into_iter().enumerate() {
         if c.cancel.load(Ordering::Relaxed) {
@@ -1717,6 +1731,7 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
             crate::json::decode_receipts(&raw)?
         };
         let mut idx = 0u64;
+        let mut hits = Vec::new();
         for (i, r) in rc.iter().enumerate() {
             let l = loc(c.be.chain.spec(), &b, i);
             let tx = b
@@ -1727,30 +1742,36 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
             let mut hit = false;
             for lg in &r.logs {
                 if filter.matches(lg.address, lg.data.topics()) {
-                    logs.push(log_json(lg, &l, tx, l.index, idx, false));
+                    let v = log_json(lg, &l, tx, l.index, idx, false);
+                    bytes += json_len(&v)?;
+                    logs.push(v);
                     hit = true;
                 }
                 idx += 1;
             }
             if hit && proven.insert((bh, i)) {
-                proofs.push(crate::proof::receipt_inclusion_proof(
-                    bh,
-                    b.header.number,
-                    tx,
-                    &b.txs,
-                    &raw,
-                    i,
-                    b.header.tx_root,
-                    b.header.receipt_root,
-                )?);
+                hits.push((i, tx));
+            }
+        }
+        // one build of the block's tries for all its hits
+        if !hits.is_empty() {
+            for v in crate::proof::receipt_inclusion_proofs(
+                bh,
+                b.header.number,
+                &b.txs,
+                &raw,
+                &hits,
+                b.header.tx_root,
+                b.header.receipt_root,
+            )? {
+                bytes += json_len(&v)?;
+                proofs.push(v);
             }
         }
         if c.limits.logs_results != 0 && logs.len() > c.limits.logs_results {
             return Err(logs_overflow(c.limits.logs_results, &spans, k));
         }
-        let packed = serde_json::to_vec(&json!({"logs": logs, "receiptProofs": proofs}))
-            .map_err(|e| RpcError::internal(e.to_string()))?;
-        if packed.len() > c.limits.response_bytes {
+        if packed_logs_with_proof_len(bytes, logs.len(), proofs.len()) > c.limits.response_bytes {
             return Err(RpcError::new(-32003, "response too large"));
         }
     }
@@ -2931,4 +2952,32 @@ pub(crate) fn config_forks(c: &Ctx) -> Value {
         })
         .collect();
     json!({ "forks": entries })
+}
+
+#[cfg(test)]
+mod packed_len_tests {
+    use super::packed_logs_with_proof_len;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn running_size_matches_the_packed_result() {
+        let item = |i: usize| json!({"n": i, "s": "x".repeat(i)});
+        for (nl, np) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 2), (7, 5)] {
+            let logs: Vec<Value> = (0..nl).map(item).collect();
+            let proofs: Vec<Value> = (0..np).map(|i| item(i + 9)).collect();
+            let items: usize = logs
+                .iter()
+                .chain(&proofs)
+                .map(|v| serde_json::to_vec(v).unwrap().len())
+                .sum();
+            let packed = serde_json::to_vec(&json!({"logs": logs, "receiptProofs": proofs}))
+                .unwrap()
+                .len();
+            assert_eq!(
+                packed_logs_with_proof_len(items, nl, np),
+                packed,
+                "{nl} {np}"
+            );
+        }
+    }
 }

@@ -89,7 +89,8 @@ pub fn is_epoch_switch(number: u64, epoch: u64) -> bool {
     epoch != 0 && number.is_multiple_of(epoch)
 }
 
-/// Official `IsGapPlusOneBlock`: block 1, or `number % epoch == epoch - gap + 1`.
+/// Official `IsGapPlusOneBlock`: block 1, or `number % epoch == epoch - gap + 1`. The `+ 1`
+/// wraps as Go's `uint64` does (only at `epoch = u64::MAX, gap = 0`).
 pub fn is_gap_plus_one(number: u64, epoch: u64, gap: u64) -> bool {
     if epoch == 0 || gap >= epoch {
         return false;
@@ -97,7 +98,7 @@ pub fn is_gap_plus_one(number: u64, epoch: u64, gap: u64) -> bool {
     if number == 1 {
         return true;
     }
-    number % epoch == epoch - gap + 1
+    number % epoch == (epoch - gap).wrapping_add(1)
 }
 
 /// Official `getSnapshot` gap of `number`: `number - number % epoch - gap`, or 0
@@ -310,6 +311,8 @@ mod tests {
         assert!(!is_gap_plus_one(450, epoch, gap));
         assert!(!is_gap_plus_one(epoch, epoch, gap));
         assert!(!is_gap_plus_one(2, 90, 45)); // 90-45+1 = 46, not 2
+        assert!(is_gap_plus_one(0, u64::MAX, 0)); // Go's uint64: MAX - 0 + 1 wraps to 0
+        assert!(!is_gap_plus_one(2, u64::MAX, 0));
     }
 
     #[test]
@@ -420,5 +423,20 @@ mod tests {
         // And a packed row is not official JSON.
         let packed = bytes!("0101010101010101010101010101010101010101");
         assert!(SubnetSnapshot::from_json(packed.as_ref()).is_err());
+    }
+}
+
+/// Kani harness, invariant 28 (`ci/kani.sh`). Bound: all `u64` inputs, epoch 0 included.
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    fn gap_functions_are_total() {
+        let (n, e, g) = (kani::any(), kani::any(), kani::any());
+        let r = super::super::gap_snapshot::gap_number(n, e, g);
+        assert_eq!(r.is_err(), e == 0);
+        if let Ok(b) = r {
+            assert!(b <= n);
+        }
+        let _ = super::is_gap_plus_one(n, e, g);
     }
 }

@@ -4619,7 +4619,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db__subcmd__re__subcmd__execute)
-            opts="-h --datadir --from --to --tasks --chunk --genesis --chainspec --keep-going --help"
+            opts="-h --datadir --from --to --tasks --chunk --genesis --chainspec --network --chain --keep-going --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4651,6 +4651,14 @@ _xone() {
                     ;;
                 --chainspec)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --network)
+                    COMPREPLY=($(compgen -W "mainnet apothem devnet net2040" -- "${cur}"))
+                    return 0
+                    ;;
+                --chain)
+                    COMPREPLY=($(compgen -W "mainnet sepolia hoodi" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -5009,7 +5017,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__db__subcmd__unwind)
-            opts="-h --datadir --to --help"
+            opts="-h --datadir --to --network --chain --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5021,6 +5029,14 @@ _xone() {
                     ;;
                 --to)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --network)
+                    COMPREPLY=($(compgen -W "mainnet apothem devnet net2040" -- "${cur}"))
+                    return 0
+                    ;;
+                --chain)
+                    COMPREPLY=($(compgen -W "mainnet sepolia hoodi" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -9795,7 +9811,7 @@ _xone() {
             return 0
             ;;
         xone__subcmd__upgrade__subcmd__prepare)
-            opts="-h --at --name --sig --sums --keyring --sha256 --datadir --force --json --help"
+            opts="-h --at --name --sums --sig --pubkey --gpg --keyring --sha256 --datadir --force --json --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9809,11 +9825,15 @@ _xone() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --sums)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --sig)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --sums)
+                --pubkey)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -5,20 +5,26 @@
 //! the headers in order and refuses one the validators did not make:
 //!
 //! - V1 (below the V2 switch block), geth `verifySeal` through [`xone_consensus::v1::turn`]: the
-//!   seal signer is a masternode of the block's epoch, or, at a checkpoint block, one that the
-//!   checkpoint lists; it is not the creator of the parent block (with more than one masternode,
-//!   outside a checkpoint); and the difficulty is the one the turn rule gives, `len - Hop(len,
-//!   pre, cur)` over the parent epoch's list. The creator of the parent is recovered from the
-//!   parent's own seal, so the rules need the headers only. Not checked: the M2 co-signature (double
-//!   validation), the time rules, and that a checkpoint lists the masternodes a re-election gives.
+//!   seal signer is a masternode of the block's epoch; it is not the creator of the parent block
+//!   (with more than one masternode, outside a checkpoint); and the difficulty is the one the turn
+//!   rule gives, `len - Hop(len, pre, cur)` over the parent epoch's list. The creator of the parent
+//!   is recovered from the parent's own seal, so the rules need the headers only. geth also accepts
+//!   a checkpoint sealed by a masternode that only the checkpoint's own list names; this check
+//!   cannot tell that list from a forged one, so such a checkpoint gives `Ok(false)` (unchecked).
+//!   Not checked: the M2 co-signature (double validation), the time rules, and that a checkpoint
+//!   lists the masternodes a re-election gives, so one masternode of the old epoch can seal a
+//!   checkpoint with any list, the same trust V1 gives that masternode for any block it seals.
 //! - V2: the checks of the light client ([`crate::light::Light::apply_header`]): the quorum
 //!   certificate of the parent with a quorum of its epoch's masternodes, the round, the gap number,
 //!   the epoch-switch list, and the leader's signature as coinbase.
 //!
 //! The masternodes come from the epoch's opening header, which is found by walking back from the
-//! anchor by parent hash, so the anchor hash is the only value trusted. An epoch switch inside the
-//! range takes its list from the switch header, which the old epoch's signers sealed, as in light
-//! mode: a light client cannot derive the list from candidates and penalties.
+//! anchor by parent hash, so the anchor hash is the only value trusted. A V2 epoch switch header is
+//! sealed by the leader of the list it carries, not by the old epoch's signers, and a light client
+//! cannot derive the list from candidates and penalties: past the first V2 block (whose list is the
+//! switch block's), a switch inside the range cannot be checked, so [`SealChain::check`] gives
+//! `Ok(false)` and the headers from there on are unchecked. A new anchor at or above the switch
+//! checks the next epoch.
 
 use alloy_primitives::{Address, B256};
 use xone_chainspec::ChainSpec;
@@ -28,7 +34,7 @@ use xone_consensus::{
 };
 use xone_primitives::Header;
 
-use crate::light::Light;
+use crate::light::{Light, LightError};
 
 /// Headers walked back from the anchor to find its epoch's opening header, at most.
 const MAX_WALK: u64 = 4096;
@@ -146,11 +152,17 @@ impl SealChain {
         })
     }
 
-    /// Checks `h`, whose parent must be the last header accepted. A refused header is not
-    /// accepted, so the headers after it cannot be checked.
-    pub fn check(&mut self, h: &Header) -> Result<(), String> {
+    /// Checks `h`, whose parent must be the last header accepted: `Ok(true)` when it is sealed,
+    /// `Ok(false)` when it is a V2 epoch switch whose list cannot be verified or a V1 checkpoint
+    /// sealed by a creator outside the old epoch's list. A refused or
+    /// unverified header is not accepted, so the headers after it cannot be checked.
+    pub fn check(&mut self, h: &Header) -> Result<bool, String> {
         match &mut self.state {
-            State::V2(light) => light.apply_header(h.clone()).map_err(|e| e.to_string()),
+            State::V2(light) => match light.apply_header(h.clone()) {
+                Ok(()) => Ok(true),
+                Err(LightError::UnverifiedEpochSwitch(_)) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            },
             State::V1 {
                 masternodes,
                 tip,
@@ -167,6 +179,12 @@ impl SealChain {
                     .map_err(|e| format!("block {} has no valid seal: {e}", h.number))?;
                 let mut next = masternodes.clone();
                 if h.number.is_multiple_of(self.epoch) {
+                    // geth also lets a creator listed only by the checkpoint itself seal it, because
+                    // it checks the list against the re-election; this check cannot, so a list that
+                    // vouches for its own creator is not trusted
+                    if !masternodes.contains(&signer) {
+                        return Ok(false);
+                    }
                     next = masternodes_of(&h.extra_data).map_err(|e| e.to_string())?;
                     if next.is_empty() {
                         return Err(format!(
@@ -201,7 +219,7 @@ impl SealChain {
                         .map_err(|e| e.to_string())?;
                     self.state = State::V2(Box::new(light));
                 }
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -231,6 +249,7 @@ mod tests {
                 0,
                 xone_chainspec::V2Config {
                     cert_threshold: 0.667,
+                    max_masternodes: 18,
                     ..xone_chainspec::V2Config::default()
                 },
             );
@@ -454,6 +473,24 @@ mod tests {
     }
 
     #[test]
+    fn v1_checkpoint_sealed_by_a_creator_it_lists_itself_is_unchecked() {
+        let old = keys(1..=3);
+        let outsider = keys(9..=9);
+        let chain = v1_chain(&old, 9);
+        let mut sc = SealChain::start(&spec(false), &chain[9], &fetcher(&chain)).expect("start");
+        // the checkpoint lists only the outsider, who seals it with the difficulty of its place
+        let cp = v1_on(Some(&chain[9]), 10, &outsider, &old, Some(&outsider[0]));
+        assert_eq!(
+            sc.check(&cp),
+            Ok(false),
+            "a self-vouching list is not trusted"
+        );
+        // it was not accepted: the outsider's next block has no accepted parent
+        let next = v1(Some(&cp), 11, &outsider, Some(&outsider[0]));
+        assert!(sc.check(&next).is_err());
+    }
+
+    #[test]
     fn walk_back_refuses_a_chain_that_does_not_link() {
         let a = keys(1..=3);
         let mut chain = v1_chain(&a, 5);
@@ -552,7 +589,13 @@ mod tests {
         let e = sc.check(&weak).expect_err("weak");
         assert!(e.contains("quorum certificate"), "{e}");
         let good = v2_block(&first, 1, 2, &a, &a, Some(leader2));
-        sc.check(&good).expect("quorum certificate");
+        assert!(sc.check(&good).expect("quorum certificate"));
+        // an epoch switch listing an outsider, sealed by it as its own leader: not checkable
+        let out = [key(9)];
+        let mut switch = v2_block(&good, 2, EPOCH, &a, &out, Some(&out[0]));
+        switch.validators = addr(&out[0]).0.to_vec().into();
+        switch.validator = sign(&out[0], &switch.v2_sig_hash());
+        assert_eq!(sc.check(&switch), Ok(false));
     }
 
     #[test]

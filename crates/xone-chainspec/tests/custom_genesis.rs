@@ -601,3 +601,52 @@ fn a_genesis_that_schedules_round_skip_tc_is_refused() {
     assert!(load(&g).is_err());
     assert!(load(&net2040()).is_ok());
 }
+
+/// The xOne-only canonical-v3 rows on the built-in networks, pinned to the
+/// reference geth-XDC release (v1.17.10-xdc.27): `coinbaseOwnerPerTxBlock` is Apothem's
+/// TIPUpgradePenalty block (83,600,000) and never elsewhere; `wideBalanceFixBlock` is never
+/// everywhere. A genesis that does not name a row keeps that value; a custom genesis sets it by block.
+#[test]
+fn canonical_v3_rows_are_pinned_on_every_built_in_network_and_set_by_a_custom_genesis() {
+    use xone_chainspec::{COINBASE_OWNER_PER_TX_KEY, WIDE_BALANCE_FIX_KEY};
+    for n in Network::ALL {
+        let s = n.spec();
+        assert_eq!(s.wide_balance_fix, ForkBlock::Never, "{n:?}");
+        let per_tx = if matches!(n, Network::Apothem) {
+            ForkBlock::At(83_600_000)
+        } else {
+            ForkBlock::Never
+        };
+        assert_eq!(s.coinbase_owner_per_tx, per_tx, "{n:?}");
+    }
+    let apothem = Network::Apothem.spec();
+    assert_eq!(apothem.coinbase_owner_per_tx, apothem.tip_upgrade_penalty);
+    assert_eq!(
+        xone_chainspec::APOTHEM_COINBASE_OWNER_PER_TX,
+        ForkBlock::At(83_600_000)
+    );
+    // a chain-id-51 genesis that does not name the row gets the Apothem value; null and a block override it
+    let mut g = net2040();
+    g["config"]["chainId"] = 51u64.into();
+    assert_eq!(
+        load(&g).unwrap().coinbase_owner_per_tx,
+        ForkBlock::At(83_600_000)
+    );
+    g["config"][COINBASE_OWNER_PER_TX_KEY] = Value::Null;
+    assert_eq!(load(&g).unwrap().coinbase_owner_per_tx, ForkBlock::Never);
+    g["config"][COINBASE_OWNER_PER_TX_KEY] = 5u64.into();
+    assert_eq!(load(&g).unwrap().coinbase_owner_per_tx, ForkBlock::At(5));
+    let spec = load(&net2040()).unwrap();
+    assert_eq!(
+        (spec.wide_balance_fix, spec.coinbase_owner_per_tx),
+        (ForkBlock::Never, ForkBlock::Never)
+    );
+    let mut g = net2040();
+    g["config"][WIDE_BALANCE_FIX_KEY] = 7u64.into();
+    g["config"][COINBASE_OWNER_PER_TX_KEY] = 9u64.into();
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.wide_balance_fix, ForkBlock::At(7));
+    assert_eq!(spec.coinbase_owner_per_tx, ForkBlock::At(9));
+    g["config"][WIDE_BALANCE_FIX_KEY] = "x".into();
+    assert!(load(&g).is_err());
+}

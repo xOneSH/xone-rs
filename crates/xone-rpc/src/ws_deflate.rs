@@ -327,11 +327,11 @@ impl<R: AsyncRead + Unpin> DeflateReader<R> {
             raw.to_vec()
         };
         match kind {
-            Data::Text => {
+            // geth reads JSON from text and binary messages alike (gorilla `ReadJSON`)
+            Data::Text | Data::Binary => {
                 let text = String::from_utf8(bytes).map_err(|_| FrameErr::Protocol)?;
                 Ok(Some(WsIn::Text(text)))
             }
-            Data::Binary => Ok(None),
             _ => Err(FrameErr::Protocol),
         }
     }

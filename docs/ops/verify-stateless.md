@@ -45,7 +45,8 @@ What proofs cannot give, so the block is `missing_witness` and `detail` names it
 
 - The XDPoS inputs of a block that needs them (masternodes, rewards at an epoch's last block). Use `--state witness`.
 - A trie node that only a deletion exposes: when a delete leaves a branch with one child, the root needs that child,
-  and no key names it (`eth_getProof` takes a key, not a node). Use `--state witness` for such a block.
+  and no key names it (`eth_getProof` takes a key, not a node). Use `--state witness` for such a block: the
+  xOneRS `debug_executionWitness` carries the paths of the nearest keys that remain, which hold that child.
 
 Seal checks, resume, `--block-list` and `--rps` work as in witness mode; `--rps` counts every item of a batch. A
 geth-XDC node that is not an archive serves proofs only for recent blocks, so an old range needs an archive endpoint
@@ -61,7 +62,15 @@ and blocks after it are verified and reported but do not move it. A run that fin
 like any anchor, so an edited file is refused (exit 2), as is one for another chain. `--from` above the next block is
 refused, because it would skip blocks. A resumed run with nothing left to do prints a summary with `blocks: 0` and
 exits 0. A file written with `--no-seal-check` (`seal_checked: false`) is not trusted by a run that checks seals.
-`--follow` is not in this version, so a run ends at `--to` or the head it saw at start.
+Without `--follow` a run ends at `--to` or the head it saw at start.
+
+**The pointer does not pass an epoch switch the tool cannot verify.** With the seal check on, a V2 epoch switch
+header (every 900 blocks on XDC), or a V1 checkpoint sealed by a masternode only its own list names, is
+`seal_unchecked` (see Seal checks), so the pointer stops just below it and the run exits 1. Resuming with the same
+`--data-dir` starts from the same hash and stops at the same block every time, and an `--anchor` that differs from the
+progress file is refused. To go on, move `progress.json` aside (or use a new `--data-dir`) and start again with
+`--from N --anchor <hash of block N-1>`, where block N-1 is the switch block or one above it and the hash comes from a
+source you trust. This is needed once per epoch until the tool can derive the switch list itself.
 
 ## Follow mode (`--follow`)
 
@@ -73,6 +82,9 @@ the progress pointer carry over from one pass to the next. Each pass prints one 
 - **A failure ends the run.** The first block that is not `ok` is printed and the run exits 1 after its pass, with the
   progress file at the last `ok` block. The headers after a refused one cannot be checked, so going on would only
   produce `seal_unchecked`; a restart with the same `--data-dir` retries that block.
+- **An epoch switch ends the run.** With the seal check on, a V2 epoch switch is `seal_unchecked` (its list cannot
+  be verified), so `--follow` stops there, every 900 blocks on XDC, and a restart with the same `--data-dir` stops at
+  the same block. Start again from a new trusted anchor at or above the switch, as described under Progress file.
 - **A reorg below the last block checked.** Each look at the head also compares the endpoint's block at that height
   with the hash the run accepted. If it differs, the run looks for the newest block of the last 256 that the endpoint
   still has with the same hash (the common block), prints a `reorg` line (`was_through`, `common`, `hash`), starts the
@@ -109,17 +121,24 @@ Unless `--no-seal-check` is given, the tool follows the headers from the anchor 
   or a V2 epoch-switch header. Its masternode list is the epoch's. The walk reads at most one epoch of headers
   (900 on XDC) and stops at 4096.
 - V1 blocks (geth `verifySeal`, through `xone_consensus::v1::turn`): the seal in the extra data must recover to a
-  masternode of the epoch, or at a checkpoint to one that the checkpoint lists; the creator must not be the creator
+  masternode of the epoch; the creator must not be the creator
   of the parent block (with more than one masternode, outside a checkpoint); and the difficulty must be the one the
   turn rule gives, `len - Hop(len, pre, cur)` over the parent epoch's list, so an out-of-turn block carries the
   difficulty of its place. The parent's creator is recovered from the parent's own seal (for the first block, from the
   anchor's). The checkpoint list becomes the next epoch's. A signer is taken to be a member of its epoch's list;
   geth's snapshot can also hold signers added by votes, which this check does not follow. Not checked in V1: the M2
   co-signature (double validation), the time rules, and that a checkpoint lists the masternodes a re-election gives.
+  geth also accepts a checkpoint sealed by a masternode that only the checkpoint's own list names; the tool cannot
+  tell that list from a forged one, so such a checkpoint is `seal_unchecked`, with every block after it. A checkpoint
+  sealed by a masternode of the old epoch is accepted with the list it carries: one old masternode can seal a
+  checkpoint with any list, the same trust V1 gives it for any block it seals.
 - V2 blocks: the checks of the light client (`Light::apply_header`): the parent's quorum certificate has a quorum of
-  the epoch's masternodes, round and gap number are right, an epoch switch lists the next masternodes, and the
-  header's validator signature is the leader of its round's, as coinbase. The list of a new epoch is taken from the
-  epoch-switch header, as in light mode; it is not derived from candidates and penalties.
+  the epoch's masternodes, round and gap number are right, and the header's validator signature is the leader of
+  its round's, as coinbase. An epoch-switch header is signed by the leader of the list it carries, not by the old
+  epoch's masternodes, and the tool cannot derive that list from candidates and penalties, so the list is not
+  trusted: the first V2 block must list the switch block's masternodes (cut to `maxMasternodes`), and any later
+  epoch switch inside the range is `seal_unchecked`, with every block after it. To check the next epoch, start a
+  new run with an `--anchor` at or above the switch, from a source you trust.
 - A refused header is not accepted. The headers after it have no accepted parent, so they are `seal_unchecked`
   (not `ok`) until the end of the run. A block whose header cannot be fetched, or does not link, has the same effect.
 
@@ -142,7 +161,7 @@ node). The endpoint's `eth_chainId` must be the spec's, else the tool stops with
 | `chain_break` | The block is `ok` but its parent is not the previous block (or the anchor) |
 | `seal_invalid` | The header links but no valid seal, certificate or leader signature makes it (the report's `seal` says why). It takes the place of any verdict except a fetch failure: executing a forged header proves nothing, and `detail` keeps what execution said |
 | `proof_invalid` | `--state proofs`: a proof or a code from the endpoint does not verify against the parent state root, a storage root or a code hash |
-| `seal_unchecked` | The block is `ok` otherwise, but a header before it was refused, missing or unlinked, so its seal cannot be checked |
+| `seal_unchecked` | The block is `ok` otherwise, but a header before it was refused, missing or unlinked, or it is (or follows) a V2 epoch switch, or a V1 checkpoint sealed by a masternode only its own list names, whose list cannot be verified, so its seal cannot be checked |
 
 A busy endpoint (HTTP 429 or 503, or JSON-RPC error -32005 "limit exceeded", which the node's own debug limiter gives) is asked again up to eight times, with a wait that doubles from 100 ms to 2 s,
 before the call counts as failed. A failed block is recorded and the run goes on.
@@ -164,9 +183,12 @@ Exit 1: a block failed. Exit 2: a bad argument, a wrong chain, or an endpoint th
   chain, a node that serves a witness for another execution, or a bug in either side. The test
   `rules_that_differ_from_the_chain_give_root_mismatch` uses the first.
 - The verifier trusts the endpoints for the block and the witness only as far as the checks above go. With the seal
-  check on, a chain of headers that links from the anchor but was not signed by the epoch's masternodes is refused.
-  Two limits remain: the epoch's masternodes are those of the header that opens it, which only the anchor's hash
-  vouches for, and the V1 rules not listed under Seal checks are not checked. Do not call a range "verified by consensus"
+  check on, a chain of headers that links from the anchor but was not signed by the anchor epoch's masternodes is
+  refused or, past a list the tool cannot verify, `seal_unchecked`; a later epoch is checked only as far as the list
+  it inherits. Limits: the anchor epoch's masternodes are those of the header that opens it, which only the anchor's
+  hash vouches for; a V1 checkpoint list is trusted on the seal of one old-epoch masternode (no re-election check);
+  V2 epoch switches past the first V2 block are not followed; and the V1 rules not listed under Seal checks are not
+  checked. Do not call a range "verified by consensus"
   on this output alone.
 
 ## https endpoints and a private CA (`--tls-ca`)
@@ -201,6 +223,8 @@ xone verify stateless --network apothem --rpc http://127.0.0.1:<port> --anchor <
 ```
 
 - 31 blocks, 31 `ok`, every row `seal: ok` and `linked: true`; no `missing_witness`, `proof_invalid` or `root_mismatch`.
+  That run predates the epoch-switch rule under Seal checks: with it, blocks 85,875,300 to 85,875,315 are
+  `seal_unchecked` (the switch list is not trusted), and a second run anchored at block 85,875,300 checks them.
 - The range holds the epoch switch at block 85,875,300 (900 x 95,417). Blocks 85,875,286 and 85,875,301 are the heavy ones:
   each took 126 to 129 lazy account fetches (one `eth_getProof` each) and about 38 s at 5 calls a second; the other
   blocks took 2.5 to 3.8 s.

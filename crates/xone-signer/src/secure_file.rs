@@ -24,7 +24,9 @@ pub enum FileError {
     Unusable { path: PathBuf, max: u64 },
 }
 
-pub(crate) fn read_secret_file(
+/// Reads `path` (at most `max` bytes), refusing anything but a regular file of mode 0600 or
+/// narrower unless `allow` is passed.
+pub fn read_secret_file(
     path: &Path,
     allow: Option<AllowInsecurePermissions>,
     max: u64,

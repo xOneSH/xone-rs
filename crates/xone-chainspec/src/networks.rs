@@ -313,11 +313,23 @@ fn apply_network_constants(mut spec: ChainSpec) -> ChainSpec {
     if spec.tip_increase_masternodes == ForkBlock::Never {
         spec.tip_increase_masternodes = ForkBlock::At(tip);
     }
+    // The reference geth-XDC release (v1.17.10-xdc.27, `02826090`, F-2026-20641) reads the
+    // TRC21 fee owner for each transaction from TIPUpgradePenalty on (Apothem 83,600,000; canonical
+    // XDPoSChain v2.8.0 onward) and once per block before it. Mainnet has no TIPUpgradePenalty, so the
+    // row stays never there. `wideBalanceFixBlock` stays never: that release still moves only the low
+    // 256 bits on SELFDESTRUCT of a wide contract.
+    if spec.chain_id == 51 && spec.coinbase_owner_per_tx == ForkBlock::Never {
+        spec.coinbase_owner_per_tx = APOTHEM_COINBASE_OWNER_PER_TX;
+    }
     if spec.xdpos.max_masternodes_v2 == 0 {
         spec.xdpos.max_masternodes_v2 = max_v2;
     }
     spec
 }
+
+/// Apothem `coinbaseOwnerPerTxBlock`: its TIPUpgradePenalty block, where the reference geth-XDC starts
+/// to read the fee owner per transaction.
+pub const APOTHEM_COINBASE_OWNER_PER_TX: ForkBlock = ForkBlock::At(83_600_000);
 
 /// The built-in devnets and net2040, whose tables are used as they are by [`apply_network_constants`].
 const BUILT_IN_DEVNETS: [u64; 3] = [551, 2040, 5551];
@@ -438,6 +450,8 @@ fn fold_config_keys(cfg: &mut serde_json::Map<String, Value>) -> Result<(), Erro
             "clique",
             RULES_KEY,
             TRC21_ISSUER_KEY,
+            crate::WIDE_BALANCE_FIX_KEY,
+            crate::COINBASE_OWNER_PER_TX_KEY,
             "xdcxListingSMC",
             "relayerRegistrationSMC",
             "lendingRegistrationSMC",
@@ -572,7 +586,14 @@ impl ChainSpec {
             .chain([LEGACY_FIXED_REWARD])
             .collect();
         let mut blocks: BTreeMap<String, Value> = BTreeMap::new();
-        for (key, v) in config.iter().filter(|(k, _)| k.ends_with("Block")) {
+        let xone_rows = [
+            crate::WIDE_BALANCE_FIX_KEY,
+            crate::COINBASE_OWNER_PER_TX_KEY,
+        ];
+        for (key, v) in config
+            .iter()
+            .filter(|(k, _)| k.ends_with("Block") && !xone_rows.contains(&k.as_str()))
+        {
             // Ethereum rows (`daoForkBlock`, ...) are not XDC rows. Only an Ethereum
             // genesis may skip them; on an XDC genesis they stay typed errors.
             if !modelled.contains(key.as_str()) {
@@ -756,6 +777,19 @@ impl ChainSpec {
                 ));
             }
         }
+        // xOne-only rows: null is never, as for a geth row; absent keeps the chain-id default of
+        // `apply_network_constants` (Apothem's `coinbaseOwnerPerTxBlock`), never elsewhere.
+        let xone_row = |key: &'static str, default: ForkBlock| match config.get(key) {
+            None => Ok(default),
+            Some(Value::Null) => Ok(ForkBlock::Never),
+            Some(v) => v
+                .as_u64()
+                .map(ForkBlock::At)
+                .ok_or_else(|| Error::invalid(key, &v.to_string())),
+        };
+        spec.wide_balance_fix = xone_row(crate::WIDE_BALANCE_FIX_KEY, spec.wide_balance_fix)?;
+        spec.coinbase_owner_per_tx =
+            xone_row(crate::COINBASE_OWNER_PER_TX_KEY, spec.coinbase_owner_per_tx)?;
         spec.xdpos.subnet = subnet;
         spec.xdpos.network_name = network_name;
         // the reward code refuses a zero foundation wallet at the second reward checkpoint (block

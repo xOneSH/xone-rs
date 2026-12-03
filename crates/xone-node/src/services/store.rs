@@ -239,35 +239,36 @@ pub struct Ckpt {
 }
 
 impl Ckpt {
-    pub fn flat(&self) -> MemFlat {
+    /// The flat state of the rows, taken out: each list is freed once it is in.
+    pub fn flat(&mut self) -> MemFlat {
         let mut f = MemFlat::default();
-        for (a, nonce, bal, code_hash) in &self.accounts {
+        for (a, nonce, bal, code_hash) in std::mem::take(&mut self.accounts) {
             f.set_account(
-                *a,
+                a,
                 Some(Account {
-                    nonce: *nonce,
-                    balance: WideBalance::from_be_bytes(bal),
-                    code_hash: *code_hash,
+                    nonce,
+                    balance: WideBalance::from_be_bytes(&bal),
+                    code_hash,
                     ..Default::default()
                 }),
             );
         }
-        for (a, k, v) in &self.storage {
-            f.set_slot(*a, *k, *v);
+        for (a, k, v) in std::mem::take(&mut self.storage) {
+            f.set_slot(a, k, v);
         }
-        for (h, nonce, bal, code_hash) in &self.haccounts {
+        for (h, nonce, bal, code_hash) in std::mem::take(&mut self.haccounts) {
             f.set_hashed_account(
-                *h,
+                h,
                 Some(Account {
-                    nonce: *nonce,
-                    balance: WideBalance::from_be_bytes(bal),
-                    code_hash: *code_hash,
+                    nonce,
+                    balance: WideBalance::from_be_bytes(&bal),
+                    code_hash,
                     ..Default::default()
                 }),
             );
         }
-        for (h, k, v) in &self.hstorage {
-            f.set_hashed_slot(*h, *k, *v);
+        for (h, k, v) in std::mem::take(&mut self.hstorage) {
+            f.set_hashed_slot(h, k, v);
         }
         f
     }
@@ -279,27 +280,28 @@ impl Ckpt {
 
     /// The tables of `flat`, with the parts the caller owns left empty.
     pub fn of_flat(number: u64, hash: B256, flat: &MemFlat) -> Self {
-        let accounts: Vec<_> = flat.hashed_accounts().collect();
+        // rows straight from the live state: no intermediate list of accounts
+        let haccounts: Vec<_> = flat
+            .hashed_accounts()
+            .map(|(h, x)| {
+                (
+                    h,
+                    x.nonce,
+                    Bytes::from(x.balance.to_be_bytes()),
+                    x.code_hash,
+                )
+            })
+            .collect();
         Self {
             number,
             hash,
             accounts: vec![],
             storage: vec![],
-            hstorage: accounts
+            hstorage: haccounts
                 .iter()
-                .flat_map(|(h, _)| flat.hashed_slots(*h).map(|(k, v)| (*h, k, v)))
+                .flat_map(|(h, ..)| flat.hashed_slots(*h).map(|(k, v)| (*h, k, v)))
                 .collect(),
-            haccounts: accounts
-                .into_iter()
-                .map(|(h, x)| {
-                    (
-                        h,
-                        x.nonce,
-                        Bytes::from(x.balance.to_be_bytes()),
-                        x.code_hash,
-                    )
-                })
-                .collect(),
+            haccounts,
             codes: BTreeMap::new(),
             signers: vec![],
             recents: BTreeMap::new(),

@@ -370,10 +370,10 @@ fn announce(
     let mut out: Vec<SocketAddr> = Vec::new();
     for base in t.trackers.iter().take(5) {
         let _ = fs::remove_file(&f); // the helper resumes an existing file
-        let r = crate::fetch::download_max(
+                                     // parse_tracker refuses a cut bencoded reply, so a close-delimited answer is fine
+        let r = crate::fetch::download_self_checked(
             &announce_url_ex(base, t, id, port, left, event),
             &f,
-            None,
             1 << 20,
         )
         .and_then(|_| fs::read(&f).map_err(|e| e.to_string()))

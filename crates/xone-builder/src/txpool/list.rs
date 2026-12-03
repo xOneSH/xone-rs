@@ -311,4 +311,106 @@ mod tests {
         ));
         assert!(replaces(&tx(2, 100, 10, None), &tx(2, 110, 11, None), 10));
     }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Add {
+            nonce: u64,
+            fee: u128,
+            tip: u128,
+            value: u64,
+            special: bool,
+        },
+        PutSpecial(u64),
+        Forward(u64),
+        Filter(u64, u64),
+        Cap(usize),
+        Remove(u64),
+        Ready(u64),
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (0u64..6, 1u128..2_000, 0u128..2_000, 0u64..1_000_000, any::<bool>()).prop_map(
+                |(nonce, fee, tip, value, special)| Op::Add { nonce, fee, tip: tip.min(fee), value, special }
+            ),
+            1 => (0u64..6).prop_map(Op::PutSpecial),
+            1 => (0u64..6).prop_map(Op::Forward),
+            1 => (0u64..50_000_000, 20_000u64..22_000).prop_map(|(c, g)| Op::Filter(c, g)),
+            1 => (0usize..6).prop_map(Op::Cap),
+            1 => (0u64..6).prop_map(Op::Remove),
+            1 => (0u64..6).prop_map(Op::Ready),
+        ]
+    }
+
+    fn at(nonce: u64, fee: u128, tip: u128, value: u64, special: bool, gas: u64) -> Tx {
+        let mut t = (*tx(2, fee, tip, None)).clone();
+        t.tx.nonce = nonce;
+        t.tx.value = U256::from(value);
+        t.tx.gas = gas;
+        if special {
+            t.tx.to = Some(xone_evm::route::BLOCK_SIGNERS);
+        }
+        Arc::new(t)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
+
+        /// Invariants 33 and 34 of the txpool audit over random operation sequences: `total` is the sum of the
+        /// stored costs after every step; an accepted replace raised the fee cap and the tip each by
+        /// at least `bump` percent (floored, as geth) (or was a special one over a regular one); `add` never displaces a
+        /// special transaction with a regular one.
+        #[test]
+        fn list_total_and_replace_rule_hold(
+            strict in proptest::prelude::any::<bool>(),
+            bump in 0u64..120,
+            ops in proptest::collection::vec(op(), 1..40),
+        ) {
+            let mut l = List::new(strict);
+            for (i, op) in ops.into_iter().enumerate() {
+                let gas = if i % 2 == 0 { 21_000 } else { 21_500 };
+                match op {
+                    Op::Add { nonce, fee, tip, value, special } => {
+                        let new = at(nonce, fee, tip, value, special, gas);
+                        let old = l.get(nonce).cloned();
+                        if let (Add::Inserted(Some(o)), Some(prev)) = (l.add(&new, bump), old) {
+                            proptest::prop_assert!(Arc::ptr_eq(&o, &prev));
+                            proptest::prop_assert!(!prev.is_special() || new.is_special(), "special displaced");
+                            if !new.is_special() || prev.is_special() {
+                                // geth floors the threshold (`list.go:337-345`, `Div(100)`)
+                                let pct = u128::from(100 + bump);
+                                proptest::prop_assert!(new.fee_cap() > prev.fee_cap() && new.tip_cap() > prev.tip_cap());
+                                proptest::prop_assert!(new.fee_cap() >= prev.fee_cap() * pct / 100, "fee under-bump");
+                                proptest::prop_assert!(new.tip_cap() >= prev.tip_cap() * pct / 100, "tip under-bump");
+                            }
+                        }
+                    }
+                    Op::PutSpecial(n) => {
+                        l.put_special(&at(n, 7, 0, 0, true, gas));
+                    }
+                    Op::Forward(n) => {
+                        l.forward(n);
+                    }
+                    Op::Filter(c, g) => {
+                        l.filter(U256::from(c), g, &super::super::Trc21Fees::default());
+                    }
+                    Op::Cap(n) => {
+                        l.cap(n);
+                    }
+                    Op::Remove(n) => {
+                        if let Some(t) = l.get(n).cloned() {
+                            l.remove(&t);
+                        }
+                    }
+                    Op::Ready(n) => {
+                        l.ready(n);
+                    }
+                }
+                let sum = l.flatten().iter().fold(U256::ZERO, |a, t| a + t.cost().unwrap());
+                proptest::prop_assert_eq!(l.total_cost(), sum);
+            }
+        }
+    }
 }

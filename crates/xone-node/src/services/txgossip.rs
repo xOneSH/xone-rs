@@ -144,14 +144,26 @@ impl TxGossip {
     pub fn included(&self, hashes: &[B256]) {
         let mut credit: BTreeMap<PeerId, u32> = BTreeMap::new();
         {
-            let mut f = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+            let (f, order) = &mut *g;
             for h in hashes {
-                if let Some(p) = f.0.remove(h) {
+                if let Some(p) = f.remove(h) {
                     *credit.entry(p).or_default() += 1;
                 }
             }
+            // a stale order entry would later evict the same hash delivered again too early
+            if !credit.is_empty() {
+                order.retain(|x| f.contains_key(x));
+            }
         }
         self.peers.credit_inclusion(&credit);
+    }
+
+    /// The peer credited for `h` when a block includes it.
+    #[cfg(test)]
+    pub(crate) fn first_sender(&self, h: &B256) -> Option<PeerId> {
+        let f = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+        f.0.get(h).copied()
     }
 
     fn ids(&self) -> std::sync::MutexGuard<'_, HashMap<NumId, PeerId>> {
@@ -550,6 +562,14 @@ mod tests {
         assert_eq!(first(&g, &h(100)), Some(announcer), "not cleared whole");
         g.included(&[h(100)]);
         assert_eq!(first(&g, &h(100)), None, "credited once");
+        // round 2: delivered again (a reorg), it keeps its place behind the newer hashes
+        g.note_known(&deliverer, &[h(100)], true);
+        g.note_known(&announcer, &[h(1)], true);
+        assert_eq!(
+            first(&g, &h(100)),
+            Some(deliverer),
+            "not evicted by its old entry"
+        );
     }
 
     /// `note_known` and `broadcast` run at once without an outer lock and do not deadlock
@@ -595,6 +615,11 @@ mod tests {
         g.forget_private([n(5)]);
         assert!(!g.is_private(&n(5)));
         assert!(g.is_private(&n(6)));
+        // round 2: added again, it is not evicted early by its old order entry
+        g.keep_private([n(5)]);
+        g.keep_private((1..=4).map(|i| n(MAX_TRACKED as u64 + i)));
+        assert!(g.is_private(&n(5)), "kept");
+        assert!(!g.is_private(&n(4)), "the oldest went");
     }
 
     #[test]

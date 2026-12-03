@@ -29,7 +29,7 @@
 //! pools again; cache them when a network needs many moves.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     time::{Duration, Instant},
 };
@@ -51,7 +51,7 @@ use xone_consensus::{
 use xone_executor::{try_apply_bal_block, BalRefuse, LiveState};
 use xone_net::{
     eth::{BlockBody, GetHeaders, Message as Eth, Origin, Raw},
-    peers::{Event, Peers},
+    peers::{Event, PeerSnapshot, Peers},
     rlpx::{PeerId, Sub},
 };
 use xone_primitives::Header;
@@ -142,6 +142,13 @@ pub enum SnapSyncError {
     /// The peer's chain below the pivot is not the required one (`--eth.requiredblocks`).
     #[error("{0}: the chain of the pivot is on another branch")]
     RequiredBlock(#[from] xone_chainspec::RequiredBlockMismatch),
+    /// A required height could not be checked, and that is a fault of the peers asked, not
+    /// proof of another branch: the height lies inside the downloaded headers but the source's run
+    /// lacks it, or it lies below them, no peer serves it, and no second peer confirms the
+    /// source's chain. The source cools down, another is tried, and the retries end with the
+    /// pivot wait ([`PIVOT_WAIT`]). See [`check_required_run`].
+    #[error("required block {number} could not be checked: {why}")]
+    RequiredMissing { number: u64, why: &'static str },
     #[error("block {number}: {why}")]
     Block { number: u64, why: String },
     #[error(
@@ -1957,11 +1964,38 @@ fn td_at(headers: &BTreeMap<u64, Header>, (at, td): (u64, u64), pivot: u64) -> O
     Some(t)
 }
 
+/// The total difficulty at `pivot` from the Statuses of every peer (the source among them) whose
+/// head is in the linked run: the value the most peers agree on, at least two, a tie going to the
+/// lower value; else 0, the unknown value an anchored start already handles (the window's own sum
+/// is a lower bound). One peer's Status never sets it, and peers that agree on a higher value must
+/// outnumber those on the true one. TD is only advertised and ranked; it does not enter XDPoS
+/// fork choice.
+fn pivot_td(
+    headers: &BTreeMap<u64, Header>,
+    statuses: impl IntoIterator<Item = (B256, u64)>,
+    pivot: u64,
+) -> U256 {
+    let at: HashMap<B256, u64> = headers.values().map(|h| (h.hash(), h.number)).collect();
+    let mut seen: BTreeMap<U256, usize> = BTreeMap::new();
+    for (hash, rank) in statuses {
+        if let Some(t) = at
+            .get(&hash)
+            .and_then(|n| td_at(headers, (*n, rank), pivot))
+        {
+            *seen.entry(t).or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, c)| *c >= 2)
+        .max_by_key(|(t, c)| (*c, std::cmp::Reverse(*t)))
+        .map_or(U256::ZERO, |(t, _)| t)
+}
+
 /// What one pivot needs before its state is downloaded: the verified anchor and the window and gap
 /// pools below it.
 struct Pivoted {
     anchor: Anchor,
-    /// The total difficulty at the pivot; 0 when the source's Status does not give it.
+    /// The total difficulty at the pivot; 0 (unknown) unless two or more peers' Statuses agree.
     td: U256,
     pin_source: String,
     win: Vec<Header>,
@@ -2063,6 +2097,7 @@ fn is_peer_fault(e: &SnapSyncError) -> bool {
             | SnapSyncError::V1(_)
             | SnapSyncError::NoSnap(_)
             | SnapSyncError::NoPeers(_)
+            | SnapSyncError::RequiredMissing { .. }
     )
 }
 
@@ -2385,7 +2420,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             .filter(|h| h.number == n)
             .map(Header::hash);
         match own {
-            Some(x) => Ok(Some(x)),
+            Some(x) => Ok(Served::Hash(x)),
             // a snap-synced geth source has no header below its pivot (geth accepts that too)
             None => required_from_others(d, src, n, lo, lo_hash),
         }
@@ -2440,9 +2475,9 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
         });
     };
     let pivot = anchor.number;
-    let td = td_at(&headers, status, pivot).unwrap_or(U256::ZERO);
+    let td = pivot_td(&headers, d.known.values().map(|p| (p.head, p.rank)), pivot);
     eprintln!(
-        "snap: total difficulty {td} at the pivot, from the Status of peer {} (td {} at block {}) and the linked headers",
+        "snap: total difficulty {td} at the pivot (0: unknown), the value most peers' Statuses agree on through the linked headers; source peer {} gave td {} at block {}",
         short(&src),
         status.1,
         status.0
@@ -3051,16 +3086,18 @@ fn in_xone_window(top: u64, g: u64) -> bool {
 /// Peers asked for a required block the source does not hold, at most.
 const REQUIRED_ASKS: usize = 8;
 
+/// What a required height `n` below the run gave: the hash a peer serves, or none, with the number
+/// of other distinct node ids (not the source) whose header at the run's low end is the source's.
+enum Served {
+    Hash(B256),
+    Unserved { agree: usize },
+}
+
 /// The hash at required height `n` from another peer, when the source does not hold it (a
 /// snap-synced geth has no headers below its pivot). Only a peer whose canonical header at `lo`
-/// is ours counts: it holds `n` and our run on one chain. `None` when no such peer answers.
-fn required_from_others(
-    d: &mut Drv<'_>,
-    src: PeerId,
-    n: u64,
-    lo: u64,
-    lo_hash: B256,
-) -> R<Option<B256>> {
+/// is ours counts: it holds `n` and our run on one chain. With no such hash, the number of those
+/// peers is returned: each confirms the source's chain at `lo`, though none holds `n`.
+fn required_from_others(d: &mut Drv<'_>, src: PeerId, n: u64, lo: u64, lo_hash: B256) -> R<Served> {
     let ids: Vec<PeerId> = d.known.keys().copied().filter(|p| *p != src).collect();
     let mut answers = Vec::new();
     for p in ids.into_iter().take(REQUIRED_ASKS) {
@@ -3075,51 +3112,101 @@ fn required_from_others(
         } else {
             None
         };
-        answers.push((short(&p), at_lo, at_n));
+        answers.push((p, at_lo, at_n));
     }
     let got = pick_required(lo_hash, &answers);
+    let agree = agreeing(lo_hash, src, &answers);
     match &got {
         Some((who, x)) => eprintln!(
-            "snap: required block {n}: the source does not hold it; peer {who} serves {x} on our chain"
+            "snap: required block {n}: the source does not hold it; peer {} serves {x} on our chain",
+            short(who)
         ),
         None => eprintln!(
-            "snap: required block {n}: neither the source nor {} other peer(s) on our chain serve it",
+            "snap: required block {n}: neither the source nor {} other peer(s) on our chain serve it; {agree} of them confirm the source's header at {lo}",
             answers.len()
         ),
     }
-    Ok(got.map(|(_, x)| x))
+    Ok(match got {
+        Some((_, x)) => Served::Hash(x),
+        None => Served::Unserved { agree },
+    })
+}
+
+/// How many distinct node ids among `answers` (`PeerId`, hash at `lo`, hash at `n`) carry the
+/// source's hash at `lo`. The count is by node id (the 64-byte enode public key), not by
+/// connection or by the short log id: one node that reconnects, or that appears twice, counts
+/// once, and the source's own id never counts even under another connection.
+fn agreeing(lo_hash: B256, src: PeerId, answers: &[(PeerId, Option<B256>, Option<B256>)]) -> usize {
+    answers
+        .iter()
+        .filter(|(who, at_lo, _)| *who != src && *at_lo == Some(lo_hash))
+        .map(|(who, _, _)| *who)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// The first answer `(peer, hash at lo, hash at n)` whose `lo` hash is ours and that holds `n`.
 fn pick_required(
     lo_hash: B256,
-    answers: &[(String, Option<B256>, Option<B256>)],
-) -> Option<(String, B256)> {
+    answers: &[(PeerId, Option<B256>, Option<B256>)],
+) -> Option<(PeerId, B256)> {
     answers.iter().find_map(|(who, at_lo, at_n)| {
         (*at_lo == Some(lo_hash)).then_some(())?;
-        at_n.map(|x| (who.clone(), x))
+        at_n.map(|x| (*who, x))
     })
 }
 
-/// The pin of the anchor (geth's trust in its peers' header chain): at least two peers serve the
-/// switch header `hash` and more peers serve it than serve any other hash. Peers on another chain
-/// (a stale release that forked off) are outvoted and reported, not fatal.
 /// Every required height at or below `top` must carry its hash in the chain that ends at `top`:
-/// from `headers` where they reach, else as the source serves it (`fetch`; `None` is a source that
-/// does not have a block it announced the head above).
+/// from `headers` where they reach, else as the source or another peer serves it (`fetch`).
+///
+/// - A served hash that differs from the required one is always [`SnapSyncError::RequiredBlock`]
+///   (fatal, not a peer fault): it is never downgraded to a warning.
+/// - A height below the lowest header of the run that no peer serves is skipped with a log line,
+///   as geth does for a peer that has not reached the height (a snap-synced peer keeps no headers
+///   below its own pivot; Apothem's 83665617 is about 2.5M blocks below a current tip), but only
+///   when at least one other distinct node id confirms the source's header at the run's low
+///   end. The anchor does not separate Apothem's post-reset chain from the abandoned branch: the
+///   masternode set is read from the switch header the source sent (`verify_anchor`,
+///   `xone-sync/src/bootstrap/anchor.rs:214`, `:297`), whose pin is a vote of the connected peers (`witness`,
+///   `tally`) unless the operator gives `--snap.pins`, the genesis hash and V2 switch block (56,828,700) are the same on both branches
+///   (83,665,617 is above the switch), and the total difficulty of the pivot is only logged.
+///   The one fixed hash that tells the branches apart is the required block. Without a second
+///   peer on the source's chain nothing else vouches for the source: that is
+///   [`SnapSyncError::RequiredMissing`] (a peer fault, retried with another source).
+/// - A height inside the run's window that the run lacks is also [`SnapSyncError::RequiredMissing`].
 fn check_required_run(
     required: &[(u64, B256)],
     top: u64,
     headers: &BTreeMap<u64, Header>,
-    mut fetch: impl FnMut(u64) -> R<Option<B256>>,
+    mut fetch: impl FnMut(u64) -> R<Served>,
 ) -> R<()> {
+    // the lowest header of the run: heights below it are outside the window
+    let lo = headers.keys().next().copied().unwrap_or(1);
     for &(n, want) in required.iter().filter(|(n, _)| *n <= top) {
         let got = match headers.get(&n) {
             Some(h) => h.hash(),
-            None => fetch(n)?.ok_or(SnapSyncError::Block {
-                number: n,
-                why: "the source does not serve a required block below its head".into(),
-            })?,
+            None => match fetch(n)? {
+                Served::Hash(x) => x,
+                Served::Unserved { agree } if n < lo && agree > 0 => {
+                    eprintln!(
+                        "snap: required block {n} is below the downloaded headers ({lo}..={top}) and no peer serves it; \
+                         not checked ({agree} other peer(s) confirm the source's header at {lo}; a hash that a peer serves at {n} is still refused)"
+                    );
+                    continue;
+                }
+                Served::Unserved { .. } if n < lo => {
+                    return Err(SnapSyncError::RequiredMissing {
+                        number: n,
+                        why: "no peer serves it and no second peer confirms the source's chain",
+                    })
+                }
+                Served::Unserved { .. } => {
+                    return Err(SnapSyncError::RequiredMissing {
+                        number: n,
+                        why: "it is inside the downloaded headers but the source's run lacks it",
+                    })
+                }
+            },
         };
         xone_chainspec::check_required(&[(n, want)], n, got)?;
     }
@@ -3176,6 +3263,9 @@ fn witness_kept(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>
     Ok((vec![(number, hash)], src))
 }
 
+/// The pin of the anchor (geth's trust in its peers' header chain): at least two peers serve the
+/// switch header `hash` and more peers serve it than serve any other hash. Peers on another chain
+/// (a stale release that forked off) are outvoted and reported, not fatal.
 fn witness(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>, String)> {
     // peers that connect late (the wait for the first snap peer returns as soon as two are there,
     // and one may be a stranger) get a minute to join the vote
@@ -3183,11 +3273,8 @@ fn witness(d: &mut Drv<'_>, number: u64, hash: B256) -> R<(Vec<(u64, B256)>, Str
     loop {
         // every peer is asked at once: a vote costs one round trip, not one per peer
         let ids: Vec<PeerId> = d.known.keys().copied().collect();
-        let votes: Vec<(String, B256)> = d
-            .header_of_all(&ids, number)?
-            .into_iter()
-            .map(|(p, x)| (short(&p), x))
-            .collect();
+        let answers = d.header_of_all(&ids, number)?;
+        let votes = votes_of(&d.peers.snapshot(), answers);
         match tally(number, hash, &votes) {
             Err(SnapSyncError::Witnesses { .. }) if Instant::now() < give_up => {
                 let pause = Instant::now() + Duration::from_secs(5);
@@ -3231,6 +3318,36 @@ fn take_header(
     }
     wait.remove(from);
     Some(headers.first().map(Header::hash))
+}
+
+/// The votes of `answers` (peer, hash served) for [`tally`]: only a peer we dialled,
+/// or a trusted or static one, votes, since an inbound stranger picks itself; and a dialled peer's
+/// network group (ASN, else /24 or /48) votes once per hash it serves, so sybil ids on one host
+/// count once and cannot silence an honest member of the group that serves another hash. A
+/// trusted or static peer, or one on a loopback or private address (a devnet), is a group of its
+/// own.
+fn votes_of(peers: &[PeerSnapshot], answers: Vec<(PeerId, B256)>) -> Vec<(String, B256)> {
+    let mut groups = HashSet::new();
+    answers
+        .into_iter()
+        .filter(|(id, x)| {
+            let Some(p) = peers.iter().find(|p| p.id == *id) else {
+                return false;
+            };
+            let chosen = p.trusted || p.r#static;
+            if p.inbound && !chosen {
+                return false;
+            }
+            let group = p
+                .asn
+                .map(xone_net::asmap::Group::Asn)
+                .or_else(|| xone_net::asmap::group(None, p.remote?.ip()))
+                .filter(|_| !chosen)
+                .map_or_else(|| short(id), |g| format!("{g:?}"));
+            groups.insert((group, *x))
+        })
+        .map(|(p, x)| (short(&p), x))
+        .collect()
 }
 
 /// The peers of `votes` (peer, hash served) that serve `hash`, if they are at least two and outnumber
@@ -3677,6 +3794,48 @@ mod tests {
         assert_eq!(td_at(&headers, (20, u64::MAX), 11), None);
     }
 
+    /// one peer's Status cannot set the pivot td: the value most peers agree on wins, two liars
+    /// lose to three honest peers, and with no two peers agreeing the td is 0 (unknown).
+    #[test]
+    fn the_pivot_td_needs_two_peers_to_agree() {
+        let headers: BTreeMap<u64, Header> = (10..=20)
+            .map(|n| {
+                let h = Header {
+                    number: n,
+                    difficulty: U256::from(1),
+                    ..Default::default()
+                };
+                (n, h)
+            })
+            .collect();
+        let hash = |n: u64| headers[&n].hash();
+        let lie = u64::MAX - 1;
+        let honest = [(hash(18), 98), (hash(20), 100), (hash(19), 99)];
+        // two liars (two node keys) against three honest peers: 95 at the pivot 15
+        let all = honest
+            .iter()
+            .copied()
+            .chain([(hash(20), lie), (hash(20), lie)]);
+        assert_eq!(pivot_td(&headers, all, 15), U256::from(95));
+        // a tie goes to the lower value
+        let tie = honest[..2]
+            .iter()
+            .copied()
+            .chain([(hash(20), lie), (hash(20), lie)]);
+        assert_eq!(pivot_td(&headers, tie, 15), U256::from(95));
+        // a lying source with one honest peer: no agreement, so unknown
+        assert_eq!(
+            pivot_td(&headers, [(hash(20), lie), (hash(20), 100)], 15),
+            U256::ZERO
+        );
+        // a head outside the run does not count
+        let off = [(B256::repeat_byte(9), 7), (hash(20), 100)];
+        assert_eq!(pivot_td(&headers, off, 15), U256::ZERO);
+        // one peer alone: unknown; a header not held: unknown
+        assert_eq!(pivot_td(&headers, [(hash(20), 100)], 15), U256::ZERO);
+        assert_eq!(pivot_td(&headers, honest, 5), U256::ZERO);
+    }
+
     /// What `chain.rs` serves for `GetReceipts` is what the snap client reads back: a legacy
     /// receipt as its list, a typed one inside an RLP string.
     #[test]
@@ -4029,6 +4188,57 @@ mod tests {
     }
 
     #[test]
+    fn only_dialled_peers_vote_and_a_network_group_votes_once() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let peer = |i: u8, ip: [u8; 4], inbound: bool| PeerSnapshot {
+            id: PeerId::from([i; 64]),
+            name: String::new(),
+            caps: Vec::new(),
+            eth_version: 68,
+            snap_version: 1,
+            remote: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), 30303)),
+            inbound,
+            trusted: false,
+            r#static: false,
+            asn: None,
+        };
+        let fake = B256::repeat_byte(9);
+        let ans = |ids: &[u8]| -> Vec<(PeerId, B256)> {
+            ids.iter().map(|i| (PeerId::from([*i; 64]), fake)).collect()
+        };
+        // two sybil ids on one /24: one vote, not enough
+        let peers = [peer(1, [8, 8, 8, 1], false), peer(2, [8, 8, 8, 2], false)];
+        let v = votes_of(&peers, ans(&[1, 2]));
+        assert_eq!(v.len(), 1);
+        assert!(tally(900, fake, &v).is_err());
+        // inbound strangers do not vote at all
+        let peers = [peer(1, [8, 8, 8, 1], true), peer(2, [9, 9, 9, 2], true)];
+        assert!(votes_of(&peers, ans(&[1, 2])).is_empty());
+        // two dialled peers on two networks vote; private addresses are their own group
+        let peers = [peer(1, [8, 8, 8, 1], false), peer(2, [9, 9, 9, 2], false)];
+        assert!(tally(900, fake, &votes_of(&peers, ans(&[1, 2]))).is_ok());
+        let peers = [peer(1, [10, 0, 0, 1], false), peer(2, [10, 0, 0, 2], false)];
+        assert!(tally(900, fake, &votes_of(&peers, ans(&[1, 2]))).is_ok());
+        // two attacker ids answer first in two groups that also hold 5 honest dialled peers
+        // serving the real hash: each group votes on both sides, so the fake hash is refused
+        let real = B256::repeat_byte(1);
+        let peers: Vec<_> = (1..=7)
+            .map(|i| peer(i, [8 + i % 2, 8, 8, i], false))
+            .collect();
+        let mut a = ans(&[1, 2]);
+        a.extend((3..=7).map(|i| (PeerId::from([i; 64]), real)));
+        let v = votes_of(&peers, a);
+        assert_eq!(v.len(), 4);
+        assert!(tally(900, fake, &v).is_err());
+        assert!(tally(900, real, &v).is_err(), "2 against 2 is a dispute");
+        // trusted or static peers each vote, even in one public /24
+        let mut peers = [peer(1, [8, 8, 8, 1], true), peer(2, [8, 8, 8, 2], false)];
+        peers[0].trusted = true;
+        peers[1].r#static = true;
+        assert_eq!(votes_of(&peers, ans(&[1, 2])).len(), 2);
+    }
+
+    #[test]
     fn the_pin_is_the_majority_of_at_least_two() {
         let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
         let v = |x: &[(&str, B256)]| -> Vec<(String, B256)> {
@@ -4061,7 +4271,7 @@ mod tests {
             ..Header::default()
         };
         let run: BTreeMap<u64, Header> = (10..=20).map(|n| (n, h(n, 1))).collect();
-        let none = |_| -> R<Option<B256>> { panic!("held in the run") };
+        let none = |_| -> R<Served> { panic!("held in the run") };
         // in the run: the right hash passes, another is a typed error
         assert!(check_required_run(&[(15, h(15, 1).hash())], 20, &run, none).is_ok());
         let e = check_required_run(&[(15, h(15, 2).hash())], 20, &run, none).unwrap_err();
@@ -4070,14 +4280,247 @@ mod tests {
             "{e}"
         );
         // below the run: asked of the source
-        let asked = |n: u64| -> R<Option<B256>> { Ok(Some(h(n, 1).hash())) };
+        let asked = |n: u64| -> R<Served> { Ok(Served::Hash(h(n, 1).hash())) };
         assert!(check_required_run(&[(5, h(5, 1).hash())], 20, &run, asked).is_ok());
         let e = check_required_run(&[(5, h(5, 2).hash())], 20, &run, asked).unwrap_err();
         assert!(matches!(e, SnapSyncError::RequiredBlock(_)), "{e}");
-        // above the head: not applicable; a source without the block: refused
+        // above the head: not applicable
         assert!(check_required_run(&[(99, B256::ZERO)], 20, &run, none).is_ok());
-        let gone = |_| -> R<Option<B256>> { Ok(None) };
-        assert!(check_required_run(&[(5, B256::ZERO)], 20, &run, gone).is_err());
+    }
+
+    /// A header run `10..=20` for the required-block tests below.
+    fn required_run() -> BTreeMap<u64, Header> {
+        (10..=20)
+            .map(|n| {
+                let h = Header {
+                    number: n,
+                    extra_data: vec![1u8].into(),
+                    ..Header::default()
+                };
+                (n, h)
+            })
+            .collect()
+    }
+
+    /// Below the downloaded headers and served by no peer (Apothem 83665617 against snap-synced
+    /// peers), with a second peer that confirms the source's chain: the check is skipped and the
+    /// sync goes on. The skip does not end the check of the other required heights, and a height
+    /// above the head is still not applicable.
+    #[test]
+    fn a_required_block_below_the_window_that_no_peer_serves_is_skipped() {
+        let run = required_run();
+        let gone = |_| -> R<Served> { Ok(Served::Unserved { agree: 1 }) };
+        assert!(check_required_run(&[(5, B256::ZERO)], 20, &run, gone).is_ok());
+        // the heights after it are still checked: in the run, a wrong hash is refused
+        let right = run[&15].hash();
+        let wrong = B256::repeat_byte(9);
+        assert!(check_required_run(&[(5, B256::ZERO), (15, right)], 20, &run, gone).is_ok());
+        let e = check_required_run(&[(5, B256::ZERO), (15, wrong)], 20, &run, gone).unwrap_err();
+        assert!(
+            matches!(&e, SnapSyncError::RequiredBlock(m) if (m.number, m.got) == (15, right)),
+            "{e}"
+        );
+        // a source error is not a skip
+        let broken = |_| -> R<Served> { Err(SnapSyncError::Stopped) };
+        let e = check_required_run(&[(5, B256::ZERO)], 20, &run, broken).unwrap_err();
+        assert!(matches!(e, SnapSyncError::Stopped), "{e}");
+    }
+
+    /// Below the downloaded headers and served by no peer, with no second peer on the source's
+    /// chain: nothing but the source vouches for its chain, so the height is not skipped. It is a
+    /// peer fault, retried with another source and ended by the wait, never a fatal error.
+    #[test]
+    fn a_required_block_below_the_window_without_a_second_peer_is_retried() {
+        let run = required_run();
+        let alone = |_| -> R<Served> { Ok(Served::Unserved { agree: 0 }) };
+        let e = check_required_run(&[(5, B256::ZERO)], 20, &run, alone).unwrap_err();
+        assert!(
+            matches!(e, SnapSyncError::RequiredMissing { number: 5, .. }),
+            "{e}"
+        );
+        assert!(is_peer_fault(&e));
+        let mut tries = 0u32;
+        let e = retry_on_peer_fault(
+            &mut (),
+            Duration::from_millis(30),
+            |_| -> R<()> {
+                tries += 1;
+                check_required_run(&[(5, B256::ZERO)], 20, &run, alone)
+            },
+            |_, _| {},
+            |_| {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, SnapSyncError::RequiredMissing { number: 5, .. }) && tries > 1,
+            "{e} {tries}"
+        );
+        // a second peer joins: the next try goes on
+        let joined = |_| -> R<Served> { Ok(Served::Unserved { agree: 1 }) };
+        assert!(check_required_run(&[(5, B256::ZERO)], 20, &run, joined).is_ok());
+    }
+
+    /// The peers that confirm the source's chain are those whose header at the run's low end is
+    /// the source's: a peer without it, or on another chain, does not count. The count is by
+    /// distinct node id, not by connection or by the short log id.
+    #[test]
+    fn only_peers_with_the_sources_header_at_the_low_end_confirm_its_chain() {
+        let ours = B256::repeat_byte(1);
+        let other = B256::repeat_byte(2);
+        let src = PeerId::repeat_byte(9);
+        let a = |b: u8, lo: Option<B256>| (PeerId::repeat_byte(b), lo, None);
+        assert_eq!(agreeing(ours, src, &[]), 0);
+        assert_eq!(
+            agreeing(ours, src, &[a(1, None), a(2, Some(other))]),
+            0,
+            "no answer, or another chain"
+        );
+        assert_eq!(
+            agreeing(
+                ours,
+                src,
+                &[a(1, Some(ours)), a(2, Some(other)), a(3, Some(ours))]
+            ),
+            2
+        );
+        // the source's own node id never counts, even if it appears again among the answers
+        assert_eq!(
+            agreeing(ours, src, &[a(9, Some(ours)), a(1, Some(ours))]),
+            1
+        );
+    }
+
+    /// One other node that reconnects (the same node id, several entries) is one confirmer, not
+    /// several. The source that reconnects (its own id under several entries) is no confirmer: with
+    /// nothing else, a required height below the window that no peer serves is `RequiredMissing`.
+    #[test]
+    fn a_reconnecting_peer_is_one_confirmer_and_does_not_alone_confirm() {
+        let ours = B256::repeat_byte(1);
+        let src = PeerId::repeat_byte(1);
+        let same = PeerId::repeat_byte(2);
+        // three connection entries of one node id, as a log can show after reconnects
+        let answers = [
+            (same, Some(ours), None),
+            (same, Some(ours), None),
+            (same, Some(ours), None),
+        ];
+        assert_eq!(agreeing(ours, src, &answers), 1);
+        // a stale entry that still carries the source's own id is ignored
+        let with_source = [
+            (src, Some(ours), None),
+            (same, Some(ours), None),
+            (same, Some(ours), None),
+        ];
+        assert_eq!(agreeing(ours, src, &with_source), 1);
+        let run = required_run();
+        let only_source = [(src, Some(ours), None), (src, Some(ours), None)];
+        assert_eq!(agreeing(ours, src, &only_source), 0);
+        let alone = |_| -> R<Served> {
+            Ok(Served::Unserved {
+                agree: agreeing(ours, src, &only_source),
+            })
+        };
+        let e = check_required_run(&[(5, B256::ZERO)], 20, &run, alone).unwrap_err();
+        assert!(
+            matches!(e, SnapSyncError::RequiredMissing { number: 5, .. }),
+            "{e}"
+        );
+    }
+
+    /// Two distinct node ids that both carry the source's header at the low end are two
+    /// confirmers. A required height below the window that no peer serves is then skipped.
+    #[test]
+    fn two_distinct_node_ids_confirm_the_sources_chain() {
+        let ours = B256::repeat_byte(1);
+        let src = PeerId::repeat_byte(1);
+        let a = PeerId::repeat_byte(2);
+        let b = PeerId::repeat_byte(3);
+        let answers = [(a, Some(ours), None), (b, Some(ours), None)];
+        assert_eq!(agreeing(ours, src, &answers), 2);
+        // the same short log prefix on two node ids still counts as two (`short` is four bytes)
+        let almost = {
+            let mut x = [2u8; 64];
+            x[5] = 1;
+            PeerId::from(x)
+        };
+        assert_eq!(&short(&a)[..], &short(&almost)[..]);
+        assert_ne!(a, almost);
+        assert_eq!(
+            agreeing(
+                ours,
+                src,
+                &[(a, Some(ours), None), (almost, Some(ours), None)]
+            ),
+            2
+        );
+        let run = required_run();
+        let two = |_| -> R<Served> {
+            Ok(Served::Unserved {
+                agree: agreeing(ours, src, &answers),
+            })
+        };
+        assert!(check_required_run(&[(5, B256::ZERO)], 20, &run, two).is_ok());
+    }
+
+    /// Below the downloaded headers, a hash that a peer serves and that is not the required one is
+    /// fatal: not a warning, and not a peer fault that is retried.
+    #[test]
+    fn a_wrong_required_hash_below_the_window_is_fatal() {
+        let run = required_run();
+        let want = B256::repeat_byte(7);
+        let wrong = B256::repeat_byte(8);
+        let serves_wrong = |_| -> R<Served> { Ok(Served::Hash(wrong)) };
+        let e = check_required_run(&[(5, want)], 20, &run, serves_wrong).unwrap_err();
+        assert!(
+            matches!(&e, SnapSyncError::RequiredBlock(m) if (m.number, m.want, m.got) == (5, want, wrong)),
+            "{e}"
+        );
+        assert!(!is_peer_fault(&e));
+        // the right hash passes
+        let serves_right = |_| -> R<Served> { Ok(Served::Hash(want)) };
+        assert!(check_required_run(&[(5, want)], 20, &run, serves_right).is_ok());
+    }
+
+    /// A required height inside the window that the run lacks is a peer fault: retried with another
+    /// source, and the retries end with the wait.
+    #[test]
+    fn a_required_block_missing_inside_the_window_is_a_retried_peer_fault() {
+        let mut run = required_run();
+        let gone = |_| -> R<Served> { Ok(Served::Unserved { agree: 3 }) };
+        run.remove(&15);
+        let e = check_required_run(&[(15, B256::ZERO)], 20, &run, gone).unwrap_err();
+        assert!(
+            matches!(e, SnapSyncError::RequiredMissing { number: 15, .. }),
+            "{e}"
+        );
+        assert!(is_peer_fault(&e));
+        // retried until the wait is over, then the last fault is returned
+        let mut tries = 0u32;
+        let e = retry_on_peer_fault(
+            &mut (),
+            Duration::from_millis(30),
+            |_| -> R<()> {
+                tries += 1;
+                check_required_run(&[(15, B256::ZERO)], 20, &run, gone)
+            },
+            |_, _| {},
+            |_| {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, SnapSyncError::RequiredMissing { number: 15, .. }) && tries > 1,
+            "{e} {tries}"
+        );
+        // a source that serves the height after all ends the fault
+        let right = required_run()[&15].hash();
+        let serves = |_| -> R<Served> { Ok(Served::Hash(right)) };
+        assert!(check_required_run(&[(15, right)], 20, &run, serves).is_ok());
     }
 
     /// A header request during the download gets an empty answer with its own id, framed or not.
@@ -4102,22 +4545,24 @@ mod tests {
         let other = B256::repeat_byte(2);
         let want = B256::repeat_byte(7);
         let wrong = B256::repeat_byte(8);
-        let a = |w: &str, lo: Option<B256>, n: Option<B256>| (w.to_owned(), lo, n);
+        let a = |b: u8, lo: Option<B256>, n: Option<B256>| (PeerId::repeat_byte(b), lo, n);
         // no peer answers, or only peers on another chain hold the block: nothing
         assert_eq!(pick_required(ours, &[]), None);
-        assert_eq!(
-            pick_required(ours, &[a("x", Some(other), Some(want))]),
-            None
-        );
+        assert_eq!(pick_required(ours, &[a(0, Some(other), Some(want))]), None);
         // a peer on our chain without the block is skipped; the next one answers
         let r = pick_required(
             ours,
-            &[a("p1", Some(ours), None), a("p2", Some(ours), Some(want))],
+            &[a(1, Some(ours), None), a(2, Some(ours), Some(want))],
         );
-        assert_eq!(r, Some(("p2".to_owned(), want)));
+        assert_eq!(r, Some((PeerId::repeat_byte(2), want)));
         // a peer on our chain with another hash at the height is the answer (the check refuses it)
-        let r = pick_required(ours, &[a("p1", Some(ours), Some(wrong))]).unwrap();
-        assert!(check_required_run(&[(5, want)], 20, &BTreeMap::new(), |_| Ok(Some(r.1))).is_err());
+        let r = pick_required(ours, &[a(1, Some(ours), Some(wrong))]).unwrap();
+        assert!(
+            check_required_run(&[(5, want)], 20, &BTreeMap::new(), |_| Ok(Served::Hash(
+                r.1
+            )))
+            .is_err()
+        );
     }
 
     /// the pivot is taken from the best head. A peer at genesis (rank = the genesis

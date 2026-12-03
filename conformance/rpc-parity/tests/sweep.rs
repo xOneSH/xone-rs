@@ -53,8 +53,9 @@ fn apothem_replay_window_has_no_difference_and_compares_real_rows() {
         "{}",
         r["summary"]
     );
-    // XDPoS_getBlockInfoByEpochNum: exactly the 18 listed V1 rows are allowlisted (pin object
-    // against the XDPoSChain v3 object); the epoch-2 row above the replayed tip is not-backed.
+    // XDPoS_getBlockInfoByEpochNum: the 18 V1 rows recorded against live Apothem /
+    // XDPoSChain v3.0.0 match xOne and are equal. The epoch-2 row (first block 1801)
+    // is above the replayed tip and is not-backed. The pin-vs-v3 allowlist is gone.
     let rows = r["rows"].as_array().unwrap();
     let epoch_rows = |status: &str, note: &str| {
         rows.iter()
@@ -65,11 +66,8 @@ fn apothem_replay_window_has_no_difference_and_compares_real_rows() {
             })
             .count()
     };
-    assert_eq!(epoch_rows("allowlisted", ""), 18, "{}", r["summary"]);
-    assert_eq!(
-        epoch_rows("allowlisted", "V1 epoch recorded from the conformance pin"),
-        18
-    );
+    assert_eq!(epoch_rows("allowlisted", ""), 0, "{}", r["summary"]);
+    assert_eq!(epoch_rows("equal", ""), 18, "{}", r["summary"]);
     assert_eq!(
         epoch_rows(
             "not-backed",

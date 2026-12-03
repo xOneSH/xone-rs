@@ -773,6 +773,38 @@ impl<D: SegDir> Segs<D> {
         Ok(())
     }
 
+    /// [`Self::stage_rewrite`] of `frames` followed by the frames of the live chunk, up to `end` (the
+    /// committed length of a head chunk) or the file end. The live frames are copied in pieces, so
+    /// memory stays at one piece whatever the chunk size.
+    pub fn stage_prepend(
+        &mut self,
+        s: Segment,
+        chunk: u64,
+        frames: &[u8],
+        end: Option<u64>,
+    ) -> Result<(), SegError> {
+        const PIECE: u64 = 1 << 20;
+        let mut f = self.dir.create(&rewrite_path(s, chunk))?;
+        f.write_at(0, &header_bytes(s, chunk))?;
+        f.write_at(HEADER_LEN, frames)?;
+        if let Some(old) = self.dir.open(&chunk_path(s, chunk))? {
+            let size = old.size()?;
+            let len = end.map_or(size, |e| e.min(size));
+            let shift = frames.len() as u64;
+            let mut buf = Vec::new();
+            let mut off = HEADER_LEN;
+            while off < len {
+                let n = (len - off).min(PIECE);
+                buf.resize(usize::try_from(n).unwrap_or(0), 0);
+                old.read_at(off, &mut buf)?;
+                f.write_at(off + shift, &buf)?;
+                off += n;
+            }
+        }
+        f.sync_all()?;
+        Ok(())
+    }
+
     /// Renames the side file of [`Self::stage_rewrite`] over the chunk. The directory sync is the caller's.
     pub fn finish_rewrite(&mut self, s: Segment, chunk: u64) -> Result<(), SegError> {
         self.writers.remove(&(idx(s), chunk));

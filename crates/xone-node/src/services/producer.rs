@@ -208,11 +208,26 @@ pub(crate) struct SignerLoad {
     remote_timeout_ms: u64,
     remote_retries: u32,
     tls: xone_signer::remote::TlsOptions,
+    /// A swap this node refuses whatever the key ([`static_refusal`]): checked before the key is loaded.
+    refused: Option<&'static str>,
+}
+
+/// The swap refusals that do not depend on the key or the producer's state. The producer checks them
+/// again; the caller checks them first, so a refused call decrypts no keystore and probes no remote signer.
+fn static_refusal(shadow: bool, chain_id: u64, solo: bool) -> Option<&'static str> {
+    if shadow {
+        Some("runtime signer switch is refused with --mine.shadow")
+    } else if chain_id == 50 && !solo {
+        Some("runtime signer switch is refused on mainnet")
+    } else {
+        None
+    }
 }
 
 impl SignerLoad {
-    fn of(cfg: &Config) -> Self {
+    fn of(cfg: &Config, refused: Option<&'static str>) -> Self {
         Self {
+            refused,
             remote_timeout_ms: cfg.mining.signer_timeout_ms.unwrap_or(2000),
             remote_retries: cfg
                 .mining
@@ -326,6 +341,9 @@ impl MiningCtl {
         handover: Option<u64>,
     ) -> Result<SignerSwapOutcome, String> {
         let (tx, load) = self.cmd_tx()?;
+        if let Some(why) = load.refused {
+            return Err(why.to_owned());
+        }
         let loaded = load_runtime_signer(&source, password_or_file.as_deref(), &load)?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(QUEUED));
@@ -2648,12 +2666,13 @@ impl Worker {
         if let Some(d) = &self.dev {
             crate::devctl::arm_fixtures(d, h.number, parent.hash());
         }
-        let hist = self.core.hist.read();
         let mut out = None;
+        // Lock order: the store (`with_state`) before the history.
         self.core
             .chain
             .reader()
             .with_state(parent.hash(), &mut |s| {
+                let hist = self.core.hist.read();
                 out = Some(execute_unsealed(
                     &self.spec,
                     &Dyn(s),
@@ -3286,13 +3305,16 @@ fn load_runtime_signer(
                     .map_err(|e| format!("invalid signer address {s}: {e}"))
             })
             .transpose()?;
-        let r = xone_signer::remote::HttpRemoteSigner::with_tls(
-            source,
-            Duration::from_millis(swap.remote_timeout_ms),
-            swap.remote_retries,
-            expected,
-            &swap.tls,
-        )?;
+        let client = |want| {
+            xone_signer::remote::HttpRemoteSigner::with_tls(
+                source,
+                Duration::from_millis(swap.remote_timeout_ms),
+                swap.remote_retries,
+                want,
+                &swap.tls,
+            )
+        };
+        let r = client(expected)?;
         r.health()
             .map_err(|e| format!("remote signer health check failed: {e}"))?;
         let held = if expected.is_some() {
@@ -3309,6 +3331,12 @@ fn load_runtime_signer(
                 ));
             }
             accts[0]
+        };
+        // every later reply must recover to the key held now, as at boot
+        let r = if expected.is_some() {
+            r
+        } else {
+            client(Some(held))?
         };
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3414,8 +3442,8 @@ fn record_identity(dir: &Path) -> Result<Option<Address>, String> {
 }
 
 /// The directory of the record `who` signs with: its `identities/<addr>` one when that exists, else the base.
-/// Both holding a record of `who` (left by a datadir of before ) is refused: either can be
-/// the newer one, and signing from the older one could sign a round twice.
+/// Both holding a record of `who` (left by an older version after the base record was removed) is
+/// refused: either can be the newer one, and signing from the older one could sign a round twice.
 fn record_dir(safety_dir: &Path, who: Address) -> Result<PathBuf, String> {
     let id = identity_dir(safety_dir, who);
     if !id.join("safety.rec").exists() {
@@ -3799,15 +3827,8 @@ impl Runner {
                             },
                         ),
                     };
-                    if swap_env.shadow {
-                        let _ = reply.send(Err(
-                            "runtime signer switch is refused with --mine.shadow".into(),
-                        ));
-                        continue;
-                    }
-                    if spec.chain_id == 50 && !solo {
-                        let _ =
-                            reply.send(Err("runtime signer switch is refused on mainnet".into()));
+                    if let Some(why) = static_refusal(swap_env.shadow, spec.chain_id, solo) {
+                        let _ = reply.send(Err(why.into()));
                         continue;
                     }
                     let quiet = effective_quiet(&spec, swap_env.quiet_override, solo);
@@ -3819,6 +3840,11 @@ impl Runner {
                         continue;
                     }
                     let new_addr = signer.address();
+                    // a key the key manager disabled never signs, as at boot and `miner_start`
+                    if let Err(e) = crate::keyman::refuse_disabled(&swap_env.datadir, new_addr) {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
                     if let Err(e) = check_recent_sighting(
                         &core,
                         &swap_env.recent_sights,
@@ -4010,7 +4036,10 @@ impl ProducerService {
         let solo = cfg.dev.enabled && spec.chain_id == crate::dev::CHAIN_ID;
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        mining.attach_cmd_tx(cmd_tx, SignerLoad::of(cfg));
+        mining.attach_cmd_tx(
+            cmd_tx,
+            SignerLoad::of(cfg, static_refusal(false, spec.chain_id, solo)),
+        );
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
             quiet_override: cfg.mining.quiet_window,
@@ -4143,7 +4172,10 @@ impl ProducerService {
             unit.record().signed[2].round
         ));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        mining.attach_cmd_tx(cmd_tx, SignerLoad::of(cfg));
+        mining.attach_cmd_tx(
+            cmd_tx,
+            SignerLoad::of(cfg, static_refusal(shadow, core.spec.chain_id, solo)),
+        );
         let swap = SwapEnv {
             datadir: cfg.datadir.clone(),
             quiet_override: cfg.mining.quiet_window,
@@ -4433,6 +4465,168 @@ mod mining_ctl_tests {
             rx.try_recv().is_err(),
             "nothing was queued for the producer"
         );
+    }
+
+    /// The producer side of the withdrawal: the runner skips a command the caller withdrew (no
+    /// swap, no clear, no audit line, no answer) and runs one still queued.
+    #[test]
+    fn the_runner_skips_a_withdrawn_command() {
+        let net = xone_chainspec::Network::Apothem;
+        let dir =
+            std::env::temp_dir().join(format!("xone-runner-withdrawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
+        let peers = Peers::new(
+            xone_net::peers::Config::new("runner", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0;
+        let (_bft_tx, bft_rx) = std::sync::mpsc::sync_channel(1);
+        let mining = ctl(false);
+        let cfg = Config {
+            datadir: dir.clone(),
+            ..Config::default()
+        };
+        let mut svc = ProducerService::new_standby(
+            &cfg,
+            core,
+            pool,
+            peers,
+            bft_rx,
+            Arc::new(Progress::default()),
+            GasTargets::new(30_000_000, None),
+            mining.clone(),
+            BftPool::new(),
+        )
+        .unwrap();
+        let runner = svc.runner.take().unwrap();
+        let (tx, _) = mining.cmd_tx().unwrap();
+        let log = super::super::safety_file::dir(&dir).join("signer-swaps.log");
+        let withdrawn = || Arc::new(AtomicU8::new(WITHDRAWN));
+
+        let (reply, clear_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(SignerCmd::Clear {
+            reply,
+            state: withdrawn(),
+        })
+        .unwrap();
+        let (reply, set_rx) = std::sync::mpsc::sync_channel(1);
+        let key = ProdSigner::Local(LocalSigner::from_dev_seed("withdrawn").unwrap());
+        tx.send(SignerCmd::Set {
+            loaded: Box::new((key, None, true)),
+            handover: None,
+            reply,
+            state: withdrawn(),
+        })
+        .unwrap();
+        let runner = runner.process_cmds();
+        assert!(
+            matches!(runner, Runner::Standby(_)),
+            "the withdrawn swap was not applied"
+        );
+        assert!(
+            clear_rx.try_recv().is_err(),
+            "the withdrawn clear was not run"
+        );
+        assert!(set_rx.try_recv().is_err(), "the withdrawn swap was not run");
+        assert!(!log.exists(), "no audit line for a withdrawn command");
+
+        let (reply, clear_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(SignerCmd::Clear {
+            reply,
+            state: Arc::new(AtomicU8::new(QUEUED)),
+        })
+        .unwrap();
+        drop(runner.process_cmds());
+        assert!(
+            clear_rx.try_recv().unwrap().is_ok(),
+            "a queued clear is run"
+        );
+        assert!(log.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run-time swap to a key the key manager disabled is refused before it touches the safety
+    /// store, as `miner_start` and boot refuse it.
+    #[test]
+    fn a_swap_to_a_disabled_key_is_refused() {
+        let net = xone_chainspec::Network::Apothem;
+        let dir = std::env::temp_dir().join(format!("xone-swap-disabled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
+        let peers = Peers::new(
+            xone_net::peers::Config::new("disabled", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+        )
+        .0;
+        let (_bft_tx, bft_rx) = std::sync::mpsc::sync_channel(1);
+        let mining = ctl(false);
+        let cfg = Config {
+            datadir: dir.clone(),
+            ..Config::default()
+        };
+        let mut svc = ProducerService::new_standby(
+            &cfg,
+            core,
+            pool,
+            peers,
+            bft_rx,
+            Arc::new(Progress::default()),
+            GasTargets::new(30_000_000, None),
+            mining.clone(),
+            BftPool::new(),
+        )
+        .unwrap();
+        let runner = svc.runner.take().unwrap();
+        let (tx, _) = mining.cmd_tx().unwrap();
+        let key = LocalSigner::from_dev_seed("disabled").unwrap();
+        // not in the keystore, so `disable` answers an error after it stored the set
+        let _ = crate::keyman::disable(&dir, key.address());
+        assert!(crate::keyman::is_disabled(&dir, key.address()).unwrap());
+        let (reply, set_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(SignerCmd::Set {
+            loaded: Box::new((ProdSigner::Local(key), None, true)),
+            handover: None,
+            reply,
+            state: Arc::new(AtomicU8::new(QUEUED)),
+        })
+        .unwrap();
+        let runner = runner.process_cmds();
+        assert!(matches!(runner, Runner::Standby(_)), "no swap");
+        let e = set_rx.try_recv().unwrap().unwrap_err();
+        assert!(e.contains("disabled"), "{e}");
+        assert!(mining.signer().is_none());
+        let safety = super::super::safety_file::dir(&dir);
+        assert!(!safety.join("signer-swaps.log").exists());
+        assert!(
+            !safety.join("safety.rec").exists(),
+            "safety store untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Refusals that do not depend on the key come before it is loaded.
+    #[test]
+    fn a_refused_swap_loads_no_key() {
+        let c = ctl(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let load = SignerLoad {
+            refused: static_refusal(false, 50, false),
+            ..SignerLoad::default()
+        };
+        c.attach_cmd_tx(tx, load);
+        let e = c
+            .set_signer("/nonexistent/keystore".into(), Some("pw".into()), None)
+            .unwrap_err();
+        assert!(e.contains("mainnet"), "{e}");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(static_refusal(false, 50, true), None, "--dev on chain 50");
     }
 
     #[test]
@@ -5299,8 +5493,9 @@ mod identity_record_tests {
         let _ = (std::fs::remove_dir_all(&d1), std::fs::remove_dir_all(&d2));
     }
 
-    /// A base record and an `identities/<addr>` record of the same key (a datadir of before )
-    /// are refused at boot and on a swap: neither is known to be the newer one.
+    /// A base record and an `identities/<addr>` record of the same key (left by an older version
+    /// after the base record was removed) are refused at boot and on a swap: neither is known to be
+    /// the newer one.
     #[test]
     fn two_records_of_one_key_are_refused() {
         let d = scratch("twice");
@@ -5404,5 +5599,96 @@ mod identity_record_tests {
             "key b must not start a zero base record beside its own"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod remote_swap_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use xone_primitives::{AlgorithmId, Domain, Signer};
+    use xone_signer::remote::{FencingToken, RemoteSigner, SignRequest};
+
+    /// Read the whole request (headers, then `Content-Length` body bytes) so closing the
+    /// socket with unread data cannot reset the connection and lose the reply.
+    fn read_request(s: &mut impl Read) {
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+        loop {
+            let n = s.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let len = String::from_utf8_lossy(&buf[..head])
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= head + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A swap to a remote signer named without an address binds later replies to the one key
+    /// `accounts()` listed: a signature that recovers to another key is refused.
+    #[test]
+    fn a_swap_without_an_address_refuses_a_reply_from_another_key() {
+        let (held, other) = (
+            LocalSigner::from_dev_seed("held").unwrap(),
+            LocalSigner::from_dev_seed("other").unwrap(),
+        );
+        let digest = B256::repeat_byte(7);
+        let sig = Signer::sign(&other, Domain::VoteV2, &digest).unwrap();
+        let replies = [
+            "{}".to_string(),
+            format!("[\"{}\"]", held.address()),
+            serde_json::json!({
+                "version": xone_signer::remote::ENVELOPE_VERSION,
+                "algorithm": AlgorithmId::Secp256k1Keccak.id(),
+                "domain": Domain::VoteV2.tag(),
+                "digest": digest,
+                "signature": sig.bytes,
+            })
+            .to_string(),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/sign", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            for body in replies {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                read_request(&mut s);
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+        let load = SignerLoad {
+            remote_timeout_ms: 2000,
+            ..SignerLoad::default()
+        };
+        let (signer, remote, _) = load_runtime_signer(&url, None, &load).unwrap();
+        assert_eq!(signer.address(), held.address());
+        let e = remote
+            .unwrap()
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("recovers"), "{e}");
+        h.join().unwrap();
     }
 }

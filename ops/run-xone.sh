@@ -94,6 +94,8 @@ case "$EXTRA_ARGS" in
   *\"*|*\'*) echo "run-xone: EXTRA_ARGS holds a quote; pass a value with spaces as an argument to run-xone.sh" >&2; exit 2 ;;
 esac
 read -r -a extra <<< "$EXTRA_ARGS" || true
+# XONE_SUPERVISE=1: not for validators. With a staged upgrade, `upgrade run` refuses a node with --mine
+# (exit 78); upgrade a validator by stopping it at the halt height (ops/upgrade-rollback.md).
 if [ "${XONE_SUPERVISE:-0}" = "1" ]; then
   exec "$XONE_BIN" upgrade run --datadir "$DATADIR" --bin "$XONE_BIN" -- "${args[@]}" "${extra[@]}" "$@"
 fi

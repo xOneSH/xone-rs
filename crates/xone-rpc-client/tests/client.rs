@@ -121,6 +121,56 @@ fn errors_stay_typed() {
 }
 
 #[test]
+fn a_trickling_server_still_times_out() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
+        // one byte every 20 ms: never idle for a 50 ms poll; stops when the client hangs up
+        while s.write_all(b" ").is_ok() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let c = Client::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(500));
+    let t = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(c.block_number()).unwrap());
+    let got = rx.recv_timeout(Duration::from_secs(5));
+    assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_trickling_tls_handshake_still_times_out() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/", l.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf); // the ClientHello
+                                  // a 16 KiB handshake record header, then its body one byte every 20 ms
+        let _ = s.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+        while s.write_all(&[0]).is_ok() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let c = Client::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(500));
+    let t = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(c.block_number()).unwrap());
+    let got = rx.recv_timeout(Duration::from_secs(5));
+    assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn cancellation_stops_a_waiting_call() {
     let url = serve(1, |_| {
         (
@@ -284,6 +334,62 @@ mod tls {
             }
         });
         url
+    }
+
+    #[test]
+    fn a_trickling_tls_record_still_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        mint(dir.path());
+        let certs = CertificateDer::pem_file_iter(dir.path().join("server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.path().join("server.key")).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", l.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut tcp, _) = l.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+            // handshake, then read until the request has arrived
+            let mut buf = [0u8; 4096];
+            while conn.is_handshaking() || conn.reader().read(&mut buf).is_err() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            // one 16 KiB record holding the answer, sent one byte every 20 ms
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 16000\r\n\r\n";
+            conn.writer().write_all(head.as_bytes()).unwrap();
+            conn.writer().write_all(&[b' '; 16000]).unwrap();
+            let mut wire = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+            for b in wire {
+                if tcp.write_all(&[b]).is_err() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let ca = std::fs::read(dir.path().join("ca.pem")).unwrap();
+        let c = Client::new(&url)
+            .unwrap()
+            .with_ca_pem(&ca)
+            .unwrap()
+            .with_timeout(std::time::Duration::from_millis(1500));
+        let t = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(c.block_number()).unwrap());
+        let got = rx.recv_timeout(std::time::Duration::from_secs(8));
+        assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(4));
     }
 
     #[test]

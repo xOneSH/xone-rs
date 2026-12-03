@@ -108,25 +108,9 @@ fn admit(policy: &HostPolicy, head: &str, path: &str) -> Result<(), &'static str
     if !policy.allows(host) {
         return Err("host not allowed (see --ui.vhosts)");
     }
-    let n_origin = head
-        .split("\r\n")
-        .skip(1)
-        .filter(|l| {
-            l.split_once(':')
-                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("origin"))
-        })
-        .count();
-    if (path == "/rpc" || path.starts_with("/ui/api/")) && n_origin > 0 {
-        let same = header(head, "origin").is_some_and(|o| {
-            ["http://", "https://"].iter().any(|sch| {
-                o.get(..sch.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(sch))
-                    && o[sch.len()..].eq_ignore_ascii_case(host)
-            })
-        });
-        if !same {
-            return Err("cross-origin request refused");
-        }
+    if (path == "/rpc" || path.starts_with("/ui/api/")) && crate::endpoints::origin_is_foreign(head)
+    {
+        return Err("cross-origin request refused");
     }
     Ok(())
 }

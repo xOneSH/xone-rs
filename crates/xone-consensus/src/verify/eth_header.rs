@@ -23,8 +23,12 @@ const MAX_EXTRA_DATA: usize = 32;
 const MAX_GAS_LIMIT: u64 = 0x7fff_ffff_ffff_ffff;
 
 // Each fork includes the ones before it, whichever rows the spec sets.
+fn osaka_on(spec: &ChainSpec, n: u64, t: u64) -> bool {
+    spec.is_osaka_at(n, t) || spec.is_amsterdam_at(n, t)
+}
+
 fn prague_on(spec: &ChainSpec, n: u64, t: u64) -> bool {
-    spec.is_prague_at(n, t) || spec.is_osaka_at(n, t) || spec.is_amsterdam_at(n, t)
+    spec.is_prague_at(n, t) || osaka_on(spec, n, t)
 }
 
 fn cancun_on(spec: &ChainSpec, n: u64, t: u64) -> bool {
@@ -110,7 +114,7 @@ fn calc_excess_blob_gas(
 pub fn next_excess_blob_gas(spec: &ChainSpec, parent: &Header, number: u64, time: u64) -> u64 {
     calc_excess_blob_gas(
         parent,
-        spec.is_osaka_at(number, time),
+        osaka_on(spec, number, time),
         blob_params(spec, number, time),
     )
 }
@@ -362,7 +366,7 @@ pub fn validate_header(spec: &ChainSpec, h: &Header, parent: &Header) -> Result<
             }
             let want = calc_excess_blob_gas(
                 parent,
-                spec.is_osaka_at(n, h.timestamp),
+                osaka_on(spec, n, h.timestamp),
                 blob_params(spec, n, h.timestamp),
             );
             (have == want)

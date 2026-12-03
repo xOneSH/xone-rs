@@ -106,3 +106,51 @@ proptest! {
         prop_assert_eq!(w.is_wide(), be.len() > 32);
     }
 }
+
+/// Property P2 of the wide-balance audit: a wide balance (low word 0, high word not 0) plus a 256-bit amount.
+fn wide_and_amount() -> impl Strategy<Value = (Vec<u8>, [u8; 32])> {
+    (1u8..=255, any::<[u8; 32]>(), any::<bool>()).prop_map(|(high, amt, low_zero)| {
+        let mut b = vec![high];
+        // the low word is 0 in half the cases, and the amount itself otherwise
+        b.extend_from_slice(if low_zero { &[0u8; 32] } else { &amt });
+        (b, amt)
+    })
+}
+
+fn big(w: &WideBalance) -> num_bigint::BigUint {
+    num_bigint::BigUint::from_bytes_be(&w.to_be_bytes())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+    /// Property P2 of the wide-balance audit: every operation on a value above 2^256 equals big-integer arithmetic; none
+    /// reads only the low 256 (or 128) bits.
+    #[test]
+    fn wide_ops_equal_big_integer_arithmetic((bytes, amt) in wide_and_amount()) {
+        use num_bigint::BigUint;
+        let w = WideBalance::from_be_bytes(&bytes);
+        let x = BigUint::from_bytes_be(&bytes);
+        let a = U256::from_be_bytes(amt);
+        let ab = BigUint::from_bytes_be(&amt);
+        let bound = BigUint::from(1u8) << MAX_WIDE_BITS;
+        prop_assert!(w.is_wide());
+        prop_assert_eq!(w.to_u256(), None);
+        prop_assert_eq!(big(&w), x.clone());
+        // low is the value mod 2^256
+        let low = &x % (BigUint::from(1u8) << 256u32);
+        prop_assert_eq!(BigUint::from_bytes_be(&w.low().to_be_bytes::<32>()), low);
+        match w.checked_add(a) {
+            Ok(s) => prop_assert_eq!(big(&s), &x + &ab),
+            Err(e) => prop_assert!(e == WideBalanceError::AboveBound && &x + &ab >= bound),
+        }
+        match w.checked_add_wide(&w) {
+            Ok(s) => prop_assert_eq!(big(&s), &x + &x),
+            Err(e) => prop_assert!(e == WideBalanceError::AboveBound && &x + &x >= bound),
+        }
+        // a 256-bit amount never exceeds a wide value
+        prop_assert_eq!(big(&w.checked_sub(a).unwrap()), &x - &ab);
+        let back = WideBalance::decode(&mut enc(&w).as_slice()).unwrap();
+        prop_assert_eq!(big(&back), x);
+    }
+}

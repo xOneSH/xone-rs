@@ -19,6 +19,7 @@ use crate::{
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "js-tracer")]
 use std::time::{Duration, Instant};
@@ -92,15 +93,26 @@ pub fn register(r: &mut Registry) {
         let input = crate::simulate::traced_input(c, p)?;
         let (hash, number) = (input.hash, input.number);
         let blocks = input.sim.clone();
-        let run = |tr: &Tracer| {
-            c.be.state
-                .simulate_traced(hash, blocks.clone(), tr, c.cancel)
+        let run = |tr: &Tracer, sink: &mut dyn FnMut(TraceOut) -> bool| {
+            let outs =
+                c.be.state
+                    .simulate_traced(hash, blocks.clone(), tr, c.cancel)?;
+            outs.into_iter().all(sink);
+            Ok(())
         };
-        let live = |hook, budget, deadline| {
-            c.be.state
-                .simulate_traced_live(hash, blocks.clone(), hook, budget, deadline, c.cancel)
+        let live = |hook, budget, deadline, sink: &mut dyn FnMut(_) -> bool| {
+            let outs = c.be.state.simulate_traced_live(
+                hash,
+                blocks.clone(),
+                hook,
+                budget,
+                deadline,
+                c.cancel,
+            )?;
+            outs.into_iter().all(sink);
+            Ok(())
         };
-        let traces = seq_run_by(c, number, &live, &run, &t)?;
+        let traces = seq_run_by(c, number, &live, &run, &t, &Cell::new(0))?;
         crate::simulate::with_traces(input, traces)
     });
     r.add("debug_traceBlock", Cost::C3, trace_block_raw);
@@ -1372,30 +1384,59 @@ fn seq_run(
     items: &[xone_executor::simulate::SeqItem],
     t: &Choice,
 ) -> Result<Vec<Value>, RpcError> {
-    let run = |tr: &Tracer| c.be.state.trace_sequence(h, items.to_vec(), tr, c.cancel);
-    let live = |hook, budget, deadline| {
+    let run = |tr: &Tracer, sink: &mut dyn FnMut(TraceOut) -> bool| {
         c.be.state
-            .trace_sequence_live(h, items.to_vec(), hook, budget, deadline, c.cancel)
+            .trace_sequence(h, items.to_vec(), tr, c.cancel, sink)
     };
-    seq_run_by(c, number, &live, &run, t)
+    let live = |hook, budget, deadline, sink: &mut dyn FnMut(_) -> bool| {
+        c.be.state
+            .trace_sequence_live(h, items.to_vec(), hook, budget, deadline, c.cancel, sink)
+    };
+    seq_run_by(c, number, &live, &run, t, &Cell::new(0))
 }
 
-/// The same run with live step hooks (a JavaScript tracer): one outcome per item.
+/// The same run with live step hooks (a JavaScript tracer): each item's outcome goes to the sink
+/// as it is produced, and `false` from the sink stops the run.
 type LiveRun<'a> = dyn Fn(
         std::rc::Rc<std::cell::RefCell<dyn xone_executor::live::LiveHooks>>,
         u64,
         Option<std::time::Instant>,
-    ) -> Result<Vec<xone_executor::live::LiveTxOutcome>, RpcError>
+        &mut dyn FnMut(xone_executor::live::LiveTxOutcome) -> bool,
+    ) -> Result<(), RpcError>
     + 'a;
 
+/// A native-tracer run of the items: each trace goes to the sink as it is produced.
+type SeqRun<'a> = dyn Fn(&Tracer, &mut dyn FnMut(TraceOut) -> bool) -> Result<(), RpcError> + 'a;
+
+/// Keeps `v` while the encoded size of every result kept so far (`used`, shared by the sub-runs
+/// of a `muxTracer`) fits `response_bytes`; once it does not, the run is stopped.
+fn keep_within(c: &Ctx, used: &Cell<usize>, arr: &mut Vec<Value>, v: Value) -> bool {
+    let n = serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len().saturating_add(1));
+    used.set(used.get().saturating_add(n));
+    if used.get() > c.limits.response_bytes {
+        return false;
+    }
+    arr.push(v);
+    true
+}
+
+fn within_budget(c: &Ctx, used: &Cell<usize>, arr: Vec<Value>) -> Result<Vec<Value>, RpcError> {
+    if used.get() > c.limits.response_bytes {
+        return Err(RpcError::new(-32003, "response too large"));
+    }
+    Ok(arr)
+}
+
 /// The traces of a run, one per item. `run` traces every item with one native tracer; `live`
-/// runs it with a JavaScript tracer's hooks.
+/// runs it with a JavaScript tracer's hooks. Each result is encoded into the `used` byte budget
+/// as it arrives, so a sequence over `response_bytes` is refused without holding every trace.
 fn seq_run_by(
     c: &Ctx,
     number: u64,
     live: &LiveRun<'_>,
-    run: &dyn Fn(&Tracer) -> Result<Vec<TraceOut>, RpcError>,
+    run: &SeqRun<'_>,
     t: &Choice,
+    used: &Cell<usize>,
 ) -> Result<Vec<Value>, RpcError> {
     #[cfg(feature = "js-tracer")]
     if let Choice::Js {
@@ -1418,8 +1459,11 @@ fn seq_run_by(
             )
             .map_err(RpcError::server)?;
             let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-            let outs = live(hook, budget, deadline)?;
-            Ok(outs.into_iter().map(|o| o.result).collect())
+            let mut arr = Vec::new();
+            live(hook, budget, deadline, &mut |o| {
+                keep_within(c, used, &mut arr, o.result)
+            })?;
+            within_budget(c, used, arr)
         });
     }
     let tracer = match t {
@@ -1435,11 +1479,11 @@ fn seq_run_by(
         Choice::Mux(subs) => {
             if subs.is_empty() {
                 // geth runs no hooks and returns `{}` per item; the noop run keeps item errors.
-                return seq_run_by(c, number, live, run, &Choice::Noop);
+                return seq_run_by(c, number, live, run, &Choice::Noop, used);
             }
             let mut per_item: Vec<Map<String, Value>> = Vec::new();
             for (name, sub) in subs {
-                let out = seq_run_by(c, number, live, run, sub)?;
+                let out = seq_run_by(c, number, live, run, sub, used)?;
                 if per_item.len() < out.len() {
                     per_item.resize_with(out.len(), Map::new);
                 }
@@ -1452,30 +1496,28 @@ fn seq_run_by(
         #[cfg(feature = "js-tracer")]
         Choice::Js { .. } => unreachable!("handled above"),
     };
-    let _ = (c, number, live);
-    let out = run(&tracer)?;
-    let mut arr = Vec::with_capacity(out.len());
-    for o in out {
-        match t {
-            Choice::Native(n) => arr.push(trace_json_limited(&o, limit_of(n))),
-            Choice::Noop => arr.push(Value::Object(Map::new())),
+    let _ = (number, live);
+    let mut arr = Vec::new();
+    run(&tracer, &mut |o| {
+        let v = match t {
+            Choice::Native(n) => trace_json_limited(&o, limit_of(n)),
+            Choice::Noop => Value::Object(Map::new()),
             Choice::FourByte => {
                 let mut ids = BTreeMap::new();
                 if let TraceOut::Call(f) = &o {
                     let pre = BTreeSet::new();
                     four_byte(f, &pre, &mut ids);
                 }
-                arr.push(Value::Object(
-                    ids.into_iter().map(|(k, n)| (k, json!(n))).collect(),
-                ));
+                Value::Object(ids.into_iter().map(|(k, n)| (k, json!(n))).collect())
             }
-            Choice::Flat { .. } => arr.push(trace_json_limited(&o, usize::MAX)),
+            Choice::Flat { .. } => trace_json_limited(&o, usize::MAX),
             Choice::Mux(_) => unreachable!("handled above"),
             #[cfg(feature = "js-tracer")]
             Choice::Js { .. } => unreachable!("handled above"),
-        }
-    }
-    Ok(arr)
+        };
+        keep_within(c, used, &mut arr, v)
+    })?;
+    within_budget(c, used, arr)
 }
 
 fn parse_seq_items(c: &Ctx, v: &Value) -> Result<Vec<xone_executor::simulate::SeqItem>, RpcError> {

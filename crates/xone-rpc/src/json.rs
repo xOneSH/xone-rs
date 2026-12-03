@@ -645,25 +645,30 @@ pub fn render(v: &Value) -> Vec<u8> {
 pub fn unmark(raw: Vec<u8>) -> Vec<u8> {
     // The nonce's `\u0001` is written escaped in encoded JSON.
     let mark = format!("\"\\u0001{}", &nonce()[1..]).into_bytes();
-    if !raw.windows(mark.len()).any(|w| w == mark) {
+    let finder = memchr::memmem::Finder::new(&mark);
+    let Some(mut at) = finder.find(&raw) else {
         return raw;
-    }
+    };
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
-    while i < raw.len() {
-        if raw[i..].starts_with(&mark) {
-            let slashes = out.iter().rev().take_while(|b| **b == b'\\').count();
-            let rest = &raw[i + mark.len()..];
-            let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if slashes % 2 == 0 && n > 0 && rest.get(n) == Some(&b'"') {
-                out.extend_from_slice(&rest[..n]);
-                i += mark.len() + n + 1;
-                continue;
-            }
+    loop {
+        out.extend_from_slice(&raw[i..at]);
+        let slashes = out.iter().rev().take_while(|b| **b == b'\\').count();
+        let rest = &raw[at + mark.len()..];
+        let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if slashes % 2 == 0 && n > 0 && rest.get(n) == Some(&b'"') {
+            out.extend_from_slice(&rest[..n]);
+            i = at + mark.len() + n + 1;
+        } else {
+            out.push(raw[at]);
+            i = at + 1;
         }
-        out.push(raw[i]);
-        i += 1;
+        match finder.find(&raw[i..]) {
+            Some(p) => at = i + p,
+            None => break,
+        }
     }
+    out.extend_from_slice(&raw[i..]);
     out
 }
 

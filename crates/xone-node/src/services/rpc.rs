@@ -860,6 +860,21 @@ impl RpcState {
 impl RpcState {
     /// Runs `f` on the post-state of `block` with its header and the node's history as `Env`, the
     /// chain's read lock held throughout (the order of block import: chain, then history).
+    ///
+    /// Lock order: the store `RwLock` (`Reader::with_state`), then `History.inner`, both
+    /// held for the whole of `f`. Every state read that also needs the history takes them in this
+    /// order: `with_block`, `pending::with_pending`, `pending::execute_on`, `reexec::with_hash`,
+    /// `producer::Worker::execute_body`, and `Core::head_ckpt` (which drops the history guard before the
+    /// store and takes it again after). The offline `bloat` and `build_bench` tools hold the
+    /// history first; they run with no commit thread, so there is no queued writer to deadlock. A
+    /// history guard held before the store read is an inversion that deadlocks: std's `RwLock` is
+    /// writer-preferring, the commit thread waits on `store.write()` while the import thread waits
+    /// on `hist.write()` (`stage_history`), and each reader then waits behind the other writer.
+    /// The writers take the two locks one at a time (`commit_block` on the commit thread,
+    /// `stage_history`/`publish_history`/`unwind_to_with` after it), never nested. `f` takes no lock
+    /// of its own: it reads only `view` and `hist`, and `HistInner::code` reads MDBX without the
+    /// store lock. `state_view_build` and the view slot mutex are never taken inside `f`.
+    /// What remains of the lock-order hazard: `f` still runs with both guards held, so a long call delays an import.
     fn with_block<R>(
         &self,
         block: B256,
@@ -1228,8 +1243,14 @@ impl InvalidTips {
         {
             self.order.push_back(hash);
             while self.order.len() > INVALID_TIPS {
-                if let Some(old) = self.order.pop_front() {
-                    self.by_hash.remove(&old);
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                // the hit count of a refused root leaves with its last noted payload
+                if let Some((_, _, r)) = self.by_hash.remove(&old) {
+                    if !self.by_hash.values().any(|v| v.2 == r) {
+                        self.hits.remove(&r);
+                    }
                 }
             }
         }
@@ -2095,7 +2116,7 @@ impl RpcState {
         // the EVM coinbase is the block's creator (the seal signer on XDC), as in import: a witness
         // recorded with the header's coinbase field lacks the signer's account and fee state
         let author = xone_evm::fees::block_author(spec, header).unwrap_or(header.coinbase);
-        let (w, _) = self
+        let (w, outcome) = self
             .with_block(header.parent_hash, |view, parent, hist| {
                 xone_executor::export_witness(spec, view, header, author, body, parent, hist)
             })?
@@ -2107,26 +2128,32 @@ impl RpcState {
         if let Some(h) = self.core.held() {
             h.is_within(Class::State, parent.number)?;
         }
-        let targets = xone_rpc::exec_witness::proof_targets(&w);
+        let targets = xone_rpc::exec_witness::proof_targets(&w, &outcome.diff);
+        // a deletion that leaves a branch with one child merges them: the witness carries the
+        // nodes of the nearest surviving keys, or a stateless post-state root misses them
+        let gone = xone_state::trie::Gone::of(&outcome.diff);
         let disk = self.core.chain.with_store(|s| s.disk_state());
-        let proofs = if disk {
+        let (proofs, collapse) = if disk {
             // on --state.disk the parent's rows are not copied to memory; the proofs are
             // read from the trie rows as eth_getProof reads them, for a parent in the state window
             self.core
                 .chain
-                .with_store(|s| s.disk_proofs_at(parent.number, parent.state_root, &targets))
+                .with_store(|s| s.disk_proofs_at(parent.number, parent.state_root, &targets, &gone))
                 .map_err(|e| RpcError::server(e.to_string()))?
                 .ok_or_else(|| {
                     RpcError::server(format!("no state for block hash {}", header.parent_hash))
                 })?
         } else {
             // the shared in-memory view of the parent state: no state copy per witness
-            self.core
+            let view = self
+                .core
                 .state_view(header.parent_hash, parent.state_root)
-                .map_err(|e| RpcError::server(e.to_string()))?
-                .view()
+                .map_err(|e| RpcError::server(e.to_string()))?;
+            let view = view.view();
+            let proofs = view
                 .proofs_many(parent.state_root, &targets)
-                .map_err(|e| RpcError::server(e.to_string()))?
+                .map_err(|e| RpcError::server(e.to_string()))?;
+            (proofs, view.collapse_nodes(&gone))
         };
         // geth `stateless.Witness.Headers`: the parent first, then each older header down to the
         // lowest one BLOCKHASH read (at most 256 back).
@@ -2149,7 +2176,8 @@ impl RpcState {
             headers.push(Bytes::from(alloy_rlp::encode(&h)));
             cur = h;
         }
-        let mut out = xone_rpc::exec_witness::assemble(&w, &proofs, headers);
+        let mut out =
+            xone_rpc::exec_witness::assemble(&w, &outcome.diff, &proofs, collapse, headers);
         // the XDPoS reads of the re-execution ride in the `xdpos` object
         out.xdpos = (!spec.ethereum_rules).then(|| xone_executor::witness::XdposInputs::from(&w));
         Ok(out)
@@ -3168,14 +3196,15 @@ impl StateApi for RpcState {
         budget: u64,
         deadline: Option<Instant>,
         cancel: &AtomicBool,
-    ) -> Result<Vec<LiveTxOutcome>, RpcError> {
+        sink: &mut dyn FnMut(LiveTxOutcome) -> bool,
+    ) -> Result<(), RpcError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
         let spec = &self.core.spec;
         self.with_block(block, |view, header, hist| {
             xone_executor::simulate::trace_sequence_live(
-                spec, view, header, hist, &items, hook, budget, deadline, cancel,
+                spec, view, header, hist, &items, hook, budget, deadline, cancel, sink,
             )
             .map_err(|e| RpcError::server(e.to_string()))
         })?
@@ -3223,20 +3252,25 @@ impl StateApi for RpcState {
         items: Vec<xone_executor::simulate::SeqItem>,
         tracer: &Tracer,
         cancel: &AtomicBool,
-    ) -> Result<Vec<TraceOut>, RpcError> {
+        sink: &mut dyn FnMut(TraceOut) -> bool,
+    ) -> Result<(), RpcError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
         let spec = &self.core.spec;
         let kind = xone_rpc::exec::trace_kind(tracer);
         self.with_block(block, |view, header, hist| {
-            xone_executor::simulate::trace_sequence(spec, view, header, hist, &items, kind, cancel)
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|r| xone_rpc::exec::trace_out(r.trace))
-                        .collect()
-                })
-                .map_err(|e| RpcError::server(e.to_string()))
+            xone_executor::simulate::trace_sequence(
+                spec,
+                view,
+                header,
+                hist,
+                &items,
+                kind,
+                cancel,
+                &mut |r| sink(xone_rpc::exec::trace_out(r.trace)),
+            )
+            .map_err(|e| RpcError::server(e.to_string()))
         })?
     }
     fn account_after_tx(
@@ -3633,13 +3667,8 @@ impl NetApi for RpcNet {
     fn miner_start(&self) -> Result<bool, RpcError> {
         // a key disabled through the key manager never resumes production
         if let Some(a) = self.mining.signer() {
-            let datadir = crate::keyman::datadir_of(&self.core.dir);
-            if crate::keyman::is_disabled(datadir, a).map_err(RpcError::server)? {
-                return Err(RpcError::invalid_params(format!(
-                    "validator key {} is disabled; enable it first",
-                    a.to_checksum(None)
-                )));
-            }
+            crate::keyman::refuse_disabled(crate::keyman::datadir_of(&self.core.dir), a)
+                .map_err(RpcError::invalid_params)?;
         }
         self.mining.start().map_err(RpcError::invalid_params)
     }
@@ -4001,14 +4030,24 @@ impl NetApi for RpcNet {
         let (head, _) = self.core.head();
         let first = first.unwrap_or(0);
         let last = last.unwrap_or(head);
-        self.core
-            .chain
-            .with_store(|s| {
-                let mut f = File::create(&path)
-                    .map_err(|e| RpcError::server(format!("export {}: {e}", path.display())))?;
-                export::export(s, first, last, &mut f).map_err(|e| RpcError::server(e.to_string()))
-            })
-            .map(|_| true)
+        let mut f = File::create(&path)
+            .map_err(|e| RpcError::server(format!("export {}: {e}", path.display())))?;
+        // the store read lock is held for one chunk at a time, so an import commit waits for one
+        // chunk and not for the whole export; the parent link is checked across chunks
+        const CHUNK: u64 = 256;
+        let mut parent = None;
+        let mut from = first;
+        loop {
+            let to = last.min(from.saturating_add(CHUNK - 1));
+            self.core
+                .chain
+                .with_store(|s| export::export_linked(s, from, to, &mut parent, &mut f))
+                .map_err(|e| RpcError::server(e.to_string()))?;
+            if to >= last {
+                return Ok(true);
+            }
+            from = to + 1;
+        }
     }
     fn import_chain(&self, path: &str) -> Result<bool, RpcError> {
         if self.peer_count() > 0 {
@@ -4216,16 +4255,7 @@ impl ConsensusApi for RpcConsensus {
     }
     fn epoch_switches_between(&self, begin: B256, end: B256) -> Result<Vec<u64>, RpcError> {
         let (b, e) = (self.number_of(begin)?, self.number_of(end)?);
-        Ok(numbers_between(
-            self.core
-                .hist
-                .read()
-                .all_switches()
-                .into_iter()
-                .map(|w| w.number),
-            b,
-            e,
-        ))
+        Ok(self.core.hist.read().switch_numbers_between(b, e))
     }
     /// geth `EngineV2.CalculateMissingRounds` (`engine_v2/utils.go:306-361`): from the block back to
     /// its epoch switch, each round skipped between a parent and its child is charged to the leader
@@ -6084,6 +6114,20 @@ mod invalid_tips_tests {
         assert_eq!(t.by_hash.len(), INVALID_TIPS);
         assert!(t.status_of(B256::ZERO, B256::repeat_byte(0xee)).is_none());
     }
+
+    /// A refused root's hit count leaves with the root: distinct refused payloads, each hit once,
+    /// keep at most [`INVALID_TIPS`] counts.
+    #[test]
+    fn hit_counts_leave_with_their_evicted_root() {
+        let mut t = InvalidTips::default();
+        for i in 0..4 * INVALID_TIPS as u64 {
+            let h = B256::left_padding_from(&i.to_be_bytes());
+            t.note(h, None, "x".into());
+            assert!(invalid(t.status_of(h, B256::ZERO)).is_some());
+        }
+        assert_eq!(t.by_hash.len(), INVALID_TIPS);
+        assert!(t.hits.len() <= INVALID_TIPS, "{} hit counts", t.hits.len());
+    }
 }
 
 #[cfg(test)]
@@ -6282,13 +6326,6 @@ mod jwt_tests {
     }
 }
 
-/// The epoch-switch numbers in `[begin, end]`, both ends included (geth `GetEpochSwitchInfoBetween`,
-/// `engine_v2/epochSwitch.go:135-181`: a switch is kept while its number is at least `begin`; and when
-/// `begin == end` the answer is that block if it is a switch, else nothing, CertiK XDC-30).
-fn numbers_between(switches: impl Iterator<Item = u64>, begin: u64, end: u64) -> Vec<u64> {
-    switches.filter(|n| (begin..=end).contains(n)).collect()
-}
-
 #[cfg(test)]
 mod service_new_tests {
     #![allow(clippy::unwrap_used)]
@@ -6483,25 +6520,6 @@ mod task_flag_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         spawn_task(&flag, "x", "next-task", || Ok(String::new())).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod xdc30_tests {
-    use super::numbers_between;
-
-    /// CertiK XDC-30: `begin == end` at a switch block gives that block, not an empty list; the ends of a
-    /// longer range are both included, a range below the first switch is empty.
-    #[test]
-    fn audit_xdc30_begin_equal_to_end_at_a_switch_block_returns_it() {
-        let sw = [900u64, 1800, 2700, 3600];
-        let run = |b, e| numbers_between(sw.iter().copied(), b, e);
-        assert_eq!(run(1800, 1800), vec![1800]);
-        assert_eq!(run(1801, 1801), Vec::<u64>::new());
-        assert_eq!(run(900, 3600), sw.to_vec());
-        assert_eq!(run(901, 3599), vec![1800, 2700]);
-        assert_eq!(run(0, 899), Vec::<u64>::new());
-        assert_eq!(run(2700, 1800), Vec::<u64>::new(), "begin above end");
     }
 }
 

@@ -263,3 +263,42 @@ fn an_empty_block_reads_no_pooled_sender() {
     let read: Vec<Address> = c.1.borrow().keys().copied().collect();
     assert_eq!(read, vec![who(2)], "only the touched sender is read");
 }
+
+/// XDPoSChain `sweepUnderpriced` (XinFinOrg/XDPoSChain#2532): a head that moves the pending block
+/// onto Gas2500x raises the floor from 12.5 to 625 gwei; every held transaction below it is dropped,
+/// pending and queued, on both reset paths, so no sender keeps a pending nonce past it.
+#[test]
+fn a_raised_gas_tier_floor_sweeps_the_priced_out_transactions() {
+    const TIER_BLOCK: u64 = 83_600_000; // Apothem gas2500xBlock (`reset-base-fee-tier`)
+    let s = rich();
+    for incremental in [false, true] {
+        let mut p = new_pool(TIER_BLOCK - 10);
+        p.reset(&s, NOW, TIER_BLOCK - 10, GAS_LIMIT).unwrap();
+        let low = [tx(who(0), 0, 12_500_000_001), tx(who(0), 1, 12_500_000_001)];
+        let gap = tx(who(1), 1, 12_500_000_001); // queued
+        let high = tx(who(2), 0, TIER);
+        for t in low.iter().chain([&gap, &high]) {
+            assert!(p.add_batch(&s, NOW, std::slice::from_ref(t))[0].is_ok());
+        }
+        assert_eq!(p.stats(), (3, 1));
+        if incremental {
+            assert_eq!(
+                p.reset_touched(&s, NOW, TIER_BLOCK - 1, GAS_LIMIT, &BTreeSet::new())
+                    .unwrap(),
+                ResetKind::Full,
+                "a floor change is a full reset"
+            );
+        } else {
+            p.reset(&s, NOW, TIER_BLOCK - 1, GAS_LIMIT).unwrap();
+        }
+        let (pend, queued) = p.content();
+        assert_eq!(pend.keys().copied().collect::<Vec<_>>(), vec![who(2)]);
+        assert!(queued.is_empty());
+        assert_eq!(p.stats(), (1, 0));
+        assert_eq!(
+            p.nonce(&s, who(0)),
+            0,
+            "the pending nonce is not stuck past the dropped ones"
+        );
+    }
+}

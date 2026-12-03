@@ -1266,7 +1266,7 @@ fn witness_export(m: &ArgMatches) -> Result<String, Fail> {
     let spec = spec(
         arg(m, "state.fork", "Frontier"),
         chain_id,
-        m.get_flag("state.eth"),
+        false, // the witness commands define no `--state.eth` (get_flag on it panicked): XDC rules
     )?;
     let alloc: BTreeMap<Address, PreAccount> =
         serde_json::from_value(json(arg(m, "input.alloc", "alloc.json"))?)
@@ -1322,13 +1322,14 @@ fn witness_replay(m: &ArgMatches) -> Result<String, Fail> {
     let spec = spec(
         arg(m, "state.fork", "Frontier"),
         chain_id,
-        m.get_flag("state.eth"),
+        false, // the witness commands define no `--state.eth` (get_flag on it panicked): XDC rules
     )?;
-    // a missing witness entry and an execution failure are both the EVM exit code
+    // a missing witness entry and an execution failure are both the EVM exit code. The root is of
+    // the witness entries alone, not the chain's state root, hence `touchedStateRoot`
     let out =
         xone_executor::replay_witness(&spec, &wit).map_err(|e| Fail(ERR_EVM, e.to_string()))?;
     Ok(format!(
-        "stateRoot {:#x}\nreceiptRoot {:#x}\ngasUsed {}\nreceipts {}",
+        "touchedStateRoot {:#x}\nreceiptRoot {:#x}\ngasUsed {}\nreceipts {}",
         out.state_root,
         out.receipt_root,
         out.gas_used,
@@ -1347,6 +1348,63 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/vectors/t8n"
         ))
+    }
+
+    /// `witness replay` labels its root as the root of the witness entries, not as the chain's
+    /// `stateRoot`: an account the block never reads is left out of the witness and its root.
+    #[test]
+    fn witness_replay_prints_the_touched_state_root() {
+        let v = vectors_dir().join("transfer");
+        let dir = std::env::temp_dir().join(format!("xone-witness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut alloc: Value =
+            serde_json::from_str(&std::fs::read_to_string(v.join("alloc.json")).unwrap()).unwrap();
+        alloc.as_object_mut().unwrap().insert(
+            "0x00000000000000000000000000000000000000ee".into(),
+            serde_json::json!({"balance": "0x1"}),
+        );
+        let alloc_path = dir.join("alloc.json");
+        std::fs::write(&alloc_path, alloc.to_string()).unwrap();
+        let wit = dir.join("witness.json");
+        let p = |x: &Path| x.to_str().unwrap().to_owned();
+        let cmd = |args: Vec<String>| {
+            let m = crate::flags::command().try_get_matches_from(args).unwrap();
+            let (_, evm) = m.subcommand().unwrap();
+            let (_, w) = evm.subcommand().unwrap();
+            w.subcommand().unwrap().1.clone()
+        };
+        let base = |sub: &str| -> Vec<String> {
+            [
+                "xone",
+                "evm",
+                "witness",
+                sub,
+                "--state.fork",
+                "ConstantinopleFix",
+                "--state.chainid",
+                "51",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let mut export = base("export");
+        export.extend([
+            "--input.alloc".into(),
+            p(&alloc_path),
+            "--input.env".into(),
+            p(&v.join("env.json")),
+            "--input.txs".into(),
+            p(&v.join("txs.rlp")),
+            "--output".into(),
+            p(&wit),
+        ]);
+        witness_export(&cmd(export)).unwrap();
+        let mut replay = base("replay");
+        replay.extend(["--input".into(), p(&wit)]);
+        let out = witness_replay(&cmd(replay)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.starts_with("touchedStateRoot 0x"), "{out}");
+        assert!(!out.lines().any(|l| l.starts_with("stateRoot")), "{out}");
     }
 
     /// Every recorded vector: `result.json` and the post `alloc.json` byte-equal to geth's.

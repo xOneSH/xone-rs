@@ -17,7 +17,7 @@ use xone_primitives::Header;
 use xone_sync::{
     chain::{resume::resume, Chain, ChainRead},
     export::encode_block,
-    export::export,
+    export::{export, export_linked},
     import::{decode_block, FileSource},
     stages::{
         self, bodies, execute, finish, headers, senders, Limits, Source, SourceError, SyncError,
@@ -146,6 +146,20 @@ fn export_then_import_is_byte_equal() {
     assert!(file.windows(part.len()).any(|w| w == &part[..]));
     assert!(export(&store, 5, 4, &mut Vec::new()).is_err());
     assert!(export(&store, 1700, 1801, &mut Vec::new()).is_err());
+    // written in chunks (one store lock each, admin_exportChain), the file is the same, and a
+    // parent that is not the chunk's parent is refused as a reorg
+    let mut chunks = Vec::new();
+    let mut parent = None;
+    for from in (0..=1800).step_by(256) {
+        let to = (from + 255).min(1800);
+        export_linked(&store, from, to, &mut parent, &mut chunks).unwrap();
+    }
+    assert!(chunks == file, "a chunked export differs from one export");
+    let mut wrong = Some(alloy_primitives::B256::repeat_byte(7));
+    assert!(matches!(
+        export_linked(&store, 10, 20, &mut wrong, &mut Vec::new()),
+        Err(xone_sync::export::ExportError::Reorg)
+    ));
 }
 
 #[test]

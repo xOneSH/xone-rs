@@ -235,8 +235,10 @@ fn record_from_entry(e: &Entry) -> Result<SafetyRecord, Error> {
         return Err(Error::Malformed("watermark out of range"));
     }
     let mut rec = SafetyRecord::new(e.identity);
-    rec.highest_voted_round = e.highest_voted_round;
     rec.signed[0] = slot_of(&e.signed_votes, "vote")?;
+    // A document may omit `highest_voted_round` or carry it below a signed vote: a vote is a
+    // voted round, so the record never lets a timeout go below it.
+    rec.highest_voted_round = e.highest_voted_round.max(rec.signed[0].round);
     rec.signed[1] = slot_of(&e.signed_timeouts, "timeout")?;
     rec.signed[2] = slot_of(&e.signed_proposals, "proposal")?;
     rec.signed[3] = slot_of(&e.signed_seals_v1, "seal-v1")?;

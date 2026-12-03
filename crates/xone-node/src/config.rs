@@ -2331,12 +2331,47 @@ impl Config {
         {
             crate::services::rpc::load_authrpc_jwt_secret(p)?;
         }
+        // the other listeners a start binds; an rpc_endpoints entry on one of them fails the bind
+        let (m, pp, mcp, ui) = (&self.metrics, &self.pprof, &self.mcp, &self.ui);
+        let authrpc = crate::services::rpc::authrpc_jwt_path(self, self.ethereum_chain.is_some());
+        let others: Vec<_> = [
+            (
+                self.http.enabled || self.graphql,
+                "--http",
+                &self.http.addr,
+                self.http.port,
+            ),
+            (self.ws.enabled, "--ws", &self.ws.addr, self.ws.port),
+            (
+                authrpc.is_some(),
+                "--authrpc",
+                &self.authrpc.addr,
+                self.authrpc.port,
+            ),
+            (m.enabled, "--metrics", &m.addr, m.port),
+            (pp.enabled, "--pprof", &pp.addr, pp.port),
+            (mcp.enabled, "--mcp", &mcp.addr, mcp.port),
+            (ui.enabled, "--ui", &ui.addr, ui.port),
+        ]
+        .into_iter()
+        .filter(|&(on, _, _, port)| on && port != 0)
+        .filter_map(|(_, n, a, p)| Some((n, crate::services::rpc::listen_addr(a, p).ok()?)))
+        .collect();
         let mut bound = std::collections::HashMap::new();
         for (i, e) in self.rpc_endpoints.iter().enumerate() {
             let (_, at) = e.checked(i)?;
             if let Some(j) = bound.insert(at, i) {
                 return Err(format!(
                     "rpc_endpoints[{i}]: {at} is also rpc_endpoints[{j}]; one listener per address"
+                ));
+            }
+            // a wildcard address takes the port on every interface
+            if let Some((name, o)) = others.iter().find(|(_, o)| {
+                o.port() == at.port()
+                    && (o.ip() == at.ip() || o.ip().is_unspecified() || at.ip().is_unspecified())
+            }) {
+                return Err(format!(
+                    "rpc_endpoints[{i}]: {at} is also the {name} listener ({o}); use another port"
                 ));
             }
         }
@@ -2774,7 +2809,8 @@ impl Config {
             let name = h.split_once(':').map_or("", |(n, _)| n).to_owned();
             *h = format!("{name}: {R}");
         }
-        // a provider key also rides in the query or a long path segment (`/v3/<key>`)
+        // a provider key also rides in the query or the path (`/v3/<key>`): of a URL path only
+        // a short first segment is kept
         for u in [
             c.sync.snap_gap_rpc.as_mut(),
             c.sync.snap_beacon.as_mut(),
@@ -2805,7 +2841,15 @@ impl Config {
             let (path, query) = tail.split_once(['?', '#']).unwrap_or((tail, ""));
             let path = path
                 .split('/')
-                .map(|seg| if seg.len() >= 16 { R } else { seg })
+                .enumerate()
+                .map(|(i, seg)| {
+                    let later = i > 1 && !scheme.is_empty() && !seg.is_empty();
+                    if later || seg.len() >= 16 {
+                        R
+                    } else {
+                        seg
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("/");
             let query = if query.is_empty() { "" } else { "?<redacted>" };
@@ -4134,9 +4178,17 @@ mod tests {
         c.metrics_push.url = Some("http://push.example:9091/m".into());
         c.logging.otlp = Some("https://otlp.example/v1/traces?token=0tlp".into());
         c.sync.snap_gap_rpc = Some("https://rpc.example/v3/1nfuraKeyAbcdef0123456789".into());
+        c.sync.light_upstream = Some("https://h.example/v3/shortKEY123".into());
         let r = c.redacted();
         let t = r.to_toml().unwrap();
-        for secret in ["K3yInThePath", "pw0rd", "qu3ry", "0tlp", "1nfuraKey"] {
+        for secret in [
+            "K3yInThePath",
+            "pw0rd",
+            "qu3ry",
+            "0tlp",
+            "1nfuraKey",
+            "shortKEY123",
+        ] {
             assert!(!t.contains(secret), "{secret} in {t}");
         }
         assert_eq!(
@@ -4150,6 +4202,10 @@ mod tests {
         assert_eq!(
             r.metrics_push.url.as_deref(),
             Some("http://push.example:9091/m")
+        );
+        assert_eq!(
+            r.sync.light_upstream.as_deref(),
+            Some("https://h.example/v3/<redacted>")
         );
     }
 
@@ -5124,6 +5180,24 @@ disk_stop_pct = 5
         }
         let ok = Config::from_toml("[[rpc_endpoints]]\nport = 8600").unwrap();
         ok.check_values().unwrap();
+        // an entry on the address of another listener fails its bind at start
+        for clash in [
+            "[http]\nenabled = true\nport = 8600",
+            "[http]\nenabled = true\naddr = \"0.0.0.0\"\nport = 8600",
+            "[metrics]\nenabled = true\nport = 8600",
+        ] {
+            let c = Config::from_toml(&format!("{clash}\n[[rpc_endpoints]]\nport = 8600")).unwrap();
+            let e = c.check_values().unwrap_err();
+            assert!(e.contains("is also the --"), "{clash}: {e}");
+        }
+        // the same port on another loopback address, or a listener that is off, is fine
+        for fine in [
+            "[http]\nenabled = true\naddr = \"127.0.0.2\"\nport = 8600",
+            "[metrics]\nenabled = false\nport = 8600",
+        ] {
+            let c = Config::from_toml(&format!("{fine}\n[[rpc_endpoints]]\nport = 8600")).unwrap();
+            c.check_values().unwrap();
+        }
 
         let dir = std::env::temp_dir().join(format!("xone-authrpc-ipc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

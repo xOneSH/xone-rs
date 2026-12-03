@@ -357,3 +357,60 @@ mod tests {
         assert_eq!(unpack_packed(&k), None);
     }
 }
+
+/// Kani harnesses, invariants 22 and 23 (`ci/kani.sh`). Bound: paths of 0 to 4 nibbles (two
+/// chunks, one full and one partial), every nibble value; account prefix and storage prefix.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const N: usize = 4;
+
+    fn nibs() -> ([u8; N], usize) {
+        let mut a: [u8; N] = kani::any();
+        for x in &mut a {
+            *x &= 0x0f;
+        }
+        (a, kani::any_where(|n: &usize| *n <= N))
+    }
+
+    /// Invariant 22, round trip: the packed path decodes to its nibbles and its own length.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn packed_path_round_trip() {
+        let (a, n) = nibs();
+        let k = pack_path(&a[..n]);
+        assert_eq!(decode_path(&k), Some((a[..n].to_vec(), k.len())));
+        assert_eq!(path_len(&k), Some(k.len()));
+    }
+
+    /// Invariant 22, prefix-free and ordered: one packed path never starts another, and packed keys sort as
+    /// their nibble paths.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn packed_path_prefix_free_and_ordered() {
+        let (a, n) = nibs();
+        let (b, m) = nibs();
+        let (x, y) = (&a[..n], &b[..m]);
+        let (ka, kb) = (pack_path(x), pack_path(y));
+        assert_eq!(ka.cmp(&kb), x.cmp(y));
+        if x != y {
+            assert!(!kb.starts_with(&ka));
+        }
+    }
+
+    /// Invariant 23: a packed key never equals a legacy key, under the account prefix and a storage prefix
+    /// (its 32 owner bytes fixed: `prefix_len` reads only the first byte and the length).
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn packed_key_is_never_legacy() {
+        let (a, n) = nibs();
+        let (b, m) = nibs();
+        let storage = [1; 33];
+        let prefix: &[u8] = if kani::any() { &[0] } else { &storage };
+        let packed = pack_key_nibs(prefix, &a[..n]);
+        assert!(packed != legacy_key(prefix, &b[..m]));
+        assert!(unpack_legacy(&packed).is_none());
+    }
+}

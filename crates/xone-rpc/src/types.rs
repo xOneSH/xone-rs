@@ -160,6 +160,10 @@ pub fn parse_quantity(s: &str) -> Result<u64, RpcError> {
             "hex number with leading zero digits",
         ));
     }
+    // from_str_radix takes a leading `+`; hexutil takes hex digits only
+    if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RpcError::invalid_params("invalid hex string"));
+    }
     u64::from_str_radix(h, 16).map_err(|_| RpcError::invalid_params("hex number > 64 bits"))
 }
 
@@ -237,6 +241,10 @@ pub fn parse_bytes(s: &str) -> Result<Vec<u8>, RpcError> {
         .ok_or_else(|| bytes_err("hex string without 0x prefix"))?;
     if raw.len() % 2 != 0 {
         return Err(bytes_err("hex string of odd length"));
+    }
+    // hex::decode strips a second `0x`; hexutil takes hex digits only
+    if !raw.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bytes_err("invalid hex string"));
     }
     alloy_primitives::hex::decode(raw).map_err(|_| bytes_err("invalid hex string"))
 }
@@ -437,6 +445,16 @@ mod tests {
         }
         assert!(parse_address("0x88").is_err());
         assert!(parse_address("0000000000000000000000000000000000000088").is_err());
+    }
+
+    #[test]
+    fn hex_digits_only() {
+        // found by the rpc_params fuzz target: "0x0x" read as empty bytes, "0x+1" as 1
+        assert!(parse_bytes("0x0x").is_err());
+        assert!(parse_bytes("0x0xdead").is_err());
+        assert!(parse_quantity("0x+1").is_err());
+        assert_eq!(parse_bytes("0xDEad").unwrap(), [0xde, 0xad]);
+        assert_eq!(parse_quantity("0xfF").unwrap(), 255);
     }
 
     #[test]

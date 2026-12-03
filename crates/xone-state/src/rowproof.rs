@@ -87,6 +87,129 @@ pub fn prove_from_rows(
     }
 }
 
+/// [`crate::trie::neighbours`] over rows: the keys of the leaves nearest to `key` below and above
+/// it that `skip` does not name, in the trie of `root` whose rows `row(nibbles)` answers. The walk
+/// leaves out each subtree whose keys are all on the wrong side, so it reads the rows along
+/// `key`'s path and one path down each side, plus the subtrees of skipped leaves.
+pub fn neighbours_from_rows(
+    root: B256,
+    key: B256,
+    skip: &dyn Fn(&B256) -> bool,
+    row: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<B256>, RowProofError> {
+    if root == EMPTY_ROOT_HASH {
+        return Ok(Vec::new());
+    }
+    let node = row(&[]).ok_or(RowProofError::Missing(0))?;
+    if keccak256(&node) != root {
+        return Err(RowProofError::Hash(0));
+    }
+    let nibs: Vec<u8> = key.iter().flat_map(|b| [b >> 4, b & 0x0f]).collect();
+    let mut out = Vec::new();
+    for up in [false, true] {
+        let w = Walk {
+            key: &nibs,
+            up,
+            skip,
+            row,
+        };
+        out.extend(w.nearest(&node, &mut Vec::new())?);
+    }
+    Ok(out)
+}
+
+struct Walk<'a> {
+    key: &'a [u8],
+    up: bool,
+    skip: &'a dyn Fn(&B256) -> bool,
+    row: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
+}
+
+impl Walk<'_> {
+    /// Every key under `path` is on the side away from the one searched (or equal to `key`).
+    fn wrong_side(&self, path: &[u8]) -> bool {
+        let Some(pre) = self.key.get(..path.len()) else {
+            return true;
+        };
+        match path.cmp(pre) {
+            std::cmp::Ordering::Less => self.up,
+            std::cmp::Ordering::Greater => !self.up,
+            std::cmp::Ordering::Equal => path.len() == self.key.len(),
+        }
+    }
+
+    /// The body of the child reference `child` at `path`; `None` for an empty child.
+    fn child(&self, child: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, RowProofError> {
+        match child.first() {
+            Some(0x80) | None => Ok(None),
+            Some(b) if *b >= 0xc0 => Ok(Some(child.to_vec())),
+            _ => {
+                let d = path.len();
+                let h = string(child)
+                    .filter(|h| h.len() == 32)
+                    .ok_or(RowProofError::Decode(d))?;
+                let n = (self.row)(path).ok_or(RowProofError::Missing(d))?;
+                if keccak256(&n).as_slice() != h {
+                    return Err(RowProofError::Hash(d));
+                }
+                Ok(Some(n))
+            }
+        }
+    }
+
+    /// The first leaf under `node` at `path`, in the search direction, beyond `key` and not skipped.
+    fn nearest(&self, node: &[u8], path: &mut Vec<u8>) -> Result<Option<B256>, RowProofError> {
+        let d = path.len();
+        let items = list_items(node).ok_or(RowProofError::Decode(d))?;
+        match items.len() {
+            17 => {
+                for i in 0..16u8 {
+                    let n = if self.up { i } else { 15 - i };
+                    path.push(n);
+                    let found = if self.wrong_side(path) {
+                        None
+                    } else if let Some(c) = self.child(items[usize::from(n)], path)? {
+                        self.nearest(&c, path)?
+                    } else {
+                        None
+                    };
+                    path.pop();
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                }
+                Ok(None)
+            }
+            2 => {
+                let (p, leaf) = compact(string(items[0]).ok_or(RowProofError::Decode(d))?)
+                    .ok_or(RowProofError::Decode(d))?;
+                path.extend_from_slice(&p);
+                let found = if path.len() > 64 || (leaf && path.len() != 64) {
+                    Err(RowProofError::Decode(d))
+                } else if self.wrong_side(path) {
+                    Ok(None)
+                } else if leaf {
+                    let k = B256::from_slice(
+                        &path
+                            .chunks(2)
+                            .map(|c| c[0] << 4 | c[1])
+                            .collect::<Vec<u8>>(),
+                    );
+                    Ok((!(self.skip)(&k)).then_some(k))
+                } else {
+                    match self.child(items[1], path)? {
+                        Some(c) => self.nearest(&c, path),
+                        None => Ok(None),
+                    }
+                };
+                path.truncate(d);
+                found
+            }
+            _ => Err(RowProofError::Decode(d)),
+        }
+    }
+}
+
 /// The raw items (each with its own RLP header) of the list `rlp`.
 fn list_items(rlp: &[u8]) -> Option<Vec<&[u8]>> {
     let mut b = rlp;
@@ -203,5 +326,33 @@ mod tests {
             prove_from_rows(EMPTY_ROOT_HASH, k, &|_| None),
             Ok((Vec::new(), None))
         );
+    }
+
+    /// The walk over rows finds the keys [`crate::trie::neighbours`] finds over the sorted leaves,
+    /// with skipped keys passed over (a run of 40 adjacent keys skipped as one deletion).
+    #[test]
+    fn neighbours_from_rows_match_the_sorted_leaves() {
+        let leaves: BTreeMap<B256, Vec<u8>> = (0u64..300)
+            .map(|i| {
+                let v = if i % 3 == 0 { vec![1u8] } else { vec![7u8; 40] };
+                (keccak256(i.to_be_bytes()), alloy_rlp::encode(v.as_slice()))
+            })
+            .collect();
+        let (root, rows) = rows_of(&leaves);
+        let row = |p: &[u8]| rows.get(p).cloned();
+        let keys: Vec<B256> = leaves.keys().copied().collect();
+        let mut sets: Vec<std::collections::BTreeSet<B256>> = (0u64..320)
+            .map(|i| [keccak256(i.to_be_bytes())].into())
+            .collect();
+        sets.push(keys[100..140].iter().copied().collect());
+        sets.push(keys[..5].iter().chain(&keys[295..]).copied().collect());
+        for gone in sets {
+            let want = crate::trie::neighbours(&leaves, &gone);
+            let mut got = std::collections::BTreeSet::new();
+            for k in &gone {
+                got.extend(neighbours_from_rows(root, *k, &|x| gone.contains(x), &row).unwrap());
+            }
+            assert_eq!(got.into_iter().collect::<Vec<_>>(), want);
+        }
     }
 }

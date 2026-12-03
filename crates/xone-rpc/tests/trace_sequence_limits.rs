@@ -95,6 +95,8 @@ impl StateRead for EmptyState {
 
 struct St {
     runs: AtomicUsize,
+    /// Items the executor traced and handed to the sink.
+    traced: AtomicUsize,
     output_len: usize,
 }
 
@@ -131,17 +133,21 @@ impl StateApi for St {
         items: Vec<xone_executor::simulate::SeqItem>,
         _: &Tracer,
         _: &AtomicBool,
-    ) -> Result<Vec<TraceOut>, RpcError> {
+        sink: &mut dyn FnMut(TraceOut) -> bool,
+    ) -> Result<(), RpcError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let frame = CallFrame {
             kind: "CALL".into(),
             output: (self.output_len > 0).then(|| Bytes::from(vec![0xab; self.output_len])),
             ..CallFrame::default()
         };
-        Ok(items
-            .iter()
-            .map(|_| TraceOut::Call(frame.clone()))
-            .collect())
+        for _ in &items {
+            self.traced.fetch_add(1, Ordering::SeqCst);
+            if !sink(TraceOut::Call(frame.clone())) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -239,6 +245,7 @@ impl ConsensusApi for Cons {
 fn rpc_with(limits: Limits, output_len: usize) -> (Arc<Rpc>, Arc<St>) {
     let st = Arc::new(St {
         runs: AtomicUsize::new(0),
+        traced: AtomicUsize::new(0),
         output_len,
     });
     let r = Rpc::new(
@@ -373,6 +380,32 @@ fn a_sequence_result_larger_than_the_response_cap_is_refused() {
         ),
     );
     assert_eq!(ok["result"].as_array().map(Vec::len), Some(2), "{ok}");
+}
+
+/// Each item's trace is charged to the response budget as it is produced: once the combined
+/// traces pass `response_bytes` the run stops, so the full result vector is never held.
+#[test]
+fn a_sequence_over_the_response_cap_stops_at_the_item_that_crosses_it() {
+    let (r, st) = rpc_with(
+        Limits {
+            response_bytes: 4_096,
+            ..Limits::default()
+        },
+        1_024,
+    );
+    for method in ["debug_traceCallMany", "debug_traceSequence"] {
+        st.traced.store(0, Ordering::SeqCst);
+        let e = ask(
+            &r,
+            req(1, method, json!([items(1_000), "latest", tracer()])),
+        );
+        assert_eq!(e["error"]["code"], -32003, "{method}: {e}");
+        let traced = st.traced.load(Ordering::SeqCst);
+        assert!(
+            traced <= 2,
+            "{method}: the run must stop at the item that crosses the cap, traced {traced} of 1000"
+        );
+    }
 }
 
 /// The item cap comes from `Limits::trace_items`: a lower value refuses a shorter list, a higher

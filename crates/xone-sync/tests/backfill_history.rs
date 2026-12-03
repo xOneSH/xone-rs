@@ -7,7 +7,7 @@
 use alloy_trie::EMPTY_ROOT_HASH;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use xone_consensus::verify::Body;
 use xone_db::{
@@ -154,6 +154,13 @@ fn backfill_into_the_head_chunk_keeps_the_store_committing_and_reopening() {
     drop(s);
     let s = open(&dir, 0);
     let scan = s.scan();
+    // the manifest-only read (retention floors) is the one the full scan sees
+    let (xone_db::ManifestState::Ok(m), xone_db::ManifestState::Ok(full)) =
+        (s.manifest_state(), &scan.manifest)
+    else {
+        panic!("manifest unreadable");
+    };
+    assert_eq!(m.encode(), full.encode());
     assert!(
         scan.tails.iter().all(|t| t.committed_tail_ok),
         "{:?}",
@@ -509,4 +516,113 @@ fn a_crash_after_the_commit_is_finished_by_the_next_open() {
     }
     drop(s);
     let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// An [`OsDir`] that records the largest single read.
+struct Counted(OsDir, Arc<AtomicUsize>);
+struct CountedFile(OsFile, Arc<AtomicUsize>);
+
+impl SegFile for CountedFile {
+    fn write_at(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_at(off, data)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.1.fetch_max(buf.len(), Ordering::Relaxed);
+        self.0.read_at(off, buf)
+    }
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+impl SegDir for Counted {
+    type File = CountedFile;
+    fn create(&self, name: &str) -> io::Result<CountedFile> {
+        Ok(CountedFile(self.0.create(name)?, self.1.clone()))
+    }
+    fn open(&self, name: &str) -> io::Result<Option<CountedFile>> {
+        Ok(self.0.open(name)?.map(|f| CountedFile(f, self.1.clone())))
+    }
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+    fn sync(&self, dir: &str) -> io::Result<()> {
+        self.0.sync(dir)
+    }
+    fn boot_id(&self) -> String {
+        self.0.boot_id()
+    }
+}
+
+#[test]
+fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
+    let dir = fresh("piece");
+    let peak = Arc::new(AtomicUsize::new(0));
+    let cfg = Config {
+        retention: 128,
+        per_file: 1_000,
+        max_chunk_bytes: 0,
+        preimages: Default::default(),
+        readahead: Default::default(),
+        group_commit: None,
+        disk_state: false,
+        cache_mb: 0,
+        geometry: Default::default(),
+    };
+    let mut s = MdbxStore::open(
+        &dir.join("chain.mdbx"),
+        Counted(OsDir::open(&dir).unwrap(), peak.clone()),
+        cfg,
+    )
+    .unwrap();
+    // eight 512 KiB headers: the head chunk holds 4 MiB
+    let mut parent = Default::default();
+    let hs: Vec<Header> = (1500..1508)
+        .map(|n| {
+            let h = Header {
+                number: n,
+                parent_hash: parent,
+                state_root: EMPTY_ROOT_HASH,
+                gas_limit: 8_000_000,
+                extra_data: vec![7u8; 512 << 10].into(),
+                ..Default::default()
+            };
+            parent = h.hash();
+            h
+        })
+        .collect();
+    s.install_snapshot(Install {
+        anchor: Default::default(),
+        headers: hs.clone(),
+        records: hs[7..].iter().map(record).collect(),
+        state: StateRows {
+            accounts: vec![],
+            storage: vec![],
+        },
+        preimages: vec![],
+        retention: 64,
+        rows_in_tables: false,
+    })
+    .unwrap();
+    peak.store(0, Ordering::Relaxed);
+    let low = headers(1372, 1499, Default::default());
+    s.backfill_history(&low, &[], &[]).unwrap();
+    let most = peak.load(Ordering::Relaxed);
+    assert!(most <= 1 << 20, "a single read of {most} bytes");
+    for n in [1372, 1499, 1500, 1507] {
+        assert_eq!(s.canonical_header(n).unwrap().map(|h| h.number), Some(n));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

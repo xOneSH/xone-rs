@@ -283,7 +283,7 @@ Source column: file:line in geth-XDC (`XDCIndia/go-ethereum` at `6fc8e8c2`; `fla
 | `--rpc.xdc-prefix` | `-enable-xdc-prefix` | false | Write addresses in RPC responses with the xdc prefix instead of 0x, on XDC networks only. Input accepts both. Engine API and flashbots methods are never rewritten. Config: [limits] rpc_xdc_prefix. | flags.go:874 ; geth-XDC |
 | `--rpc.slow <duration>` |  | 0 | Log each RPC request that runs at least this long (WARN, target xone_rpc::slow) with method, transport, class, milliseconds and outcome; parameters are never logged. 0 is off. Config: [limits] rpc_slow_ms. | erigon cmd/utils/flags.go rpc.slow |
 | `--rpc.evmtimeout <duration>` |  | 5s | Deadline of eth_call, such as 5s or 1m30s (0 = the RPC class deadline). Config: [limits] rpc_evm_timeout_ms. | flags.go:717 |
-| `--rpc.batch-request-limit <n>` |  | 100 | Maximum requests in one batch. Config: [limits] rpc_batch_items. | flags.go:936 |
+| `--rpc.batch-request-limit <n>` |  | 100 | Maximum requests in one batch, and resolver-backed fields in one GraphQL document. Config: [limits] rpc_batch_items. | flags.go:936 |
 | `--rpc.batch-response-max-size <n>` |  | 20971520 | Maximum bytes of one response, batch or single. Config: [limits] rpc_response_bytes. | flags.go:942 |
 | `--txpool.pricelimit <n>` |  | 1 | Minimum gas price tip to enter the pool (wei). Config: [txpool] price_limit. | flags.go:487 |
 | `--txpool.pricebump <n>` |  | 10 | Percent a replacement must raise both fee cap and tip. Config: [txpool] price_bump. | cmd/utils/flags.go TxPoolLocalsFlag (geth) |

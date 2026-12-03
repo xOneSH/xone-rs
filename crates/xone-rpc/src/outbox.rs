@@ -18,8 +18,8 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError, Weak,
     },
 };
 use tokio::sync::{
@@ -29,6 +29,89 @@ use tokio::sync::{
 
 /// Bytes one filter queue or WebSocket / IPC out buffer may hold.
 pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes all polling-filter queues of one transport may hold together: without it,
+/// [`crate::filters::MAX_FILTERS`] idle filters could each pin up to [`MAX_QUEUE_BYTES`].
+pub const MAX_SHARED_BYTES: usize = 16 * MAX_QUEUE_BYTES;
+
+/// A byte budget shared by several queues. A send that would take the shared total past the
+/// cap first closes, one at a time until the send fits, the other [`Overflow::DrainAndClose`]
+/// queues that hold bytes and were last read before the queue sent to (a queue never read
+/// ranks below every read one, by creation), least recently read first. When none is left the
+/// queue sent to overflows, as its own byte cap does. So queues that are not read are closed
+/// before one that is, whatever their sizes, and a queue is never closed on behalf of one that
+/// was read less recently.
+#[derive(Debug)]
+pub struct Budget {
+    used: AtomicUsize,
+    cap: usize,
+    queues: Mutex<Vec<Weak<Inner>>>,
+    /// Ticks for [`Inner::read`]: a higher value is a more recent read (or creation).
+    clock: AtomicU64,
+}
+
+impl Budget {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            cap,
+            queues: Mutex::default(),
+            clock: AtomicU64::new(0),
+        })
+    }
+
+    fn queues(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Inner>>> {
+        self.queues.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Closes the least recently read drain-and-close queue that holds bytes and was read
+    /// before `me`. No queue lock is held by the caller, so locks are never nested.
+    fn evict_staler(&self, me: &Arc<Inner>) -> bool {
+        let mine = me.read.load(Ordering::Acquire);
+        let qs: Vec<Arc<Inner>> = self.queues().iter().filter_map(Weak::upgrade).collect();
+        let victim = qs
+            .iter()
+            .filter(|i| !Arc::ptr_eq(i, me) && i.overflow == Overflow::DrainAndClose)
+            .map(|i| (i.read.load(Ordering::Acquire), i))
+            .filter(|(t, i)| *t < mine && queued(i) > 0)
+            .min_by_key(|(t, _)| *t);
+        match victim {
+            Some((_, v)) => {
+                v.close();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Bytes held by every queue on this budget.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn take(&self, n: usize) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+                u.checked_add(n).filter(|t| *t <= self.cap)
+            })
+            .is_ok()
+    }
+
+    fn give(&self, n: usize) {
+        let _ = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+                Some(u.saturating_sub(n))
+            });
+    }
+}
+
+/// Set in [`Inner::read`] once the queue has been read.
+const READ: u64 = 1 << 63;
 
 /// What happens when a send would exceed the message or byte cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +140,29 @@ struct Inner {
     cap_bytes: usize,
     overflow: Overflow,
     txs: AtomicUsize,
+    budget: Option<Arc<Budget>>,
+    /// [`Budget`] tick of the last read with [`READ`] set, or of creation until the first read;
+    /// 0 without a budget. Any queue that was read thus ranks above every unread one.
+    read: AtomicU64,
+}
+
+impl Inner {
+    fn give(&self, n: usize) {
+        if let Some(b) = &self.budget {
+            b.give(n);
+        }
+    }
+
+    /// Drops the buffered messages, returns their bytes to the budget and closes the queue.
+    fn close(&self) {
+        let mut g = self.q.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Q::Open { bytes, big, .. } = &*g {
+            self.give(bytes.saturating_add(*big));
+        }
+        *g = Q::Closed;
+        drop(g);
+        self.notify.notify_waiters();
+    }
 }
 
 enum Q {
@@ -73,6 +179,16 @@ enum Q {
 impl Outbox {
     /// A queue that holds at most `cap_msgs` messages and `cap_bytes` bytes.
     pub fn channel(cap_msgs: usize, cap_bytes: usize, overflow: Overflow) -> (Self, Inbox) {
+        Self::channel_in(cap_msgs, cap_bytes, overflow, None)
+    }
+
+    /// [`Outbox::channel`] whose bytes also count against the shared `budget`.
+    pub fn channel_in(
+        cap_msgs: usize,
+        cap_bytes: usize,
+        overflow: Overflow,
+        budget: Option<Arc<Budget>>,
+    ) -> (Self, Inbox) {
         let inner = Arc::new(Inner {
             q: Mutex::new(Q::Open {
                 msgs: VecDeque::new(),
@@ -84,7 +200,14 @@ impl Outbox {
             cap_bytes: cap_bytes.max(1),
             overflow,
             txs: AtomicUsize::new(1),
+            read: AtomicU64::new(budget.as_ref().map_or(0, |b| b.tick())),
+            budget,
         });
+        if let Some(b) = &inner.budget {
+            let mut qs = b.queues();
+            qs.retain(|w| w.strong_count() > 0);
+            qs.push(Arc::downgrade(&inner));
+        }
         (
             Self {
                 inner: Arc::clone(&inner),
@@ -96,6 +219,10 @@ impl Outbox {
     /// Enqueue `msg`, or fail without waiting. On [`Overflow::DrainAndClose`] a
     /// full queue is emptied and closed so the receiver cannot read leftovers.
     pub fn try_send(&self, msg: String) -> Result<(), TrySendError<String>> {
+        self.send_now(msg, true)
+    }
+
+    fn send_now(&self, msg: String, evict: bool) -> Result<(), TrySendError<String>> {
         let mut g = self.inner.q.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *g {
             Q::Closed => Err(TrySendError::Closed(msg)),
@@ -108,7 +235,7 @@ impl Outbox {
                 // plus that one message
                 let oversize =
                     matches!(self.inner.overflow, Overflow::Refuse) && n > self.inner.cap_bytes;
-                let fits = if oversize {
+                let local = if oversize {
                     *big == 0 && msgs.is_empty()
                 } else {
                     msgs.len() < self.inner.cap_msgs
@@ -116,6 +243,16 @@ impl Outbox {
                             .checked_add(n)
                             .is_some_and(|t| t <= self.inner.cap_bytes)
                 };
+                let fits = local && self.inner.budget.as_ref().is_none_or(|b| b.take(n));
+                if local && !fits && evict && self.inner.overflow == Overflow::DrainAndClose {
+                    if let Some(b) = &self.inner.budget {
+                        drop(g);
+                        // retry after each eviction until it fits; each one closes a queue, so
+                        // the depth is bounded by the queue count. With none left, overflow.
+                        let evicted = b.evict_staler(&self.inner);
+                        return self.send_now(msg, evicted);
+                    }
+                }
                 if fits {
                     if oversize {
                         *big = n;
@@ -129,6 +266,7 @@ impl Outbox {
                 }
                 match self.inner.overflow {
                     Overflow::DrainAndClose => {
+                        self.inner.give(bytes.saturating_add(*big));
                         *g = Q::Closed;
                         drop(g);
                         self.inner.notify.notify_waiters();
@@ -192,11 +330,15 @@ fn queued(inner: &Inner) -> usize {
 
 impl Inbox {
     pub fn try_recv(&self) -> Result<String, TryRecvError> {
+        if let Some(b) = &self.inner.budget {
+            self.inner.read.store(b.tick() | READ, Ordering::Release);
+        }
         let mut g = self.inner.q.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *g {
             Q::Closed => Err(TryRecvError::Disconnected),
             Q::Open { msgs, bytes, big } => match msgs.pop_front() {
                 Some(m) => {
+                    self.inner.give(m.len());
                     if m.len() > self.inner.cap_bytes && *big == m.len() {
                         *big = 0;
                     } else {
@@ -234,8 +376,7 @@ impl Inbox {
 
 impl Drop for Inbox {
     fn drop(&mut self) {
-        *self.inner.q.lock().unwrap_or_else(PoisonError::into_inner) = Q::Closed;
-        self.inner.notify.notify_waiters();
+        self.inner.close();
     }
 }
 
@@ -372,6 +513,45 @@ mod tests {
         drop(tx);
         assert_eq!(rx.try_recv().unwrap(), "a");
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn a_full_shared_budget_closes_unread_queues_not_the_read_one() {
+        let b = Budget::new(100);
+        let open = |b: &Arc<Budget>| {
+            Outbox::channel_in(1024, 100, Overflow::DrainAndClose, Some(Arc::clone(b)))
+        };
+        // ten unread queues of 10 bytes fill the budget; a read queue needs 15: two are closed
+        let idle: Vec<_> = (0..10).map(|_| open(&b)).collect();
+        for (tx, _) in &idle {
+            assert_eq!(fill(tx, 1, 10), 1);
+        }
+        let (polled, polled_rx) = open(&b);
+        assert!(matches!(polled_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(polled.try_send("y".repeat(15)).is_ok());
+        assert_eq!(polled_rx.try_recv().unwrap(), "y".repeat(15));
+        let closed = idle
+            .iter()
+            .filter(|(_, rx)| matches!(rx.try_recv(), Err(TryRecvError::Disconnected)))
+            .count();
+        assert_eq!(closed, 2);
+        drop(idle);
+        assert_eq!(b.used(), 0);
+
+        // a read queue holding the most bytes is not closed for a send to an unread queue
+        assert_eq!(fill(&polled, 3, 10), 3);
+        let _ = polled_rx.try_recv();
+        let unread: Vec<_> = (0..9).map(|_| open(&b)).collect();
+        for (tx, _) in &unread {
+            assert_eq!(fill(tx, 1, 7), 1);
+        }
+        assert_eq!(b.used(), 83);
+        assert_eq!(fill(&unread[0].0, 1, 20), 0);
+        assert!(matches!(
+            unread[0].1.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert_eq!(polled_rx.try_recv().unwrap(), "x".repeat(10));
     }
 
     #[test]

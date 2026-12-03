@@ -1304,6 +1304,49 @@ fn prove_rows(
     })
 }
 
+/// [`xone_state::trie::StateView::collapse_nodes`] over the trie rows that `row` gives by full
+/// key: the proofs of the nearest surviving neighbours of every key in `gone`.
+fn collapse_rows(
+    state_root: B256,
+    gone: &xone_state::trie::Gone,
+    row: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<Bytes>, StoreError> {
+    use alloy_primitives::keccak256;
+    use std::collections::BTreeSet;
+    use xone_state::mpt::{ACCOUNT_PREFIX, STORAGE_PREFIX};
+    use xone_state::rowproof::{neighbours_from_rows, prove_from_rows};
+    let damaged = |e: String| StoreError::Damaged(e);
+    let mut out = Vec::new();
+    let mut walk = |root: B256, gone: BTreeSet<B256>, prefix: &[u8]| {
+        let row = |n: &[u8]| row(&xone_state::pathpack::pack_key_nibs(prefix, n));
+        let mut keys = BTreeSet::new();
+        for k in &gone {
+            keys.extend(
+                neighbours_from_rows(root, *k, &|x| gone.contains(x), &row)
+                    .map_err(|e| damaged(format!("neighbour walk: {e}")))?,
+            );
+        }
+        for k in keys {
+            let (proof, _) =
+                prove_from_rows(root, k, &row).map_err(|e| damaged(format!("neighbour: {e}")))?;
+            out.extend(proof);
+        }
+        Ok::<_, StoreError>(())
+    };
+    walk(
+        state_root,
+        gone.accounts.iter().map(keccak256).collect(),
+        &[ACCOUNT_PREFIX],
+    )?;
+    for (a, slots) in &gone.slots {
+        let storage_root = prove_rows(state_root, *a, &[], row)?.storage_root;
+        let mut prefix = vec![STORAGE_PREFIX];
+        prefix.extend_from_slice(keccak256(a).as_slice());
+        walk(storage_root, slots.iter().map(keccak256).collect(), &prefix)?;
+    }
+    Ok(out)
+}
+
 /// The rows of `TrieNodes` and the `trieroot` marker.
 pub type TrieRows = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
 
@@ -2013,20 +2056,28 @@ impl<D: SegDir> MdbxStore<D> {
     ) -> Result<Option<xone_state::trie::AccountProof>, StoreError> {
         let one = [(address, slots.to_vec())];
         Ok(self
-            .disk_proofs_at(number, state_root, &one)?
-            .and_then(|mut v| v.pop().map(|(_, p)| p)))
+            .disk_proofs_at(number, state_root, &one, &Default::default())?
+            .and_then(|(mut v, _)| v.pop().map(|(_, p)| p)))
     }
 
     /// [`Self::disk_proof_at`] for many accounts and their slots over one view of the rows (the
     /// undo of the window is built once), as `debug_executionWitness` needs on `--state.disk`.
-    /// The proofs come in the order of `targets`.
+    /// The proofs come in the order of `targets`, then the nodes a block that removes `gone`
+    /// merges ([`collapse_rows`]).
+    #[allow(clippy::type_complexity)]
     pub fn disk_proofs_at(
         &self,
         number: u64,
         state_root: B256,
         targets: &[(alloy_primitives::Address, Vec<B256>)],
-    ) -> Result<Option<Vec<(alloy_primitives::Address, xone_state::trie::AccountProof)>>, StoreError>
-    {
+        gone: &xone_state::trie::Gone,
+    ) -> Result<
+        Option<(
+            Vec<(alloy_primitives::Address, xone_state::trie::AccountProof)>,
+            Vec<Bytes>,
+        )>,
+        StoreError,
+    > {
         let head_n = self.head.0;
         if number > head_n {
             return Ok(None);
@@ -2041,11 +2092,11 @@ impl<D: SegDir> MdbxStore<D> {
             _ => return Ok(None),
         };
         let prove_all = |row: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {
-            targets
+            let proofs = targets
                 .iter()
                 .map(|(a, slots)| prove_rows(state_root, *a, slots, row).map(|p| (*a, p)))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some((proofs, collapse_rows(state_root, gone, row)?)))
         };
         if number == head_n {
             if head_root != state_root {
@@ -3681,11 +3732,21 @@ impl<D: SegDir> StoreReader<D> {
 
     /// Every row of a block-keyed table, ascending.
     pub fn rows(&self, t: T) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        self.rows_in(t, 0, None)
+    }
+
+    /// The rows of a block-keyed table with `from <= number < to` (no upper bound for `None`), ascending.
+    pub fn rows_in(
+        &self,
+        t: T,
+        from: u64,
+        to: Option<u64>,
+    ) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
         let db = |e: MdbxError| StoreError::Damaged(e.to_string());
         self.env
             .read()
             .map_err(db)?
-            .range(t, &[], None)
+            .range(t, &be(from), to.map(be).as_ref().map(|k| &k[..]))
             .map_err(db)?
             .into_iter()
             .map(|(k, v)| Ok((be_u64(&k).ok_or_else(|| bad_row(t.name(), 0))?, v)))
@@ -4006,12 +4067,10 @@ impl<D: SegDir> MdbxStore<D> {
             for (c, buf) in &new_frames[i] {
                 if *c == first_chunk && e.first_block > from {
                     let end = (*c == head_chunk).then_some(e.len);
-                    let existing = self.chunk_frames(sg, *c, end)?;
                     let inserted = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-                    let mut combined = buf.clone();
-                    combined.extend_from_slice(&existing);
+                    // streamed: the live chunk is never held in memory
                     self.segs
-                        .stage_rewrite(sg, *c, &combined)
+                        .stage_prepend(sg, *c, buf, end)
                         .map_err(|e| self.seg_failed(&e))?;
                     shift[i] = Some((*c, inserted));
                     if *c == head_chunk {
@@ -4082,34 +4141,6 @@ impl<D: SegDir> MdbxStore<D> {
         self.segs.publish(&m);
         Ok(())
     }
-
-    /// The frame bytes of a chunk file, up to `end` (the committed length of a head chunk) or the file end.
-    fn chunk_frames(
-        &self,
-        s: Segment,
-        chunk: u64,
-        end: Option<u64>,
-    ) -> Result<Vec<u8>, StoreError> {
-        let name = chunk_path(s, chunk);
-        let Some(f) = self
-            .segs
-            .dir
-            .open(&name)
-            .map_err(|e| StoreError::Damaged(e.to_string()))?
-        else {
-            return Ok(Vec::new());
-        };
-        let size = f.size().map_err(|e| StoreError::Damaged(e.to_string()))?;
-        let len = end.map_or(size, |e| e.min(size));
-        if len <= HEADER_LEN {
-            return Ok(Vec::new());
-        }
-        let n = usize::try_from(len - HEADER_LEN).unwrap_or(0);
-        let mut buf = vec![0u8; n];
-        f.read_at(HEADER_LEN, &mut buf)
-            .map_err(|e| StoreError::Damaged(e.to_string()))?;
-        Ok(buf)
-    }
 }
 
 fn disk_block<'a, D: SegDir>(
@@ -4151,6 +4182,18 @@ fn disk_walk_slots<D: SegDir>(
 ) -> Result<(), Missing> {
     let (n, head, rd) = disk_block(store, hash)?;
     history::walk_slots_at(&rd, n, head, on_slot).map_err(disk_err)
+}
+
+/// The manifest row; no read transaction is a broken layout, not a missing manifest.
+fn manifest_of(rd: Option<&Rd<'_>>) -> ManifestState {
+    match rd.map(|rd| rd.get(T::Meta, MANIFEST_KEY)) {
+        None | Some(Err(_)) => ManifestState::Invalid(DecodeError::BadLayout),
+        Some(Ok(None)) => ManifestState::Missing,
+        Some(Ok(Some(b))) => match Manifest::decode(&b) {
+            Ok(m) => ManifestState::Ok(Box::new(m)),
+            Err(e) => ManifestState::Invalid(e),
+        },
+    }
 }
 
 impl<D: SegDir> Store for MdbxStore<D> {
@@ -4961,9 +5004,18 @@ impl<D: SegDir> Store for MdbxStore<D> {
                 head,
             });
         }
-        let h_from = headers_from.max(old.entries[0].first_block);
-        let b_from = bodies_from.max(old.entries[1].first_block);
-        let r_from = receipts_from.max(old.entries[2].first_block);
+        // A bounded call moves each floor at most `step` blocks, so the index rows that go with
+        // the floor move (up to 5 a block) stay within the budget too; the next call goes on.
+        let step = self.prune_budget.map_or(u64::MAX, |(rows, _)| {
+            u64::try_from(rows / 5).unwrap_or(u64::MAX).max(1)
+        });
+        let floor = |want: u64, i: usize| {
+            let f = old.entries[i].first_block;
+            want.max(f).min(f.saturating_add(step))
+        };
+        let h_from = floor(headers_from, 0);
+        let b_from = floor(bodies_from, 1);
+        let r_from = floor(receipts_from, 2);
         let lookup_from = old.entries[1].first_block;
         let logs_from = old.entries[2].first_block;
         self.step(PR1)?;
@@ -5031,23 +5083,21 @@ impl<D: SegDir> Store for MdbxStore<D> {
             })? {
                 return Ok(false);
             }
-            // the canonical rows go first: a header read between two calls then finds no block,
-            // not a block without its index row
-            if !del_below(&tx, T::CanonicalHeaders, &[], &upto, &mut lim, |_, v| {
-                tx.del(T::HeaderNumbers, v)
-            })? {
-                return Ok(false);
-            }
+            // The canonical and index rows go in the same transaction as the floor move, not under
+            // the budget: above the old floor a read and the start-up window load them, and a
+            // restart between two calls refused the datadir ("no index row for Bodies of block 0").
+            // A bounded call moved each floor at most `step` blocks (above), so these stay bounded.
+            tx.scan_pages(T::CanonicalHeaders, &[], Some(&upto), SCAN_PAGE, |k, v| {
+                tx.del(T::HeaderNumbers, v)?;
+                tx.del(T::CanonicalHeaders, k)
+            })?;
             for s in Segment::ALL {
                 let f = match s {
                     Segment::Headers => h_from,
                     Segment::Bodies => b_from,
                     Segment::Receipts => r_from,
                 };
-                let (lo, hi) = (seg_key(s, 0), seg_key(s, f));
-                if !del_below(&tx, T::SegIdx, &lo, &hi, &mut lim, |_, _| Ok(()))? {
-                    return Ok(false);
-                }
+                tx.del_range(T::SegIdx, &seg_key(s, 0), Some(&seg_key(s, f)))?;
             }
             Self::meta_rows(&tx, &m)?;
             Ok(true)
@@ -5154,20 +5204,13 @@ impl<D: SegDir> Store for MdbxStore<D> {
         Ok(done)
     }
 
+    fn manifest_state(&self) -> ManifestState {
+        manifest_of(self.rd().as_ref().ok())
+    }
+
     fn scan(&self) -> Scan {
         let rd = self.rd();
-        let raw = rd
-            .as_ref()
-            .ok()
-            .and_then(|rd| rd.get(T::Meta, MANIFEST_KEY).ok());
-        let mut manifest = match raw {
-            None => ManifestState::Invalid(DecodeError::BadLayout),
-            Some(None) => ManifestState::Missing,
-            Some(Some(b)) => match Manifest::decode(&b) {
-                Ok(m) => ManifestState::Ok(Box::new(m)),
-                Err(e) => ManifestState::Invalid(e),
-            },
-        };
+        let mut manifest = manifest_of(rd.as_ref().ok());
         let tails = match &rd {
             Ok(rd) => self.segs.scan(&manifest, |s, n| self.seg_start(rd, s, n)),
             Err(_) => Ok(xone_db::segments::Scanned {

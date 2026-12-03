@@ -128,3 +128,46 @@ fn the_last_prune_stage_is_bounded_and_the_floors_move_at_its_end() {
         .iter()
         .all(|k| s.raw_get(T::AccountChangeSets, k).unwrap().is_none()));
 }
+
+/// A bounded prune moves the floors a step at a time, so the canonical and index rows that go
+/// with the floor move stay within the budget: never a whole range in one transaction.
+#[test]
+fn a_bounded_prune_moves_the_floors_a_step_at_a_time() {
+    let mut s = chain("stepped", false);
+    // 5 rows a call: one block a step
+    s.set_prune_budget(Some((5, Duration::from_secs(60))));
+    let mut calls = 0;
+    loop {
+        let floors: Vec<u64> = s
+            .manifest()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.first_block)
+            .collect();
+        if floors.iter().all(|f| *f >= 10) {
+            break;
+        }
+        s.prune_parts(10, 10, 10).unwrap();
+        let m = s.manifest().unwrap();
+        for (e, f) in m.entries.iter().zip(&floors) {
+            assert!(
+                e.first_block <= f + 1,
+                "one call moved a floor from {f} to {}",
+                e.first_block
+            );
+        }
+        // the canonical rows go with the header floor, not ahead of it
+        let h = m.entries[0].first_block;
+        assert!(s
+            .raw_get(T::CanonicalHeaders, &h.to_be_bytes())
+            .unwrap()
+            .is_some());
+        calls += 1;
+        assert!(calls < 100);
+    }
+    assert!(s
+        .raw_get(T::CanonicalHeaders, &9u64.to_be_bytes())
+        .unwrap()
+        .is_none());
+}

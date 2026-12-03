@@ -3,8 +3,7 @@
 //! trie nodes by hash, contract codes and ancestor headers (`stateless.ExtWitness`, the encoding
 //! `newPayloadWithWitness*` answers). Nothing is read from or written to the node's stores.
 //!
-//! The witness nodes are laid out at their trie positions ([`index`]) and served as
-//! [`NodeRows`], so reads and the post-state root go through the persisted [`Trie`] /
+//! The witness nodes are served by hash as [`NodeRows`], so reads and the post-state root go through the persisted [`Trie`] /
 //! [`StateTrie`] code the node uses. That code checks each node it loads against its parent's
 //! hash, so a forged node is refused, and a node the witness lacks fails the run rather than
 //! reading as an empty account.
@@ -13,7 +12,7 @@ use crate::witness::XdposInputs;
 use crate::{execute_unsealed, BlockOutcome, Env, ExecError};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
-use alloy_trie::{nodes::TrieNode, EMPTY_ROOT_HASH};
+use alloy_trie::EMPTY_ROOT_HASH;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -22,7 +21,6 @@ use xone_consensus::chain::{BlockReader, HeaderView, SignTx};
 use xone_consensus::verify::Body;
 use xone_primitives::{Header, WideBalance};
 use xone_state::mpt::{ACCOUNT_PREFIX, STORAGE_PREFIX};
-use xone_state::pathpack::pack_key_nibs;
 use xone_state::{Account, Missing, NodeRows, StateDiff, StateRead, StateTrie, Trie};
 
 /// geth `stateless.ExtWitness`.
@@ -108,11 +106,17 @@ pub fn decode(raw: &[u8]) -> Result<ExtWitness, String> {
     })
 }
 
-struct Rows(HashMap<Vec<u8>, Vec<u8>>);
+/// The witness nodes by hash. The trie asks for each node by the hash its parent names and
+/// checks it, so a node shared by many positions (or many storage tries) is stored and read once:
+/// no walk places it per position.
+struct Rows(HashMap<B256, Bytes>);
 
 impl NodeRows for Rows {
-    fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.0.get(key).cloned()
+    fn node(&self, _key: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn node_by_hash(&self, hash: B256) -> Option<Vec<u8>> {
+        self.0.get(&hash).map(|b| b.to_vec())
     }
 }
 
@@ -121,64 +125,6 @@ fn storage_prefix(hashed: B256) -> Vec<u8> {
     p.push(STORAGE_PREFIX);
     p.extend_from_slice(hashed.as_slice());
     p
-}
-
-/// The witness nodes reachable from `root`, keyed by their persisted row position (the account
-/// trie, then the storage trie of every account leaf reached). Unreachable nodes are left out;
-/// nodes of less than 32 bytes live inside their parent, as in the store.
-fn index(nodes: &HashMap<B256, &[u8]>, root: B256) -> HashMap<Vec<u8>, Vec<u8>> {
-    let mut out = HashMap::new();
-    // (prefix, path nibbles, node hash, account trie)
-    let mut todo = vec![(vec![ACCOUNT_PREFIX], Vec::<u8>::new(), root, true)];
-    while let Some((prefix, path, hash, accounts)) = todo.pop() {
-        let Some(raw) = nodes.get(&hash) else {
-            continue;
-        };
-        if path.len() > 64 {
-            continue;
-        }
-        out.insert(pack_key_nibs(&prefix, &path), raw.to_vec());
-        let Ok(node) = TrieNode::decode(&mut &raw[..]) else {
-            continue;
-        };
-        match node {
-            TrieNode::Branch(br) => {
-                let mut stack = br.stack.iter();
-                for i in 0u8..16 {
-                    if !br.state_mask.is_bit_set(i) {
-                        continue;
-                    }
-                    let Some(child) = stack.next() else { break };
-                    if let Some(h) = child.as_hash() {
-                        let mut p = path.clone();
-                        p.push(i);
-                        todo.push((prefix.clone(), p, h, accounts));
-                    }
-                }
-            }
-            TrieNode::Extension(ext) => {
-                if let Some(h) = ext.child.as_hash() {
-                    let mut p = path.clone();
-                    p.extend(ext.key.to_vec());
-                    todo.push((prefix.clone(), p, h, accounts));
-                }
-            }
-            TrieNode::Leaf(leaf) if accounts => {
-                let mut full = path.clone();
-                full.extend(leaf.key.to_vec());
-                let acc = alloy_rlp::decode_exact::<Account>(&leaf.value);
-                if let (Ok(acc), 64) = (acc, full.len()) {
-                    if acc.storage_root != EMPTY_ROOT_HASH {
-                        let packed: Vec<u8> = full.chunks(2).map(|c| (c[0] << 4) | c[1]).collect();
-                        let hashed = B256::from_slice(&packed);
-                        todo.push((storage_prefix(hashed), vec![], acc.storage_root, false));
-                    }
-                }
-            }
-            TrieNode::Leaf(_) | TrieNode::EmptyRoot => {}
-        }
-    }
-    out
 }
 
 /// What a stateless run found missing, read from the message of its error (the wording is
@@ -235,8 +181,9 @@ struct View {
 
 impl View {
     fn new(w: &ExtWitness, root: B256, hashes: BTreeMap<u64, B256>) -> Self {
-        let nodes: HashMap<B256, &[u8]> = w.state.iter().map(|n| (keccak256(n), &n[..])).collect();
-        let rows = Arc::new(Rows(index(&nodes, root)));
+        let rows = Arc::new(Rows(
+            w.state.iter().map(|n| (keccak256(n), n.clone())).collect(),
+        ));
         View {
             accounts: RefCell::new(Trie::persisted(rows.clone(), vec![ACCOUNT_PREFIX], root)),
             rows,
@@ -439,6 +386,55 @@ mod tests {
         fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
             self.0.lock().unwrap().get(key).cloned()
         }
+    }
+
+    /// A witness whose nodes form a DAG (each branch names one child 16 times, eight levels:
+    /// 16^8 positions from 9 nodes) loads in time linear in its size, and reads find each node by
+    /// hash. A walk that placed every node per position never finished.
+    #[test]
+    fn a_dag_witness_is_read_by_hash_not_walked_per_position() {
+        use alloy_rlp::Encodable;
+        let list = |payload: Vec<u8>| {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: payload.len(),
+            }
+            .encode(&mut out);
+            out.extend(payload);
+            Bytes::from(out)
+        };
+        let mut leaf = Vec::new();
+        [&[0x20u8][..], &[0u8; 28]]
+            .concat()
+            .as_slice()
+            .encode(&mut leaf);
+        [1u8; 32].as_slice().encode(&mut leaf);
+        let mut state = vec![list(leaf)];
+        for _ in 0..8 {
+            let child = keccak256(state.last().unwrap());
+            let mut br = Vec::new();
+            for _ in 0..16 {
+                child.encode(&mut br);
+            }
+            br.push(alloy_rlp::EMPTY_STRING_CODE);
+            state.push(list(br));
+        }
+        let root = keccak256(state.last().unwrap());
+        let w = ExtWitness {
+            headers: vec![],
+            codes: vec![],
+            state,
+            xdpos: None,
+        };
+        let t = std::time::Instant::now();
+        let view = View::new(&w, root, BTreeMap::new());
+        assert_eq!(view.account(Address::ZERO), None);
+        assert!(
+            view.missing.borrow().is_none(),
+            "every node on the path is found by hash"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 
     fn spec() -> ChainSpec {
@@ -713,6 +709,7 @@ mod tests {
         masternodes: Vec<Address>,
         heads: BTreeMap<B256, HeaderView>,
         signs: BTreeMap<B256, Vec<SignTx>>,
+        codes: BTreeMap<B256, Bytes>,
     }
     impl BlockReader for XdcChain {
         fn header(&self, hash: B256, _: u64) -> Option<HeaderView> {
@@ -743,8 +740,8 @@ mod tests {
         fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
             Vec::new()
         }
-        fn code(&self, _: B256) -> Option<Bytes> {
-            None
+        fn code(&self, h: B256) -> Option<Bytes> {
+            self.codes.get(&h).cloned()
         }
         fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -816,6 +813,7 @@ mod tests {
             masternodes: vec![miner],
             heads,
             signs,
+            codes: BTreeMap::new(),
         };
         (spec, chain, parent, header, nodes)
     }
@@ -913,6 +911,7 @@ mod tests {
             masternodes: vec![miner],
             heads,
             signs,
+            codes: BTreeMap::new(),
         };
         (spec, chain, parent, header, nodes)
     }
@@ -1012,5 +1011,170 @@ mod tests {
         cut.xdpos.as_mut().unwrap().signs.remove(&k);
         let e = execute(&spec, &header, &body, &cut).unwrap_err();
         assert!(e.contains("missing witness data"), "{e}");
+    }
+
+    /// A block that sets 20 of a contract's 40 slots to zero, run statelessly from the witness the
+    /// node exports (`debug_executionWitness`: proofs of the touched keys plus
+    /// [`xone_state::trie::StateView::collapse_nodes`]), gives the post-state root of the full
+    /// state. The key proofs alone miss the bodies of the children that collapsed branches merge.
+    #[test]
+    fn sstore_to_zero_runs_statelessly_from_the_exported_witness() {
+        use alloy_rlp::Encodable;
+        use xone_state::trie::{Gone, StateView};
+        let key = k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        let from = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
+        let to = Address::repeat_byte(0xc0);
+        // PUSH1 0 PUSH1 i SSTORE, for i in 1..=20, then STOP
+        let code: Bytes = (1..=20u8)
+            .flat_map(|i| [0x60, 0x00, 0x60, i, 0x55])
+            .chain([0x00])
+            .collect();
+        let mut flat = MemFlat::default();
+        flat.set_account(
+            from,
+            Some(Account {
+                balance: WideBalance::from(U256::from(10u128.pow(20))),
+                ..Account::default()
+            }),
+        );
+        flat.set_account(
+            to,
+            Some(Account {
+                nonce: 1,
+                code_hash: keccak256(&code),
+                ..Account::default()
+            }),
+        );
+        for s in 1..=40u64 {
+            flat.set_slot(to, B256::from(U256::from(s)), U256::from(s));
+        }
+        for i in 1..=30u8 {
+            flat.set_account(Address::with_last_byte(i), Some(acc(u64::from(i))));
+        }
+        let spec = spec();
+        let parent = Header {
+            number: 30,
+            state_root: xone_state::trie::flat_root(&flat),
+            gas_limit: 30_000_000,
+            timestamp: 100,
+            base_fee: Some(U256::from(1_000_000_000u64)),
+            ethereum_layout: true,
+            withdrawals_hash: Some(EMPTY_ROOT_HASH),
+            ..Header::default()
+        };
+        // an EIP-155 legacy call of the contract
+        let (chain_id, gas_price, gas) =
+            (spec.chain_id, U256::from(2_000_000_000u64), 1_000_000u64);
+        let fields = |p: &mut Vec<u8>| {
+            0u64.encode(p);
+            gas_price.encode(p);
+            gas.encode(p);
+            to.encode(p);
+            U256::ZERO.encode(p);
+            Bytes::new().encode(p);
+        };
+        let wrap = |payload: Vec<u8>| {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: payload.len(),
+            }
+            .encode(&mut out);
+            out.extend(payload);
+            out
+        };
+        let mut unsigned = Vec::new();
+        fields(&mut unsigned);
+        chain_id.encode(&mut unsigned);
+        0u8.encode(&mut unsigned);
+        0u8.encode(&mut unsigned);
+        let (sig, id) = key
+            .sign_prehash_recoverable(keccak256(wrap(unsigned)).as_slice())
+            .unwrap();
+        let b = sig.to_bytes();
+        let mut signed = Vec::new();
+        fields(&mut signed);
+        (u64::from(id.to_byte()) + chain_id * 2 + 35).encode(&mut signed);
+        U256::from_be_slice(&b[..32]).encode(&mut signed);
+        U256::from_be_slice(&b[32..]).encode(&mut signed);
+        let body = Body {
+            transactions: vec![Bytes::from(wrap(signed))],
+            uncles: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let mut header = Header {
+            parent_hash: parent.hash(),
+            number: 31,
+            gas_limit: 30_000_000,
+            timestamp: 112,
+            coinbase: Address::repeat_byte(0xcb),
+            base_fee: Some(U256::from(875_000_000u64)),
+            ethereum_layout: true,
+            withdrawals_hash: Some(EMPTY_ROOT_HASH),
+            ..Header::default()
+        };
+        let chain = XdcChain {
+            flat,
+            checkpoint: 0,
+            masternodes: vec![],
+            heads: BTreeMap::new(),
+            signs: BTreeMap::new(),
+            codes: [(keccak256(&code), code.clone())].into(),
+        };
+        let (w, out) = crate::witness::export(
+            &spec,
+            &chain,
+            &header,
+            header.coinbase,
+            &body,
+            &parent,
+            &chain,
+        )
+        .unwrap();
+        header.gas_used = out.gas_used;
+        header.bloom = out.bloom;
+        let gone = Gone::of(&out.diff);
+        assert_eq!(
+            gone.slots,
+            vec![(to, (1..=20u64).map(|s| B256::from(U256::from(s))).collect())]
+        );
+        // the export's proof targets: every key read or written
+        let mut targets: BTreeMap<Address, Vec<B256>> = BTreeMap::new();
+        for a in w.accounts.keys().chain(out.diff.accounts.keys()) {
+            targets.entry(*a).or_default();
+        }
+        for (a, s) in w.storage.keys().chain(out.diff.storage.keys()) {
+            targets.entry(*a).or_default().push(*s);
+        }
+        let targets: Vec<(Address, Vec<B256>)> = targets.into_iter().collect();
+        let f = &chain.flat;
+        let view = StateView::new(
+            f.hashed_accounts(),
+            f.hashed_accounts()
+                .flat_map(|(ha, _)| f.hashed_slots(ha).map(move |(hs, v)| (ha, hs, v))),
+        );
+        let mut state: Vec<Bytes> = Vec::new();
+        for (_, p) in view.proofs_many(parent.state_root, &targets).unwrap() {
+            state.extend(p.account_proof);
+            state.extend(p.storage.into_iter().flat_map(|(_, _, n)| n));
+        }
+        let run = |state: Vec<Bytes>| {
+            let w = ExtWitness {
+                headers: vec![parent.clone()],
+                codes: vec![code.clone()],
+                state,
+                xdpos: None,
+            };
+            execute(&spec, &header, &body, &w)
+        };
+        let e = run(state.clone()).unwrap_err();
+        assert_eq!(Miss::parse(&e), Some(Miss::PostState), "{e}");
+        state.extend(view.collapse_nodes(&gone));
+        state.sort();
+        state.dedup();
+        let got = run(state).unwrap();
+        assert_eq!(got.state_root, out.state_root);
+        assert_eq!(out.state_root, root_after(&chain.flat, &out.diff));
     }
 }

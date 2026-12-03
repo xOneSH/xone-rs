@@ -27,7 +27,9 @@
   - `Co-authored-by: AnilChinchawale <29918376+AnilChinchawale@users.noreply.github.com>`
   - `Co-authored-by: AnilChinchawaleXDC <270199611+AnilChinchawaleXDC@users.noreply.github.com>`
   - `Co-authored-by: MestryOmkar <36405230+MestryOmkar@users.noreply.github.com>`
+  `anil24593@gmail.com` is also a maintainer address: the identity and trailer checks apply, and the script prints a warning rather than failing. A GitHub web-UI squash may have committer `GitHub <noreply@github.com>` only when the author already passes that check.
 - **Outside contributors** use their own name and email and need no trailers; the signed CLA line in the pull request covers the contribution.
+- A commit title must not start with `WIP` or `Draft`.
 - `ci/check-commits.sh` checks this for every commit of a pull request (`ci/test-check-commits.sh` holds its failing fixtures).
 - No AI or tool attribution in a commit message or a pull request body.
 - No force-push to a branch that has a pull request open, and never to `main`.

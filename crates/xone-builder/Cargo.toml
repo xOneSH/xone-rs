@@ -22,6 +22,7 @@ xone-state.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 k256.workspace = true
 alloy-trie.workspace = true

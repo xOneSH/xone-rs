@@ -42,6 +42,13 @@ pub trait NodeRows: Send + Sync {
     /// The row at `key`. A failed read answers `None` (the trie then reports [`Trie::failed`]).
     fn node(&self, key: &[u8]) -> Option<Vec<u8>>;
 
+    /// The node whose keccak is `hash`, for rows keyed by hash instead of by position (a
+    /// stateless witness: one node may sit at many positions). The default is none, and the
+    /// trie reads by position.
+    fn node_by_hash(&self, _hash: B256) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The rows at `keys`, in the same order, `None` for a missing or unreadable row. The
     /// default is one [`NodeRows::node`] call each, the reference behaviour; a store may answer a
     /// batch from one read transaction. A caller that warms nodes must treat `None` as it treats
@@ -135,6 +142,9 @@ impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
     fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
         (**self).node(key)
     }
+    fn node_by_hash(&self, hash: B256) -> Option<Vec<u8>> {
+        (**self).node_by_hash(hash)
+    }
     fn nodes(&self, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
         (**self).nodes(keys)
     }
@@ -208,6 +218,10 @@ impl<R: NodeRows> NodeRows for Prefetched<R> {
             return Some(v.clone());
         }
         self.inner.node(key)
+    }
+
+    fn node_by_hash(&self, hash: B256) -> Option<Vec<u8>> {
+        self.inner.node_by_hash(hash)
     }
 
     fn nodes(&self, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
@@ -332,10 +346,11 @@ fn load(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
         return;
     }
     let want = n.rlp.as_ref().and_then(RlpNode::as_hash);
-    let row = w
-        .rows
-        .as_ref()
-        .and_then(|r| r.node(&w.key(pos)).or_else(|| r.node(&w.legacy_key(pos))));
+    let row = w.rows.as_ref().and_then(|r| {
+        want.and_then(|h| r.node_by_hash(h))
+            .or_else(|| r.node(&w.key(pos)))
+            .or_else(|| r.node(&w.legacy_key(pos)))
+    });
     let loaded = match (&row, want) {
         (Some(b), Some(h)) if keccak256(b) == h => decode_node(b, n.rlp.clone()),
         _ => None,

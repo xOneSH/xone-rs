@@ -25,4 +25,6 @@ Options:
 
   -h, --help
           Print help
+
+Not for validators: with a staged plan, a node that mines (--mine, XONE_MINE, GETH_MINE or mine in the --config file, resolved as the node does) is refused before it starts (exit 78), because the node refuses --halt.block with --mine. Upgrade a validator at a fork height by a manual stop at the halt height, binary swap and start (ops/upgrade-rollback.md), or by the binary's own fork gate.
 ```

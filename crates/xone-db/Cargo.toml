@@ -18,3 +18,9 @@ memmap2 = "0.9"
 [features]
 # In-memory fault-injectable stores for tests. Must not be enabled in a release artifact.
 fault-injection = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dev-dependencies]
+proptest.workspace = true

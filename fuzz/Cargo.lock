@@ -3525,6 +3525,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sha3-asm"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3614,6 +3625,12 @@ dependencies = [
  "base64ct",
  "der",
 ]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "stable_deref_trait"
@@ -4302,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "xone-builder"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4318,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "xone-chainspec"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4331,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "xone-consensus"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "aes",
  "alloy-primitives",
@@ -4352,12 +4369,12 @@ dependencies = [
 
 [[package]]
 name = "xone-db"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "libmdbx",
  "memmap2",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "thiserror",
  "xone-primitives",
  "zstd",
@@ -4365,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "xone-evm"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4380,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "xone-executor"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4398,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "xone-net"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4441,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "xone-primitives"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4452,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "xone-rpc"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4486,21 +4503,22 @@ dependencies = [
 
 [[package]]
 name = "xone-signer"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "aes",
  "alloy-primitives",
  "ctr",
  "getrandom 0.3.4",
- "k256",
  "pbkdf2 0.12.2",
  "rustls",
  "scrypt",
+ "secp256k1 0.30.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "webpki-roots",
  "xone-primitives",
  "zeroize",
@@ -4508,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "xone-snap"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4520,7 +4538,7 @@ dependencies = [
 
 [[package]]
 name = "xone-state"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4532,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "xone-sync"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4556,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "xone-xdcx-precompiles"
-version = "0.2.8"
+version = "0.2.13"
 dependencies = [
  "alloy-primitives",
  "k256",

@@ -13,7 +13,7 @@
 //! ambiguous outcome and is not retried.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -784,11 +784,15 @@ fn parse_retry_after(buf: &[u8]) -> Option<Duration> {
 }
 
 /// Each resolved address in order until one connects, so a dead first address does not
-/// fail every attempt.
-fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, PostError> {
+/// fail every attempt; all of them share the request deadline.
+fn connect_any(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, PostError> {
     let mut last = PostError::Transient("no address".into());
     for a in addrs {
-        match TcpStream::connect_timeout(a, timeout) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(PostError::Timeout);
+        }
+        match TcpStream::connect_timeout(a, left) {
             Ok(s) => return Ok(s),
             Err(e) => last = PostError::Transient(e.to_string()),
         }
@@ -810,6 +814,83 @@ fn http(
 /// Status, body and `Retry-After` of one request.
 type Reply = (u16, Vec<u8>, Option<Duration>);
 
+/// A socket whose read and write timeouts can be set (TCP or a local socket).
+trait Timeouts {
+    fn read_within(&self, t: Duration) -> std::io::Result<()>;
+    fn write_within(&self, t: Duration) -> std::io::Result<()>;
+}
+
+impl Timeouts for TcpStream {
+    fn read_within(&self, t: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(t))
+    }
+    fn write_within(&self, t: Duration) -> std::io::Result<()> {
+        self.set_write_timeout(Some(t))
+    }
+}
+
+impl Timeouts for UnixStream {
+    fn read_within(&self, t: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(t))
+    }
+    fn write_within(&self, t: Duration) -> std::io::Result<()> {
+        self.set_write_timeout(Some(t))
+    }
+}
+
+/// A socket whose every read and write (TLS handshake included) waits at most the time left
+/// to one request deadline, so a signer that trickles bytes cannot hold the caller past it.
+struct Bounded<S> {
+    inner: S,
+    deadline: Instant,
+}
+
+impl<S> Bounded<S> {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl<S: Read + Timeouts> Read for Bounded<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read_within(self.left()?)?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write + Timeouts> Write for Bounded<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_within(self.left()?)?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The addresses of `host:port`, waiting at most until `deadline` for name resolution.
+fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, PostError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = (host.to_string(), port);
+    // ponytail: a stalled resolver keeps this thread until getaddrinfo gives up; the caller
+    // no longer waits for it. A shared resolver pool if signer DNS ever stalls often.
+    std::thread::spawn(move || {
+        let _ = tx.send(name.to_socket_addrs().map(Iterator::collect));
+    });
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(PostError::Transient(e.to_string())),
+        Err(_) => Err(PostError::Timeout),
+    }
+}
+
 fn http_reply(
     target: &Target,
     method: &str,
@@ -818,24 +899,18 @@ fn http_reply(
     tls: Option<&Arc<ClientConfig>>,
     token: Option<&BearerToken>,
 ) -> Result<Reply, PostError> {
+    // one deadline for the whole request: resolution, connect, TLS handshake, write and read
+    let deadline = Instant::now() + timeout;
     if let Some(sock) = &target.unix {
-        let s = UnixStream::connect(sock).map_err(|e| PostError::Transient(e.to_string()))?;
-        s.set_read_timeout(Some(timeout))
-            .map_err(|e| PostError::Transient(e.to_string()))?;
-        s.set_write_timeout(Some(timeout))
-            .map_err(|e| PostError::Transient(e.to_string()))?;
-        return exchange(s, "localhost", target, method, body, timeout, token);
+        let inner = UnixStream::connect(sock).map_err(|e| PostError::Transient(e.to_string()))?;
+        let s = Bounded { inner, deadline };
+        return exchange(s, "localhost", target, method, body, deadline, token);
     }
-    let addr = format!("{}:{}", target.host, target.port);
-    let addrs: Vec<SocketAddr> = addr
-        .to_socket_addrs()
-        .map_err(|e| PostError::Transient(e.to_string()))?
-        .collect();
-    let tcp = connect_any(&addrs, timeout)?;
-    tcp.set_read_timeout(Some(timeout))
-        .map_err(|e| PostError::Transient(e.to_string()))?;
-    tcp.set_write_timeout(Some(timeout))
-        .map_err(|e| PostError::Transient(e.to_string()))?;
+    let addrs = resolve(&target.host, target.port, deadline)?;
+    let tcp = Bounded {
+        inner: connect_any(&addrs, deadline)?,
+        deadline,
+    };
     let default_port = if target.tls { 443 } else { 80 };
     let host = if target.port == default_port {
         url_host(&target.host)
@@ -843,9 +918,9 @@ fn http_reply(
         format!("{}:{}", url_host(&target.host), target.port)
     };
     enum Stream {
-        Plain(TcpStream),
+        Plain(Bounded<TcpStream>),
         // boxed: a TLS stream is much larger than a plain one (clippy large_enum_variant)
-        Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+        Tls(Box<StreamOwned<ClientConnection, Bounded<TcpStream>>>),
     }
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -873,23 +948,29 @@ fn http_reply(
         let name = ServerName::try_from(target.host.clone()).map_err(|_| {
             PostError::Protocol("remote signer URL is not a valid TLS server name".into())
         })?;
-        let conn = ClientConnection::new(Arc::clone(cfg), name)
+        let mut conn = ClientConnection::new(Arc::clone(cfg), name)
             .map_err(|e| PostError::Protocol(e.to_string()))?;
+        let mut tcp = tcp;
+        // handshake before the request: rustls buffers plaintext written mid-handshake, so a
+        // handshake that runs out of time would otherwise read as a request already sent
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).map_err(|e| tls_io(e, false))?;
+        }
         Stream::Tls(Box::new(StreamOwned::new(conn, tcp)))
     } else {
         Stream::Plain(tcp)
     };
-    exchange(stream, &host, target, method, body, timeout, token)
+    exchange(stream, &host, target, method, body, deadline, token)
 }
 
-/// Write one request on an open stream and read the reply before `timeout`.
+/// Write one request on an open stream and read the reply before `deadline`.
 fn exchange<S: Read + Write>(
     mut stream: S,
     host: &str,
     target: &Target,
     method: &str,
     body: &[u8],
-    timeout: Duration,
+    deadline: Instant,
     token: Option<&BearerToken>,
 ) -> Result<Reply, PostError> {
     // zeroizing: the header carries the bearer token when one is configured
@@ -919,7 +1000,6 @@ fn exchange<S: Read + Write>(
         return Err(tls_io(e, false));
     }
 
-    let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
@@ -1187,9 +1267,9 @@ mod tests {
         let dead = closed.local_addr().unwrap();
         drop(closed);
         let addrs = [dead, open.local_addr().unwrap()];
-        assert!(connect_any(&addrs, Duration::from_secs(1)).is_ok());
-        assert!(connect_any(&addrs[..1], Duration::from_secs(1)).is_err());
-        assert!(connect_any(&[], Duration::from_secs(1)).is_err());
+        assert!(connect_any(&addrs, Instant::now() + Duration::from_secs(1)).is_ok());
+        assert!(connect_any(&addrs[..1], Instant::now() + Duration::from_secs(1)).is_err());
+        assert!(connect_any(&[], Instant::now() + Duration::from_secs(1)).is_err());
     }
 
     fn extract_body(buf: &[u8]) -> Vec<u8> {
@@ -1398,6 +1478,40 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, Refusal::Timeout);
+        let _ = h.join();
+    }
+
+    /// A signer that accepts and then trickles a TLS record one byte at a time never
+    /// lets a per-syscall timeout fire; the request deadline still ends `sign` near `timeout`.
+    #[test]
+    fn a_trickled_tls_handshake_ends_at_the_request_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("https://{addr}/v1/sign");
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // a handshake record header announcing 16 KiB, then one byte per 20 ms for 2 s
+            let _ = s.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            for _ in 0..100 {
+                if s.write_all(&[0]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let client = HttpRemoteSigner::new(&url, Duration::from_millis(150), 0, None).unwrap();
+        let t = Instant::now();
+        let err = client
+            .sign(&SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::ZERO,
+                fence: FencingToken(1),
+            })
+            .unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(err, Refusal::Timeout);
+        assert!(took < Duration::from_millis(600), "{took:?}");
+        drop(client);
         let _ = h.join();
     }
 

@@ -1131,7 +1131,12 @@ pub trait StateApi: Send + Sync {
             "JavaScript tracers are not served by this backend",
         ))
     }
-    /// Live step hooks on sequential calls and signed transactions.
+    /// Live step hooks on sequential calls and signed transactions. Each outcome goes to `sink`
+    /// as it is produced; `false` stops the run.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "live tracing needs independent hook, budget, deadline, cancellation and sink inputs"
+    )]
     fn trace_sequence_live(
         &self,
         block: B256,
@@ -1140,21 +1145,24 @@ pub trait StateApi: Send + Sync {
         budget: u64,
         deadline: Option<Instant>,
         cancel: &AtomicBool,
-    ) -> Result<Vec<LiveTxOutcome>, RpcError> {
-        let _ = (block, items, hook, budget, deadline, cancel);
+        sink: &mut dyn FnMut(LiveTxOutcome) -> bool,
+    ) -> Result<(), RpcError> {
+        let _ = (block, items, hook, budget, deadline, cancel, sink);
         Err(RpcError::server(
             "JavaScript tracers are not served by this backend",
         ))
     }
     /// Sequential calls and signed transactions on a throw-away overlay.
-    /// Must not write the stored or canonical state.
+    /// Must not write the stored or canonical state. Each item's trace goes to `sink` as soon as
+    /// it is traced; `false` stops the run (the caller's response budget is spent).
     fn trace_sequence(
         &self,
         _block: B256,
         _items: Vec<xone_executor::simulate::SeqItem>,
         _tracer: &Tracer,
         _cancel: &AtomicBool,
-    ) -> Result<Vec<TraceOut>, RpcError> {
+        _sink: &mut dyn FnMut(TraceOut) -> bool,
+    ) -> Result<(), RpcError> {
         Err(RpcError::server(
             "debug_traceSequence is not served by this backend",
         ))

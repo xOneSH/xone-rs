@@ -2736,12 +2736,15 @@ fn re_execute(s: &ArgMatches) -> Result<Vec<xone_node::re_execute::Bad>, String>
     let datadir = s
         .get_one::<String>("datadir")
         .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
-    let cfg = xone_node::Config {
+    let mut cfg = xone_node::Config {
         datadir,
         override_genesis: s.get_one::<String>("genesis").map(PathBuf::from),
         chainspec: s.get_one::<String>("chainspec").map(PathBuf::from),
         ..xone_node::Config::default()
     };
+    if cfg.override_genesis.is_none() {
+        datadir_chain(s, &mut cfg)?;
+    }
     let core = super::datadir(&cfg)?;
     let (head, _) = core.head();
     if to > head {
@@ -2971,6 +2974,51 @@ mod tests {
         assert_eq!(super::ethereum_network_of(&x), None);
         assert_eq!(super::ethereum_network_of(&base.join("none")), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `db unwind` and `db re-execute` open an Apothem datadir as Apothem (from its marker or
+    /// `--network apothem`); they used to build a mainnet config and refuse chain 51.
+    /// `--network mainnet` on it is still refused.
+    #[test]
+    fn unwind_and_re_execute_open_an_apothem_datadir_as_apothem() {
+        let d = std::env::temp_dir().join(format!("xone-dbapothem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        xone_node::datadir::init(&d, xone_chainspec::Network::Apothem.genesis_json()).unwrap();
+        let dir = d.to_str().unwrap();
+        let run = |args: &[&str]| -> Result<String, String> {
+            let m = crate::flags::command()
+                .get_matches_from(["xone", "db"].iter().chain(args).chain(&["--datadir", dir]));
+            let (_, s) = m.subcommand().expect("db");
+            match s.subcommand().expect("sub") {
+                ("unwind", s) => unwind_datadir(s),
+                (_, s) => re_execute(s).map(|b| format!("{} bad", b.len())),
+            }
+        };
+        for extra in [&[][..], &["--network", "apothem"]] {
+            let unwind = [&["unwind", "--to", "0"][..], extra].concat();
+            assert!(run(&unwind).unwrap().starts_with("head is already 0"));
+            let rex = [&["re-execute", "--from", "1", "--to", "1"][..], extra].concat();
+            assert_eq!(
+                run(&rex).err().as_deref(),
+                Some("block 1 is above the current head 0")
+            );
+        }
+        for cmd in [
+            &["unwind", "--to", "0", "--network", "mainnet"][..],
+            &[
+                "re-execute",
+                "--from",
+                "1",
+                "--to",
+                "1",
+                "--network",
+                "mainnet",
+            ],
+        ] {
+            let e = run(cmd).unwrap_err();
+            assert!(e.contains("51") && e.contains("50"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3415,11 +3463,11 @@ fn prune_cmd(s: &ArgMatches) -> ExitCode {
     }
 }
 
-/// The chain `db prune` opens the datadir as: `--chain` (a built-in Ethereum network),
+/// The chain `db prune`, `db unwind` and `db re-execute` open the datadir as: `--chain` (a built-in Ethereum network),
 /// `--network` (a built-in XDC network), else the network the datadir's chain marker records.
 /// A datadir with no marker needs one of the flags. The marker check at open still refuses a
 /// datadir of another chain.
-fn prune_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), String> {
+fn datadir_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), String> {
     let xdc = |n: xone_chainspec::Network| {
         xone_node::Profile::of(n).ok_or_else(|| format!("{}: no built-in profile", n.name()))
     };
@@ -3461,7 +3509,7 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
         datadir,
         ..xone_node::Config::default()
     };
-    prune_chain(s, &mut cfg)?;
+    datadir_chain(s, &mut cfg)?;
     cfg.sync.body_history = bodies;
     cfg.sync.receipt_history = receipts;
     cfg.sync.log_history = logs;
@@ -3610,13 +3658,11 @@ fn unwind_datadir(s: &ArgMatches) -> Result<String, String> {
         .ok_or("--to is required")?
         .parse::<u64>()
         .map_err(|_| "--to: not a number")?;
-    // an Ethereum datadir (--chain at init) is opened as that network, not as XDC mainnet
-    let ethereum_chain = ethereum_network_of(&datadir);
-    let cfg = xone_node::Config {
+    let mut cfg = xone_node::Config {
         datadir,
-        ethereum_chain,
         ..xone_node::Config::default()
     };
+    datadir_chain(s, &mut cfg)?;
     let core = super::datadir(&cfg)?;
     let (head, hash) = core.head();
     if to > head {

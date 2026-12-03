@@ -56,6 +56,31 @@ pub fn host_header_is_local(head: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// The request head carries an `Origin` that is not this same host (`http(s)://<Host>`), or
+/// more than one `Origin` or `Host`. No `Origin` at all is not foreign: a same-origin GET and a
+/// non-browser client send none.
+pub fn origin_is_foreign(head: &str) -> bool {
+    let vals = |name: &str| -> Vec<&str> {
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+            })
+            .collect()
+    };
+    let (origin, host) = (vals("origin"), vals("host"));
+    match (origin.as_slice(), host.as_slice()) {
+        ([], _) => false,
+        ([o], [h]) => !["http://", "https://"].iter().any(|sch| {
+            o.get(..sch.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(sch))
+                && o[sch.len()..].eq_ignore_ascii_case(h)
+        }),
+        _ => true,
+    }
+}
+
 /// The request head carries `Content-Type: application/json`. A browser sends a cross-site POST
 /// without a CORS preflight only with a "simple" content type, so requiring JSON stops it.
 pub fn content_type_is_json(head: &str) -> bool {

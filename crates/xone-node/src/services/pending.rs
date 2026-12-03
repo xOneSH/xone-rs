@@ -139,18 +139,19 @@ pub fn snapshot(
     Ok((view, outcome))
 }
 
-fn execute_on(
+pub(super) fn execute_on(
     core: &Core,
     parent: &Header,
     header: &Header,
     author: Address,
     body: &Body,
 ) -> Result<Result<BlockOutcome, xone_executor::ExecError>, RpcError> {
-    let hist = core.hist.read();
+    // store, then history: the order of `RpcState::with_block` (see the lock order there)
     let mut out = None;
     core.chain
         .reader()
         .with_state(parent.hash(), &mut |s| {
+            let hist = core.hist.read();
             out = Some(execute_unsealed(
                 &core.spec,
                 &Dyn(s),

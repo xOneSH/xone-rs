@@ -29,27 +29,56 @@ pub fn generate_key() -> Result<SecretKey, String> {
     }
 }
 
-/// Writes `key` to a new file `path` (refuses to overwrite), owner-only on Unix.
+/// Writes `key` to a new file `path` (refuses to overwrite), owner-only: a synced 0600 temporary
+/// file is hard-linked into place and the directory synced, so `path` never exists half-written
+/// (`spec/keys/node-key.md`).
 pub fn write_key(path: &Path, key: &SecretKey) -> Result<(), String> {
     use std::io::Write as _;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(n) = path.file_name() {
+        name.push(n);
+    }
+    name.push(format!(".tmp{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    // a temp file of ours left by a crash (same pid after a container restart) is stale
+    let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(alloy_primitives::hex::encode(key.secret_bytes()).as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let written = o.open(&tmp).and_then(|mut f| {
+        f.write_all(alloy_primitives::hex::encode(key.secret_bytes()).as_bytes())?;
+        f.sync_all()
+    });
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    linked.map_err(err)?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(err)
 }
 
-/// Reads a node key file (hex, surrounding whitespace allowed).
+/// Reads a node key file as geth `crypto.LoadECDSA`: 64 hex digits, then at most two `\r` or
+/// `\n`. The file must be a regular file of mode 0600 or narrower.
 pub fn read_key(path: &Path) -> Result<SecretKey, String> {
-    let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let b =
-        alloy_primitives::hex::decode(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
-    SecretKey::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))
+    let raw = xone_signer::read_secret_file(path, None, 64 + 2).map_err(|e| match e {
+        xone_signer::FileError::Permissions { .. } => format!("{e}: chmod 600 it"),
+        _ => e.to_string(),
+    })?;
+    let bad = |why: &str| format!("{}: malformed node key: {why}", path.display());
+    let (hex, tail) = raw
+        .split_at_checked(64)
+        .ok_or_else(|| bad("shorter than 64 hex digits"))?;
+    if tail.iter().any(|b| !matches!(b, b'\r' | b'\n')) {
+        return Err(bad("bytes after the 64 hex digits"));
+    }
+    let b = alloy_primitives::hex::decode(hex).map_err(|e| bad(&e.to_string()))?;
+    SecretKey::from_slice(&b).map_err(|e| bad(&e.to_string()))
 }
 
 /// `enode://<id>@<ip>:<tcp>` with `?discport=` when the UDP port differs (geth `enode.Node.URLv4`).

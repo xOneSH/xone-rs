@@ -123,7 +123,8 @@ pub fn verify_account_proof(
             .find(|p| {
                 p.get("key")
                     .and_then(|k| bytes_of(k, "key").ok())
-                    .is_some_and(|k| U256::from_be_slice(&k) == U256::from_be_bytes(slot.0))
+                    .and_then(|k| U256::try_from_be_slice(&k))
+                    .is_some_and(|k| k == U256::from_be_bytes(slot.0))
             })
             .ok_or_else(|| bad(format!("no proof of slot {slot:#x}")))?;
         let value = {
@@ -294,6 +295,19 @@ mod tests {
         assert_eq!(v.slots, [(f.slot, U256::from(11u64)), (absent, U256::ZERO)]);
         assert_eq!(v.account.unwrap().nonce, 1);
         assert!(!v.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_storage_key_wider_than_256_bits_is_no_match_not_a_panic() {
+        let f = fixture();
+        let mut a = f.answer.clone();
+        let wide = format!("0x01{}", "00".repeat(32));
+        a["storageProof"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"key": wide, "value": "0x0", "proof": []}));
+        let v = verify_account_proof(f.root, f.addr, &a, &[f.slot]).unwrap();
+        assert_eq!(v.slots, [(f.slot, U256::from(11u64))]);
     }
 
     #[test]

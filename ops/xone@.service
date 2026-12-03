@@ -20,6 +20,8 @@ TimeoutStopSec=15
 Restart=on-failure
 # 6: the node stopped at --halt.block/--halt.time; restarting would only halt again
 SuccessExitStatus=6
+# 78: `xone upgrade run` refused a staged upgrade of a mining node; a restart refuses again
+RestartPreventExitStatus=78
 RestartSec=5
 LimitNOFILE=65536
 # Cap from the xOneGo operator record (a 30 GB blow-up on a shared host). Tune per host.

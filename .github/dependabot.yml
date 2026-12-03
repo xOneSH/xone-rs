@@ -1,4 +1,4 @@
-# Weekly dependency-update pull requests (#2964). Dependabot keeps the 40-character hash pins
+# Weekly dependency-update pull requests. Dependabot keeps the 40-character hash pins
 # that ci/check-workflows.sh requires. Merge after the local gates while hosted CI is on hold.
 version: 2
 updates:

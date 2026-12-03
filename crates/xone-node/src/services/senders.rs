@@ -20,6 +20,7 @@ use std::{
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
 use xone_executor::{tx, ExecError, Tx, TxError};
+use xone_primitives::Header;
 
 /// Transactions per job.
 const CHUNK: usize = 256;
@@ -137,6 +138,19 @@ impl Senders {
                 s.queued.fetch_sub(part.len(), Ordering::Relaxed);
             }));
         }
+    }
+
+    /// Recovers the seal signer of `h` into `signer_cache` on the workers, so the import thread's
+    /// header check only looks it up. `v2` is `None` for a V1 seal, else the `bind_bal` rule of
+    /// its V2 digest. The cache key is the exact digest and signature, so the verdict stays the
+    /// import thread's: a forged seal caches a different signer (or nothing) and is still refused.
+    pub fn warm_seal(&self, h: Header, v2: Option<bool>) {
+        self.run(Box::new(move || {
+            let _ = match v2 {
+                None => h.v1_signer(),
+                Some(bind_bal) => h.v2_signer_with(bind_bal),
+            };
+        }));
     }
 
     /// The senders of `raws` in order: the warmed ones, the rest recovered now on the workers (after

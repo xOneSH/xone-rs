@@ -417,6 +417,17 @@ fn blank() -> Account {
     Account::default()
 }
 
+/// The block's state so far, for readers of system-contract state (canonical v3 per-transaction
+/// `GetOwner`, `coinbaseOwnerPerTxBlock`).
+impl<S: StateRead, E: Env> StateRead for Overlay<'_, S, E> {
+    fn account(&self, a: Address) -> Option<Account> {
+        Overlay::account(self, a)
+    }
+    fn storage(&self, a: Address, k: B256) -> U256 {
+        self.slot(a, k)
+    }
+}
+
 /// EIP-7610: the account's storage root before this block (gone once the block deleted the
 /// account), or a non-zero slot an earlier transaction of this block wrote.
 impl<S: StateRead, E: Env> xone_evm::journal::StorageProbe for Overlay<'_, S, E> {

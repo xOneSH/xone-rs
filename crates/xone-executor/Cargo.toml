@@ -42,4 +42,5 @@ xone-primitives.workspace = true
 xone-state.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 k256.workspace = true

@@ -675,6 +675,36 @@ impl HistInner {
         v
     }
 
+    /// The epoch switch block numbers in `[begin, end]`, both ends included: a ranged read of the
+    /// `ConsensusEpoch` rows below the memory window, not [`Self::all_switches`].
+    pub fn switch_numbers_between(&self, begin: u64, end: u64) -> Vec<u64> {
+        if begin > end {
+            return vec![];
+        }
+        let first = self.switches.first().map_or(u64::MAX, |w| w.number);
+        let mut v: Vec<u64> = match &self.src {
+            Some(s) if begin < first => s
+                .rows_in(
+                    T::ConsensusEpoch,
+                    begin,
+                    Some(end.saturating_add(1).min(first)),
+                )
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|(n, r)| switch_of_row(*n, r))
+                .map(|w| w.number)
+                .collect(),
+            _ => vec![],
+        };
+        v.extend(
+            self.switches
+                .iter()
+                .map(|w| w.number)
+                .filter(|n| (begin..=end).contains(n)),
+        );
+        v
+    }
+
     /// The epoch switch of the epoch that holds block `number` of the tip's chain.
     pub fn switch_of(&self, number: u64) -> Option<&Switch> {
         self.switches.iter().rev().find(|w| w.number <= number)
@@ -1320,5 +1350,29 @@ mod tests {
         assert!(e.contains("no undo"), "{e}");
         h.pop_to(1).unwrap();
         assert_eq!(h.wide, BTreeMap::from([(a, w(9))]));
+    }
+
+    /// CertiK XDC-30: `begin == end` at a switch block gives that block, not an empty list; the ends of a
+    /// longer range are both included, a range below the first switch is empty.
+    #[test]
+    fn audit_xdc30_begin_equal_to_end_at_a_switch_block_returns_it() {
+        let mut h = bare();
+        let sw = [900u64, 1800, 2700, 3600];
+        h.switches = sw
+            .iter()
+            .map(|&number| Switch {
+                number,
+                hash: B256::ZERO,
+                round: 0,
+                epoch: 0,
+            })
+            .collect();
+        let run = |b, e| h.switch_numbers_between(b, e);
+        assert_eq!(run(1800, 1800), vec![1800]);
+        assert_eq!(run(1801, 1801), Vec::<u64>::new());
+        assert_eq!(run(900, 3600), sw.to_vec());
+        assert_eq!(run(901, 3599), vec![1800, 2700]);
+        assert_eq!(run(0, 899), Vec::<u64>::new());
+        assert_eq!(run(2700, 1800), Vec::<u64>::new(), "begin above end");
     }
 }

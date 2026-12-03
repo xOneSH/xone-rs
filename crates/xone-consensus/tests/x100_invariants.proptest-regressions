@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 761e7f3a0ef778b0f626bc7b4f3762aaa7b5b50823d32c92f2490e1de04f5639 # shrinks to ops = [Decide(Vote, 8, 0, 0, false), Sight(Timeout, 7, 0), Decide(Timeout, 7, 1, 0, false)]
+cc 711d99a9faf91981c76a2a1e35ba66f407497c00f1deed1033d316ab9e4d6f0a # shrinks to a_ops = [Qc(10, None), Decide(SealV1, 7, 0, 0, false), Decide(Vote, 9, 0, 0, false), Tc(10)], b_ops = [Decide(Vote, 3, 1, 10, false), Tc(9), Tc(5), Sight(SealV1, 6, 2), Decide(SealV1, 7, 1, 9, false), Qc(10, None), Decide(Vote, 7, 1, 3, false), Decide(Vote, 9, 1, 8, true)]

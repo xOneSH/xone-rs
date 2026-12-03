@@ -2,9 +2,10 @@
 //! chain (Apothem), with V1 and V2 contexts that carry masternode lists built from the same input. The
 //! numbers sit around the fork blocks, and the header is linked to its parent when the flag says so, so the
 //! checks past the parent link run (extra data and seal lengths, epoch switch lists, penalties, timestamps).
-//! Nothing may panic.
+//! Both headers round-trip through RLP. Nothing may panic.
 #![no_main]
 use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_rlp::Decodable;
 use libfuzzer_sys::fuzz_target;
 use xone_chainspec::Network;
 use xone_consensus::verify::{Context, HeaderVerifier, V1Context, V2Context};
@@ -80,6 +81,13 @@ fuzz_target!(|data: &[u8]| {
         parent_epoch_switch: r.u64() % (1 << 27),
         next_validators: r.addrs(),
     };
+    // the XDC header (validators, validator, penalties, optional base fee) round-trips through RLP.
+    // Bytes, not fields: empty XDPoS fields re-encode the same as Ethereum optional fields.
+    for x in [&parent, &h] {
+        let rlp = alloy_rlp::encode(x);
+        let back = Header::decode(&mut rlp.as_slice()).expect("own encoding decodes");
+        assert_eq!(alloy_rlp::encode(&back), rlp);
+    }
     for net in [Network::Mainnet, Network::Apothem] {
         let spec = net.spec();
         let v = HeaderVerifier::new(&spec);

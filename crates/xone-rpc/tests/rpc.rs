@@ -915,8 +915,10 @@ impl StateApi for St {
         items: Vec<xone_executor::simulate::SeqItem>,
         tracer: &Tracer,
         _: &AtomicBool,
-    ) -> Result<Vec<TraceOut>, RpcError> {
-        Ok(items.iter().map(|_| sample_trace(tracer)).collect())
+        sink: &mut dyn FnMut(TraceOut) -> bool,
+    ) -> Result<(), RpcError> {
+        items.iter().map(|_| sample_trace(tracer)).all(sink);
+        Ok(())
     }
 }
 
@@ -4038,6 +4040,42 @@ async fn ipc_bind_is_private_refuses_non_sockets_and_live_sockets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A configured IPC path of up to 107 bytes binds, though the private bind
+/// directory makes the temporary path longer; 108 bytes is refused naming the configured path.
+#[tokio::test]
+async fn ipc_bind_takes_paths_up_to_the_sun_path_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("xone-ipclen-{}", std::process::id()));
+    let base_len = base.as_os_str().len();
+    assert!(
+        base_len < 80,
+        "temp dir too long for this test: {}",
+        base.display()
+    );
+    for len in [100usize, 107] {
+        // base/<pad>/x.ipc, padded to exactly `len` bytes
+        let dir = base.join("d".repeat(len - base_len - "/".len() - "/x.ipc".len()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("x.ipc");
+        assert_eq!(path.as_os_str().len(), len);
+        let l = xone_rpc::transport::bind_ipc(&path).expect("bind");
+        let mode = std::fs::metadata(&path)
+            .expect("socket")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = base.join("d".repeat(108 - base_len - "/".len() - "/x.ipc".len()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("x.ipc");
+    let e = xone_rpc::transport::bind_ipc(&path).expect_err("108 bytes");
+    assert!(e.to_string().contains(&*path.to_string_lossy()), "{e}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn object_and_array_ids_are_refused_without_dispatch() {
     let r = rpc();
@@ -4357,6 +4395,24 @@ async fn subscriptions_follow_the_transport_policy_and_are_bounded() {
     })
     .await
     .expect("released on disconnect");
+    // a batch that mixes a subscription with another call answers both (geth `handleBatch`)
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    let v = ask(
+        &mut ws,
+        json!([
+            req(1, "eth_chainId", json!([])),
+            req(2, "eth_subscribe", json!(["newHeads"]))
+        ]),
+    )
+    .await;
+    let a = v.as_array().expect("array reply");
+    assert_eq!(a.len(), 2, "{v}");
+    let by_id = |id: u64| a.iter().find(|x| x["id"] == id).expect("answered");
+    assert_eq!(by_id(1)["result"], "0x33", "{v}");
+    assert!(by_id(2)["result"].is_string(), "{v}");
+    assert_eq!(r.hub.len(), 1);
     h.abort();
 }
 
@@ -4574,6 +4630,14 @@ fn polling_filters_over_http() {
     assert_eq!(
         ask(&r, req(9, "eth_getFilterChanges", json!([pf])))["result"],
         json!([])
+    );
+    // a transaction admitted and mined (gone from the pool) before the poll is still reported
+    let raw = [0xc9, 1, 2];
+    let th = keccak256(raw);
+    let _ = r.hub.publish_pending(th, &raw, 51);
+    assert_eq!(
+        ask(&r, req(9, "eth_getFilterChanges", json!([pf])))["result"],
+        json!([format!("{th:#x}")])
     );
 
     // uninstall: true once, then the id is unknown
@@ -5105,29 +5169,31 @@ fn signers_and_finality_follow_the_seals_not_the_signing_transactions() {
     assert_eq!(byhash["result"], 25, "{byhash}");
 }
 
+/// A pool that takes every transaction.
+struct Accepting;
+impl PoolApi for Accepting {
+    fn status(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    fn content(&self) -> (BTreeMap<Address, Vec<Bytes>>, BTreeMap<Address, Vec<Bytes>>) {
+        Default::default()
+    }
+    fn add_raw(&self, raw: &[u8]) -> Result<B256, String> {
+        Ok(alloy_primitives::keccak256(raw))
+    }
+    fn pending_nonce(&self, _: Address) -> Option<u64> {
+        None
+    }
+    fn gas_price(&self) -> U256 {
+        U256::from(250_000_000u64)
+    }
+}
+
 /// eth_sendRawTransactionSync through the RPC entry point: a refused transaction is the
 /// pool's error at once; an accepted one that no block includes ends with error 4 and its hash
 /// at `timeoutMs`.
 #[test]
 fn send_raw_transaction_sync_refuses_or_times_out() {
-    struct Accepting;
-    impl PoolApi for Accepting {
-        fn status(&self) -> (usize, usize) {
-            (0, 0)
-        }
-        fn content(&self) -> (BTreeMap<Address, Vec<Bytes>>, BTreeMap<Address, Vec<Bytes>>) {
-            Default::default()
-        }
-        fn add_raw(&self, raw: &[u8]) -> Result<B256, String> {
-            Ok(alloy_primitives::keccak256(raw))
-        }
-        fn pending_nonce(&self, _: Address) -> Option<u64> {
-            None
-        }
-        fn gas_price(&self) -> U256 {
-            U256::from(250_000_000u64)
-        }
-    }
     // the default pool refuses: its message comes back at once
     let e = ask(
         &rpc(),
@@ -5289,6 +5355,58 @@ async fn websocket_client_that_never_answers_pings_is_closed() {
     h.abort();
 }
 
+/// A slow member of a batch that also subscribes runs off the connection reader: Pongs are
+/// still read, so the connection stays up and both answers arrive.
+#[tokio::test]
+async fn slow_mixed_subscription_batch_keeps_answering_pings() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let lim = Limits {
+        ws_ping_interval: Duration::from_millis(100),
+        ws_pong_timeout: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let be = Backend {
+        chain: Arc::new(Chain::new(xone_chainspec::apothem(), 0)),
+        state: Arc::new(St),
+        pool: Arc::new(Accepting),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(Rpc::new(be, lim), ls));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    let batch = json!([
+        req(1, "eth_subscribe", json!(["newHeads"])),
+        req(2, "eth_sendRawTransactionSync", json!(["0x0101", 1500])),
+    ]);
+    ws.send(Message::text(batch.to_string()))
+        .await
+        .expect("send");
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("answer in time")
+        {
+            Some(Ok(Message::Text(t))) => {
+                let v: Value = serde_json::from_str(t.as_str()).expect("json");
+                let a = v.as_array().expect("one array reply");
+                let ids: Vec<_> = a.iter().map(|m| m["id"].clone()).collect();
+                assert!(ids.contains(&json!(1)) && ids.contains(&json!(2)), "{v}");
+                break;
+            }
+            Some(Ok(Message::Ping(_))) => {}
+            other => panic!("expected the batch answer, got {other:?}"),
+        }
+    }
+    h.abort();
+}
+
 /// a batch stops running members once its answers pass `response_bytes`; the rest get
 /// "response too large" under their own ids, and notifications still get nothing.
 #[test]
@@ -5355,6 +5473,43 @@ async fn ipc_stops_reading_a_client_that_never_reads_its_answers() {
     assert!(
         wrote.is_err(),
         "the server kept reading a client that reads nothing"
+    );
+    h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// the same for batches of subscription requests only: their answers wait on the full output
+/// queue under the in-flight cap, so the reader stops instead of spawning a task per batch.
+#[tokio::test]
+async fn ipc_stops_reading_subscription_only_batches_of_a_client_that_never_reads() {
+    use tokio::io::AsyncWriteExt;
+    let lim = Limits {
+        ipc_in_flight: 2,
+        ws_out_buffer: 1,
+        ..Limits::default()
+    };
+    let r = rpc_with(lim, 0);
+    let dir = std::env::temp_dir().join(format!("xone-rpc-ipcsubslow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("s.ipc");
+    let _ = std::fs::remove_file(&path);
+    let l = xone_rpc::transport::bind_ipc(&path).expect("bind");
+    let h = tokio::spawn(xone_rpc::transport::serve_ipc_on(r, l));
+    let mut s = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("connect");
+    let pad = "x".repeat(4096);
+    let all: Vec<u8> = (0..2000)
+        .flat_map(|i| {
+            json!([{"jsonrpc": "2.0", "id": format!("{i}{pad}"), "method": "eth_unsubscribe", "params": ["0x1"]}])
+                .to_string()
+                .into_bytes()
+        })
+        .collect();
+    let wrote = tokio::time::timeout(Duration::from_secs(3), s.write_all(&all)).await;
+    assert!(
+        wrote.is_err(),
+        "the server kept reading subscription batches of a client that reads nothing"
     );
     h.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -6156,7 +6311,8 @@ fn trace_filter_bounds_its_range_and_checks_its_arguments() {
     );
     // `trace` is never on by default
     Arc::get_mut(&mut r).expect("unshared").reg =
-        xone_rpc::policy::registry(&["trace".to_owned()]).expect("known namespace");
+        xone_rpc::policy::registry(&["trace".to_owned(), "eth".to_owned()])
+            .expect("known namespace");
     let f = |o: Value| ask(&r, req(1, "trace_filter", json!([o])));
     // the test chain has one call in each of blocks 1 to 3: the range is replayed and answered in block order
     let traces = f(json!({"fromBlock": "0x1", "toBlock": "0x3"}))["result"].clone();
@@ -6167,11 +6323,23 @@ fn trace_filter_bounds_its_range_and_checks_its_arguments() {
         .filter_map(|t| t["blockNumber"].as_u64())
         .collect();
     assert_eq!(blocks, [1, 2, 3], "{traces}");
-    let e = f(json!({"fromBlock": "0x0", "toBlock": "0x5"}));
+    // the span may equal the limit, as eth_getLogs
+    let ok = f(json!({"fromBlock": "0x0", "toBlock": "0x5"}));
+    assert!(ok.get("error").is_none(), "{ok}");
+    let logs = ask(
+        &r,
+        req(
+            2,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0", "toBlock": "0x5"}]),
+        ),
+    );
+    assert!(logs.get("error").is_none(), "{logs}");
+    let e = f(json!({"fromBlock": "0x0", "toBlock": "0x6"}));
     assert_eq!(e["error"]["code"], -32602);
     assert!(e["error"]["message"]
         .as_str()
-        .is_some_and(|m| m.contains("exceed maximum block range: 5")));
+        .is_some_and(|m| m.contains("exceed maximum block range 5")));
     assert_eq!(
         f(json!({"fromBlock": "0x4", "toBlock": "0x2"}))["error"]["code"],
         -32602
@@ -6179,6 +6347,37 @@ fn trace_filter_bounds_its_range_and_checks_its_arguments() {
     assert_eq!(f(json!({"mode": "both"}))["error"]["code"], -32602);
     assert_eq!(f(json!({"fromAddress": ["nope"]}))["error"]["code"], -32602);
     assert_eq!(f(json!({"after": -1}))["error"]["code"], -32602);
+}
+
+/// A store generation bump mid-scan makes trace_filter retry, never mix two branches.
+#[test]
+fn trace_filter_generation_bump_is_retried_not_mixed() {
+    let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
+    chain.bump_on_receipt.store(true, Ordering::Relaxed);
+    let be = Backend {
+        chain,
+        state: Arc::new(St),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let mut r = Rpc::new(be, Limits::default());
+    Arc::get_mut(&mut r).expect("unshared").reg =
+        xone_rpc::policy::registry(&["trace".to_owned()]).expect("known namespace");
+    let o = ask(
+        &r,
+        req(
+            1,
+            "trace_filter",
+            json!([{ "fromBlock": "0x1", "toBlock": "0x3" }]),
+        ),
+    );
+    assert!(
+        o["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("canonical chain changed")),
+        "{o}"
+    );
 }
 
 /// with an address set and the call-frame index, trace_filter re-executes only the
@@ -7736,6 +7935,148 @@ fn gql(r: &Arc<Rpc>, query: &str) -> Value {
     serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json")
 }
 
+/// A GraphQL document with more fields than `batch_items` is refused like an oversized JSON-RPC
+/// batch, before it is charged or run.
+#[test]
+fn graphql_document_with_too_many_fields_is_refused() {
+    let r = rpc();
+    let doc = |n: usize| {
+        let a: String = (0..n).map(|i| format!(" a{i}: gasPrice")).collect();
+        format!("{{{a} }}")
+    };
+    let ok = gql(&r, &doc(100));
+    assert!(ok.get("errors").is_none(), "{ok}");
+    let big = gql(&r, &doc(101));
+    let msg = big["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("101 resolver-backed fields"), "{big}");
+    assert!(big.get("data").is_none(), "{big}");
+}
+
+/// The field cap counts only charged (resolver-backed) fields, as `cost_of` charges them: scalar
+/// leaves are free, so an explorer query of 21 fields with 5 resolvers passes a limit of 20.
+#[test]
+fn graphql_field_cap_counts_only_charged_fields() {
+    let r = rpc_with(
+        Limits {
+            batch_items: 20,
+            ..Limits::default()
+        },
+        0,
+    );
+    // 5 top-level resolvers, 16 scalar leaves: 21 fields
+    let q = "{ b0: block { number hash gasUsed gasLimit } b1: block { number hash timestamp } \
+             b2: block { number hash timestamp } b3: block { number hash timestamp } \
+             b4: block { number hash timestamp } }";
+    let ok = gql(&r, q);
+    assert!(!ok.to_string().contains("resolver-backed fields"), "{ok}");
+    assert!(ok.get("data").is_some(), "{ok}");
+    let doc: String = (0..21).map(|i| format!(" a{i}: gasPrice")).collect();
+    let big = gql(&r, &format!("{{{doc} }}"));
+    let msg = big["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("21 resolver-backed fields"), "{big}");
+}
+
+/// Bare object fields (`parent`) and database-reading leaves (`code`) run per alias, so they are
+/// counted against the cap: 21 of either is refused at a limit of 20.
+#[test]
+fn graphql_field_cap_counts_bare_object_fields_and_db_leaves() {
+    let r = rpc_with(
+        Limits {
+            batch_items: 20,
+            ..Limits::default()
+        },
+        0,
+    );
+    let aliased = |field: &str| {
+        (0..21)
+            .map(|i| format!(" a{i}: {field}"))
+            .collect::<String>()
+    };
+    let parents = gql(&r, &format!("{{ block {{{} }} }}", aliased("parent")));
+    let msg = parents["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("22 resolver-backed fields"), "{parents}");
+    let code = gql(
+        &r,
+        &format!(
+            r#"{{ block {{ account(address: "0x01") {{{} }} }} }}"#,
+            aliased("code")
+        ),
+    );
+    let msg = code["errors"][0]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("23 resolver-backed fields"), "{code}");
+}
+
+/// A document is charged the units `cost_of` gives it, not one per field: two C1 resolvers with
+/// nine scalar leaves cost 10 units, so a 20-unit bucket serves two and refuses the third.
+#[test]
+fn graphql_charges_the_units_of_its_resolvers() {
+    let r = rpc_with(
+        Limits {
+            bucket_burst: 20,
+            bucket_per_sec: 1,
+            ..Limits::default()
+        },
+        0,
+    );
+    let conn = r.new_conn(8);
+    let q = "{ a: block { number hash gasUsed gasLimit timestamp } b: block { number hash gasUsed gasLimit } }";
+    let send = || {
+        let body = serde_json::to_vec(&json!({"query": q})).expect("body");
+        xone_rpc::graphql::serve(&r, &conn, body)
+    };
+    assert!(send().retry_after.is_none());
+    assert!(send().retry_after.is_none());
+    assert!(
+        send().retry_after.is_some(),
+        "the third 10-unit document overdraws 20 units"
+    );
+}
+
+/// A GraphQL request queued behind a saturated blocking pool is answered 'request timed out' at
+/// the C3 deadline, not held until the pool frees.
+#[test]
+fn graphql_waiting_for_the_blocking_pool_times_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let out = rt.block_on(async {
+        let mut r = rpc_with(
+            Limits {
+                deadline: [std::time::Duration::from_millis(200); 4],
+                ..Limits::default()
+            },
+            0,
+        );
+        Arc::get_mut(&mut r).expect("only handle").graphql = true;
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = ls.local_addr().expect("addr");
+        tokio::spawn(xone_rpc::transport::serve_http(r, ls));
+        // the one blocking thread is busy for longer than the deadline
+        tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(3)));
+        let body = json!({"query": "{block{number}}"}).to_string();
+        let start = std::time::Instant::now();
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let msg = format!(
+            "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(msg.as_bytes()).await.expect("write");
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.expect("read");
+        (out, start.elapsed())
+    });
+    rt.shutdown_background();
+    let (out, took) = out;
+    assert!(out.contains("request timed out"), "{out}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
 /// GraphQL block ranges stop at the head and follow --rpc.logs-blocks.
 #[test]
 fn graphql_ranges_are_clamped_to_the_head_and_capped() {
@@ -7753,6 +8094,13 @@ fn graphql_ranges_are_clamped_to_the_head_and_capped() {
             ..Limits::default()
         },
         0,
+    );
+    // the span may equal the limit, as eth_getLogs
+    let v = gql(&small, r#"{blocks(from: 0, to: 10){number}}"#);
+    assert_eq!(
+        v["data"]["blocks"].as_array().map(Vec::len),
+        Some(11),
+        "{v}"
     );
     let v = gql(&small, r#"{blocks(from: 0, to: 50){number}}"#);
     let msg = v["errors"][0]["message"].as_str().unwrap_or("");
@@ -7967,6 +8315,118 @@ fn a_batch_above_the_burst_is_served_from_a_full_bucket() {
     let v = ask(&r, Value::Array(batch.clone()));
     assert_eq!(v.as_array().map(Vec::len), Some(81), "{v}");
     assert!(v[0].get("result").is_some(), "{v}");
+}
+
+/// A pruned receipt list is a GraphQL error like the JSON-RPC 4444, never `[]` or a null
+/// receipt.
+#[test]
+fn graphql_pruned_logs_and_receipts_are_errors() {
+    let raw = Bytes::from_static(&[0xc9, 1, 2]);
+    let chain = Chain::new(xone_chainspec::apothem(), 10);
+    chain.tx_bodies.lock().unwrap().insert(5, vec![raw.clone()]);
+    // retained, but its stored receipt list is shorter than its transactions
+    chain
+        .tx_bodies
+        .lock()
+        .unwrap()
+        .insert(21, vec![raw.clone()]);
+    let r = Rpc::new(
+        Backend {
+            chain: Arc::new(chain),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let tx = format!("{:#x}", keccak256(&raw));
+    for q in [
+        "{block(number:5){logs(filter:{}){index}}}".to_owned(),
+        "{logs(filter:{fromBlock:1,toBlock:5}){index}}".to_owned(),
+        format!(r#"{{transaction(hash:"{tx}"){{status}}}}"#),
+    ] {
+        let v = gql(&r, &q);
+        let msg = v["errors"][0]["message"].as_str().unwrap_or("");
+        assert_eq!(msg, "pruned history unavailable", "{q}: {v}");
+    }
+    // retained blocks still answer
+    let v = gql(&r, "{block(number:20){logs(filter:{}){index}}}");
+    assert_eq!(v["data"]["block"]["logs"], json!([]), "{v}");
+    // a short receipt list is an error, not a null receipt or partial logs (as eth_getLogs)
+    for q in [
+        "{block(number:21){logs(filter:{}){index}}}",
+        "{logs(filter:{fromBlock:21,toBlock:21}){index}}",
+        "{block(number:21){transactions{status}}}",
+    ] {
+        let v = gql(&r, q);
+        let msg = v["errors"][0]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("incomplete"), "{q}: {v}");
+    }
+}
+
+/// A malformed address or topic in a GraphQL log filter is an error, never a wildcard.
+#[test]
+fn graphql_log_filter_rejects_malformed_addresses_and_topics() {
+    let r = rpc();
+    for filter in [
+        r#"addresses:["0x12"]"#,
+        r#"addresses:[5]"#,
+        r#"topics:[["zz"]]"#,
+        r#"topics:["zz"]"#,
+        r#"topics:[["0x0000000000000000000000000000000000000000000000000000000000000001","zz"]]"#,
+    ] {
+        for q in [
+            format!("{{logs(filter:{{fromBlock:1,toBlock:1,{filter}}}){{index}}}}"),
+            format!("{{block(number:1){{logs(filter:{{{filter}}}){{index}}}}}}"),
+        ] {
+            let v = gql(&r, &q);
+            assert!(v["errors"][0]["message"].is_string(), "{q}: {v}");
+        }
+    }
+    // an explicit null position is still a wildcard
+    let v = gql(
+        &r,
+        "{logs(filter:{fromBlock:1,toBlock:1,topics:[null]}){index}}",
+    );
+    assert!(v.get("errors").is_none(), "{v}");
+}
+
+/// `from(block:)` on a block the node lacks, and an account on pruned state, are errors, never
+/// the answer of another block or a zero balance.
+#[test]
+fn graphql_account_block_unknown_or_pruned_is_an_error() {
+    let raw = Bytes::from_static(&[0xc9, 1, 2]);
+    let chain = Chain::new(xone_chainspec::apothem(), 0);
+    chain.tx_bodies.lock().unwrap().insert(5, vec![raw.clone()]);
+    let r = Rpc::new(
+        Backend {
+            chain: Arc::new(chain),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let tx = format!("{:#x}", keccak256(&raw));
+    for block in ["9999999", "-1", r#""zz""#] {
+        let q = format!(r#"{{transaction(hash:"{tx}"){{from(block:{block}){{balance}}}}}}"#);
+        let v = gql(&r, &q);
+        assert!(v["errors"][0]["message"].is_string(), "{q}: {v}");
+    }
+    let v = gql(
+        &r,
+        &format!(r#"{{transaction(hash:"{tx}"){{from(block:6){{balance}}}}}}"#),
+    );
+    assert!(v.get("errors").is_none(), "{v}");
+    // block 7 state is out of retention in this backend
+    let q = format!(r#"{{block(number:7){{account(address:"{ACCT:#x}"){{address balance}}}}}}"#);
+    let v = gql(&r, &q);
+    assert!(v["errors"][0]["message"].is_string(), "{v}");
+    let q = format!(r#"{{block(number:7){{account(address:"{ACCT:#x}"){{address}}}}}}"#);
+    let v = gql(&r, &q);
+    assert!(v.get("errors").is_none(), "{v}");
 }
 
 #[test]
@@ -9550,6 +10010,20 @@ async fn ws_compression_negotiates_thresholds_and_bounds_decompression() {
     assert!(!hdr.rsv1, "small reply must not set RSV1");
     let v: Value = serde_json::from_slice(&payload).expect("json");
     assert_eq!(v["result"], "0x33", "{v}");
+    // JSON in a binary frame is answered like text, as geth
+    s.write_all(&client_frame(
+        OpCode::Data(Data::Binary),
+        false,
+        small_req.as_bytes(),
+    ))
+    .await
+    .expect("send binary");
+    let (_, payload) =
+        tokio::time::timeout(Duration::from_secs(10), read_server_frame(&mut s, &mut buf))
+            .await
+            .expect("a binary frame is answered");
+    let v: Value = serde_json::from_slice(&payload).expect("json");
+    assert_eq!(v["result"], "0x33", "{v}");
 
     // Subscribe to newHeads and emit >1 KiB payload.
     let sub_req = req(2, "eth_subscribe", json!(["newHeads"])).to_string();
@@ -9594,13 +10068,29 @@ async fn ws_compression_negotiates_thresholds_and_bounds_decompression() {
     drop(s);
 
     // 2. Client NOT offering deflate gets plain upgrade with no Sec-WebSocket-Extensions.
-    let (_s2, head2, _) = hs(addr, false).await;
+    let (mut s2, head2, mut buf2) = hs(addr, false).await;
     assert!(
         !head2
             .to_ascii_lowercase()
             .contains("sec-websocket-extensions:"),
         "{head2}"
     );
+    // the plain driver answers JSON in a binary frame too
+    s2.write_all(&client_frame(
+        OpCode::Data(Data::Binary),
+        false,
+        small_req.as_bytes(),
+    ))
+    .await
+    .expect("send binary");
+    let (_, payload) = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_server_frame(&mut s2, &mut buf2),
+    )
+    .await
+    .expect("a binary frame is answered");
+    let v: Value = serde_json::from_slice(&payload).expect("json");
+    assert_eq!(v["result"], "0x33", "{v}");
     h.abort();
 
     // 3. Shared HTTP+WS listener with ws_compression=false ignores client offer; when true, negotiates.
@@ -10884,6 +11374,17 @@ fn unmark_leaves_other_u0001_strings_alone() {
     let s = json!(["\u{1}abc", "x\u{1}12", "\u{1}"]);
     let raw = serde_json::to_vec(&s).unwrap();
     assert_eq!(unmark(raw.clone()), raw);
+}
+
+#[test]
+fn unmark_rewrites_every_mark_and_keeps_the_bytes_between() {
+    use xone_rpc::json::{bigint, render};
+    let big = bigint(alloy_primitives::U256::MAX);
+    let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    assert_eq!(
+        String::from_utf8(render(&json!([big, big, "\u{1}x", {"k": big}, 7]))).unwrap(),
+        format!(r#"[{max},{max},"\u0001x",{{"k":{max}}},7]"#)
+    );
 }
 
 #[test]

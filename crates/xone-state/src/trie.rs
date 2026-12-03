@@ -10,7 +10,7 @@
 use crate::{flat::FlatRead, Account};
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_trie::{HashBuilder, Nibbles, EMPTY_ROOT_HASH};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Root of a secure trie whose keys are already hashed. Order of `leaves` does not matter.
 pub fn root_of_hashed(leaves: impl IntoIterator<Item = (B256, Vec<u8>)>) -> B256 {
@@ -264,6 +264,41 @@ pub fn prove_hashed_many(
     Some((root, proofs))
 }
 
+/// Every node of one secure trie by path, built once, so a proof is a walk of at most 65 lookups
+/// instead of a rebuild over every leaf. Proofs are the bytes [`prove_hashed_many`] returns.
+#[derive(Debug)]
+struct ProofTrie {
+    root: B256,
+    nodes: BTreeMap<Nibbles, alloy_primitives::Bytes>,
+}
+
+impl ProofTrie {
+    fn build(leaves: &BTreeMap<B256, Vec<u8>>) -> Self {
+        use alloy_trie::proof::ProofRetainer;
+        if leaves.is_empty() {
+            return Self {
+                root: EMPTY_ROOT_HASH,
+                nodes: BTreeMap::new(),
+            };
+        }
+        let retainer = ProofRetainer::new(leaves.keys().map(Nibbles::unpack).collect());
+        let mut hb = HashBuilder::default().with_proof_retainer(retainer);
+        for (k, v) in leaves {
+            hb.add_leaf(Nibbles::unpack(k), v);
+        }
+        let root = hb.root();
+        let nodes = hb.take_proof_nodes().into_inner().into_iter().collect();
+        Self { root, nodes }
+    }
+
+    fn prove(&self, key: &B256) -> Vec<alloy_primitives::Bytes> {
+        let full = Nibbles::unpack(key);
+        (0..=64)
+            .filter_map(|n| self.nodes.get(&full.slice(..n)).cloned())
+            .collect()
+    }
+}
+
 /// Account proof of `addr` against `root`, from hashed account leaves (`keccak(address)` → account).
 /// The leaf RLP is [`Account::rlp`], so a wide balance is encoded exactly as the trie holds it.
 pub fn account_proof(
@@ -368,6 +403,11 @@ pub struct StateView {
     accounts: BTreeMap<B256, Account>,
     encoded: BTreeMap<B256, Vec<u8>>,
     slots: BTreeMap<B256, BTreeMap<B256, U256>>,
+    /// Proof tries by id (`None` the account trie, `Some(ha)` the storage trie of `ha`): absent
+    /// before the first proof, `None` after it (that proof walked the leaves, as with no cache),
+    /// `Some` from the second (all nodes kept). A view asked once costs no more than no cache.
+    // ponytail: unbounded for the view's life (one block); bound to N tries if memory matters
+    tries: std::sync::Mutex<BTreeMap<Option<B256>, Option<std::sync::Arc<ProofTrie>>>>,
 }
 
 impl StateView {
@@ -384,7 +424,54 @@ impl StateView {
             accounts,
             encoded,
             slots,
+            ..Self::default()
         }
+    }
+
+    /// Root and proofs of `keys` (hashed) in trie `id` (see [`StateView::tries`]). The first ask
+    /// of a trie walks its leaves for `keys` only; the second builds the full-node trie outside
+    /// the lock, so a big build does not block proofs of other tries.
+    fn prove_keys(
+        &self,
+        id: Option<B256>,
+        keys: &[B256],
+    ) -> Option<(B256, BTreeMap<B256, Vec<alloy_primitives::Bytes>>)> {
+        let leaves = || -> std::borrow::Cow<'_, BTreeMap<B256, Vec<u8>>> {
+            match id {
+                None => std::borrow::Cow::Borrowed(&self.encoded),
+                Some(ha) => {
+                    std::borrow::Cow::Owned(self.slots.get(&ha).map_or_else(BTreeMap::new, |m| {
+                        m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect()
+                    }))
+                }
+            }
+        };
+        // an account without slots (EOA, missing) has the empty trie: nothing to cache
+        if id.is_some_and(|ha| !self.slots.contains_key(&ha)) {
+            return prove_hashed_many(&BTreeMap::new(), keys);
+        }
+        let lock = || {
+            self.tries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let seen = lock().get(&id).cloned();
+        let trie = match seen {
+            None => {
+                lock().insert(id, None);
+                return prove_hashed_many(&leaves(), keys);
+            }
+            Some(Some(t)) => t,
+            Some(None) => {
+                let t = std::sync::Arc::new(ProofTrie::build(&leaves()));
+                lock().insert(id, Some(t.clone()));
+                t
+            }
+        };
+        Some((
+            trie.root,
+            keys.iter().map(|k| (*k, trie.prove(k))).collect(),
+        ))
     }
 
     /// Accounts by hashed address, with their storage roots.
@@ -411,23 +498,22 @@ impl StateView {
     ) -> Result<AccountProof, ProofError> {
         let ha = keccak256(addr);
         let acc = self.accounts.get(&ha).cloned();
-        let (got, account_proof) = prove_hashed(&self.encoded, ha);
+        let Some((got, mut proofs)) = self.prove_keys(None, &[ha]) else {
+            return Err(ProofError::AccountRoot);
+        };
         if got != root {
             return Err(ProofError::AccountRoot);
         }
+        let account_proof = proofs.remove(&ha).unwrap_or_else(Vec::new);
         let storage_root = acc
             .as_ref()
             .map(|a| a.storage_root)
             .unwrap_or(EMPTY_ROOT_HASH);
         let empty = BTreeMap::new();
         let slot_leaves = self.slots.get(&ha).unwrap_or(&empty);
-        let encoded_slots: BTreeMap<B256, Vec<u8>> = slot_leaves
-            .iter()
-            .map(|(h, v)| (*h, alloy_rlp::encode(v)))
-            .collect();
         let hashed_slots: Vec<B256> = slots.iter().map(keccak256).collect();
-        // `prove_hashed_many` answers for every input; a `None` is a failure to prove, not a root
-        let Some((got_storage, proofs)) = prove_hashed_many(&encoded_slots, &hashed_slots) else {
+        // `prove_keys` answers for every input; a `None` is a failure to prove, not a root
+        let Some((got_storage, proofs)) = self.prove_keys(Some(ha), &hashed_slots) else {
             return Err(ProofError::StorageRoot);
         };
         if got_storage != storage_root {
@@ -463,7 +549,7 @@ impl StateView {
         let mut hashed: Vec<B256> = targets.iter().map(|(a, _)| keccak256(a)).collect();
         hashed.sort();
         hashed.dedup();
-        let Some((got, proofs)) = prove_hashed_many(&self.encoded, &hashed) else {
+        let Some((got, proofs)) = self.prove_keys(None, &hashed) else {
             return Err(ProofError::AccountRoot);
         };
         if got != root {
@@ -491,13 +577,8 @@ impl StateView {
                 .map(|a| a.storage_root)
                 .unwrap_or(EMPTY_ROOT_HASH);
             let leaves = slot_leaves.get(&ha);
-            let encoded_slots: BTreeMap<B256, Vec<u8>> = match leaves {
-                Some(m) => m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect(),
-                None => BTreeMap::new(),
-            };
             let hashed_slots: Vec<B256> = slots.iter().map(keccak256).collect();
-            let Some((got_storage, mut node_proofs)) =
-                prove_hashed_many(&encoded_slots, &hashed_slots)
+            let Some((got_storage, mut node_proofs)) = self.prove_keys(Some(ha), &hashed_slots)
             else {
                 return Err(ProofError::StorageRoot);
             };
@@ -552,6 +633,81 @@ impl StateView {
 }
 
 /// The `eth_getProof` fields derived from one account and its slots.
+/// The keys a block takes out of the trie: deleted accounts, and slots set to zero by account
+/// (not those of an account that is deleted or whose storage is wiped: that storage trie is not
+/// walked). A stateless post-state root needs more than the proofs of these keys: a branch left
+/// with one child is merged with that child, so the child's body must be known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gone {
+    pub accounts: Vec<Address>,
+    pub slots: Vec<(Address, Vec<B256>)>,
+}
+
+impl Gone {
+    pub fn of(d: &crate::StateDiff) -> Self {
+        let mut slots: BTreeMap<Address, Vec<B256>> = BTreeMap::new();
+        for ((a, s), v) in &d.storage {
+            if v.is_zero() && !d.wiped.contains(a) && !matches!(d.accounts.get(a), Some(None)) {
+                slots.entry(*a).or_default().push(*s);
+            }
+        }
+        Self {
+            accounts: d
+                .accounts
+                .iter()
+                .filter(|(_, v)| v.is_none())
+                .map(|(a, _)| *a)
+                .collect(),
+            slots: slots.into_iter().collect(),
+        }
+    }
+}
+
+/// For each key of `gone`, the nearest key of `leaves` below and above it that is not in `gone`.
+/// Their paths hold every node a deletion of `gone` merges: a branch left with one child keeps
+/// only keys on one side, and the nearest of those on that side is under that child.
+pub fn neighbours<V>(leaves: &BTreeMap<B256, V>, gone: &BTreeSet<B256>) -> Vec<B256> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut out = BTreeSet::new();
+    for k in gone {
+        let keep = |x: &B256| !gone.contains(x);
+        out.extend(leaves.range(..*k).rev().map(|(x, _)| *x).find(keep));
+        out.extend(
+            leaves
+                .range((Excluded(*k), Unbounded))
+                .map(|(x, _)| *x)
+                .find(keep),
+        );
+    }
+    out.into_iter().collect()
+}
+
+impl StateView {
+    /// The nodes besides the key proofs that a stateless post-state root of a block that removes
+    /// `gone` needs: the paths of the [`neighbours`] of every removed account and slot.
+    pub fn collapse_nodes(&self, gone: &Gone) -> Vec<alloy_primitives::Bytes> {
+        let mut out = Vec::new();
+        let mut prove = |leaves: &BTreeMap<B256, Vec<u8>>, g: BTreeSet<B256>| {
+            let keys = neighbours(leaves, &g);
+            if keys.is_empty() {
+                return;
+            }
+            if let Some((_, proofs)) = prove_hashed_many(leaves, &keys) {
+                out.extend(proofs.into_values().flatten());
+            }
+        };
+        prove(&self.encoded, gone.accounts.iter().map(keccak256).collect());
+        for (a, slots) in &gone.slots {
+            let Some(m) = self.slots.get(&keccak256(a)) else {
+                continue;
+            };
+            let encoded = m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect();
+            prove(&encoded, slots.iter().map(keccak256).collect());
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountProof {
     pub account: Option<Account>,
@@ -631,6 +787,86 @@ mod proof_tests {
         assert!(absent.0.is_none());
         verify_proof(root, Nibbles::unpack(keccak256(ghost)), None, &absent.1).unwrap();
         let _ = Bytes::new();
+    }
+
+    /// A view of `n_accounts` EOAs, an empty account, and contracts of 1, 3, 100 and `big` slots.
+    fn fixture(n_accounts: u64, big: u64) -> (StateView, B256, Vec<(Address, Vec<B256>)>) {
+        let mut accounts = BTreeMap::new();
+        let mut storage = Vec::new();
+        for i in 0..n_accounts {
+            let a = Address::left_padding_from(&(i + 1).to_be_bytes());
+            accounts.insert(keccak256(a), acc(i, i * 7 + 1));
+        }
+        let empty = Address::repeat_byte(0xe0);
+        accounts.insert(keccak256(empty), Account::default());
+        let mut targets = vec![
+            (Address::left_padding_from(&1u64.to_be_bytes()), vec![]),
+            (empty, vec![B256::ZERO]),
+            (Address::repeat_byte(0xdd), vec![B256::ZERO]),
+        ];
+        for (tag, n) in [(0xc1u8, 1u64), (0xc3, 3), (0xc4, 100), (0xc5, big)] {
+            let a = Address::repeat_byte(tag);
+            let ha = keccak256(a);
+            let mut x = acc(1, 1);
+            let slots: Vec<(B256, U256)> = (0..n)
+                .map(|k| (keccak256(B256::from(U256::from(k))), U256::from(k + 1)))
+                .collect();
+            x.storage_root = storage_root_hashed(slots.iter().copied());
+            storage.extend(slots.iter().map(|(hs, v)| (ha, *hs, *v)));
+            accounts.insert(ha, x);
+            let missing = B256::from(U256::from(n + 5));
+            targets.push((a, vec![B256::ZERO, B256::from(U256::from(n - 1)), missing]));
+        }
+        let root = state_root_hashed(accounts.clone());
+        (StateView::new(accounts, storage), root, targets)
+    }
+
+    #[test]
+    fn cached_proofs_are_the_bytes_of_a_full_rebuild() {
+        let (view, root, targets) = fixture(300, 500);
+        for (addr, slots) in &targets {
+            let ha = keccak256(addr);
+            let got = view.proof(root, *addr, slots).unwrap();
+            let (r, mut want) = prove_hashed_many(view.encoded(), &[ha]).unwrap();
+            assert_eq!(r, root);
+            assert_eq!(got.account_proof, want.remove(&ha).unwrap(), "{addr}");
+            let encoded: BTreeMap<B256, Vec<u8>> =
+                view.slots(&ha).map_or_else(BTreeMap::new, |m| {
+                    m.iter().map(|(h, v)| (*h, alloy_rlp::encode(v))).collect()
+                });
+            let hashed: Vec<B256> = slots.iter().map(keccak256).collect();
+            let (sr, want) = prove_hashed_many(&encoded, &hashed).unwrap();
+            assert_eq!(sr, got.storage_root);
+            for (slot, _, proof) in &got.storage {
+                assert_eq!(proof, &want[&keccak256(slot)], "{addr} {slot}");
+            }
+            // the second call is served from the cached tries, with the same bytes
+            assert_eq!(view.proof(root, *addr, slots).unwrap(), got);
+        }
+        let many = view.proofs_many(root, &targets).unwrap();
+        for ((addr, p), (want_addr, slots)) in many.iter().zip(&targets) {
+            assert_eq!(addr, want_addr);
+            assert_eq!(p, &view.proof(root, *addr, slots).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_proof_does_not_rebuild_the_tries_per_call() {
+        let (view, root, targets) = fixture(20_000, 6_000);
+        let (addr, slots) = targets.last().unwrap().clone();
+        let t = std::time::Instant::now();
+        view.proof(root, addr, &slots).unwrap();
+        let first = t.elapsed();
+        // the first proof on a view walks only the asked keys (main's cost): nothing is built
+        assert!(view.tries.lock().unwrap().values().all(Option::is_none));
+        view.proof(root, addr, &slots).unwrap();
+        assert_eq!(view.tries.lock().unwrap().values().flatten().count(), 2);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            view.proof(root, addr, &slots).unwrap();
+        }
+        let cached = t.elapsed() / 20;
+        assert!(cached * 10 < first, "cached {cached:?} vs first {first:?}");
     }
 
     #[test]

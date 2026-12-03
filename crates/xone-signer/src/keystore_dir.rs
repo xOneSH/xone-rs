@@ -193,6 +193,24 @@ fn write_new(path: &Path, text: &str) -> Result<(), KeystoreError> {
     f.sync_all().map_err(io_err(path))
 }
 
+/// fsync `dir` so a file created or renamed in it survives a power cut.
+fn sync_dir(dir: &Path) -> Result<(), KeystoreError> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io_err(dir))
+}
+
+/// The temporary file `update` writes before the rename: the whole key file name behind a dot, so
+/// it never collides with another account's and `list` skips a leftover one.
+fn update_tmp(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(n) = path.file_name() {
+        name.push(n);
+    }
+    name.push(".tmp-update");
+    path.with_file_name(name)
+}
+
 /// One account of the directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -247,11 +265,19 @@ pub fn store(
     if list(dir)?.iter().any(|a| a.address == address) {
         return Err(KeystoreError::AccountExists(address));
     }
+    let created = !dir.is_dir();
     ensure_dir(dir)?;
     let text = encrypt(key, password, kdf)?;
     let (s, n) = now();
     let path = dir.join(file_name(address, s, n));
     write_new(&path, &text)?;
+    sync_dir(dir)?;
+    if let Some(parent) = dir
+        .parent()
+        .filter(|p| created && !p.as_os_str().is_empty())
+    {
+        sync_dir(parent)?;
+    }
     Ok(Account { address, path })
 }
 
@@ -294,10 +320,11 @@ pub fn update(
     let text = crate::secure_file::read_secret_file(&acct.path, None, 64 * 1024)?;
     let (key, _) = decrypt_key(&text, old)?;
     let json = encrypt(&key, new, kdf)?;
-    let tmp = acct.path.with_extension("tmp-update");
+    let tmp = update_tmp(&acct.path);
     let _ = fs::remove_file(&tmp);
     write_new(&tmp, &json)?;
     fs::rename(&tmp, &acct.path).map_err(io_err(&acct.path))?;
+    sync_dir(dir)?;
     Ok(acct)
 }
 
@@ -355,6 +382,30 @@ mod tests {
             update(dir.path(), acct.address, &pw, &pw, Kdf::Light).unwrap(),
             acct
         );
+    }
+
+    #[test]
+    fn a_leftover_update_temp_keeps_the_full_name_and_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = Password::new(b"pw".to_vec());
+        let (key, _) = generate().unwrap();
+        let acct = store(dir.path(), &key, &pw, Kdf::Light).unwrap();
+        let tmp = update_tmp(&acct.path);
+        let name = acct
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(tmp.to_string_lossy().contains(&name), "{tmp:?}");
+        // a crash between the temp write and the rename leaves it behind
+        fs::copy(&acct.path, &tmp).unwrap();
+        assert_eq!(list(dir.path()).unwrap(), vec![acct.clone()]);
+        assert_eq!(
+            update(dir.path(), acct.address, &pw, &pw, Kdf::Light).unwrap(),
+            acct
+        );
+        assert!(!tmp.exists());
     }
 
     #[test]

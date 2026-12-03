@@ -256,6 +256,7 @@ pub fn build_evm_with_rules<DB: Database + StorageProbe>(
     ctx.cfg = r.cfg();
     ctx.block = r.block_env(block);
     ctx.journaled_state.eip7610 = r.ethereum_rules;
+    ctx.journaled_state.wide_balance_fix = r.wide_balance_fix;
     let precompiles = XdcPrecompiles::new(&crate::precompiles::row(spec, &r, block.number));
     let instr = instructions::<DB>(&r);
     let ctx = ctx.with_chain(XdcChain {

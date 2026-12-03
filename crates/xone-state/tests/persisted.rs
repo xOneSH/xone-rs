@@ -492,3 +492,50 @@ fn incremental_settle_keeps_the_rows_over_many_flushes() {
     run(ops.clone(), 2);
     run(ops, 5);
 }
+
+/// `--sync.overlap`: the next block's root is held over the block being committed when its rows
+/// are finished. Each flush must still hold only its own block's nodes, as without overlap
+/// (it held every node since the last finish, 4.6x the bytes on Hoodi).
+#[test]
+fn a_held_next_root_does_not_grow_the_flushes() {
+    use alloy_primitives::{keccak256, Address};
+    use xone_state::{provider::SideRoots, StateDiff, StateProvider, StateRead};
+    let diff = |i: u8| {
+        let mut d = StateDiff::default();
+        for a in [Address::with_last_byte(i), Address::with_last_byte(200)] {
+            d.accounts.insert(a, Some(acc(u64::from(i))));
+            for s in 0..4u8 {
+                d.storage
+                    .insert((a, B256::with_last_byte(s)), U256::from(i) + U256::from(s));
+            }
+        }
+        d
+    };
+    let h = |i: u8| keccak256([i]);
+    let run = |overlap: bool| {
+        let rows = Arc::new(MapRows::default());
+        let trie = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH);
+        let mut p = StateProvider::from_head_with(MemFlat::default(), (0, h(0)), vec![], 64, trie);
+        let mut flushes = Vec::new();
+        for i in 1..=12u8 {
+            let (root, f) = p.trie_rows(&diff(i));
+            rows.apply(&f);
+            flushes.push((root, f.put));
+            if overlap {
+                let d = diff(i);
+                let v = p.at(h(i - 1)).unwrap().child(&d);
+                SideRoots(&v).root_with(&diff(i + 1)).unwrap();
+            }
+            p.commit_block(h(i), h(i - 1), &diff(i)).unwrap();
+            p.trie_finish();
+        }
+        (flushes, rows.all())
+    };
+    let (plain, plain_rows) = run(false);
+    let (over, over_rows) = run(true);
+    for (i, (a, b)) in plain.iter().zip(&over).enumerate() {
+        assert_eq!(a.0, b.0, "block {}: root", i + 1);
+        assert_eq!(a.1.len(), b.1.len(), "block {}: rows written", i + 1);
+    }
+    assert!(plain_rows == over_rows, "the row sets differ");
+}

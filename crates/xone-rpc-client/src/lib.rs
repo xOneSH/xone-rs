@@ -130,6 +130,45 @@ fn tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>, Er
     Ok(Arc::new(cfg))
 }
 
+/// The socket of one call: each read waits at most [`Client::POLL`] at a time, fails with
+/// `TimedOut` once the call deadline has passed and with `Other` once cancelled.
+/// rustls loops inside one `complete_io` or record read while bytes keep arriving, so the
+/// deadline has to live here, under TLS, and not in the caller's loop.
+struct Bounded<'a> {
+    tcp: TcpStream,
+    end: Instant,
+    cancel: &'a Cancel,
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error as IoError, ErrorKind};
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(IoError::other("cancelled"));
+            }
+            let left = self.end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.tcp.set_read_timeout(Some(left.min(Client::POLL)))?;
+            match self.tcp.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// A client of one node endpoint (`http://host:port/path` or `https://host:port/path`).
 #[derive(Debug)]
 pub struct Client {
@@ -357,7 +396,7 @@ impl Client {
     fn post(&self, body: &str) -> Result<(u16, Vec<u8>), Error> {
         let start = Instant::now();
         let t = |e: std::io::Error| Error::Transport(e.to_string());
-        let mut tcp = TcpStream::connect_timeout(&self.addr, self.timeout).map_err(t)?;
+        let tcp = TcpStream::connect_timeout(&self.addr, self.timeout).map_err(t)?;
         tcp.set_write_timeout(Some(self.timeout)).map_err(t)?;
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -365,44 +404,49 @@ impl Client {
             self.host,
             body.len()
         );
+        // Every read of the plain body, the TLS handshake and each TLS record goes through this
+        // stream, so a server dripping bytes cannot hold the call past the deadline.
+        let io = Bounded {
+            tcp,
+            end: start + self.timeout,
+            cancel: &self.cancel,
+        };
         let buf = match &self.tls {
-            None => {
-                tcp.set_read_timeout(Some(Self::POLL)).map_err(t)?;
-                self.exchange(tcp, req.as_bytes(), start)?
-            }
+            None => self.exchange(io, req.as_bytes())?,
             Some(tls) => {
-                // The handshake gets the whole timeout; only then does reading poll for a cancel.
-                tcp.set_read_timeout(Some(self.timeout)).map_err(t)?;
                 let mut conn = ClientConnection::new(tls.config.clone(), tls.name.clone())
                     .map_err(|e| Error::Transport(format!("TLS: {e}")))?;
+                let mut io = io;
                 while conn.is_handshaking() {
-                    conn.complete_io(&mut tcp).map_err(|e| {
-                        Error::Transport(format!("TLS handshake with {}: {e}", self.host))
+                    conn.complete_io(&mut io).map_err(|e| {
+                        self.io_error(e, |e| format!("TLS handshake with {}: {e}", self.host))
                     })?;
                 }
-                tcp.set_read_timeout(Some(Self::POLL)).map_err(t)?;
-                self.exchange(StreamOwned::new(conn, tcp), req.as_bytes(), start)?
+                self.exchange(StreamOwned::new(conn, io), req.as_bytes())?
             }
         };
         parse_http(&buf, self.max_response)
     }
 
+    /// An I/O error, as `Cancelled` or `Timeout` when [`Bounded`] stopped the read.
+    fn io_error(&self, e: std::io::Error, msg: impl Fn(&std::io::Error) -> String) -> Error {
+        if self.cancel.is_cancelled() {
+            Error::Cancelled
+        } else if e.kind() == std::io::ErrorKind::TimedOut {
+            Error::Timeout
+        } else {
+            Error::Transport(msg(&e))
+        }
+    }
+
     /// Writes the request and reads until the server closes the connection.
-    fn exchange<S: Read + Write>(
-        &self,
-        mut s: S,
-        req: &[u8],
-        start: Instant,
-    ) -> Result<Vec<u8>, Error> {
-        let t = |e: std::io::Error| Error::Transport(e.to_string());
+    fn exchange<S: Read + Write>(&self, mut s: S, req: &[u8]) -> Result<Vec<u8>, Error> {
+        let t = |e: std::io::Error| self.io_error(e, ToString::to_string);
         s.write_all(req).map_err(t)?;
         s.flush().map_err(t)?;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            if self.cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
             match s.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -411,16 +455,6 @@ impl Client {
                         return Err(Error::TooLarge {
                             limit: self.max_response,
                         });
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if start.elapsed() > self.timeout {
-                        return Err(Error::Timeout);
                     }
                 }
                 // A TLS server that closes the socket without close_notify: what was read is all

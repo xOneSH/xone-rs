@@ -108,3 +108,41 @@ pub fn authorize(
     }
     Ok(())
 }
+
+/// Kani harnesses, invariants 30 and 31 (`ci/kani.sh`). Bound: every `i64` list length,
+/// every position in it (`pre` may be -1, the genesis parent); the list itself up to 3 entries.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Invariant 31: the difficulty `len - hop` of a creator in the list is in `1..=len`.
+    #[kani::proof]
+    fn difficulty_in_one_to_len() {
+        let len: i64 = kani::any_where(|l: &i64| *l >= 1);
+        let pre: i64 = kani::any_where(|p: &i64| *p >= -1 && *p < len);
+        let cur: i64 = kani::any_where(|c: &i64| *c >= 0 && *c < len);
+        let d = len - hop(len, pre, cur);
+        assert!(d >= 1 && d <= len);
+    }
+
+    /// Invariant 30: the in-turn signer is the list entry at `(pre + 1) % len`.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn in_turn_is_next_after_parent() {
+        let n: usize = kani::any_where(|n: &usize| (1..=3).contains(n));
+        let all = [
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+        ];
+        let list = &all[..n];
+        let parent_number: u64 = kani::any();
+        let pre: usize = kani::any_where(|p: &usize| *p < n);
+        let me = Address::repeat_byte(kani::any_where(|b: &u8| (1..=4).contains(b)));
+        let Ok(t) = in_turn(list, parent_number, Some(list[pre]), me) else {
+            panic!("a non-empty list with a known parent creator is never an error");
+        };
+        let next = if parent_number == 0 { 0 } else { (pre + 1) % n };
+        assert_eq!(t, list[next] == me);
+    }
+}

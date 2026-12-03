@@ -860,6 +860,27 @@ impl BranchDelta {
     }
 }
 
+/// Seconds ahead of the local clock a FutureBlock may be without being dumped. The window of
+/// the pinned geth-XDC `core/blockchain.go` `maxTimeFutureBlocks` (30). The header rule itself
+/// allows no time ahead; a block further ahead is dumped like any other invalid block.
+pub const FUTURE_WINDOW: u64 = 30;
+
+/// True when the import was refused only because the block's timestamp is ahead of our clock.
+pub fn is_future(e: &InsertError) -> bool {
+    matches!(e, InsertError::Header(HeaderError::FutureBlock { .. }))
+}
+
+/// True when [`is_future`] and the timestamp is at most [`FUTURE_WINDOW`] ahead of the clock
+/// used for the check: the block is not dumped and may be retried once the clock reaches it.
+pub fn is_near_future(e: &InsertError) -> bool {
+    match e {
+        InsertError::Header(HeaderError::FutureBlock { time, now }) => {
+            *time <= now.saturating_add(FUTURE_WINDOW)
+        }
+        _ => false,
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1327,7 +1348,7 @@ impl Core {
             })
             .map_err(CoreError::Inconsistent)
         });
-        let ck = ck.transpose()?.flatten();
+        let mut ck = ck.transpose()?.flatten();
         let window = window_of(&spec);
         // the window read and the head reopen are the start's longest steps
         let opened = std::time::Instant::now();
@@ -1336,7 +1357,7 @@ impl Core {
                 CoreError::Inconsistent(format!("block {n} is missing from the store"))
             })
         };
-        let (start, flat, mut inner) = match (&ck, &loaded) {
+        let (start, flat, mut inner) = match (ck.as_mut(), &loaded) {
             (Some(c), Some(l)) => {
                 let mut snap = Snapshot::new(c.number, c.hash, c.signers.clone());
                 snap.recents = c.recents.clone();
@@ -1876,6 +1897,12 @@ impl Core {
         body: &Body,
         error: &InsertError,
     ) {
+        // a block at most FUTURE_WINDOW ahead of our clock is no evidence of a fault: it
+        // imports once the clock reaches it, so it never takes a place in the dump directory.
+        // A block further ahead is dumped like any other invalid block.
+        if is_near_future(error) {
+            return;
+        }
         let raw = alloy_rlp::encode(xone_net::eth::Block {
             header: header.clone(),
             transactions: body.transactions.iter().map(super::to_wire).collect(),
@@ -2122,7 +2149,20 @@ impl Core {
             // light blocks no longer leaves the workers idle before a heavy one
             warmed = warmed.saturating_sub(1);
             while warmed < SENDERS_AHEAD.min(blocks.len()) {
-                self.senders.warm(blocks[warmed].1.transactions.clone());
+                let (h, b) = &blocks[warmed];
+                self.senders.warm(b.transactions.clone());
+                // the seal too (9.6% of import CPU on Apothem V1); the popped block is not warmed: nothing
+                // runs ahead of it, so the import thread recovers its seal inline
+                if h.number != 0 && !h.ethereum_layout {
+                    let v2 = self
+                        .spec
+                        .xdpos
+                        .v2
+                        .as_ref()
+                        .filter(|v| h.number > v.switch_block);
+                    self.senders
+                        .warm_seal(h.clone(), v2.map(|v| v.is_bal_seal(h.number)));
+                }
                 warmed += 1;
             }
             let block = Block::new(header.clone(), body.clone());
@@ -2658,10 +2698,15 @@ impl Core {
                 return Some(b);
             }
         }
-        // a payload held in memory answers too, and one a held import stashed
-        self.chain
-            .record_any(hash)
-            .map(|r| r.block.body)
+        // a payload held in memory answers too; not the unlinked stash (unwritten: the
+        // Engine API returns null for it, see `engine_backfill_body`)
+        self.chain.record_any(hash).map(|r| r.block.body)
+    }
+
+    /// `engine_body`, or the body of a payload a held or unlinked import stashed: for the
+    /// backfill only, so it recovers without a peer.
+    pub fn engine_backfill_body(&self, hash: B256) -> Option<Body> {
+        self.engine_body(hash)
             .or_else(|| self.engine_unlinked(hash).map(|(_, b)| b))
     }
 
@@ -2884,10 +2929,20 @@ impl Core {
 
     pub fn adopt(
         &self,
-        blocks: Vec<(Header, Body)>,
+        mut blocks: Vec<(Header, Body)>,
         now: u64,
     ) -> Result<(usize, usize), CoreError> {
         let bad = |m: String| CoreError::Inconsistent(m);
+        // a prefix that is already ours (another peer's branch adopted since this one was cut) is skipped:
+        // unwinding to import the same blocks again would publish `removed` events and reset the pool for nothing
+        let ours = {
+            let h = self.hist.read();
+            blocks
+                .iter()
+                .take_while(|(x, _)| h.hash_at(x.number) == Some(x.hash()))
+                .count()
+        };
+        blocks.drain(..ours);
         let (Some((first, _)), Some((last, _))) = (blocks.first(), blocks.last()) else {
             return Ok((0, 0));
         };
@@ -3064,6 +3119,12 @@ impl Core {
         // a reorg or set-head advances the read-only state-service generation.
         if removed {
             super::statesvc::bump_on_reorg();
+            // an unwound block is never reported persisted at the next durable flush
+            let gone: std::collections::HashSet<_> = blocks.iter().map(|b| b.hash).collect();
+            self.pending_persisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(_, h)| !gone.contains(h));
         }
         if let Some(exp) = self
             .exporter
@@ -3283,13 +3344,20 @@ impl Core {
 
     /// The checkpoint of the head and the lowest checkpoint number to keep once it is written.
     fn head_ckpt(&self) -> Result<Option<(Ckpt, u64)>, CoreError> {
-        let h = self.hist.read();
-        let n = h.tip_number();
-        let snap = h.snaps.get(&n);
-        if n == 0 || snap.is_some_and(|s| !s.votes.is_empty() || !s.tally.is_empty()) {
-            return Ok(None);
-        }
-        let hash = h.tip().hash;
+        // Lock order: the store before the history, so the history guard is dropped
+        // before `with_store` and taken again after it.
+        let (n, hash) = {
+            let h = self.hist.read();
+            let n = h.tip_number();
+            if n == 0
+                || h.snaps
+                    .get(&n)
+                    .is_some_and(|s| !s.votes.is_empty() || !s.tally.is_empty())
+            {
+                return Ok(None);
+            }
+            (n, h.tip().hash)
+        };
         let (mut c, disk) = self
             .chain
             .with_store(|s| {
@@ -3306,6 +3374,12 @@ impl Core {
             .ok_or_else(|| {
                 CoreError::Inconsistent("the store head is not the history tip".into())
             })?;
+        let h = self.hist.read();
+        if h.tip_number() != n || h.tip().hash != hash {
+            // the head moved between the two guards: the next checkpoint takes the new head
+            return Ok(None);
+        }
+        let snap = h.snaps.get(&n);
         if !disk {
             c.codes = h.codes.clone();
         }

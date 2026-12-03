@@ -654,7 +654,7 @@ fn prepare_step(
             .iter()
             .take(BODY_BATCH * 4)
             .copied()
-            .filter(|h| !j.bodies.contains_key(h) && core.engine_body(*h).is_none())
+            .filter(|h| !j.bodies.contains_key(h) && core.engine_backfill_body(*h).is_none())
             .collect();
         if missing.is_empty() {
             ensure_path(core, j, journal);
@@ -1047,7 +1047,7 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
             }
             let (body, fetched) = if let Some(b) = job.bodies.remove(&hash) {
                 (b, true)
-            } else if let Some(b) = core.engine_body(hash) {
+            } else if let Some(b) = core.engine_backfill_body(hash) {
                 (b, false)
             } else {
                 break;
@@ -1882,6 +1882,9 @@ mod tests {
         assert!(core.engine_unlinked(hash).is_none());
         core.engine_stash_unlinked(h.clone(), Body::default());
         assert_eq!(core.engine_unlinked(hash).unwrap().0, h);
+        // the backfill reads the stashed body; the Engine API (getPayloadBodiesByHash) does not
+        assert!(core.engine_backfill_body(hash).is_some());
+        assert!(core.engine_body(hash).is_none());
         assert!(!core.engine_has_block(hash));
         // a consensus refusal is recorded for the Engine API, a missing parent is not
         use xone_sync::chain::insert::InsertError as I;

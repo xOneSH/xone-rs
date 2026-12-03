@@ -186,6 +186,8 @@ impl ChainSpec {
             fork_schedule: ForkSchedule::from_config(&Value::Object(config.clone()), ts),
             trc21_issuer: None,
             zero_nonce_storage_accounts: zero_nonce_accounts(config)?,
+            wide_balance_fix: ForkBlock::Never,
+            coinbase_owner_per_tx: ForkBlock::Never,
         };
         spec.genesis_hash = genesis.hash(&spec)?;
         Ok(spec)

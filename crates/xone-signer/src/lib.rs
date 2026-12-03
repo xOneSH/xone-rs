@@ -25,4 +25,4 @@ pub mod token;
 pub use local_keystore::{KeystoreError, LocalSigner};
 pub use nodekey::{NodeKey, NodeKeyError};
 pub use secret::{KeyBytes, Password};
-pub use secure_file::{AllowInsecurePermissions, FileError};
+pub use secure_file::{read_secret_file, AllowInsecurePermissions, FileError};

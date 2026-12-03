@@ -7,7 +7,10 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use xone_chainspec::ChainSpec;
 use xone_consensus::v1::snapshot::Snapshot;
@@ -25,6 +28,8 @@ use xone_sync::bootstrap::retention::{Class, Missing};
 
 struct Chain {
     spec: ChainSpec,
+    /// `block` (header + body) reads served.
+    bodies: AtomicUsize,
 }
 
 fn header(n: u64) -> Header {
@@ -45,7 +50,8 @@ impl ChainApi for Chain {
         (n <= 100).then(|| header(n).hash())
     }
     fn block(&self, hash: B256) -> Option<BlockView> {
-        let header = (0..=100).map(header).find(|h| h.hash() == hash)?;
+        self.bodies.fetch_add(1, Ordering::Relaxed);
+        let header = self.header(hash)?;
         Some(BlockView {
             hash,
             header,
@@ -57,7 +63,7 @@ impl ChainApi for Chain {
         })
     }
     fn header(&self, hash: B256) -> Option<Header> {
-        self.block(hash).map(|b| b.header)
+        (0..=100).map(header).find(|h| h.hash() == hash)
     }
     fn receipts(&self, _: B256) -> Option<Vec<Bytes>> {
         Some(Vec::new())
@@ -212,12 +218,21 @@ impl ConsensusApi for Cons {
     }
 }
 
+fn chain() -> Arc<Chain> {
+    Arc::new(Chain {
+        spec: xone_chainspec::apothem(),
+        bodies: AtomicUsize::new(0),
+    })
+}
+
 fn rpc() -> Arc<Rpc> {
+    rpc_on(chain())
+}
+
+fn rpc_on(chain: Arc<Chain>) -> Arc<Rpc> {
     let mut r = Rpc::new(
         Backend {
-            chain: Arc::new(Chain {
-                spec: xone_chainspec::apothem(),
-            }),
+            chain,
             state: Arc::new(St),
             pool: Arc::new(Pool),
             net: Arc::new(Net),
@@ -281,4 +296,22 @@ fn get_logs_rejects_a_non_string_from_block_to_block_or_block_hash() {
             "{method} hex-string bounds -> {ok}"
         );
     }
+}
+
+/// The header bloom rules a block out before its body is read: an address filter over blocks
+/// with an empty bloom reads no body at all.
+#[test]
+fn get_logs_skips_bodies_the_bloom_rules_out() {
+    let c = chain();
+    let r = rpc_on(c.clone());
+    let o = ask(
+        &r,
+        req(
+            1,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0", "toBlock": "0x64", "address": format!("{:#x}", Address::repeat_byte(7))}]),
+        ),
+    );
+    assert_eq!(o["result"], json!([]), "{o}");
+    assert_eq!(c.bodies.load(Ordering::Relaxed), 0);
 }

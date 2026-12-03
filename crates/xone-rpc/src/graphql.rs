@@ -5,6 +5,7 @@ use crate::{
     api::{BlockView, CallOutput, CallRequest},
     json,
     server::{Cost, Ctx, Rpc},
+    subscriptions::LogFilter,
     types::RpcError,
 };
 use alloy_primitives::{Address, Bytes, B256, U256};
@@ -13,6 +14,7 @@ use serde_json::{json, Map, Value};
 use std::{collections::HashMap, sync::atomic::AtomicBool};
 use xone_executor::tx;
 use xone_primitives::Header;
+use xone_sync::bootstrap::retention::Class;
 
 /// `Option::unwrap_or_default` is banned in the rule crates (R3 rule 2: a missing value is a typed error). In the
 /// GraphQL layer an absent account, code, argument object or list is the empty one by the language's own nullable
@@ -957,19 +959,24 @@ impl Run<'_> {
     }
 
     fn account(&self, block: B256, address: Address, sel: &[Field]) -> GqlRes<Value> {
+        // pruned or unreadable state is an error on the fields that need it, never zero
         let acc = self
             .c
             .be
             .state
             .query(block, |s| s.account(address))
-            .unwrap_or(None)
-            .or_default_value();
+            .map(Option::or_default_value)
+            .map_err(|m| RpcError::from(m).message);
+        let acc = |f: &Field| {
+            acc.as_ref()
+                .map_err(|e| GqlErr::new(e.clone(), f.line, f.column))
+        };
         self.fields("Account", sel, |f| match f.name.as_str() {
             "address" => Ok(json::addr(address)),
-            "balance" => Ok(json::wide_q(&acc.balance)),
-            "transactionCount" => Ok(json::q(acc.nonce)),
+            "balance" => Ok(json::wide_q(&acc(f)?.balance)),
+            "transactionCount" => Ok(json::q(acc(f)?.nonce)),
             "code" => {
-                let code = self.c.be.state.code(acc.code_hash).or_default_value();
+                let code = self.c.be.state.code(acc(f)?.code_hash).or_default_value();
                 Ok(json::hex(&code))
             }
             "storage" => {
@@ -981,7 +988,7 @@ impl Run<'_> {
                     .be
                     .state
                     .query(block, |s| s.storage(address, slot))
-                    .unwrap_or(U256::ZERO);
+                    .map_err(|m| GqlErr::new(RpcError::from(m).message, f.line, f.column))?;
                 Ok(json::h256(B256::from(v)))
             }
             _ => Err(self.unknown("Account", f)),
@@ -1106,12 +1113,12 @@ impl Run<'_> {
             "index" => Ok(index.map(|i| json::q(u64::try_from(i).unwrap_or(u64::MAX))).unwrap_or(Value::Null)),
             "from" => {
                 let from = tx.as_ref().map(|t| t.from).or_default_value();
-                let block = self.account_block(f, b);
+                let block = self.account_block(f, b)?;
                 self.account(block, from, &f.sel)
             }
             "to" => match tx.as_ref().and_then(|t| t.to) {
                 Some(to) => {
-                    let block = self.account_block(f, b);
+                    let block = self.account_block(f, b)?;
                     self.account(block, to, &f.sel)
                 }
                 None => Ok(Value::Null),
@@ -1192,21 +1199,17 @@ impl Run<'_> {
         })
     }
 
-    fn account_block(&self, f: &Field, b: Option<&BlockView>) -> B256 {
-        if let Ok(Some(n)) = self.long_arg(f, "block") {
-            if n >= 0 {
-                if let Some(h) = self
-                    .c
-                    .be
-                    .chain
-                    .hash_by_number(u64::try_from(n).unwrap_or(u64::MAX))
-                {
-                    return h;
-                }
-            }
+    /// The block of `Transaction.from/to(block:)` and `Log.account(block:)`: the named block, or
+    /// the enclosing one (the head) without the argument. A block the node does not have is an
+    /// error (geth `header not found`), never answered from another block.
+    fn account_block(&self, f: &Field, b: Option<&BlockView>) -> GqlRes<B256> {
+        match self.long_arg(f, "block")? {
+            Some(n) => u64::try_from(n)
+                .ok()
+                .and_then(|n| self.c.be.chain.hash_by_number(n))
+                .ok_or_else(|| GqlErr::new("header not found", f.line, f.column)),
+            None => Ok(b.map_or_else(|| self.c.be.chain.head().1, |b| b.hash)),
         }
-        b.map(|b| b.hash)
-            .unwrap_or_else(|| self.c.be.chain.head().1)
     }
 
     fn tx_receipt_field(
@@ -1218,12 +1221,7 @@ impl Run<'_> {
         let (Some(b), Some(i)) = (b, index) else {
             return Ok(Value::Null);
         };
-        let Ok(rc) = self
-            .c
-            .receipts_of(b.hash, || RpcError::server("receipts not found"))
-        else {
-            return Ok(Value::Null);
-        };
+        let rc = self.receipts(b, f)?;
         let Some(r) = rc.get(i) else {
             return Ok(Value::Null);
         };
@@ -1297,7 +1295,7 @@ impl Run<'_> {
         // Receipt log type: address, topics, data — match fields used in crate
         self.fields("Log", sel, |f| match f.name.as_str() {
             "index" => Ok(json::q(u64::try_from(index).unwrap_or(u64::MAX))),
-            "account" => self.account(b.hash, log.address, &f.sel),
+            "account" => self.account(self.account_block(f, Some(b))?, log.address, &f.sel),
             "topics" => Ok(Value::Array(
                 log.data.topics().iter().map(|t| json::h256(*t)).collect(),
             )),
@@ -1309,27 +1307,42 @@ impl Run<'_> {
 
     fn block_logs(&self, b: &BlockView, f: &Field) -> GqlRes<Value> {
         let filter = arg(f, self.vars, "filter").unwrap_or(json!({}));
-        let addrs = addrs_of(&filter);
-        let topics = topics_of(&filter);
-        let Ok(rc) = self
-            .c
-            .receipts_of(b.hash, || RpcError::server("receipts not found"))
-        else {
-            return Ok(json!([]));
-        };
-        let mut out = Vec::new();
-        let mut idx = 0usize;
-        for (i, r) in rc.iter().enumerate() {
-            for log in &r.logs {
-                let a = log.address;
-                let ts = log.data.topics();
-                if log_matches(&addrs, &topics, a, ts) {
-                    out.push(self.log(b, i, idx, log, &f.sel)?);
-                }
-                idx += 1;
-            }
+        self.block_logs_filtered(b, &log_filter(&filter, f)?, f)
+    }
+
+    /// The receipts of `b`, or the error `eth_getTransactionReceipt` gives: a pruned or missing
+    /// receipt list is never answered as "no logs" or a null receipt.
+    fn receipts(
+        &self,
+        b: &BlockView,
+        f: &Field,
+    ) -> GqlRes<std::sync::Arc<Vec<xone_consensus::verify::Receipt>>> {
+        let err = |e: RpcError| GqlErr::new(e.message, f.line, f.column);
+        self.c
+            .be
+            .chain
+            .history(Class::Receipt, b.header.number)
+            .map_err(|m| err(m.into()))?;
+        match self.c.receipts_of(b.hash, || {
+            RpcError::server(format!(
+                "receipts of block {} are not available",
+                b.header.number
+            ))
+        }) {
+            // a short list would give null receipts and partial logs (as eth_getLogs)
+            Ok(rc) if rc.len() != b.txs.len() => Err(GqlErr::new(
+                format!(
+                    "receipts of canonical block {} are not available; the log query is incomplete",
+                    b.header.number
+                ),
+                f.line,
+                f.column,
+            )),
+            Ok(rc) => Ok(rc),
+            // a block without transactions has no receipts to lose (as eth_getLogs)
+            Err(_) if b.txs.is_empty() => Ok(Default::default()),
+            Err(e) => Err(err(e)),
         }
-        Ok(Value::Array(out))
     }
 
     fn q_logs(&self, f: &Field) -> GqlRes<Value> {
@@ -1348,8 +1361,7 @@ impl Run<'_> {
                 .and_then(|n| u64::try_from(n).ok())
                 .unwrap_or(head),
         };
-        let addrs = addrs_of(&filter);
-        let topics = topics_of(&filter);
+        let lf = log_filter(&filter, f)?;
         let to = to.min(head);
         let mut out = Vec::new();
         if from > to {
@@ -1357,15 +1369,36 @@ impl Run<'_> {
         }
         // bounded like eth_getLogs: block range, result count, cancel
         self.check_range(from, to, f)?;
+        // the retention refusal of eth_getLogs; a hole in the range is an error, never a skip
+        self.c
+            .be
+            .chain
+            .history_logs_filtered(from, to, &lf.addresses)
+            .map_err(|m| GqlErr::new(RpcError::from(m).message, f.line, f.column))?;
+        let missing = |n: u64, what: &str| {
+            GqlErr::new(
+                format!(
+                    "{what} of canonical block {n} is not available; the log query is incomplete"
+                ),
+                f.line,
+                f.column,
+            )
+        };
         for n in from..=to {
             self.check_cancel(f)?;
-            let Some(h) = self.c.be.chain.hash_by_number(n) else {
-                continue;
-            };
-            let Some(b) = self.c.be.chain.block(h) else {
-                continue;
-            };
-            if let Value::Array(mut logs) = self.block_logs_filtered(&b, &addrs, &topics, f)? {
+            let h = self
+                .c
+                .be
+                .chain
+                .hash_by_number(n)
+                .ok_or_else(|| missing(n, "canonical hash"))?;
+            let b = self
+                .c
+                .be
+                .chain
+                .block(h)
+                .ok_or_else(|| missing(n, "block"))?;
+            if let Value::Array(mut logs) = self.block_logs_filtered(&b, &lf, f)? {
                 out.append(&mut logs);
             }
             let cap = self.c.limits.logs_results;
@@ -1383,7 +1416,8 @@ impl Run<'_> {
     /// `--rpc.logs-blocks` applies to a GraphQL block range as to eth_getLogs.
     fn check_range(&self, from: u64, to: u64, f: &Field) -> GqlRes<()> {
         let max = self.c.limits.logs_blocks;
-        if max != 0 && to.saturating_sub(from) >= max {
+        // the span may equal the limit, as eth_getLogs (geth-XDC filter.go)
+        if max != 0 && to.saturating_sub(from) > max {
             return Err(GqlErr::new(
                 format!("exceed maximum block range: {max}"),
                 f.line,
@@ -1401,26 +1435,13 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn block_logs_filtered(
-        &self,
-        b: &BlockView,
-        addrs: &[Address],
-        topics: &[Vec<B256>],
-        f: &Field,
-    ) -> GqlRes<Value> {
-        let Ok(rc) = self
-            .c
-            .receipts_of(b.hash, || RpcError::server("receipts not found"))
-        else {
-            return Ok(json!([]));
-        };
+    fn block_logs_filtered(&self, b: &BlockView, lf: &LogFilter, f: &Field) -> GqlRes<Value> {
+        let rc = self.receipts(b, f)?;
         let mut out = Vec::new();
         let mut idx = 0usize;
         for (i, r) in rc.iter().enumerate() {
             for log in &r.logs {
-                let a = log.address;
-                let ts = log.data.topics();
-                if log_matches(addrs, topics, a, ts) {
+                if lf.matches(log.address, log.data.topics()) {
                     out.push(self.log(b, i, idx, log, &f.sel)?);
                 }
                 idx += 1;
@@ -1430,51 +1451,19 @@ impl Run<'_> {
     }
 }
 
-fn log_matches(addrs: &[Address], topics: &[Vec<B256>], a: Address, ts: &[B256]) -> bool {
-    if !addrs.is_empty() && !addrs.contains(&a) {
-        return false;
-    }
-    for (i, alts) in topics.iter().enumerate() {
-        if alts.is_empty() {
-            continue;
+/// A GraphQL `FilterCriteria` checked as `eth_getLogs` checks its filter: a malformed address
+/// or topic is an error, never dropped into a wildcard. Only an explicit `null` topic matches all.
+fn log_filter(filter: &Value, f: &Field) -> GqlRes<LogFilter> {
+    let o = filter
+        .as_object()
+        .ok_or_else(|| GqlErr::new("invalid filter", f.line, f.column))?;
+    let mut m = Map::new();
+    for (from, to) in [("addresses", "address"), ("topics", "topics")] {
+        if let Some(v) = o.get(from) {
+            m.insert(to.to_owned(), v.clone());
         }
-        match ts.get(i) {
-            Some(t) if alts.contains(t) => {}
-            _ => return false,
-        }
     }
-    true
-}
-
-fn addrs_of(filter: &Value) -> Vec<Address> {
-    filter
-        .get("addresses")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str()?.parse().ok())
-        .collect()
-}
-
-fn topics_of(filter: &Value) -> Vec<Vec<B256>> {
-    filter
-        .get("topics")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|v| {
-            if v.is_null() {
-                vec![]
-            } else if let Some(a) = v.as_array() {
-                a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()
-            } else {
-                v.as_str()
-                    .and_then(|s| s.parse().ok())
-                    .map(|h| vec![h])
-                    .or_default_value()
-            }
-        })
-        .collect()
+    LogFilter::parse(&m).map_err(|e| GqlErr::new(e.message, f.line, f.column))
 }
 
 fn withdrawals_field(h: &Header, items: Option<&[Bytes]>) -> Value {
@@ -1521,26 +1510,56 @@ fn uncle_view(u: &Header) -> BlockView {
     }
 }
 
-/// Cost class of a GraphQL selection: C2 when it may run calls, estimates, or log scans; else C1.
-fn cost_of(sel: &[Field]) -> Cost {
-    fn walk(sel: &[Field]) -> Cost {
-        let mut c = Cost::C1;
+/// The class of a document, the units it is charged, and its charged field count. C2 per heavy
+/// field (calls, estimates, log scans) and C1 per other resolver-backed field at any depth: a
+/// top-level field, one with arguments or a sub-selection, an object field of [`SCHEMA`] (it runs
+/// its resolver even when written without a sub-selection), or a leaf that reads the database
+/// (`Account.code`, the receipt fields of a transaction). Each alias is counted, so N aliased
+/// fields cost what N JSON-RPC calls of their class cost in a batch. Other scalar leaves are free
+/// and not counted. The charged field count is capped by `limits.batch_items` like a JSON-RPC
+/// batch.
+fn cost_of(sel: &[Field]) -> (Cost, u64, usize) {
+    fn walk(sel: &[Field], ty: &str, c: &mut Cost, units: &mut u64, n: &mut usize) {
         for f in sel {
+            let name = f.name.as_str();
+            let ret = SCHEMA
+                .iter()
+                .find(|(t, n, _, _)| *t == ty && *n == name)
+                .map_or("", |e| e.3);
+            let reads_db = matches!(
+                (ty, name),
+                ("Account", "code")
+                    | (
+                        "Transaction",
+                        "status"
+                            | "gasUsed"
+                            | "cumulativeGasUsed"
+                            | "effectiveGasPrice"
+                            | "rawReceipt"
+                    )
+            );
             if matches!(
-                f.name.as_str(),
+                name,
                 "call" | "estimateGas" | "logs" | "blocks" | "sendRawTransaction"
             ) {
-                c = Cost::C2;
+                *c = Cost::C2;
+                *units = units.saturating_add(Cost::C2.units());
+                *n += 1;
+            } else if ty == "Query"
+                || !f.args.is_empty()
+                || !f.sel.is_empty()
+                || !ret.is_empty()
+                || reads_db
+            {
+                *units = units.saturating_add(Cost::C1.units());
+                *n += 1;
             }
-            c = c.max(walk(&f.sel));
+            walk(&f.sel, ret, c, units, n);
         }
-        c
     }
-    if sel.is_empty() {
-        Cost::C1
-    } else {
-        walk(sel)
-    }
+    let (mut c, mut units, mut n) = (Cost::C1, 0, 0);
+    walk(sel, "Query", &mut c, &mut units, &mut n);
+    (c, units.max(Cost::C1.units()), n)
 }
 
 /// Execute a GraphQL document against `c`. `mutation` is true when the document starts with
@@ -1775,6 +1794,18 @@ pub fn serve_cancel(
     body: Vec<u8>,
     cancel: &AtomicBool,
 ) -> crate::server::Reply {
+    serve_classed(rpc, conn, body, cancel, |_| {})
+}
+
+/// [`serve_cancel`] that reports the document's class to `on_class` once it is parsed, so the
+/// transport can apply that class's deadline without parsing the body a second time.
+pub fn serve_classed(
+    rpc: &std::sync::Arc<Rpc>,
+    conn: &crate::server::Conn,
+    body: Vec<u8>,
+    cancel: &AtomicBool,
+    on_class: impl FnOnce(Cost),
+) -> crate::server::Reply {
     use crate::server::Reply;
     use std::sync::{atomic::Ordering, Mutex, PoisonError};
     if body.len() > rpc.limits.body_bytes {
@@ -1794,8 +1825,20 @@ pub fn serve_cancel(
     };
     let mut p = Parser::new(&query);
     let sel = p.document().ok();
-    let cost = sel.as_deref().map(cost_of).unwrap_or(Cost::C1);
-    let units = cost.units();
+    let (cost, units, fields) = sel
+        .as_deref()
+        .map_or((Cost::C1, Cost::C1.units(), 0), cost_of);
+    on_class(cost);
+    if fields > rpc.limits.batch_items {
+        return Reply {
+            body: serde_json::to_vec(&json!({"errors":[{"message": format!(
+                "document has {fields} resolver-backed fields, more than the limit of {}",
+                rpc.limits.batch_items
+            )}]}))
+            .ok(),
+            retry_after: None,
+        };
+    }
     let ticket = match rpc.charge_ticket(conn, units) {
         Ok(t) => t,
         Err(secs) => {
@@ -1918,6 +1961,59 @@ fn effective_tip(cap: U256, tip: Option<U256>, base: Option<U256>) -> Option<U25
     };
     let room = cap.checked_sub(base)?;
     Some(tip.map_or(room, |t| t.min(room)))
+}
+
+#[cfg(test)]
+mod cost_tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+
+    fn cost(q: &str) -> (Cost, u64, usize) {
+        cost_of(&Parser::new(q).document().expect("test query parses"))
+    }
+
+    #[test]
+    fn each_aliased_field_is_charged() {
+        let one = cost(r#"{ a: call(data: {}) { gasUsed } }"#);
+        let two = cost(r#"{ a: call(data: {}) { gasUsed } b: call(data: {}) { gasUsed } }"#);
+        assert_eq!(one, (Cost::C2, Cost::C2.units(), 1));
+        assert_eq!(two, (Cost::C2, 2 * Cost::C2.units(), 2));
+        let light = cost("{ a: gasPrice b: gasPrice c: chainID }");
+        assert_eq!(light, (Cost::C1, 3 * Cost::C1.units(), 3));
+        // nested resolver-backed aliases are charged too, scalar leaves are not
+        let nested = |n: usize| {
+            let a: String = (0..n)
+                .map(|i| format!(r#" a{i}: account(address: "0x01") {{ balance }}"#))
+                .collect();
+            cost(&format!("{{ block {{{a} }} }}"))
+        };
+        assert_eq!(nested(1), (Cost::C1, 2 * Cost::C1.units(), 2));
+        assert_eq!(nested(1000), (Cost::C1, 1001 * Cost::C1.units(), 1001));
+    }
+
+    #[test]
+    fn object_fields_without_a_selection_and_db_leaves_are_charged() {
+        let aliased = |field: &str, n: usize| {
+            (0..n)
+                .map(|i| format!(" a{i}: {field}"))
+                .collect::<String>()
+        };
+        // bare `parent` still loads a block per alias
+        let parents = cost(&format!("{{ block {{{} }} }}", aliased("parent", 30)));
+        assert_eq!(parents, (Cost::C1, 31 * Cost::C1.units(), 31));
+        // `code` reads the database per alias; `balance` is in the loaded account
+        let code = cost(&format!(
+            r#"{{ block {{ account(address: "0x01") {{ balance{} }} }} }}"#,
+            aliased("code", 30)
+        ));
+        assert_eq!(code, (Cost::C1, 32 * Cost::C1.units(), 32));
+        // receipt leaves of a transaction are charged, its own scalars are not
+        let tx = cost(r#"{ transaction(hash: "0x01") { hash nonce status gasUsed rawReceipt } }"#);
+        assert_eq!(tx, (Cost::C1, 4 * Cost::C1.units(), 4));
+        // header scalars of a block stay free
+        let header = cost("{ block { number hash gasUsed gasLimit timestamp } }");
+        assert_eq!(header, (Cost::C1, Cost::C1.units(), 1));
+    }
 }
 
 #[cfg(test)]

@@ -609,7 +609,10 @@ func scripted() []*B {
 	b.add(b.leg(0, 0, 21000, p(f1, 1), to, 0, nil), b.leg(0, 1, 3_000_000, p(f1, 2), to, 0, nil), b.leg(0, 2, 21000, p(f1, 3), to, 0, nil))
 	b.reset(h1+1, 2_000_000, map[int]Acct{0: ac(0, new(big.Int).Mul(ether, big.NewInt(100)))})
 
-	b = mk("reset-base-fee-tier", "the head moves across the Gas2500x block: the pending base fee changes the urgent order, no tx is dropped", 83_599_990)
+	// The pin keeps both transactions across the tier. XinFinOrg/XDPoSChain main (68695806b,
+	// runReorg raisedGasPriceFloor/sweepUnderpriced) drops them, and xOneRS follows main: the
+	// expect of this scenario in scenarios.json is hand-edited to main. Re-apply it after a regeneration.
+	b = mk("reset-base-fee-tier", "the head moves across the Gas2500x block: the floor rises from 12.5 to 625 gwei and both held transactions are swept", 83_599_990)
 	b.add(b.leg(0, 0, 21000, p(floor(cfg, 83_599_990), 1), to, 0, nil), b.leg(1, 0, 21000, p(floor(cfg, 83_599_990), 2), to, 0, nil))
 	b.reset(83_599_999, gl, map[int]Acct{0: ac(0, ether), 1: ac(0, ether), 2: ac(0, ether)}).reset(83_600_001, gl, map[int]Acct{0: ac(0, ether), 1: ac(0, ether), 2: ac(0, ether)})
 	b.add(b.leg(2, 0, 21000, p(f1, 1), to, 0, nil))

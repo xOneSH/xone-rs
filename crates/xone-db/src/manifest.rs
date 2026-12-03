@@ -182,3 +182,45 @@ mod tests {
         );
     }
 }
+
+/// Kani harnesses, invariant 12 (`ci/kani.sh`). Bound: one symbolic manifest, one symbolic
+/// 257-byte buffer. `keccak256` is stubbed, so the proofs cover structure, not hashing.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        let e = |segment| SegmentEntry {
+            segment,
+            first_block: kani::any(),
+            last_block: kani::any(),
+            len: kani::any(),
+            tail_digest: B256::new(kani::any()),
+        };
+        Manifest {
+            generation: kani::any(),
+            head_number: kani::any(),
+            head_hash: B256::new(kani::any()),
+            entries: Segment::ALL.map(e),
+        }
+    }
+    fn hash_stub<T: AsRef<[u8]>>(_: T) -> B256 {
+        B256::ZERO
+    }
+
+    #[kani::proof]
+    #[kani::unwind(300)]
+    #[kani::stub(alloy_primitives::keccak256, hash_stub)]
+    fn manifest_round_trip() {
+        let m = manifest();
+        assert_eq!(Manifest::decode(&m.encode()), Ok(m));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    #[kani::stub(alloy_primitives::keccak256, hash_stub)]
+    fn manifest_decode_is_total() {
+        let b: [u8; MANIFEST_LEN] = kani::any();
+        let _ = Manifest::decode(&b);
+    }
+}

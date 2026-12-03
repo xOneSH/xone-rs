@@ -7,7 +7,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     time::Duration,
 };
@@ -106,7 +106,7 @@ pub fn download_kind(
     checksum: Option<&Checksum>,
     no_length_max: u64,
 ) -> Result<u64, String> {
-    download_with(url, dest, checksum, u64::MAX, no_length_max)
+    download_with(url, dest, checksum, u64::MAX, no_length_max, false)
 }
 
 /// [`download`] for a file of at most `max` bytes, declared length or not. Either way the body
@@ -118,7 +118,14 @@ pub fn download_max(
     checksum: Option<&Checksum>,
     max: u64,
 ) -> Result<u64, String> {
-    download_with(url, dest, checksum, max, max)
+    download_with(url, dest, checksum, max, max, false)
+}
+
+/// [`download_max`] with no checksum for a body the caller validates itself (a bencoded tracker
+/// reply): a reply ended only by the server closing is accepted, since a cut body fails the
+/// caller's own parse.
+pub fn download_self_checked(url: &str, dest: &Path, max: u64) -> Result<u64, String> {
+    download_with(url, dest, None, max, max, true)
 }
 
 fn download_with(
@@ -127,6 +134,7 @@ fn download_with(
     checksum: Option<&Checksum>,
     max: u64,
     no_length_max: u64,
+    self_checked: bool,
 ) -> Result<u64, String> {
     let t = parse_target(url, ["https", "http"], "/").map_err(|e| format!("--in: {e}"))?;
     if !t.tls && !allow_plaintext(&t) {
@@ -146,6 +154,13 @@ fn download_with(
                 "download interrupted at byte {size} of {total} (status {status}); rerun the same command to resume"
             ));
         }
+    }
+    if total.is_none() && checksum.is_none() && !self_checked {
+        // a bare close is all that ended the body: a cut reply would pass as complete
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "download: the reply has no length and no checksum was given, so a cut body cannot be told from a complete one (status {status})"
+        ));
     }
     if let Some(sum) = checksum {
         let got = Checksum::of_path(dest)?;
@@ -181,7 +196,7 @@ pub fn fetch_range(url: &str, start: u64, len: u64) -> Result<Vec<u8>, String> {
     let (mut stream, _) = connect(&t, allow_plaintext(&t), Duration::from_secs(10))
         .map_err(|e| format!("connect: {e}"))?;
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xone\r\nAccept: */*\r\nRange: bytes={start}-{}\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xone\r\nAccept: */*\r\nAccept-Encoding: identity\r\nRange: bytes={start}-{}\r\nConnection: close\r\n\r\n",
         t.path,
         t.authority(),
         start + len - 1
@@ -191,6 +206,9 @@ pub fn fetch_range(url: &str, start: u64, len: u64) -> Result<Vec<u8>, String> {
         .and_then(|_| stream.flush())
         .map_err(|e| format!("request: {e}"))?;
     let (status, headers, mut body) = read_headers(&mut *stream)?;
+    if chunked(&headers)? {
+        return Err("webseed: a chunked reply to a Range request".into());
+    }
     if status != 206 || content_range(&headers).map(|(s, _)| s) != Some(Some(start)) {
         return Err(format!(
             "webseed: expected 206 from byte {start}, got status {status}"
@@ -218,7 +236,7 @@ fn fetch_once(
     let (mut stream, _) = connect(t, allow_plaintext(t), Duration::from_secs(10))
         .map_err(|e| format!("connect: {e}"))?;
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xone\r\nAccept: */*\r\nConnection: close\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xone\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         t.path,
         t.authority()
     );
@@ -232,7 +250,12 @@ fn fetch_once(
         .map_err(|e| format!("request: {e}"))?;
 
     let (status, headers, body_prefix) = read_headers(&mut *stream)?;
-    let total = content_total(&headers, status, already);
+    let is_chunked = chunked(&headers)?;
+    // with chunked framing a Content-Length is not the body length (RFC 9112 6.3)
+    let mut total = match (is_chunked, status) {
+        (true, 200) => None,
+        _ => content_total(&headers, status, already),
+    };
     if already > 0 {
         let range = content_range(&headers);
         // a 206 that does not start at the end of the partial file cannot be appended, and a 416
@@ -290,15 +313,18 @@ fn fetch_once(
         Ok(())
     };
     let mut written = 0u64;
-    if !body_prefix.is_empty() {
-        written += body_prefix.len() as u64;
-        over(written)?;
-        file.write_all(&body_prefix)
-            .map_err(|e| format!("{}: {e}", dest.display()))?;
-    }
+    let raw = io::Cursor::new(body_prefix).chain(&mut *stream);
+    let mut body: Box<dyn Read + '_> = if is_chunked {
+        Box::new(Chunked {
+            r: BufReader::new(raw),
+            left: 0,
+        })
+    } else {
+        Box::new(raw)
+    };
     let mut buf = [0u8; 64 * 1024];
     loop {
-        match stream.read(&mut buf) {
+        match body.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 written += n as u64;
@@ -312,7 +338,94 @@ fn fetch_once(
     }
     file.sync_all()
         .map_err(|e| format!("{}: {e}", dest.display()))?;
+    if is_chunked && total.is_none() {
+        // `Chunked` ends only on the last chunk, so the body is complete
+        total = Some(start + written);
+    }
     Ok((status, total, written))
+}
+
+/// Whether the body is chunked. Any other transfer coding, and any content coding but identity,
+/// is refused: the bytes written must be the file itself.
+fn chunked(headers: &[(String, String)]) -> Result<bool, String> {
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    if let Some(ce) = get("content-encoding").filter(|v| v != "identity") {
+        return Err(format!("response: unsupported Content-Encoding {ce}"));
+    }
+    match get("transfer-encoding") {
+        None => Ok(false),
+        Some(te) if te == "chunked" => Ok(true),
+        Some(te) => Err(format!("response: unsupported Transfer-Encoding {te}")),
+    }
+}
+
+/// An HTTP/1.1 chunked body. It reads `Ok(0)` only after the last (zero) chunk and its trailers;
+/// a connection that closes before that is an error.
+struct Chunked<R> {
+    r: R,
+    /// bytes left in the current chunk
+    left: u64,
+}
+
+impl<R: BufRead> Chunked<R> {
+    fn line(&mut self) -> io::Result<String> {
+        let mut l = String::new();
+        (&mut self.r).take(4096).read_line(&mut l)?;
+        if !l.ends_with('\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunked body cut or malformed",
+            ));
+        }
+        Ok(l.trim_end().to_owned())
+    }
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            let l = self.line()?;
+            let size = l.split(';').next().unwrap_or_default().trim();
+            self.left = u64::from_str_radix(size, 16).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size {l:?}"))
+            })?;
+            if self.left == 0 {
+                // trailers, up to the empty line
+                for _ in 0..64 {
+                    if self.line()?.is_empty() {
+                        return Ok(0);
+                    }
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many trailers",
+                ));
+            }
+        }
+        let max = out
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.r.read(&mut out[..max])?;
+        if n == 0 && max > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed inside a chunk",
+            ));
+        }
+        self.left -= n as u64;
+        if self.left == 0 && !self.line()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk data longer than its size",
+            ));
+        }
+        Ok(n)
+    }
 }
 
 /// The body bytes a reply may carry from byte `start` of the file: up to the declared file `total`
@@ -429,6 +542,49 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/f")
+    }
+
+    #[test]
+    fn a_chunked_reply_is_decoded_and_a_cut_one_is_refused() {
+        let dir = tmp();
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let url = serve_raw(
+            chunked.into(),
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec(),
+        );
+        let dest = dir.join("chunked");
+        assert_eq!(download(&url, &dest, None).unwrap(), 11);
+        assert_eq!(fs::read(&dest).unwrap(), b"hello world");
+        // closed before the last chunk
+        let url = serve_raw(chunked.into(), b"5\r\nhello\r\n6\r\n wo".to_vec());
+        let dest = dir.join("cut");
+        assert!(download(&url, &dest, None).is_err());
+        // a compressed body is not what was asked for
+        let url = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\n".into(),
+            b"hello".to_vec(),
+        );
+        let err = download(&url, &dir.join("gz"), None).unwrap_err();
+        assert!(err.contains("Content-Encoding"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_without_a_length_needs_a_checksum() {
+        let dir = tmp();
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        let url = serve_raw(head.into(), b"abcd".to_vec());
+        let dest = dir.join("nolen");
+        let err = download(&url, &dest, None).unwrap_err();
+        assert!(err.contains("no length"), "{err}");
+        assert!(!dest.exists());
+        let url = serve_raw(head.into(), b"abcd".to_vec());
+        assert_eq!(download(&url, &dest, Some(&sum_of(b"abcd"))).unwrap(), 4);
+        // a body the caller parses itself (a tracker reply) may end with the close
+        let _ = fs::remove_file(&dest);
+        let url = serve_raw(head.into(), b"abcd".to_vec());
+        assert_eq!(download_self_checked(&url, &dest, 1 << 20).unwrap(), 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// without a declared length the per-kind maximum applies; with one, only `max`.

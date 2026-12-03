@@ -9,8 +9,11 @@ and raw transactions travel with them. Issue: execution witness export.
 `xone evm witness export` runs a t8n-style prestate (`--input.alloc`,
 `--input.env`, `--input.txs`) and writes a JSON file (`--output`).
 `xone evm witness replay --input <file>` executes that file with no other
-database and prints the state root, receipt root, gas used and receipt
-count. Removing a required account, slot or code entry is a typed
+database and prints `touchedStateRoot`, the receipt root, gas used and receipt
+count. The printed `touchedStateRoot` is the root of a state made of the witness
+entries alone: it equals the chain's root only when the prestate held
+nothing the block did not read (a t8n prestate that the block reads
+whole), so it is not compared with the header's root. Removing a required account, slot or code entry is a typed
 `witness is missing …` error, not a silent empty read.
 
 Replay without the original database is how roots and receipts are

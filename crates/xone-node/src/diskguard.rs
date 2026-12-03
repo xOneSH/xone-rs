@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Condvar, Mutex, PoisonError,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -157,17 +157,55 @@ pub const STALE_SAMPLES: u32 = 3;
 /// gate on a healthy disk and held the first payload past the consensus client's deadline (Hive
 /// engine-api `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10).
 pub fn space(path: &Path) -> io::Result<(u64, u64)> {
-    let (tx, rx) = mpsc::sync_channel(1);
+    let v = read_once(path, SAMPLE_TIMEOUT, |p| rustix::fs::statvfs(&p))?;
+    sizes(v.f_frsize, v.f_bsize, v.f_blocks, v.f_bavail)
+        .ok_or_else(|| io::Error::other("statvfs sizes overflow"))
+}
+
+/// Paths with a reading still running on its helper thread, and its signal when one returns.
+static IN_FLIGHT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static RETURNED: Condvar = Condvar::new();
+
+/// `read(path)` on a helper thread, all within `timeout`. At most one helper runs per path: a
+/// second reading waits for the running one, and while a hung mount keeps it blocked the waiting
+/// reading times out without a thread, so the mount holds one thread and not one per sample.
+fn read_once<T: Send + 'static>(
+    path: &Path,
+    timeout: Duration,
+    read: impl FnOnce(PathBuf) -> rustix::io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let p = path.to_path_buf();
-    thread::Builder::new()
+    let busy = || IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+    let deadline = std::time::Instant::now() + timeout;
+    {
+        let (mut b, _) = RETURNED
+            .wait_timeout_while(busy(), timeout, |b| b.contains(&p))
+            .unwrap_or_else(PoisonError::into_inner);
+        if b.contains(&p) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the previous free-space reading has not returned",
+            ));
+        }
+        b.push(p.clone());
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let key = p.clone();
+    let spawned = thread::Builder::new()
         .name("disk-sample".into())
         .spawn(move || {
-            let _ = tx.send(rustix::fs::statvfs(&p));
-        })?;
-    match rx.recv_timeout(SAMPLE_TIMEOUT) {
-        Ok(Ok(v)) => sizes(v.f_frsize, v.f_bsize, v.f_blocks, v.f_bavail)
-            .ok_or_else(|| io::Error::other("statvfs sizes overflow")),
-        Ok(Err(e)) => Err(e.into()),
+            let r = read(p);
+            busy().retain(|x| *x != key);
+            RETURNED.notify_all();
+            let _ = tx.send(r);
+        });
+    if let Err(e) = spawned {
+        busy().retain(|x| x != path);
+        RETURNED.notify_all();
+        return Err(e);
+    }
+    match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(r) => r.map_err(Into::into),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "free-space reading timed out",
@@ -358,6 +396,8 @@ impl Service for DiskGuard {
                 let mut stale = Staleness::default();
                 let (mut wm, mut total_seen) = (wm, total);
                 let mut last_prune: Option<std::time::Instant> = None;
+                // the prune runs on its own thread, one at a time, so sampling goes on meanwhile
+                let pruning = Arc::new(AtomicBool::new(false));
                 loop {
                     match space(&path) {
                         Ok((total, free)) => {
@@ -383,11 +423,21 @@ impl Service for DiskGuard {
                                 return;
                             }
                             if let Some(t) = &prune {
-                                if should_prune(free, t.below, false, last_prune.map(|i| i.elapsed()), t.cooldown) {
+                                if should_prune(free, t.below, false, last_prune.map(|i| i.elapsed()), t.cooldown)
+                                    && !pruning.swap(true, Ordering::AcqRel)
+                                {
                                     last_prune = Some(std::time::Instant::now());
                                     crate::observe::metrics::PRUNE_TRIGGERED.fetch_add(1, Ordering::Relaxed);
                                     eprintln!("xone-node: prune_triggered free={free} below={}; one bounded prune", t.below);
-                                    (t.run)();
+                                    let (run, done) = (t.run.clone(), pruning.clone());
+                                    let spawned = thread::Builder::new().name("disk-prune".into()).spawn(move || {
+                                        run();
+                                        done.store(false, Ordering::Release);
+                                    });
+                                    if let Err(e) = spawned {
+                                        pruning.store(false, Ordering::Release);
+                                        eprintln!("xone-node: triggered prune not started: {e}");
+                                    }
                                 }
                             }
                         }
@@ -589,6 +639,72 @@ mod tests {
             out.status.success() && text.contains("1 passed"),
             "reading free space without PATH failed: {text}{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A hung mount holds one helper thread, not one per sample, and readings run
+    /// again once it returns.
+    #[test]
+    fn a_hung_reading_holds_one_thread_not_one_per_sample() {
+        let ran = Arc::new(AtomicU32::new(0));
+        let (release_tx, release) = mpsc::channel::<()>();
+        let release = Arc::new(Mutex::new(release));
+        let p = Path::new("/xone-test-hung-mount");
+        for _ in 0..5 {
+            let (ran, release) = (ran.clone(), release.clone());
+            let r = read_once(p, Duration::from_millis(50), move |_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                let _ = release.lock().unwrap().recv();
+                Ok(())
+            });
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "one helper thread");
+        drop(release_tx);
+        let again = (0..200).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            read_once(p, Duration::from_secs(1), |_| Ok(())).is_ok()
+        });
+        assert!(again, "readings run again after the hung one returns");
+    }
+
+    /// A long triggered prune runs off the sampling thread, so the guard keeps
+    /// sampling and stops at once.
+    #[test]
+    fn a_long_prune_does_not_hold_the_sampler() {
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (started_tx, release) = (Mutex::new(started_tx), Mutex::new(release));
+        let mut guard = DiskGuard::new(
+            std::env::temp_dir(),
+            Limits {
+                disk_sample_secs: 1,
+                ..Limits::default()
+            },
+            ImportGate::default(),
+            Shutdown::default(),
+        )
+        .with_prune(PruneTrigger {
+            below: u64::MAX,
+            cooldown: Duration::ZERO,
+            run: Arc::new(move || {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = release.lock().unwrap().recv();
+            }),
+        });
+        guard.start().unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (stopped_tx, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            guard.stop();
+            let _ = stopped_tx.send(());
+        });
+        let r = stopped.recv_timeout(Duration::from_secs(5));
+        drop(release_tx);
+        assert!(r.is_ok(), "the guard stopped while the prune ran");
+        assert!(
+            started.recv_timeout(Duration::from_millis(100)).is_err(),
+            "one prune at a time"
         );
     }
 

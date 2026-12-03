@@ -27,6 +27,7 @@ xone-primitives.workspace = true
 xone-chainspec.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["test-util"] }
 

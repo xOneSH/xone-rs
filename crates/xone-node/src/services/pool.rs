@@ -1216,13 +1216,15 @@ impl PoolShared {
     /// Transactions of a `Transactions` message; a refusal is the sender's business, not ours.
     /// Returns how many were refused for a [`permanent`] reason: what the sending peer is
     /// charged for. A temporary disagreement (balance, nonce, price, a full pool) costs it nothing.
-    pub fn add_wire(&self, txs: &[Raw]) -> usize {
+    /// Also returns the hashes admitted: only those earn their sender inclusion credit.
+    pub fn add_wire(&self, txs: &[Raw]) -> (usize, Vec<B256>) {
         let raws: Vec<Bytes> = txs.iter().map(from_wire).collect();
         let refs: Vec<&[u8]> = raws.iter().map(|r| &r[..]).collect();
         let out = self.admit(self.core.head().1, &refs, false);
         let results: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
         self.count_rejected(&results);
-        out.into_iter().filter(|(_, p)| *p).count()
+        let bad = out.iter().filter(|(_, p)| *p).count();
+        (bad, results.into_iter().filter_map(Result::ok).collect())
     }
 
     /// admit only the senders of `l` from now on.

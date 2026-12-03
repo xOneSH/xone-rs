@@ -17,7 +17,7 @@ use boa_engine::property::Attribute;
 use boa_engine::vm::RuntimeLimits;
 use boa_engine::{
     js_string, Context, JsArgs, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString,
-    JsValue, NativeFunction, Source,
+    JsValue, NativeFunction, Script, Source,
 };
 use scoped_tls_hkt::scoped_thread_local;
 use serde_json::Value;
@@ -139,6 +139,84 @@ fn stop_if_done(deadline: Option<Instant>) -> Result<(), String> {
     Ok(())
 }
 
+/// Boa "clock cycles" between deadline and cancel checks while tracer JS runs.
+const YIELD_COST: u32 = 10_000;
+
+/// Drives `fut` (a budgeted Boa evaluation) and checks the deadline and the request cancel flag
+/// each time it yields. Boa 0.20 has no interrupt hook and its loop limit is per call frame, so
+/// this is what stops a long hook body, or a loop in a JS function the hook calls, mid-run.
+/// On expiry the evaluation is dropped mid-run: the context is left with stale frames, so the
+/// tracer must not be used again (every later hook fails at `stop_if_done` first).
+fn run_budgeted(
+    deadline: Option<Instant>,
+    fut: impl std::future::Future<Output = JsResult<JsValue>>,
+) -> Result<JsValue, String> {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
+            return r.map_err(js_err);
+        }
+        stop_if_done(deadline)?;
+    }
+}
+
+/// Calls tracer methods through one compiled script, so the call runs on Boa's budgeted loop
+/// (see [`run_budgeted`]) rather than the unbudgeted `JsObject::call`.
+struct HookCall {
+    script: Script,
+    slot: JsObject,
+}
+
+impl HookCall {
+    const SLOT: &'static str = "__xoneCall";
+
+    fn new(ctx: &mut Context) -> Result<Self, String> {
+        let slot = JsObject::with_null_proto();
+        ctx.register_global_property(JsString::from(Self::SLOT), slot.clone(), Attribute::empty())
+            .map_err(js_err)?;
+        let src = "__xoneCall.t[__xoneCall.n](__xoneCall.a, __xoneCall.b)";
+        let script = Script::parse(Source::from_bytes(src), None, ctx).map_err(js_err)?;
+        Ok(Self { script, slot })
+    }
+
+    /// `this[name](args[0], args[1])`; tracer hooks take at most two arguments.
+    fn call(
+        &self,
+        ctx: &mut Context,
+        this: &JsObject,
+        name: &str,
+        args: &[JsValue],
+        deadline: Option<Instant>,
+    ) -> Result<JsValue, String> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or_else(JsValue::undefined);
+        for (k, v) in [
+            ("t", JsValue::from(this.clone())),
+            ("n", JsValue::from(JsString::from(name))),
+            ("a", arg(0)),
+            ("b", arg(1)),
+        ] {
+            self.slot
+                .set(JsString::from(k), v, false, ctx)
+                .map_err(js_err)?;
+        }
+        run_budgeted(
+            deadline,
+            self.script.evaluate_async_with_budget(ctx, YIELD_COST),
+        )
+    }
+}
+
+/// Evaluates tracer source on the budgeted loop.
+fn eval_budgeted(
+    ctx: &mut Context,
+    src: &str,
+    deadline: Option<Instant>,
+) -> Result<JsValue, String> {
+    let script = Script::parse(Source::from_bytes(src.as_bytes()), None, ctx).map_err(js_err)?;
+    run_budgeted(deadline, script.evaluate_async_with_budget(ctx, YIELD_COST))
+}
+
 fn apply_runtime_limits(ctx: &mut Context) {
     let mut limits = RuntimeLimits::default();
     limits.set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
@@ -176,6 +254,7 @@ pub struct JsTracer {
     precompiles: BTreeSet<Address>,
     limits: JsLimits,
     ctx: Context,
+    hook: HookCall,
     obj: JsObject,
     has_enter: bool,
 }
@@ -190,7 +269,8 @@ impl JsTracer {
         let mut ctx = Context::default();
         apply_runtime_limits(&mut ctx);
         install_helpers(&mut ctx, &precompiles)?;
-        let obj = eval_tracer(&mut ctx, source, config, limits.deadline)?;
+        let hook = HookCall::new(&mut ctx)?;
+        let obj = eval_tracer(&mut ctx, &hook, source, config, limits.deadline)?;
         let has_enter = is_fn(&obj, "enter", &mut ctx)?;
         Ok(Self {
             source: source.to_owned(),
@@ -198,6 +278,7 @@ impl JsTracer {
             precompiles,
             limits,
             ctx,
+            hook,
             obj,
             has_enter,
         })
@@ -220,11 +301,11 @@ impl JsTracer {
         if f.is_undefined() || f.is_null() {
             return Ok(JsValue::undefined());
         }
-        let Some(fun) = f.as_callable() else {
+        if !f.is_callable() {
             return Err(format!("tracer.{name} is not a function"));
-        };
-        fun.call(&self.obj.clone().into(), args, &mut self.ctx)
-            .map_err(js_err)
+        }
+        self.hook
+            .call(&mut self.ctx, &self.obj, name, args, self.limits.deadline)
     }
 }
 
@@ -278,6 +359,7 @@ impl LiveHooks for JsTracer {
         install_helpers(&mut self.ctx, &self.precompiles)?;
         self.obj = eval_tracer(
             &mut self.ctx,
+            &self.hook,
             &self.source,
             self.config.as_deref(),
             self.limits.deadline,
@@ -289,25 +371,20 @@ impl LiveHooks for JsTracer {
 
 fn eval_tracer(
     ctx: &mut Context,
+    hook: &HookCall,
     source: &str,
     config: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<JsObject, String> {
     stop_if_done(deadline)?;
-    let wrapped = wrap_source(source);
-    let value = ctx
-        .eval(Source::from_bytes(wrapped.as_bytes()))
-        .map_err(js_err)?;
+    let value = eval_budgeted(ctx, &wrap_source(source), deadline)?;
     let obj = value
         .as_object()
         .cloned()
         .ok_or_else(|| "JS tracer must evaluate to an object".to_owned())?;
     if is_fn(&obj, "setup", ctx)? {
         let cfg = JsValue::from(JsString::from(config.unwrap_or("{}")));
-        let f = obj.get(js_string!("setup"), ctx).map_err(js_err)?;
-        if let Some(fun) = f.as_callable() {
-            fun.call(&obj.clone().into(), &[cfg], ctx).map_err(js_err)?;
-        }
+        hook.call(ctx, &obj, "setup", &[cfg], deadline)?;
     }
     if !is_fn(&obj, "result", ctx)? {
         return Err("JS tracer must define result()".to_owned());
@@ -1250,7 +1327,8 @@ mod tests {
             SeqItem::Call(Box::new(msg(STORE))),
             SeqItem::Call(Box::new(msg(STORE))),
         ];
-        let outs = trace_sequence_live(
+        let mut outs = Vec::new();
+        trace_sequence_live(
             &spec,
             &mem,
             &header,
@@ -1260,6 +1338,10 @@ mod tests {
             1_000_000,
             Some(Instant::now() + Duration::from_secs(5)),
             &cancel,
+            &mut |o| {
+                outs.push(o);
+                true
+            },
         )
         .unwrap();
         assert_eq!(outs.len(), 2, "{outs:?}");

@@ -6,7 +6,7 @@
 use crate::{
     api::{PreAccount, TraceOut, Tracer},
     debug::active_precompiles,
-    eth::block_of,
+    eth::{block_of, chain_changed, range_limit},
     flat::{flat, Where},
     json::{addr, h256, hex, qu},
     server::{Cost, Ctx, Registry},
@@ -255,7 +255,10 @@ fn count_of(o: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>
 /// re-executes.
 fn trace_filter(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
-    let head = c.be.chain.head().0;
+    // the range is read in one pinned chain view, as eth_getLogs: a reorg or prune mid-scan
+    // is an error, never traces of two branches in one reply
+    let tip = c.be.chain.chain_view(None);
+    let head = tip.head.0;
     let bound = |k: &str| match o.get(k) {
         None | Some(Value::Null) => Ok(head),
         Some(Value::String(s)) => resolve_tag(
@@ -271,11 +274,8 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
     if from > to {
         return Err(RpcError::invalid_params("invalid block range"));
     }
-    if c.limits.logs_blocks != 0 && to - from >= c.limits.logs_blocks {
-        return Err(RpcError::invalid_params(format!(
-            "exceed maximum block range: {}",
-            c.limits.logs_blocks
-        )));
+    if c.limits.logs_blocks != 0 && to - from > c.limits.logs_blocks {
+        return Err(range_limit(c.limits.logs_blocks));
     }
     let (from_set, to_set) = (addresses(o, "fromAddress")?, addresses(o, "toAddress")?);
     let union = match o.get("mode").and_then(Value::as_str) {
@@ -296,6 +296,11 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
     let mut out = Vec::new();
     // the reply is bounded while it is built, not after
     let mut bytes = 0usize;
+    let view = c.be.chain.chain_view(Some((from, to.min(head))));
+    if view.generation != tip.generation {
+        return Err(chain_changed());
+    }
+    let mut hashes = view.hashes.into_iter();
     for n in from..=to.min(head) {
         if room == Some(0) {
             break;
@@ -304,13 +309,19 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
             return Err(RpcError::server("request cancelled"));
         }
         // a hole in the canonical range is an error, not a gap in a complete-looking reply
-        let Some(b) = block_of(c, BlockRef::Number(n))? else {
-            return Err(RpcError::server(format!("block {n} not found")));
-        };
+        c.be.chain.history(Class::Body, n)?;
+        let b = hashes
+            .next()
+            .filter(|(m, _)| *m == n)
+            .and_then(|(_, h)| c.be.chain.block(h))
+            .ok_or_else(|| RpcError::server(format!("block {n} not found")))?;
         let mut block_traces = match &indexed {
             Some(set) if !set.contains(&n) => Vec::new(),
             _ => traces(c, b.hash, n, &b.txs, None)?,
         };
+        if c.be.chain.generation() != tip.generation {
+            return Err(chain_changed());
+        }
         block_traces.extend(reward_traces(c.be.chain.spec(), &b));
         for t in block_traces {
             if !filter_matches(&t, &from_set, &to_set, union) {
@@ -749,9 +760,12 @@ fn sequence_traces(
         return Err(RpcError::server("unknown block"));
     };
     let run = |t: &Tracer| -> Result<Vec<TraceOut>, RpcError> {
-        let out =
-            c.be.state
-                .trace_sequence(h.hash(), items.clone(), t, c.cancel)?;
+        let mut out = Vec::with_capacity(items.len());
+        c.be.state
+            .trace_sequence(h.hash(), items.clone(), t, c.cancel, &mut |o| {
+                out.push(o);
+                true
+            })?;
         if out.len() != items.len() {
             return Err(RpcError::internal("trace count differs from the calls"));
         }

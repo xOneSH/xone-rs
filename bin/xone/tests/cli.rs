@@ -1169,6 +1169,7 @@ fn account_roles_separates_identities_and_prints_no_secret() {
     std::fs::create_dir_all(&d).unwrap();
     let key = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
     std::fs::write(d.join("nodekey"), key).unwrap();
+    std::fs::set_permissions(d.join("nodekey"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let pw = d.join("pw");
     std::fs::write(&pw, "s3cret-pass\n").unwrap();
     std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();

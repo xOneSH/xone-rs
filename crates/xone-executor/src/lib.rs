@@ -1361,6 +1361,9 @@ fn run_block<V: StateRead, E: Env>(
     } else {
         None
     };
+    // canonical v3 (`coinbaseOwnerPerTxBlock`, Apothem 83,600,000): `GetOwner(coinbase)`
+    // before each transaction on the live state (`ApplyTransactionWithEVM`); runs serially.
+    let owner_per_tx = r.fee_to_owner && spec.coinbase_owner_per_tx.is_active(number);
     let block = XdcBlock {
         number,
         timestamp: header.timestamp,
@@ -1523,6 +1526,7 @@ fn run_block<V: StateRead, E: Env>(
         && dev_fix.is_none()
         && !dao
         && !patched
+        && !owner_per_tx
     {
         let db = evm.ctx.journaled_state.db_and_state_mut().0;
         if let (Some(b), Some(list)) = (bal.as_mut(), received.as_ref()) {
@@ -1627,6 +1631,10 @@ fn run_block<V: StateRead, E: Env>(
                 None => t,
             };
             check_denylist(spec, number, index, t.from, t.to)?;
+            if owner_per_tx {
+                let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                evm.ctx.chain.fee_owner = validator_0x88::candidate_owner(&*db, author);
+            }
             // geth `Process`: the apply-token probes before the transaction, on a copy of the
             // state so far, called with the chain's current header (the parent)
             if apply_probes && apply_token::applies(spec, number, t) {
@@ -4474,7 +4482,52 @@ mod fee_owner_tests {
     /// owner; transaction 1 is a transfer. Every fee of the block goes to `old`, none to `new`.
     #[test]
     fn audit_f20641_the_fee_owner_is_the_one_of_the_start_of_the_block() {
-        let spec = xone_chainspec::Network::Apothem.spec();
+        let (fees, old, new, author) = owner_change_block(xone_chainspec::ForkBlock::Never);
+        let fee = fees[0] + fees[1];
+        assert_eq!(
+            old,
+            Some(WideBalance::from(fee)),
+            "the old owner gets both fees"
+        );
+        assert!(new.is_none(), "the new owner gets nothing in this block");
+        assert!(
+            author.is_none(),
+            "the author is not credited after TIPTRC21Fee"
+        );
+    }
+
+    /// Canonical XDPoSChain v3 (`ApplyTransactionWithEVM` reads `GetOwner(coinbase)` per
+    /// transaction): with `coinbaseOwnerPerTxBlock` active the fee of transaction 1 goes to the owner
+    /// transaction 0 wrote.
+    #[test]
+    fn coinbase_owner_per_tx_credits_the_owner_of_the_live_state() {
+        let (fees, old, new, author) = owner_change_block(xone_chainspec::ForkBlock::At(0));
+        assert_eq!(
+            old,
+            Some(WideBalance::from(fees[0])),
+            "tx 0 pays the old owner"
+        );
+        assert_eq!(
+            new,
+            Some(WideBalance::from(fees[1])),
+            "tx 1 pays the new owner"
+        );
+        assert!(author.is_none());
+    }
+
+    /// The fee of each transaction and the balances of the old owner, the new owner and the author
+    /// after the block of [`audit_f20641_the_fee_owner_is_the_one_of_the_start_of_the_block`].
+    #[allow(clippy::type_complexity)]
+    fn owner_change_block(
+        per_tx: xone_chainspec::ForkBlock,
+    ) -> (
+        Vec<U256>,
+        Option<WideBalance>,
+        Option<WideBalance>,
+        Option<WideBalance>,
+    ) {
+        let mut spec = xone_chainspec::Network::Apothem.spec();
+        spec.coinbase_owner_per_tx = per_tx;
         let (author, old, new) = (
             Address::repeat_byte(0xcb),
             Address::repeat_byte(0xa1),
@@ -4568,7 +4621,6 @@ mod fee_owner_tests {
             ))
             .copied();
         assert_eq!(w, Some(U256::from_be_bytes(new.into_word().0)));
-        let fee = U256::from(out.gas_used) * U256::from(price);
         let bal = |a: Address| {
             out.diff
                 .accounts
@@ -4576,19 +4628,12 @@ mod fee_owner_tests {
                 .and_then(|x| x.as_ref())
                 .map(|x| x.balance.clone())
         };
-        assert_eq!(
-            bal(old),
-            Some(WideBalance::from(fee)),
-            "the old owner gets both fees"
-        );
-        assert!(
-            bal(new).is_none(),
-            "the new owner gets nothing in this block"
-        );
-        assert!(
-            bal(author).is_none(),
-            "the author is not credited after TIPTRC21Fee"
-        );
+        let fees = out
+            .receipts
+            .iter()
+            .map(|r| U256::from(r.gas_used) * U256::from(price))
+            .collect();
+        (fees, bal(old), bal(new), bal(author))
     }
 
     /// Hacken F-2026-19643: a block with a listed sender or recipient is refused by the importer, at the

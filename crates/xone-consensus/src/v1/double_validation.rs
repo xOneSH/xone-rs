@@ -197,3 +197,33 @@ mod tests {
         assert_eq!(on[&mn(1)], nodes[1]);
     }
 }
+
+/// Kani harness, invariant 29 (`ci/kani.sh`). Bound: up to 3 masternodes and 3 tokens
+/// (every `i64`), every `u64` number and epoch.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Invariant 29: every M2 index is below `m`: no panic, and each M2 is one of the masternodes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn m2_index_below_m() {
+        let n: usize = kani::any_where(|n: &usize| *n <= 3);
+        let all = [
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+        ];
+        let tokens: [i64; 3] = kani::any();
+        let k: usize = kani::any_where(|k: &usize| *k <= 3);
+        if let Ok(m) = m1_m2(
+            &all[..n],
+            &tokens[..k],
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        ) {
+            assert!(m.values().all(|v| all[..n].contains(v)));
+        }
+    }
+}

@@ -90,9 +90,17 @@ pub fn record_signer_swap(dir: &std::path::Path, ev: &SignerSwapEvent) -> Result
     let path = dir.join("signer-swaps.log");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|_| StoreError::Io)?;
+    // a crash mid-append leaves an unterminated tail; cut it so the new record starts on its own line
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut raw).map_err(|_| StoreError::Io)?;
+    if raw.last().is_some_and(|b| *b != b'\n') {
+        let keep = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        file.set_len(keep as u64).map_err(|_| StoreError::Io)?;
+    }
     let reason_escaped = ev.reason.replace('\\', "\\\\").replace('"', "\\\"");
     let line = format!(
         "{{\"timestamp\":{},\"from\":{},\"to\":{},\"reason\":\"{reason_escaped}\"}}\n",
@@ -109,6 +117,20 @@ pub fn record_signer_swap(dir: &std::path::Path, ev: &SignerSwapEvent) -> Result
     Ok(())
 }
 
+/// Undo the `\\` and `\"` escapes `record_signer_swap` applies to the reason.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    out
+}
+
 /// Read all signer swap audit records from `<dir>/signer-swaps.log`.
 pub fn read_signer_swaps(dir: &std::path::Path) -> Result<Vec<SignerSwapEvent>, StoreError> {
     let path = dir.join("signer-swaps.log");
@@ -117,8 +139,10 @@ pub fn read_signer_swaps(dir: &std::path::Path) -> Result<Vec<SignerSwapEvent>, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(StoreError::Io),
     };
+    // an unterminated last line is a torn append (never acknowledged): skip it, keep the rest strict
+    let complete = raw.rfind('\n').map_or("", |i| &raw[..=i]);
     let mut out = Vec::new();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+    for line in complete.lines().filter(|l| !l.trim().is_empty()) {
         let ts = line
             .split_once("\"timestamp\":")
             .and_then(|(_, r)| r.split(',').next())
@@ -129,8 +153,8 @@ pub fn read_signer_swaps(dir: &std::path::Path) -> Result<Vec<SignerSwapEvent>, 
         let reason = line
             .split_once("\"reason\":\"")
             .and_then(|(_, r)| r.strip_suffix("\"}"))
-            .unwrap_or("")
-            .to_owned();
+            .map(unescape)
+            .unwrap_or_default();
         out.push(SignerSwapEvent {
             timestamp: ts,
             from,
@@ -288,6 +312,37 @@ mod mem {
             record_signer_swap(&dir, &ev2).unwrap();
             let got = read_signer_swaps(&dir).unwrap();
             assert_eq!(got, vec![ev1, ev2]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_torn_swap_log_append_is_dropped_not_fatal() {
+            let dir = std::env::temp_dir().join(format!("xone-swap-torn-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let ev1 = SignerSwapEvent {
+                timestamp: 1_700_000_000,
+                from: None,
+                to: Some([0xaa; 20]),
+                reason: r#"say "hi" \ bye"#.into(),
+            };
+            let ev2 = SignerSwapEvent {
+                timestamp: 1_700_000_060,
+                from: Some([0xaa; 20]),
+                to: Some([0xbb; 20]),
+                reason: "xone_setSigner".into(),
+            };
+            record_signer_swap(&dir, &ev1).unwrap();
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(dir.join("signer-swaps.log"))
+                    .unwrap();
+                f.write_all(b"{\"timestamp\":17000000").unwrap();
+            }
+            assert_eq!(read_signer_swaps(&dir).unwrap(), vec![ev1.clone()]);
+            record_signer_swap(&dir, &ev2).unwrap();
+            assert_eq!(read_signer_swaps(&dir).unwrap(), vec![ev1, ev2]);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
