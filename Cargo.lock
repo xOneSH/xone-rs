@@ -3929,7 +3929,7 @@ dependencies = [
  "ml-dsa",
  "secp256k1 0.30.0",
  "sha2 0.10.9",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "xone-primitives",
 ]
 
