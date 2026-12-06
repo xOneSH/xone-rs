@@ -150,7 +150,8 @@ for target in $TARGETS; do
     [[ "$stamp" != *-dirty* ]] || die "stamp says -dirty: $stamp"
     [ "$stamp" = "$want_stamp" ] || die "stamp mismatch: binary says '$stamp', tag and commit say '$want_stamp'"
   else
-    strings -a "$bin" | grep -qxF "$want_stamp" || die "$target: stamp '$want_stamp' is not in the binary"
+    # the stamp is not NUL-terminated (the next string literal follows it), so match it as a substring
+    grep -qaF -e "$want_stamp" "$bin" || die "$target: stamp '$want_stamp' is not in the binary"
     stamp=$want_stamp
   fi
   [ "$arch" != "$host_arch" ] || host_stamp=$stamp
