@@ -2,6 +2,10 @@
 
 > 2026-11-14: the Rust client is renamed from xOne to xOneRS, matching xOneTS, xOneC and xOnePy. The version stamp now starts with `xOneRS/`. The binary `xone`, the `xone-*` crates and the repository name are unchanged. Entries below keep the name of their time.
 
+## v0.2.14 - 2026-12-06
+
+- **Same source as v0.2.13, built for linux/arm64 as well as linux/amd64.** v0.2.11, v0.2.12 and v0.2.13 were published for linux/amd64 only, so Arm64 hosts and the xone.sh Browser Node Lab stayed on v0.2.10, which stops Apothem snap sync at required block 83665617 (#4244). v0.2.14 is commit `fd8b836` (v0.2.13) with only the workspace version changed. It ships `xone-rs-v0.2.14-linux-arm64` and the `aarch64` musl tarball next to the amd64 files. The changes since v0.2.10 are listed under Unreleased below; they are all in this release.
+
 ## Unreleased
 
 - **Apothem snap sync no longer stops on the required block 83665617 when no peer serves it.** The pivot check asks the source, then up to 8 other peers on the same chain, for the header at each `--eth.requiredblocks` height below the downloaded headers. Peers that are themselves snap-synced keep no headers that far below the tip, so the sync ended with `required block 83665617: neither the source nor 0 other peer(s) on our chain serve it`. Now a required height below the downloaded headers that no peer serves is logged and left unchecked, as geth does for a peer that has not reached the height, provided at least one other distinct node id (the 64-byte enode public key, not a connection or the short log id) confirms the source's header at the low end of the downloaded headers. One node that reconnects counts once, and the source's own id never counts. With no such second peer the pivot is retried with another source, for up to the pivot wait (15 minutes), and then ends with `required block 83665617 could not be checked`. A hash that a peer serves and that is not the required one still ends the sync. A required height inside the downloaded headers that the run lacks is handled the same way.

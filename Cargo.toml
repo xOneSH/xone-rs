@@ -5,7 +5,7 @@ members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", 
 default-members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "conformance/sync", "tests/fault"]
 
 [workspace.package]
-version = "0.2.13"
+version = "0.2.14"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
