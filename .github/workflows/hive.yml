@@ -4,6 +4,14 @@ name: hive
 # consume-engine (Osaka and Amsterdam), consume-rlp, -sync, -enginex, -reorg, -wirex and execute-blobs
 # against the xoners client at a pinned Hive commit. Fails when a suite passes fewer cases than
 # conformance/hive/expected-failures.json records or fails a case it does not list.
+#
+# One job per group of suites, with build, suite budget and gate separated. All of this used to be a
+# single 360-minute job, which GitHub cancelled at the timeout on every nightly from 2026-11-29 to
+# 2026-12-18: the gate step never ran, so nothing was ever gated, and the artifacts survived only
+# because the upload is `if: always()`. consume-rlp alone took 258 of those 360 minutes. Now each
+# group gets its own runner, a per-suite budget from conformance/hive/run.sh --sim.timelimit plus a
+# step timeout, and its own gate.py run, so an overrun fails with the suite's name instead of
+# cancelling the run silently.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -16,16 +24,14 @@ permissions:
   contents: read
 
 jobs:
-  hive:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
+  build:
+    name: build xone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
-        with:
-          go-version: stable
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -34,15 +40,75 @@ jobs:
             target
           key: hive-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo build --release --locked -p xone
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: xone-binary
+          path: target/release/xone
+          retention-days: 1
+
+  hive:
+    name: hive (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base
+            group: base
+            minutes: 240
+          - name: consume-engine
+            group: ethereum/eels/consume-engine
+            minutes: 90
+          - name: consume-enginex
+            group: ethereum/eels/consume-enginex
+            minutes: 90
+          - name: consume-rlp
+            group: ethereum/eels/consume-rlp
+            minutes: 330
+          - name: consume-sync
+            group: ethereum/eels/consume-sync
+            minutes: 60
+          - name: consume-reorg
+            group: ethereum/eels/consume-reorg
+            minutes: 60
+          - name: consume-wirex
+            group: ethereum/eels/consume-wirex
+            minutes: 330
+          - name: execute-blobs
+            group: ethereum/eels/execute-blobs
+            minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: 1.24.x
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: hive-go-${{ env.HIVE_COMMIT }}
       - name: Fetch Hive at the pinned commit
         run: |
           git clone https://github.com/ethereum/hive "$RUNNER_TEMP/hive"
           git -C "$RUNNER_TEMP/hive" checkout "$HIVE_COMMIT"
-      - name: Run the suites (conformance/hive/run.sh, same list as a local run)
-        run: conformance/hive/run.sh "$RUNNER_TEMP/hive" target/release/xone
-      - run: python3 -I conformance/hive/gate.py "$RUNNER_TEMP/hive/workspace/logs"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: xone-binary
+          path: ${{ runner.temp }}/bin
+      - name: Run ${{ matrix.name }}
+        timeout-minutes: ${{ matrix.minutes }}
+        run: conformance/hive/run.sh "$RUNNER_TEMP/hive" "$RUNNER_TEMP/bin/xone" "${{ matrix.group }}"
+      - name: Gate ${{ matrix.name }}
+        if: always()
+        run: python3 -I conformance/hive/gate.py "$RUNNER_TEMP/hive/workspace/logs" --only "$(conformance/hive/run.sh --gate-suites "${{ matrix.group }}")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
-          name: hive-logs
+          name: hive-logs-${{ matrix.name }}
           path: ${{ runner.temp }}/hive/workspace/logs
+          retention-days: 7
