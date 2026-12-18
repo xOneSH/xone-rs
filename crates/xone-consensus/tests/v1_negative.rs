@@ -221,6 +221,91 @@ fn the_v1_timestamp_check_uses_the_genesis_period() {
     assert_eq!(spec.xdpos.period, 2, "Apothem's own period");
 }
 
+fn verify_header(
+    v: &vector::Vector,
+    spec: &xone_chainspec::ChainSpec,
+    h: &Header,
+) -> Result<(), HeaderError> {
+    let c = &v.context;
+    HeaderVerifier::new(spec).verify(
+        h,
+        &alloy_rlp::decode_exact(&v.parent).unwrap(),
+        c.now,
+        &Context::V1(Box::new(V1Context {
+            masternodes: c.masternodes.clone(),
+            parent_masternodes: c.parent_masternodes.clone(),
+            signers: c.signers.clone(),
+            checkpoint: c
+                .checkpoint
+                .as_ref()
+                .map(|b| alloy_rlp::decode_exact(b).unwrap()),
+            checkpoint_signers: c.checkpoint_signers.clone(),
+        })),
+    )
+}
+
+fn nonce(bytes: u8) -> xone_primitives::BlockNonce {
+    xone_primitives::BlockNonce(alloy_primitives::B64::repeat_byte(bytes))
+}
+
+/// v1 header rule 5, second clause: the vote nonce of a checkpoint is all zero
+/// (`consensus/XDPoS/xdpos.go:981-1000`). The only `InvalidCheckpointVote` assertion in the tree was
+/// the V2 twin (`v2_header.rs`), so this is the V1 half. The ordinary block is the control that the
+/// rule belongs to the checkpoint and not to every block: an all-ones nonce is a vote there and
+/// reaches the seal (the nonce is in `SealHash`, so the creator no longer recovers).
+#[test]
+fn a_v1_checkpoint_must_carry_a_zero_nonce_and_an_ordinary_block_may_vote() {
+    let all = vector::load_file(&vector::vectors_dir().join("valid/apothem.jsonl"));
+    let mut at_checkpoint = 0;
+    for v in all
+        .iter()
+        .filter(|v| v.context.consensus == "v1" && v.number % 900 == 0)
+    {
+        let spec = vector::spec_of(v);
+        let h: Header = alloy_rlp::decode_exact(&v.header).unwrap();
+        assert_eq!(verify_header(v, &spec, &h), Ok(()), "{}", v.id);
+        assert_eq!(h.nonce, nonce(0), "{}: a checkpoint's nonce", v.id);
+        let mut vote = h.clone();
+        vote.nonce = nonce(0xff);
+        assert_eq!(
+            verify_header(v, &spec, &vote),
+            Err(HeaderError::InvalidCheckpointVote),
+            "{}",
+            v.id
+        );
+        at_checkpoint += 1;
+    }
+    assert!(at_checkpoint >= 20, "{at_checkpoint}");
+
+    let mut ordinary = 0;
+    for v in all
+        .iter()
+        .filter(|v| v.context.consensus == "v1" && v.number % 900 != 0)
+        .take(20)
+    {
+        let spec = vector::spec_of(v);
+        let h: Header = alloy_rlp::decode_exact(&v.header).unwrap();
+        assert_eq!(verify_header(v, &spec, &h), Ok(()), "{}", v.id);
+        let mut vote = h.clone();
+        vote.nonce = nonce(0xff);
+        let got = verify_header(v, &spec, &vote);
+        assert!(
+            !matches!(
+                got,
+                Err(HeaderError::InvalidCheckpointVote | HeaderError::InvalidVote)
+            ),
+            "{}: a vote nonce on an ordinary block {got:?}",
+            v.id
+        );
+        assert!(got.is_err(), "{}: the nonce is in the seal {got:?}", v.id);
+        ordinary += 1;
+    }
+    assert!(ordinary >= 10, "{ordinary}");
+    println!(
+        "checkpoint nonce: {at_checkpoint} checkpoints, {ordinary} ordinary blocks with a vote nonce"
+    );
+}
+
 /// The rule is "fewer than `MinimunMinerBlockPerEpoch` (1) counted blocks": a masternode with one
 /// block is not penalised, one with none is (geth `hooks.go:231-240`).
 #[test]

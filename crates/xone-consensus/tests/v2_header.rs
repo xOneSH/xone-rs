@@ -16,6 +16,7 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use serde::Deserialize;
 use vector::Vector;
 use xone_chainspec::{ForkBlock, V2Config};
+use xone_consensus::v1::checkpoint::addresses;
 use xone_consensus::v2::{
     cert,
     epoch_switch::{self, SwitchQuery},
@@ -459,6 +460,78 @@ fn a_wrong_derived_list_rejects_the_switch_block() {
     assert!(checked >= 20, "{checked}");
 }
 
+// ---------------------------------------------------------------- the penalties compare
+
+/// geth `extractAddressFromBytes` (`consensus/XDPoS/xdpos.go:2720`) reads whole 20-byte addresses
+/// and drops a trailing partial one, and the switch header's `Penalties` compare keeps that
+/// leniency (`v1/checkpoint.rs` `addresses`, `chunks_exact`): 5 trailing bytes do not change the
+/// list, a whole extra address that is not in it is `PenaltiesNotLegit`. The header is re-sealed by
+/// a local key with its lists replaced, so the seal never decides which case fails.
+#[test]
+fn a_trailing_partial_address_is_dropped_before_the_penalties_compare() {
+    let key = k256::ecdsa::SigningKey::from_slice(
+        &alloy_primitives::keccak256(b"penalties-trailing")[..],
+    )
+    .unwrap();
+    let me = address_of(&key);
+    let mut checked = 0;
+    for v in switch_vectors() {
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        if h.penalties.is_empty() {
+            continue;
+        }
+        let spec = vector::spec_of(&v);
+        let mut ctx = ctx_of(&v);
+        // The one masternode, so the leader of the round is this key and only the list under test
+        // decides the outcome.
+        ctx.masternodes = vec![me];
+        ctx.penalties = addresses(&h.penalties);
+        let seal = |h: &mut Header| {
+            h.coinbase = me;
+            h.validators = Bytes::from(me.0.to_vec());
+            h.validator = sign_with(&key, &spec.v2_sig_hash(h));
+        };
+        let run_with = |h: &Header| {
+            HeaderVerifier::new(&spec).verify(h, &parent, v.context.now, &Context::V2(ctx.clone()))
+        };
+
+        let mut base = h.clone();
+        seal(&mut base);
+        assert_eq!(run_with(&base), Ok(()), "{}", v.id);
+
+        let mut partial = base.clone();
+        partial.penalties = Bytes::from([partial.penalties.to_vec(), vec![0xab; 5]].concat());
+        seal(&mut partial);
+        assert_eq!(
+            run_with(&partial),
+            Ok(()),
+            "{}: a trailing partial address must be dropped",
+            v.id
+        );
+
+        let mut whole = base.clone();
+        whole.penalties = Bytes::from(
+            [
+                whole.penalties.to_vec(),
+                Address::repeat_byte(0xee).0.to_vec(),
+            ]
+            .concat(),
+        );
+        seal(&mut whole);
+        assert_eq!(
+            run_with(&whole),
+            Err(HeaderError::PenaltiesNotLegit),
+            "{}",
+            v.id
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5, "{checked}");
+    println!(
+        "penalties compare: {checked} switch headers, a partial address dropped, a whole one not"
+    );
+}
+
 /// F-2026-19601, geth xdc.24 `balSealBlock`: the real net2040 headers above Amsterdam carry
 /// `BlockAccessListHash` and were sealed without it. They verify with the setting unset and before its
 /// block, and the seal of each is refused from the block on (the digest then binds the field, so the
@@ -606,6 +679,59 @@ fn v2_header_boundary_checks_kill_remaining_mutants() {
     assert_eq!(
         HeaderVerifier::new(&espec).verify(&eh, &ep, ev.context.now, &Context::V2(ctx_of(&ev))),
         Err(HeaderError::InvalidCheckpointVote)
+    );
+}
+
+// ---------------------------------------------------------------- the gas-limit floor
+
+/// The floor of 5000 gas (`params.MinGasLimit`, the second half of geth `VerifyGaslimit`,
+/// `consensus/misc/gaslimit.go:26-37`) on the XDC path: `verify_v2` is where it runs for an
+/// XDPoS-sealed header. A header at 4999 is `GasLimitTooLow` while the bound still allows the move.
+/// The parent is set to the floor for the case, because the bound (`|parent - have| < parent /
+/// 1024`) refuses a 420,000,000 parent's 4999 first, as geth's order does.
+#[test]
+fn the_v2_gas_limit_floor_of_5000_is_enforced_on_the_xdc_path() {
+    let v = spaced_vectors().into_iter().next().expect("a V2 vector");
+    let spec = vector::spec_of(&v);
+    let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+    let ctx = Context::V2(ctx_of(&v));
+    let verifier = HeaderVerifier::new(&spec);
+    let at = |limit: u64, have: u64| {
+        let mut p = parent.clone();
+        p.gas_limit = limit;
+        let mut h = h.clone();
+        h.parent_hash = p.hash();
+        h.gas_limit = have;
+        (h, p)
+    };
+
+    // |5002 - 4999| = 3 < 5002 / 1024 = 4: only the floor can refuse this one.
+    let (low, p) = at(5002, 4999);
+    assert_eq!(
+        verifier.verify(&low, &p, v.context.now, &ctx),
+        Err(HeaderError::GasLimitTooLow(4999)),
+        "{}",
+        v.id
+    );
+    // 5000 is the floor: it passes this check and fails on the QC, whose parent is no longer the
+    // sealed one.
+    let (at_floor, p) = at(5002, 5000);
+    let got = verifier.verify(&at_floor, &p, v.context.now, &ctx);
+    assert!(
+        !matches!(got, Err(HeaderError::GasLimitTooLow(_))),
+        "{}: {got:?}",
+        v.id
+    );
+    // Past the bound the bound answers first, which is geth's order of the two checks.
+    let (bound, p) = at(5003, 4999);
+    assert_eq!(
+        verifier.verify(&bound, &p, v.context.now, &ctx),
+        Err(HeaderError::InvalidGasLimit {
+            have: 4999,
+            parent: 5003
+        }),
+        "{}",
+        v.id
     );
 }
 

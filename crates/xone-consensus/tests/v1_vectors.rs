@@ -414,6 +414,101 @@ fn every_checkpoint_list_equals_the_one_derived_from_the_candidates() {
     );
 }
 
+// ------------------------------------------------------------------ the gap reseed
+
+/// xOneGo `bf73400a` (Apothem block 1800): the signer set of an epoch is not voted, it is replaced
+/// at the gap block by the candidates of the 0x88 contract with their caps (`UpdateMasternodesV1`,
+/// `consensus/XDPoS/xdpos.go:2185-2189`, [`Snapshot::reseed`]), and only `signers` changes. A
+/// snapshot carried to the gap by `apply` alone keeps the previous epoch's set: that is the defect,
+/// and its only caller in the tree is `xone-sync/src/xdc.rs:250`, which no test in this crate
+/// reaches.
+#[test]
+fn the_gap_block_reseeds_the_signer_set_and_the_next_checkpoint_list_follows_it() {
+    let spec = Network::Apothem.spec();
+    let (epoch, gap) = (spec.xdpos.epoch, spec.xdpos.gap);
+    let switch = spec.xdpos.v2.as_ref().unwrap().switch_block;
+    let cps: Vec<Cp> = lines("checkpoints.jsonl");
+    let (mut changed, mut followed) = (0, 0);
+    for c in &cps {
+        let n = c.gap_number;
+        // The gap block is the one block of the epoch at `epoch - gap`, so the reseed applies to
+        // neither of its neighbours; the checkpoint follows `gap` blocks later.
+        assert_eq!(n % epoch, epoch - gap);
+        assert_ne!((n - 1) % epoch, epoch - gap);
+        assert_ne!((n + 1) % epoch, epoch - gap);
+        assert_eq!(c.number, n + gap);
+
+        let mut words = HashMap::new();
+        for (slot, v) in &c.candidate_words {
+            words.insert((validator_0x88::ADDRESS, *slot), U256::from_be_bytes(v.0));
+        }
+        let state = Words(words);
+        let candidates: Vec<(Address, U256)> = validator_0x88::candidates(&state)
+            .into_iter()
+            .map(|a| (a, validator_0x88::candidate_cap(&state, a)))
+            .collect();
+        let max = max_masternodes(
+            n,
+            Some(APOTHEM_TIP_INCREASE),
+            Some(switch),
+            APOTHEM_MAX_MASTERNODES_V2,
+        );
+
+        // The snapshot as `apply` alone leaves it at the block before the gap.
+        let mut snap = Snapshot::new(n - 1, B256::ZERO, c.prev_masternodes.clone());
+        let want: BTreeSet<Address> = c.snapshot_gap.iter().copied().collect();
+        changed += usize::from(snap.signers != want);
+        // The rest of the snapshot, which the reseed must keep.
+        let voted = Address::repeat_byte(7);
+        let vote = Vote {
+            signer: c.prev_masternodes[0],
+            block: n - 2,
+            address: voted,
+            authorize: true,
+        };
+        snap.recents.insert(n - 2, c.prev_masternodes[0]);
+        snap.votes.push(vote.clone());
+        snap.tally.insert(
+            voted,
+            Tally {
+                votes: 1,
+                authorize: true,
+            },
+        );
+        // A signer that is not a candidate of the gap block leaves the set: the rule assigns the
+        // new list, it does not add to the old one (the archive's previous set is always a subset
+        // of the reseeded one, so the vectors alone cannot tell the two apart).
+        let stale = Address::repeat_byte(0xaa);
+        assert!(!want.contains(&stale));
+        snap.signers.insert(stale);
+
+        snap.reseed(select_candidates(&candidates, max).unwrap());
+        assert_eq!(
+            snap.signers, want,
+            "checkpoint {}: the gap block {n} keeps the candidates of 0x88, not the old set",
+            c.number
+        );
+        assert_eq!((snap.number, snap.hash), (n - 1, B256::ZERO));
+        assert_eq!(snap.votes, vec![vote]);
+        assert_eq!(snap.tally.len(), 1);
+        assert_eq!(snap.recents.len(), 1);
+
+        // And the list of the checkpoint that closes the epoch comes from the reseeded set.
+        followed += usize::from(c.extra.iter().all(|a| snap.signers.contains(a)));
+    }
+    assert_eq!(followed, cps.len());
+    // Most epochs really do change set at the gap; without the reseed they keep the old one.
+    assert!(
+        changed >= 300,
+        "{changed} of {} epochs change their set at the gap",
+        cps.len()
+    );
+    println!(
+        "gap reseed: {} epochs, {changed} change their signer set at the gap block, {followed} checkpoint lists follow it",
+        cps.len()
+    );
+}
+
 // ------------------------------------------------------------------ M1 and M2
 
 #[derive(Deserialize)]
