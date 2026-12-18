@@ -45,7 +45,7 @@ fail at client launch because `chain.rlp` import takes about 40 s):
 | sync | 2 | 2 |
 | eth | 25 | 25 |
 | snap / snap2 | 6 / 4 | 6 / 4 |
-| discv4 / discv5 | 16 / 11 | 16 (not re-run) / 9 (two runs of main and two of a branch at Hive `9a8517a3` on 2026-11-28: 9 of 11 Hive tests, all but `PingMultiIP`; the Hive `go-ethereum` client fails it the same way on the same host. The host translates the source address of packets between Hive's Docker networks, so the PONG names the bridge gateway instead of the simulator's second address) |
+| discv4 / discv5 | 16 / 11 | 16 / 9 (both at Hive `9a8517a3` on 2026-12-18, xoners v0.2.13: discv4 16/16, discv5 11/11 on the CI runner, which is the case count; four runs of main and of a branch at the same Hive commit on 2026-11-28, on a host whose Docker bridge translates the packet source address, scored discv5 9 of 11 with `PingMultiIP` failing, as the Hive `go-ethereum` client fails it on that host. The 2026-11-28 note names only `PingMultiIP` while `README.md` counts two discv5 failures in that run, and no record in the tree names the second, so `expected-failures.json` records 9 and excuses `PingMultiIP` alone; a run that loses another case still fails the gate and names it) |
 | eels/consume-engine (`tests/osaka`, Osaka) | 1335 | 1225 (7647/7647 with `tests/amsterdam` and Amsterdam on 2026-11-27) |
 
 2026-11-28, Hive `9a8517a3`, `--sim.parallelism 3 --client.checktimelimit 300s`, release build of main (the v0.2.8 build of 27 Nov 2026): `ethereum/engine` `engine-api` scored 117/119 (result file in `bench/report/hive-2026-11-28/`). The two failures were `Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=True, Invalid P9 (Paris)` and `Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=False, Invalid P10 (Paris)`. Both, and the neighbouring P1/P9/P10 StateRoot cases, passed when rerun on their own against the same binary and Hive commit. Later runs below are clean.
@@ -105,7 +105,8 @@ about 6600 cases (about 35 per minute here). `run.sh` runs `tests/osaka` and `te
 `expected-failures.json` lists each failing case by exact name with its open issue.
 `gate.py <hive>/workspace/logs` first prints the suites expected but not run and the suites run but
 not expected, then fails on a suite that did not run, a passed count below the baseline, or a
-failure that no entry covers. A listed case that now passes is only reported. Refresh with
+failure that no entry covers. A listed case that now passes is only reported. `ci/check-hive-counts.py`
+fails when the `## Conformance` table in `README.md` quotes a passed count other than the baseline's. Refresh with
 `gate.py <logs> --update`: it rewrites the passed counts and adds a suite that ran but was not in
 the file; then list each new suite's failures with their issues and prune entries by hand.
 

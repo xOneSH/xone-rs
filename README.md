@@ -61,8 +61,8 @@ geth-XDC ([XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain)) is th
 | JSON-RPC | `eth`, `xdc`, `net`, `web3`, `txpool`, `admin`, `perm`, `debug`, `xdpos`, `ots`, `trace` on HTTP, WS and IPC | geth JSON-RPC plus XDC extensions |
 | GraphQL | EIP-1767 at `/graphql` (`--graphql`) | geth GraphQL |
 | Hive `rpc-compat` | **325/325** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at the 16 Nov 2026 `main` build on an older Hive) | not recorded here |
-| Hive `devp2p` | **60/62** on the 16 Nov 2026 `main` build: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
-| Hive `graphql` | **48/52** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at the 16 Nov 2026 GraphQL fix build) | **40/52** at the 16 Nov 2026 GraphQL fix build |
+| Hive `devp2p` | **60/62** on the 16 Nov 2026 `main` build: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The discv5 losses are host-side: the Docker bridge translates the packet source address, so `PingMultiIP` fails, as it does on geth in the same setup | discv5 9/11 in the same comparison run |
+| Hive `graphql` | **50/52** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`, after the GraphQL `estimateGas` fix (48/52 before that fix; 46/52 at the 16 Nov 2026 GraphQL fix build). Cases 35 and 38 are expected failures; geth fails both | **40/52** at the 16 Nov 2026 GraphQL fix build |
 | EEST state tests | Under `xone evm statetest --state.eth`: Cancun **11,568**, Prague **13,919**, Osaka **14,665**, Amsterdam **16,908**, all passed ([RUNS.md](conformance/statetest/RUNS.md)). One Cancun case is skipped, never passed: the fixture omits the block-0 hash | not recorded here |
 | Mainnet (chain 50) | Not qualified; `--mine` refused | Production client |
 | Apothem (chain 51) | Follow and RPC qualified on `main` | Production testnet client |
@@ -214,8 +214,8 @@ Counts below are from recorded runs, not reconstructions. EEST tables live in [c
 | Suite | Result | Commit |
 | --- | --- | --- |
 | Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | the 28 Nov 2026 `main` build |
-| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | the 16 Nov 2026 `main` build. The two discv5 failures also fail on geth under Docker SNAT |
-| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at the 16 Nov 2026 GraphQL fix build) | the 28 Nov 2026 `main` build |
+| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) on the 16 Nov 2026 `main` build; at Hive `9a8517a3` on 18 Dec 2026, xoners v0.2.13 passed discv4 16/16 and discv5 11/11 on the CI runner | the 16 Nov 2026 `main` build. `PingMultiIP` fails only where the Docker bridge translates the packet source address, and geth fails it there too |
+| Hive `ethereum/graphql` | 50/52 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`, after the GraphQL `estimateGas` fix; cases 35 and 38 are expected failures, geth 40/52 at the 16 Nov 2026 GraphQL fix build) | the 28 Nov 2026 `main` build |
 | Hive `ethereum/engine` (`engine-api`) | 119/119 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`). The earlier 117/119 failures, `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10, came from a disk guard `df` child that timed out on a loaded host and stopped block import; fixed in the statvfs disk guard change. | [conformance/hive](conformance/hive/README.md) |
 | EEST `state_tests` `--state.eth` | Cancun 11,568/11,568, Prague 13,919/13,919, Osaka 14,665/14,665, Amsterdam 16,908/16,908 | [RUNS.md](conformance/statetest/RUNS.md) (after the EIP-8037 transaction caps change) |
 

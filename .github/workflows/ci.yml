@@ -61,6 +61,7 @@ jobs:
       - run: python3 -I ci/check-book.py   # every spec and ADR page is in the book and its links resolve
       - run: python3 -I ci/check-operator-book.py   # the operator book's SUMMARY is current and its links resolve
       - run: python3 -I ci/check-public-ids.py   # public docs and help output name no private tracker id or private commit (docs/assurance/README.md)
+      - run: python3 -I ci/check-hive-counts.py   # README.md's Hive conformance counts equal the gate baseline (conformance/hive/expected-failures.json)
       - run: ci/test-check-commits.sh   # failing fixtures of the commit rules
       - name: Commit identity and trailers
         if: github.event_name == 'pull_request'

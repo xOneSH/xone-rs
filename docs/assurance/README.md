@@ -180,6 +180,15 @@ The allowlist is the header of the script: upstream numbers written with the pro
 `ci/test-check-commits.sh`, and the checker and its own test file. No private commit is allowed.
 The failing cases are in `ci/tests/test_check_public_ids.py`.
 
+## Hive conformance counts
+
+`python3 -I ci/check-hive-counts.py` fails when a Hive row of the `## Conformance` table in
+`README.md` quotes a passed count that differs from the baseline `gate.py` enforces in
+`conformance/hive/expected-failures.json`: rpc-compat, graphql, engine-api, and the devp2p
+per-suite counts (discv4, discv5, eth, snap, snap2). The failing cases are in
+`ci/tests/test_check_hive_counts.py`. A changed count is recorded in `conformance/hive/README.md`,
+then in the baseline, then in `README.md`.
+
 ## Dependency deny list (ADR-002)
 
 `deny.toml` `[bans] deny` lists `reth-eth-wire`, `reth-network`, `reth-trie`, `reth-provider`, `reth-evm`, `reth-chainspec` and `evm2`, and forbids a second `revm` version. `ci/check-deny-fixtures.sh` (CI `assurance` job) builds a throwaway workspace per crate, requires `cargo deny check bans` to fail and name it, and requires a clean control to pass.
