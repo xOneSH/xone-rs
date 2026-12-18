@@ -10,7 +10,7 @@ An accepting node checks a header above the V2 switch block in this order, under
 4. Parent: number `n - 1` and the header's parent hash (`UnknownAncestor`).
 5. Gas: `|parent.gasLimit - gasLimit| < parent.gasLimit / 1024` (`InvalidGasLimit`), `gasLimit >= 5000` (`GasLimitTooLow`), `gasUsed <= gasLimit` (`GasUsedExceedsLimit`).
 6. `extraData` is the version byte 2 and exactly one RLP `ExtraFieldsV2` (`InvalidV2Extra`: wrong version, bad RLP, trailing bytes).
-7. Timestamp: if the parent is above the switch block, `parent.time + minePeriod(round) <= time`, with the V2 config selected by the header's round (`InvalidTimestamp`). The first V2 block, whose parent is the switch block, is exempt.
+7. Timestamp: `parent.time + minePeriod(round) <= time`, with the V2 config selected by the header's round (`InvalidTimestamp`). The gate is `parent.number >= switchBlock` (geth master `consensus/XDPoS/engines/engine_v2/verifyHeader.go:86`), so the first V2 block, whose parent **is** the switch block, is held to the spacing as well; a build on geth's `dev` branch still has a strict `>` there (`:71-72`) and exempts that block.
 8. `round > qc.proposedBlockInfo.round` (`RoundInvalid`).
 9. Quorum certificate (below).
 10. Nonce all zero or all ones (`InvalidVote`); mix digest zero (`InvalidMixDigest`); uncle hash the empty-list hash (`InvalidUncleHash`).
@@ -36,7 +36,7 @@ The certificate is checked against the epoch of the parent, not of the block: at
 All at the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 
 - `consensus/XDPoS/xdpos.go:808-826` entry and dispatch; `:766-804` unsealed fields; `consensus/XDPoS/engines/engine_v2/verifyHeader.go:68` `verifyHeader`.
-- `verifyHeader.go:90-93` validator length; `:100` future; `:110-112` parent; `:117-131` gas; `:133` extra; `:143-151` timestamp; `:153` round; `:170` QC; `:177-186` nonce, mix, uncle; `:189-194` EIP-1559 (`consensus/misc/eip1559/eip1559.go:58-109`, `params/xdc_gas.go:36`, `params/protocol_params.go:175`); `:195` difficulty.
+- `verifyHeader.go:90-93` validator length; `:100` future; `:110-112` parent; `:117-131` gas; `:133` extra; `:143-151` timestamp (geth master `:85-88` is the same rule gated on `parent.Number >= SwitchBlock`; `dev` `:71-72` gates on `>`); `:153` round; `:170` QC; `:177-186` nonce, mix, uncle; `:189-194` EIP-1559 (`consensus/misc/eip1559/eip1559.go:58-109`, `params/xdc_gas.go:36`, `params/protocol_params.go:175`); `:195` difficulty.
 - `verifyHeader.go:219-460` epoch switch: `:225-232` nonce, empty, alignment; `:322` set compare (`consensus/XDPoS/utils/utils.go:59`); `:412` order (`utils.go:97`, hard failure from `IsValidatorOrder`); `:423` penalties; `:449-455` ordinary block; `:462-476` signature and coinbase; `:480-505` leader.
 - `consensus/XDPoS/engines/engine_v2/engine.go:1952` `IsEpochSwitch`; `:2380` `getExtraFields`; `consensus/XDPoS/utils/utils.go:110` `DecodeBytesExtraFields` (version byte 2).
 - `engine_v2/utils.go:55` `verifyMsgSignature`; `:86` `hasLowS`; `:131-262` `recoverUniqueSigners` (`:188` recover, `:201` low-S, `:211` not a masternode, `:221-227` byte duplicates).
@@ -57,7 +57,7 @@ Every XDC network with a V2 phase.
 
 ## Where the Rust code is stricter than geth, and why
 
-- minePeriod: enforced as in geth, strictly above the V2 switch block's child (`verifyHeader.go:148`), with the config of the round of the block; negative vectors in `tests/v2_header.rs`.
+- minePeriod: the config of the round of the block, gated on `parent.number >= switchBlock` as in geth master (`verifyHeader.go:85-88`), so a first V2 block sealed less than `minePeriod` after the switch block is `InvalidTimestamp`. geth `dev` still gates on `>` (`:71-72`) and accepts that block: this is the one rule where Rust follows master over `dev`, and the difference only shows on a block `dev` would wrongly accept. The archive's first V2 blocks sit exactly on the boundary (Apothem 56,828,701 at 1,699,830,700 after 56,828,700 at 1,699,830,698; net2040 10,801 at 1,792,560,275 after 10,800 at 1,792,560,273), so they are unchanged; `tests/v2_header.rs::the_first_v2_block_is_held_to_the_mine_period_of_its_round`.
 - Gap number: geth accepts a mismatch if the QC's gap number names a snapshot whose signer set equals the QC's epoch (`utils.go:440-466`, a bulk-sync repair for an epoch switch it could not resolve). Rust rejects it. A valid vector that needs the tolerance would fail and be listed; none does.
 - `ValidatorOrderBlock` and `SigningTxBoundBlock` are unscheduled on Apothem, so no real vector reaches those branches. The negative vectors `v2_validators_reordered` and `body_too_many_signing_txs` switch the fork on from block 0 for that one vector (`mutation.activate`).
 

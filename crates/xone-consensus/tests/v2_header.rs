@@ -203,6 +203,66 @@ fn a_v2_block_closer_to_its_parent_than_the_min_period_of_its_round_is_rejected(
     }
 }
 
+/// The first V2 block is held to the spacing as well. geth master gates the rule on
+/// `parent.Number >= SwitchBlock` (`consensus/XDPoS/engines/engine_v2/verifyHeader.go:86`), so the
+/// block whose parent is the switch block must be at least `minePeriod` seconds after it; geth's
+/// `dev` branch still uses a strict `>` there, which exempts that block. The archive blocks sit
+/// exactly on the boundary and must stay accepted.
+#[test]
+fn the_first_v2_block_is_held_to_the_mine_period_of_its_round() {
+    let mut seen = std::collections::BTreeSet::new();
+    for v in v2_vectors(&["v2_switch"]) {
+        let spec = vector::spec_of(&v);
+        let switch_block = spec.xdpos.v2.as_ref().unwrap().switch_block;
+        let (h, parent) = (header_of(&v.header), header_of(&v.parent));
+        if parent.number != switch_block {
+            continue;
+        }
+        let period = spec
+            .xdpos
+            .v2
+            .as_ref()
+            .unwrap()
+            .config_at_round(h.extra_fields_v2().unwrap().round)
+            .unwrap()
+            .mine_period;
+        // The archive block is sealed exactly one period after the switch block, so the strict `>=`
+        // leaves it accepted; that is the datum this test rests on.
+        assert_eq!(
+            h.timestamp - parent.timestamp,
+            period,
+            "{}: the first V2 block is one minePeriod after the switch block",
+            v.id
+        );
+        assert_eq!(run(&v, &spec, &h), Ok(()), "{}", v.id);
+
+        // One second short of the spacing is the rule broken; nothing else is touched, and the
+        // check runs before the seal, so the variant is the only error it can give.
+        let mut short = h.clone();
+        short.timestamp = parent.timestamp + period - 1;
+        assert_eq!(
+            run(&v, &spec, &short),
+            Err(HeaderError::InvalidTimestamp {
+                time: short.timestamp,
+                parent: parent.timestamp,
+                period,
+            }),
+            "{}: parent {} at {} and the first V2 block at {} with a period of {period}",
+            v.id,
+            parent.number,
+            parent.timestamp,
+            short.timestamp
+        );
+        seen.insert(v.network.clone());
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "the first V2 block of both networks: {seen:?}"
+    );
+    println!("first V2 block spacing: {seen:?}");
+}
+
 /// Exact validation (R3.3): a context without the parent's masternodes, when the parent is not the V1 switch
 /// block, is a typed `MissingMasternodes`, never an empty list (geth `verifyQC` fails on a missing
 /// `getEpochSwitchInfo`, `engine_v2/utils.go`). The same blocks pass with the list.

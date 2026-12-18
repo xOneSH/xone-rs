@@ -364,8 +364,11 @@ impl<'a> HeaderVerifier<'a> {
             .config_at_round(round)
             .ok_or(HeaderError::NoV2Config(round))?
             .mine_period;
-        // Strict `>`: the first V2 block, whose parent is the switch block, is exempt.
-        if parent.number > v2.switch_block
+        // geth master gates the spacing on `parent.Number >= SwitchBlock`
+        // (`consensus/XDPoS/engines/engine_v2/verifyHeader.go:86`), so the first V2 block, whose
+        // parent is the switch block, is held to the mine period too. geth's `dev` branch still uses
+        // a strict `>` there; the archive's first V2 blocks sit exactly on the boundary either way.
+        if parent.number >= v2.switch_block
             && parent.timestamp.wrapping_add(mine_period) > h.timestamp
         {
             return Err(HeaderError::InvalidTimestamp {
